@@ -56,6 +56,11 @@ no relay exception, and no queue that waits for someone else to forward.
 - **Carriage:** any node MAY carry a signed roster file to any other node,
   through sync piggyback or `roster/incoming/`. Carrying is file transport,
   not authority.
+- **Carriage limit:** one exchange piggybacks at most 8 consecutive roster
+  versions totalling at most 32 KiB. A sender builds no larger segment; a
+  receiver discards a larger one without reading it. A dropped segment is not
+  an exchange failure: the envelopes in that exchange are unaffected, and the
+  missing versions are fetched on a later exchange or with `/v1/roster/{seq}`.
 - **Admission:** add the node to the cluster roster, then derive, sign and
   carry. A new host is installed with the coordinator public key fingerprint.
 
@@ -64,6 +69,11 @@ no relay exception, and no queue that waits for someone else to forward.
 - **One endpoint:** `POST /v1/sync` on the listener of the side that can be
   dialled. One request and response carries both directions: envelopes,
   acks, receipts, and roster `seq`.
+- **Peer surface:** the complete set of endpoints a peer may call is
+  `POST /v1/sync`, `POST /v1/probe`, `GET /v1/roster/{seq}`,
+  `POST /v1/blob/session`, `POST /v1/blob/push`, `GET /v1/blob/{hash}` and
+  `PUT /v1/blob/{hash}`. Every one is authenticated as stated below; there is
+  no other peer endpoint, and an unlisted one is not part of this protocol.
 - **Authentication:** every request and response carries the `A2A-Auth`
   header (node, key, ts, nonce, body hash, target node, Ed25519 signature).
   The `ts` tolerance is 15 min, and nonces are remembered for 30 min.
@@ -78,6 +88,13 @@ no relay exception, and no queue that waits for someone else to forward.
     `503` with `Retry-After` set to a random 5 to 30 s, which clients treat
     as a floor.
   - The first sync after a restart is capped at 64 envelopes or 1 MiB.
+  - Every later (steady-state) batch is capped at 256 envelopes or 8 MiB,
+    whichever comes first.
+  - A sync request body is capped at 32 MiB. A larger body is refused with
+    `400` before it is read.
+- **Session timeouts:** a peer HTTP session is bounded by 20 s and an idle
+  connection is closed after 5 s, so no connection stays open longer than
+  30 s (T8).
 - **Probes** (`POST /v1/probe`): every 60 s, fixed schedule, never retried
   early.
 
@@ -95,6 +112,17 @@ The mode is computed from the roster's listen addresses together with the
 node's own probe and contact history. `a2a peers`, `a2a reach` and
 `a2a fleet` show it, with the age of the evidence.
 
+Evidence ages (seconds, normative):
+
+| Evidence | Fresh for | Why |
+|---|---|---|
+| Contact: the peer probed me | 150 | It probes every 60 s; two missed probes plus slack |
+| Reach: my dial or sync succeeded | 180 | Three probe intervals; an answering host that never serves cannot hold DUPLEX |
+
+A verdict comes from the age of the last signal from a peer: `UP` up to
+180 s, `STALE` up to 600 s, `SILENT` beyond that. `health` counts a peer as
+observed only within three probe intervals.
+
 ## 5. Envelope and states
 
 - **Envelope fields** (signed, RFC 8785): `v`, `msg_id` (UUIDv7), `from`,
@@ -103,6 +131,8 @@ node's own probe and contact history. `a2a peers`, `a2a reach` and
   (encrypted to the receiver, inline up to 256 KiB), `payload_hash`,
   `payload_refs` (blob hash, size, type, name), `key_id`, `sig`.
 - **Transport wrapper** (unsigned): `attempt`, `sent_at`.
+- **Deadline:** `send` defaults to 24 h. A deadline outside 1 s to 7 days is
+  refused at send time with `400`; it is never clamped silently.
 - **Slice-1 kinds:** `msg.text`, `msg.task`, `msg.reply`, `knowledge`,
   `file`, `receipt`.
 - **Reserved for slice 2** (section 7): `access.request`, `access.redirect`,
@@ -239,11 +269,27 @@ by the cluster's agents to this contract:
 Contract:
 - The daemon holds a single-instance lock.
 - It stops cleanly within 10 s on SIGTERM or a service stop.
-- Exit 0 means a requested stop. Exit 78 means a configuration error and the
-  unit must not restart it.
-- The local API listens on <<IP>> only. Its token file is readable by the
-  group whose members run agents.
+- The local API listens on `127.0.0.1:7442` only. Its token file is readable
+  by the group whose members run agents.
 - An inbound firewall rule is opened only if the node has a listen address.
+- With no `--data-dir` (or equivalent) the CLI uses the directory named for
+  its OS in the table above. A flag overrides it; the installer MAY choose a
+  different directory and pass it in the service unit.
+
+Exit codes. Adapters branch on these numbers, so they are normative:
+
+| Code | Meaning |
+|---|---|
+| 0 | Success, or a requested stop |
+| 1 | Unspecified error |
+| 2 | Usage error |
+| 3 | `UNROUTABLE`: no direct path; nothing queued (section 4) |
+| 4 | Unknown peer |
+| 5 | `DISK_LOW`: an outbox commit failed; nothing queued |
+| 6 | No daemon, or its local API is not answering |
+| 7 | The peer rejected the message |
+| 10 | Not implemented in this slice |
+| 78 | Configuration error; the unit MUST NOT restart the daemon |
 
 ## 10. Acceptance tests, slice 1
 
