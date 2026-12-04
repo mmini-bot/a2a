@@ -1,0 +1,161 @@
+// Package cli dispatches a2a subcommands. Each subcommand maps to the SPEC
+// section it implements.
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+
+	"a2a/internal/config"
+	"a2a/internal/daemon"
+	"a2a/internal/localapi"
+	"a2a/internal/notimpl"
+)
+
+// Exit codes. 0-7 follow DESIGN-v2 2.3; 10 is "not built yet"; 78 is the
+// service contract's "configuration error, do not restart" (SPEC 9).
+const (
+	ExitOK             = 0
+	ExitError          = 1
+	ExitUsage          = 2
+	ExitUnroutable     = 3
+	ExitUnknownPeer    = 4
+	ExitDiskLow        = 5
+	ExitNoDaemon       = 6
+	ExitRejected       = 7
+	ExitNotImplemented = 10
+	ExitConfig         = 78
+)
+
+// Version is set at build time with -ldflags.
+var Version = "0.1.0-slice1"
+
+// Command is one subcommand.
+type Command struct {
+	Name    string
+	Spec    string // SPEC section the command serves
+	Summary string
+	Run     func(args []string, stdout, stderr io.Writer) error
+}
+
+func stub(args []string, stdout, stderr io.Writer) error { return notimpl.ErrNotImplemented }
+
+// Commands is the slice-1 subcommand table.
+var Commands = []Command{
+	{"init", "1", "create node keys and data directory", runInit},
+	{"daemon", "9", "run the resident service (foreground)", runDaemon},
+	{"send", "4,5", "queue a message for a peer", runSend},
+	{"inbox", "5", "list messages available to this host's agents", runInbox},
+	{"ack", "5", "mark a message taken; sends a processed receipt", runAck},
+	{"complete", "5", "record an outcome; sends an outcome receipt", runComplete},
+	{"status", "5", "delivery state of sent messages", runStatus},
+	{"peers", "4", "roster view with pair mode and liveness", runPeers},
+	{"reach", "4", "can I reach peer X now, and how old is the evidence", runReach},
+	{"fleet", "3,4", "this node's row of the fleet matrix: modes, liveness, roster seqs", runFleet},
+	{"blob", "6", "put a file into, or get one from, the blob store", runBlob},
+	{"roster", "2", "keygen | sign | install | show | verify | derive", runRoster},
+	{"audit", "5", "verify | trace | export", runAudit},
+	{"health", "3", "exit non-zero if no peer has observed this host recently", runHealth},
+	{"mcp", "B2", "stdio MCP server for MCP clients", stub},
+	{"service", "9", "install | uninstall | status, delegating to per-OS adapters", stub},
+	{"version", "-", "print version", runVersion},
+	{"help", "-", "list subcommands", nil},
+}
+
+func runVersion(args []string, stdout, stderr io.Writer) error {
+	fmt.Fprintln(stdout, "a2a", Version)
+	return nil
+}
+
+// Lookup returns the command with the given name.
+func Lookup(name string) (Command, bool) {
+	for _, c := range Commands {
+		if c.Name == name {
+			return c, true
+		}
+	}
+	return Command{}, false
+}
+
+// Names returns all subcommand names, sorted.
+func Names() []string {
+	n := make([]string, 0, len(Commands))
+	for _, c := range Commands {
+		n = append(n, c.Name)
+	}
+	sort.Strings(n)
+	return n
+}
+
+func usage(w io.Writer) {
+	fmt.Fprintln(w, "usage: a2a <command> [args]   (most commands take --data-dir, default $A2A_DATA_DIR or the OS path)")
+	for _, c := range Commands {
+		fmt.Fprintf(w, "  %-9s %s (SPEC %s)\n", c.Name, c.Summary, c.Spec)
+	}
+}
+
+// exitError carries an explicit exit code.
+type exitError struct {
+	code int
+	err  error
+}
+
+func (e *exitError) Error() string { return e.err.Error() }
+func (e *exitError) Unwrap() error { return e.err }
+
+func withCode(code int, err error) error { return &exitError{code: code, err: err} }
+
+func usageErr(format string, a ...any) error { return withCode(ExitUsage, fmt.Errorf(format, a...)) }
+
+// codeFor maps an error to the process exit code.
+func codeFor(err error) int {
+	var ee *exitError
+	var le *localapi.Error
+	switch {
+	case errors.As(err, &ee):
+		return ee.code
+	case errors.Is(err, notimpl.ErrNotImplemented):
+		return ExitNotImplemented
+	case errors.Is(err, daemon.ErrConfig), errors.Is(err, config.ErrDataDirLost):
+		return ExitConfig
+	case errors.Is(err, localapi.ErrNoDaemon):
+		return ExitNoDaemon
+	case errors.As(err, &le):
+		switch le.Code {
+		case localapi.CodeUnroutable, localapi.CodeNoCurrentPath:
+			return ExitUnroutable
+		case localapi.CodeUnknownPeer:
+			return ExitUnknownPeer
+		case localapi.CodeDiskLow:
+			return ExitDiskLow
+		case localapi.CodeBadRequest:
+			return ExitUsage
+		}
+	}
+	return ExitError
+}
+
+// Run executes a2a with the given arguments and returns the process exit code.
+func Run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		usage(stderr)
+		return ExitUsage
+	}
+	if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+		usage(stdout)
+		return ExitOK
+	}
+	c, ok := Lookup(args[0])
+	if !ok {
+		fmt.Fprintf(stderr, "a2a: unknown command %q\n", args[0])
+		usage(stderr)
+		return ExitUsage
+	}
+	if err := c.Run(args[1:], stdout, stderr); err != nil {
+		fmt.Fprintf(stderr, "a2a %s: %v\n", c.Name, err)
+		return codeFor(err)
+	}
+	return ExitOK
+}

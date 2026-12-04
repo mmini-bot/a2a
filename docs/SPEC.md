@@ -1,0 +1,336 @@
+# A2A SPEC (normative)
+
+Status: normative. Where this file and DESIGN.md, DESIGN-v2.md or
+CONVERGENCE.md differ, this file wins; each difference is listed under
+"Superseded". MUST, MUST NOT and MAY carry their RFC 2119 meaning.
+Precondition (D1): two hosts that exchange messages can reach each other in at
+least one direction. Making that true is the network's job. A2A has no relay,
+no relay exception, and no queue that waits for someone else to forward.
+
+## 1. Identity and keys
+
+| Key | Type | Lives on | Use |
+|-----|------|----------|-----|
+| Node signing key | Ed25519 | That node only, made by `a2a init` | Signs envelopes, receipts, sync requests and responses |
+| Node encryption key | X25519 | That node only | Payload and blob-key encryption to that node |
+| Node TLS key | Self-signed, SPKI pinned in roster | That node only | Listener confidentiality |
+| Coordinator key | Ed25519, one key | Captain (active); protected copy on Mate (failover only); offline backup (D5) | Signs the A2A roster and announcements |
+| Approver key | Ed25519, passphrase-encrypted file (scrypt, XChaCha20-Poly1305) | Approver's own machine | Signs human approval artefacts (section 8) |
+
+- Private node keys MUST NOT leave their host.
+- The Mate copy of the coordinator key MUST be stored passphrase-encrypted and
+  MUST be loaded only by `a2a roster sign --failover`.
+- The offline backup is a copy of the same coordinator key (D5). It is not an
+  SSH key and is used only if both the Captain and Mate copies are lost.
+- A hardware token MAY replace the approver key file later without any
+  protocol change.
+- Every node pins the coordinator public key at install. The coordinator key
+  is the only fleet-wide trust anchor; there is no separate root key.
+
+## 2. Roster and its single source
+
+- **Source of truth:** the cluster roster on the Captain host. Every A2A field
+  (node id, role, keys, listen addresses, observers, Keeper, holders and
+  datasets) MUST exist in the cluster roster. Nothing is authored only in A2A.
+- **Derivation:** `a2a roster derive --cluster <file>` turns the cluster
+  roster into an unsigned A2A roster. It is deterministic: the same input
+  gives the same bytes (RFC 8785).
+- **Signing on the Captain:** `a2a roster sign` sets `seq = highest seq known
+  on the fleet + 1` and `prev = sha256` of that version. It MUST refuse to
+  sign if any reachable node holds a higher `seq` than the Captain.
+- **Signing on the Mate:** only while the Captain is unavailable, using
+  `a2a roster sign --failover` with the same coordinator key. The document
+  MUST carry
+  `"failover": {"signed_on": "<mate id>", "captain_last_seen": "<time>", "reason": "<text>"}`.
+  On return, the Captain MUST install the Mate's latest roster before it
+  signs again.
+- **Acceptance on every node:**
+  - Signed by the coordinator key.
+  - `seq` is greater than the current one.
+  - The `prev` chain verifies. Missing intermediate versions are fetched from
+    the peer that offered the new one.
+  - It is accepted from either host.
+- **Hard stop:** two rosters with the same `seq` and different content means
+  the node MUST refuse both, keep its current roster, log `ROSTER_FORK` and
+  report it in every probe response until a higher valid `seq` arrives.
+- **Carriage:** any node MAY carry a signed roster file to any other node,
+  through sync piggyback or `roster/incoming/`. Carrying is file transport,
+  not authority.
+- **Admission:** add the node to the cluster roster, then derive, sign and
+  carry. A new host is installed with the coordinator public key fingerprint.
+
+## 3. The sync exchange
+
+- **One endpoint:** `POST /v1/sync` on the listener of the side that can be
+  dialled. One request and response carries both directions: envelopes,
+  acks, receipts, and roster `seq`.
+- **Authentication:** every request and response carries the `A2A-Auth`
+  header (node, key, ts, nonce, body hash, target node, Ed25519 signature).
+  The `ts` tolerance is 15 min, and nonces are remembered for 30 min.
+- **Commit rule:** the receiver commits envelopes before it answers
+  `accepted`. Redelivered `msg_id`s get their first answer again.
+- **Load limits** (MUST):
+  - First contact after start-up is delayed by a random 0 to 30 s.
+  - Backoff is `random(0, min(300 s, 2 s x 2^n))`. A success resets it for
+    that peer only.
+  - At most 4 outbound peer sessions at a time.
+  - A listener admits at most 8 concurrent sessions. Above that it answers
+    `503` with `Retry-After` set to a random 5 to 30 s, which clients treat
+    as a floor.
+  - The first sync after a restart is capped at 64 envelopes or 1 MiB.
+- **Probes** (`POST /v1/probe`): every 60 s, fixed schedule, never retried
+  early.
+
+## 4. Pair modes and who initiates
+
+| Mode | Condition | Initiator behaviour |
+|------|-----------|---------------------|
+| DUPLEX | Each side can dial the other | The sender pushes at once. Each side also runs a safety sync every 5 min. |
+| I_DIAL | Only I can dial | I push at once, and I sync every 30 s to collect. |
+| THEY_DIAL | Only they can dial | I hold my messages. They collect on their 30 s sync. |
+| NO_PATH (declared) | Neither has a listen address | Precondition violated. `send` fails with `UNROUTABLE` (exit 3). Nothing is queued. |
+| NO_PATH (measured) | Listen address exists, probes failing | `WAITING_PATH` in the sender's own outbox until the deadline (default 24 h). The message is never handed to another host. |
+
+The mode is computed from the roster's listen addresses together with the
+node's own probe and contact history. `a2a peers`, `a2a reach` and
+`a2a fleet` show it, with the age of the evidence.
+
+## 5. Envelope and states
+
+- **Envelope fields** (signed, RFC 8785): `v`, `msg_id` (UUIDv7), `from`,
+  `from_agent`, `to`, `to_agent`, `kind`, `correlation_id`, `in_reply_to`,
+  `idempotency_key`, `created_at`, `deadline`, `roster_seq`, `payload`
+  (encrypted to the receiver, inline up to 256 KiB), `payload_hash`,
+  `payload_refs` (blob hash, size, type, name), `key_id`, `sig`.
+- **Transport wrapper** (unsigned): `attempt`, `sent_at`.
+- **Slice-1 kinds:** `msg.text`, `msg.task`, `msg.reply`, `knowledge`,
+  `file`, `receipt`.
+- **Reserved for slice 2** (section 7): `access.request`, `access.redirect`,
+  `access.decision`, `access.escalation`, `access.approval`, `access.redeem`,
+  `access.result`, `access.status`.
+- **Sender states:** `QUEUED`, `WAITING_PATH`, `IN_FLIGHT`, `ACCEPTED`,
+  `PROCESSED`, `DONE`, `FAILED_OUTCOME`, `UNPROCESSED`,
+  `FAILED_UNDELIVERED`, `REJECTED`. `UNROUTABLE` is returned at send time
+  and never stored as an outbox state.
+- **Receiver states:** `ACCEPTED`, `AVAILABLE` (all blobs verified), `TAKEN`,
+  `COMPLETED`, `EXPIRED`.
+- **Blob stall (both sides, decision S5-1):** `BLOB_WAITING`: an accepted file message whose blob made no committed progress for 15 s; it carries its age and reason, is logged, and returns to `ACCEPTED` when bytes move.
+- **Dedupe:**
+  - By (`from`, `msg_id`), kept until `deadline` + 120 s + 1 day.
+  - By (`from`, `idempotency_key`), kept 30 days.
+- **Receipts:** stages `accepted`, `processed`, `outcome`, `rejected` and
+  `expired`, each signed by the receiving node and stored verbatim in the
+  sender's audit.
+- **At rest (D8):**
+  - Plaintext on every host, except `access.*` payloads, which MUST be
+    encrypted at rest everywhere.
+  - The Keeper MUST encrypt its entire data directory.
+- **Location:** all state lives in the data directory on the internal system
+  disk. The daemon MUST stop with `DATA_DIR_LOST` if that volume or its
+  marker changes. It MUST NOT re-create an empty store.
+
+## 6. Blobs
+
+- **Store:** content-addressed, `blobs/sha256/<2>/<64>`, immutable, on local
+  disk only.
+- **Encryption in transit:** a random key per transfer, using
+  ChaCha20-Poly1305 in 1 MiB chunks, each chunk authenticated. The key wrap
+  to the receiver's current X25519 key is handed over at the start of the
+  transfer session, not stored in the envelope.
+- **Direction:** follows the pair mode. Either the receiver does
+  `GET /v1/blob/<hash>` with `Range`, or the sender does
+  `PUT /v1/blob/<hash>?offset=n`.
+- **Resume:** from the committed offset in `blobs/partial/<hash>.part.json`.
+- **Verification:** the SHA-256 is checked before the message becomes
+  `AVAILABLE`.
+- **Access:** a blob is served only to a node named as `to` in an unexpired
+  envelope that references it.
+
+## 7. Sensitive-data routing (D3; implemented in slice 2, holder-only mode, D4)
+
+Definitions, all taken from the cluster roster:
+- A **holder** is the single host holding a given sensitive dataset.
+- The **Keeper** is the single L3 authority host.
+- A **role** is assigned per node or agent.
+- Every node MUST have a path to the Keeper and to every holder (D1).
+
+Only a holder (for its own datasets) or the Keeper may grant. Any other node
+that emits `access.decision` with `grant` is rejected by every holder.
+
+**Case A: the responder holds the data.**
+1. The holder decides on its own, from the requester's role, the dataset and
+   the stated purpose: `grant`, `refuse` or `escalate` (to the human
+   operator, section 8).
+2. Its local policy file is evaluated first. The holder's agent may decide
+   only inside what the policy allows.
+3. It MUST NOT forward the request.
+
+**Case B: the responder does not hold the data.**
+1. It MUST NOT refuse. It MUST send `access.redirect` to the Keeper, and in
+   the same transaction send `access.status` (`REDIRECTED`) to the requester.
+2. `access.redirect` carries the requester's original signed
+   `access.request` envelope verbatim, plus `redirected_by` and
+   `redirect_reason: "not_holder"`.
+3. The Keeper verifies the inner signature, so it sees the real requester,
+   the purpose and the `request_id`, not the intermediary.
+4. The Keeper's agent decides `grant`, `refuse` or `escalate` (when unsure
+   or out of policy).
+5. The Keeper answers the requester directly. The redirector is not on the
+   path of any later message.
+6. A Keeper grant names the holder. The requester redeems it at that holder,
+   which verifies the Keeper's signature.
+7. Every grant is single-use, recorded in the holder's ledger and bound to
+   `request_id`, the requester, the dataset, `scope_hash` and a time window.
+
+**Redirect states**, on the redirector, mirrored to the requester through
+`access.status`:
+
+`REDIRECT_QUEUED` -> `REDIRECT_DELIVERED` (Keeper's receipt `accepted`) ->
+`REDIRECT_CLOSED` (Keeper decision seen) | `REDIRECT_EXPIRED` (deadline)
+
+**Requester states:**
+
+`SENT` -> `REDIRECTED` (shown as "redirected to Keeper, pending") ->
+`DECIDING` -> `ESCALATED` -> `GRANTED` | `REFUSED` | `EXPIRED`;
+then `GRANTED` -> `REDEEMED` | `EXPIRED`.
+
+Without a redirect the path is `SENT` -> `DECIDING` -> ... A redirect is never
+reported to the requester as a failure.
+
+## 8. Approval artefact (D9)
+
+Escalation: the holder or the Keeper sends `access.escalation` (the full
+request plus its own recommendation) to the operator's approver node. The
+human runs `a2a approve <request_id>` there:
+- in an interactive terminal (the command refuses if stdin is not a
+  terminal),
+- after entering the passphrase for the approver key file.
+
+No agent adapter exposes this command. It produces an `access.approval`
+document, signed Ed25519 by the approver key:
+
+`approval_id, request_id, requester{node,agent}, dataset, scope_hash,
+holder, decided_by_host (holder or Keeper that escalated), decision
+(approve|deny), not_before, not_after, max_uses=1, narrowed?, approver,
+reason, sig`
+
+The document is stored in `approvals/<approval_id>.json` on the approver's
+machine and sent directly to the escalating host. That host checks:
+- the approver key is in the roster,
+- the signature,
+- `request_id` and `scope_hash` match its own stored request,
+- the window.
+
+It then issues its own grant. A requester carrying the file adds nothing: if
+the file is altered, the signature fails.
+
+## 9. Service installation per OS (D6)
+
+Every host, including the human's workstation and the treasury machine, runs
+`a2a daemon --data-dir <dir>` as a resident service. Per-OS units are written
+by the cluster's agents to this contract:
+
+| OS | Unit | Account | Data dir |
+|----|------|---------|----------|
+| Linux | systemd system unit, `Restart=on-failure`, `RestartSec=10` | `a2a` system user | `/var/lib/a2a` |
+| macOS | LaunchDaemon `/Library/LaunchDaemons/org.a2a.daemon.plist`, `KeepAlive` | `_a2a` | `/Library/Application Support/a2a` |
+| Windows | SCM service `a2a`, Automatic (Delayed Start), recovery: restart after 10 s | `NT SERVICE\a2a` virtual account | `%ProgramData%\a2a` |
+
+Contract:
+- The daemon holds a single-instance lock.
+- It stops cleanly within 10 s on SIGTERM or a service stop.
+- Exit 0 means a requested stop. Exit 78 means a configuration error and the
+  unit must not restart it.
+- The local API listens on <<IP>> only. Its token file is readable by the
+  group whose members run agents.
+- An inbound firewall rule is opened only if the node has a listen address.
+
+## 10. Acceptance tests, slice 1
+
+Run first on the two macOS hosts (operator rollout: macOS, macOS, Linux,
+Windows, then the rest, one at a time). A third host runs no A2A and captures
+packets.
+
+- **T1 Push:** text from A to B reaches DONE. `a2a audit verify` checks B's
+  signed receipts offline.
+- **T2 One-way:** inbound to A is blocked. Messages flow both ways. B to A
+  takes at most 30 s + 5 s.
+- **T3 File:** 200 MiB. The SHA-256 matches, and the message becomes
+  `AVAILABLE` only after verification.
+- **T4 Resume:** B is killed at 50% of the transfer. Total bytes transferred
+  are under 1.2 x the file size, and the hash is correct.
+- **T5 No third party:** every A2A packet in the captures has endpoints
+  {A, B}.
+- **T6 Dedupe:** B's response is dropped after commit. A retries. B's inbox
+  has one copy, and the audit shows `attempts=2`.
+- **T7 Unroutable:** neither host has a listener. `send` exits 3 within 1 s
+  and leaves no outbox row.
+- **T8 Indifference:** no agent runs on B. A's message is `ACCEPTED` within
+  2 s and `UNPROCESSED` at its 60 s deadline. No connection stays open
+  longer than 30 s.
+
+## 11. Out of scope
+
+- Relays of any kind.
+- NAT traversal.
+- Capability discovery.
+- Discussions and convening.
+- Coordinator announcements beyond roster carriage.
+- `access.*` in slice 1.
+- Auto-upgrade.
+- A central audit store.
+- No-daemon operation, except as Appendix A.
+- Per-OS adapters, service units and operational scripts. The cluster agents
+  write these.
+
+## Appendix A. Polling fallback (not the plan)
+
+Only for a host where a service genuinely cannot be installed:
+- `a2a poll`, run by the OS scheduler, performs one bounded sync with every
+  dialable peer and exits.
+- The host has no listener, is never an observer, and adds up to one
+  scheduler interval of latency.
+- Nothing in sections 1 to 10 depends on this mode.
+
+## Superseded
+
+Each line: DESIGN-v2 (or CONVERGENCE) location, then what replaces it.
+
+1. v2 0, 4.5, 15 D1-C: root-signed per-pair relay exception. Removed; no exception exists (D1).
+2. v2 15 D1-B and D1-D: network fixes and hole punching as design options. Reachability is the network's problem, outside A2A (D1).
+3. v2 6.1: separate offline root key. Removed; the coordinator key is the only anchor (sections 1 and 2).
+4. v2 6.1, 7.2 rule 5, 15 D14: separate recovery key. Replaced by the offline backup copy of the coordinator key (D5).
+5. v2 6.1, 7.1: one key per coordinator. One shared coordinator key, active on the Captain, failover copy on the Mate (D2, D7).
+6. v2 7.1: `roster_signer` field and roster authored with `a2a roster add`. Roster derived from the cluster roster (section 2).
+7. v2 6.5: admission via the signer's `a2a roster add`. Admission via the cluster roster, then derive and sign.
+8. v2 7.2 rule 1: accept rosters signed by the roster signer or the root. Accept rosters signed by the coordinator key from either host.
+9. v2 7.2 rule 4: root-only roster fields. Removed.
+10. v2 7.3: per-coordinator signing rights and per-issuer announcement keys. One key; the issuing host is a field, not a key.
+11. v2 7.4: handover by moving `roster_signer`, or by root signature. The Mate signs with the same key, adding a `failover` note.
+12. v2 7.7 P1 and P2: root procedures for signer loss and root compromise. Replaced by Mate failover and the offline backup key.
+13. v2 15 D4 options A to D. Replaced by D2/D7.
+14. v2 6.4: stolen-key table rows for root and coordinator. A stolen coordinator key now allows full roster control until every node re-pins.
+15. CONVERGENCE A3: no shared or delegated keys, and a "reliably-up standing signer". Reversed: one shared key on Captain and Mate.
+16. CONVERGENCE C1 decisions 2 and 5. Superseded by D2/D7 and D5.
+17. v2 10.1, 10.3: a human approver must approve every grant, and the holder's ledger is the sole authority. The holder or the Keeper decides from role and purpose; a human is involved only on escalation (D3).
+18. v2 10.2, 10.6, 10.7: requests always routed to the holder, with an approver notice. Non-holders redirect to the Keeper with the original signed request (D3).
+19. v2 10.5, 10.8, 15 D10, D17: no-self-approval, same-operator and dual-control rules and the reviewer key. Removed; humans act only on escalation.
+20. v2 7.2 rule 6: local approver confirmation on the holder. Removed with the root-authorised approver set.
+21. v2 10.9, F21: the requester's `WAITING_FOR_HOLDER` state. Now part of the requester states in section 7, with `REDIRECTED` added.
+22. CONVERGENCE A4, C1 decision 9: hardware-token `ed25519-sk` key with `ssh-keygen -Y sign`. Replaced by a passphrase-protected Ed25519 key file, with no SSH (D9).
+23. v2 15 D8-A: payloads stored in clear on every host. The Keeper encrypts its entire store (D8).
+24. v2 2.5, 15 D15, D18: no-daemon mode for the workstation and the treasury machine, `cadence_s` and `receive_only`. Every host runs a service; polling moved to Appendix A (D6).
+25. v2 13.1: Windows no-daemon packaging row. Removed from the main design (D6).
+26. v2 8.7, F22: liveness thresholds and observer exclusions for scheduled hosts. Main design assumes resident daemons only.
+27. v2 13.3: rollout order (Linux listener, workstation, coordinator B, ...; system-of-record at step 5). Operator order: macOS, macOS, Linux, Windows, then the rest.
+28. CONVERGENCE C2: first-day runbook on a Linux listener and the workstation. Now the two macOS hosts.
+29. v1 14.1 versus v2 14.1, the flagged contradiction: approvals in slice 4 (accepted plan) against slice 2 (v2). Resolved: slice 2, holder-only mode (D4).
+30. v2 14.1: blobs in slice 3. Blobs are in slice 1 (section 6, tests T3 and T4).
+
+## Open items
+
+1. Cluster roster file format and field mapping for `roster derive`. A sample from the Captain is needed.
+2. Sealing of the Keeper's store key for unattended start-up on the Keeper's OS (Keychain, DPAPI or systemd-creds).
+3. Purpose: free text only, or a fixed list of purpose codes for policy matching.
+4. When the Mate may treat the Captain as unavailable (proposed: Captain SILENT for 30 min on the Mate's witness).
+5. Coordinator key rotation without a separate root (currently re-pin on every host, one at a time).

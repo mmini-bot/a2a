@@ -1,0 +1,459 @@
+// Package acceptance runs the slice-1 acceptance tests (SPEC 10) against real
+// a2a processes. With no configuration it stands up its own bench on this
+// machine: one a2a binary built from this module, two daemons (A and B) with
+// separate data directories and ports on loopback. Nothing is skipped: a test
+// whose bench cannot be built fails and says why.
+package acceptance
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	mrand "math/rand"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"a2a/test/acceptance/readiness"
+)
+
+// binPath is the a2a binary built once by TestMain; observerPath is the T5
+// observer (no A2A code); modRoot is the module directory.
+var binPath, observerPath, modRoot string
+
+// buildBinary compiles ./cmd/a2a with CGO disabled into dir.
+func buildBinary(dir string) (string, error) {
+	out, err := exec.Command("go", "env", "GOMOD").Output()
+	if err != nil {
+		return "", fmt.Errorf("go env GOMOD: %w", err)
+	}
+	modRoot = filepath.Dir(strings.TrimSpace(string(out)))
+	return goBuild(dir, "a2a", "./cmd/a2a")
+}
+
+func goBuild(dir, name, pkg string) (string, error) {
+	bin := filepath.Join(dir, name)
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	cmd := exec.Command("go", "build", "-o", bin, pkg)
+	cmd.Dir = modRoot
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if b, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("go build %s: %v\n%s", pkg, err, b)
+	}
+	return bin, nil
+}
+
+// Host is one a2a node on the local bench.
+type Host struct {
+	t      *testing.T
+	Name   string
+	Dir    string
+	Listen string // bind address, "" for none
+	// Advertised is the roster address when it differs from Listen (SealA).
+	Advertised string
+	API        string
+	Env        []string
+	cmd        *exec.Cmd
+	done       chan struct{}
+	logFile    *os.File
+}
+
+// Run executes the a2a CLI against this host's data directory.
+func (h *Host) Run(args ...string) (string, string, int) {
+	cmd := exec.Command(binPath, args...)
+	cmd.Env = append(os.Environ(), "A2A_DATA_DIR="+h.Dir)
+	var so, se bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &so, &se
+	err := cmd.Run()
+	code := 0
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			code = ee.ExitCode()
+		} else {
+			code = -1
+			se.WriteString(err.Error())
+		}
+	}
+	return so.String(), se.String(), code
+}
+
+// MustJSON runs a CLI command with --json and decodes stdout into v.
+func (h *Host) MustJSON(v any, args ...string) {
+	h.t.Helper()
+	so, se, code := h.Run(append(args, "--json")...)
+	if code != 0 {
+		h.t.Fatalf("%s: a2a %s: exit %d: %s", h.Name, strings.Join(args, " "), code, se)
+	}
+	if err := json.Unmarshal([]byte(so), v); err != nil {
+		h.t.Fatalf("%s: a2a %s: bad JSON %q: %v", h.Name, strings.Join(args, " "), so, err)
+	}
+}
+
+// StartDaemon launches `a2a daemon` and waits for its local API.
+func (h *Host) StartDaemon() {
+	h.t.Helper()
+	lf, err := os.OpenFile(filepath.Join(h.Dir, "daemon.stderr"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.logFile = lf
+	os.Remove(filepath.Join(h.Dir, "run", "api.addr"))
+	cmd := exec.Command(binPath, "daemon", "--data-dir", h.Dir)
+	cmd.Env = append(os.Environ(), h.Env...)
+	cmd.Stdout, cmd.Stderr = lf, lf
+	if err := cmd.Start(); err != nil {
+		h.t.Fatalf("%s: start daemon: %v", h.Name, err)
+	}
+	h.cmd, h.done = cmd, make(chan struct{})
+	go func() { cmd.Wait(); close(h.done) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case <-h.done:
+			h.t.Fatalf("%s: daemon exited at start-up:\n%s", h.Name, h.LogTail(30))
+		default:
+		}
+		if _, _, code := h.Run("peers"); code == 0 {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	h.t.Fatalf("%s: local API not up after 10 s:\n%s", h.Name, h.LogTail(30))
+}
+
+// KillDaemon kills the daemon process hard (no clean stop).
+func (h *Host) KillDaemon() {
+	if h.cmd == nil {
+		return
+	}
+	h.cmd.Process.Kill()
+	<-h.done
+	h.cmd = nil
+	if h.logFile != nil {
+		h.logFile.Close()
+	}
+}
+
+// LogTail returns the last n lines of the daemon's log.
+func (h *Host) LogTail(n int) string {
+	b, _ := os.ReadFile(filepath.Join(h.Dir, "log", "a2a.log"))
+	if len(b) == 0 {
+		b, _ = os.ReadFile(filepath.Join(h.Dir, "daemon.stderr"))
+	}
+	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return h.Name + " log:\n  " + strings.Join(lines, "\n  ")
+}
+
+// LogLines returns lines of the daemon's a2a.log containing every substring.
+func (h *Host) LogLines(subs ...string) []string {
+	b, _ := os.ReadFile(filepath.Join(h.Dir, "log", "a2a.log"))
+	var res []string
+	for _, l := range strings.Split(string(b), "\n") {
+		ok := l != ""
+		for _, s := range subs {
+			ok = ok && strings.Contains(l, s)
+		}
+		if ok {
+			res = append(res, l)
+		}
+	}
+	return res
+}
+
+// Bench is the A, B pair.
+type Bench struct {
+	t    *testing.T
+	Dir  string
+	A, B *Host
+}
+
+// PairOptions configures a local bench.
+type PairOptions struct {
+	ListenA, ListenB bool
+	EnvA, EnvB       []string
+	// SealA makes inbound to A really unreachable (T2): A's roster entry
+	// advertises a loopback port with no listener, and A's own listener binds
+	// an ephemeral port (127.0.0.1:0) that is never recorded anywhere, so no
+	// node holds an address that reaches it.
+	SealA bool
+	// SealB does the same for B (T9: a pair can be one-way either way).
+	SealB bool
+	// DetourA: A really listens on Listen, but its roster entry advertises a
+	// different free port (Advertised) that the test controls: closed
+	// (refused), a forwarder to Listen (path restored), or a listener that
+	// accepts and never answers (hung exchange).
+	DetourA bool
+}
+
+var (
+	portMu   sync.Mutex
+	portUsed = map[int]bool{}
+)
+
+// freePort returns a loopback port that is free now and will stay free:
+// ports come from 20000-29999, below the OS ephemeral ranges (Linux 32768+,
+// macOS and Windows 49152+), so no outbound connection is ever given one, and
+// no port is handed out twice in one test process. (Port 0 picks from the
+// ephemeral range, and a parallel bench's outbound connection could take the
+// port before the daemon binds it.)
+func freePort(t *testing.T) string {
+	t.Helper()
+	portMu.Lock()
+	defer portMu.Unlock()
+	for i := 0; i < 2000; i++ {
+		p := 20000 + mrand.Intn(10000)
+		if portUsed[p] {
+			continue
+		}
+		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
+		if err != nil {
+			continue
+		}
+		l.Close()
+		portUsed[p] = true
+		return fmt.Sprintf("127.0.0.1:%d", p)
+	}
+	t.Fatal("no free loopback port in 20000-29999")
+	return ""
+}
+
+// NewLocalBench builds two nodes with a coordinator-signed roster and starts
+// both daemons. It fails the test (never skips) if any step fails.
+func NewLocalBench(t *testing.T, o PairOptions) *Bench {
+	t.Helper()
+	if os.Getenv("A2A_BENCH") != "" {
+		t.Fatalf("A2A_BENCH is set, but the multi-host bench driver is not built yet (stage 4); unset it to use the local bench")
+	}
+	if binPath == "" {
+		t.Fatal("a2a binary was not built (see TestMain output)")
+	}
+	dir := t.TempDir()
+	b := &Bench{t: t, Dir: dir}
+	keyFile := filepath.Join(dir, "coordinator.key")
+	out, err := exec.Command(binPath, "roster", "keygen", "--out", keyFile).Output()
+	if err != nil {
+		t.Fatalf("roster keygen: %v", err)
+	}
+	coord := strings.TrimSpace(string(out))
+	mk := func(name string, listen bool, env []string) *Host {
+		h := &Host{t: t, Name: name, Dir: filepath.Join(dir, name), API: freePort(t), Env: env}
+		args := []string{"init", "--data-dir", h.Dir, "--node", name, "--api", h.API, "--coordinator-key", coord}
+		if name == "a" && o.DetourA {
+			h.Listen, h.Advertised = freePort(t), freePort(t)
+			args = append(args, "--listen", h.Listen, "--advertise", "https://"+h.Advertised)
+		} else if name == "a" && o.SealA || name == "b" && o.SealB {
+			h.Advertised = freePort(t) // closed again at once: nothing listens there
+			h.Listen = "127.0.0.1:0"
+			args = append(args, "--listen", h.Listen, "--advertise", "https://"+h.Advertised)
+		} else if listen {
+			h.Listen = freePort(t)
+			args = append(args, "--listen", h.Listen)
+		}
+		so, se, code := h.Run(args...)
+		if code != 0 {
+			t.Fatalf("init %s: exit %d: %s", name, code, se)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name+".entry.json"), []byte(so), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	b.A, b.B = mk("a", o.ListenA, o.EnvA), mk("b", o.ListenB, o.EnvB)
+	var nodes []json.RawMessage
+	for _, n := range []string{"a", "b"} {
+		e, _ := os.ReadFile(filepath.Join(dir, n+".entry.json"))
+		nodes = append(nodes, json.RawMessage(e))
+	}
+	unsigned, _ := json.Marshal(map[string]any{"nodes": nodes})
+	os.WriteFile(filepath.Join(dir, "roster.unsigned.json"), unsigned, 0o600)
+	signed := filepath.Join(dir, "roster.signed.json")
+	if out, err := exec.Command(binPath, "roster", "sign", "--key", keyFile, "--in", filepath.Join(dir, "roster.unsigned.json"),
+		"--out", signed, "--data-dir", filepath.Join(dir, "nowhere")).CombinedOutput(); err != nil {
+		t.Fatalf("roster sign: %v: %s", err, out)
+	}
+	for _, h := range []*Host{b.A, b.B} {
+		if _, se, code := h.Run("roster", "install", signed); code != 0 {
+			t.Fatalf("roster install on %s: %s", h.Name, se)
+		}
+	}
+	b.A.StartDaemon()
+	b.B.StartDaemon()
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Log(b.A.LogTail(40))
+			t.Log(b.B.LogTail(40))
+		}
+		b.A.KillDaemon()
+		b.B.KillDaemon()
+	})
+	return b
+}
+
+// PathInfo mirrors localapi.PathInfo (the fields the tests and the readiness
+// report read). It is the readiness package's Peer, so the bench's waiting
+// logic and the tests share one definition.
+type PathInfo = readiness.Peer
+
+// alive reports whether the daemon process was started and has not exited.
+func (h *Host) alive() bool {
+	if h.done == nil {
+		return false
+	}
+	select {
+	case <-h.done:
+		return false
+	default:
+		return true
+	}
+}
+
+// rosterSeqOnDisk reads a host's current roster seq from its data directory.
+func rosterSeqOnDisk(dir string) string {
+	raw, err := os.ReadFile(filepath.Join(dir, "roster", "current.json"))
+	if err != nil {
+		return "unknown (" + err.Error() + ")"
+	}
+	var r struct {
+		Seq uint64 `json:"seq"`
+	}
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return "unreadable"
+	}
+	return strconv.FormatUint(r.Seq, 10)
+}
+
+// side takes a snapshot of one host for the readiness checks. It never fails
+// the test: a daemon that does not answer is part of what is reported.
+func (h *Host) side(withLog bool) readiness.Side {
+	s := readiness.Side{Name: h.Name, Alive: h.alive(), RosterSeq: rosterSeqOnDisk(h.Dir)}
+	so, se, code := h.Run("peers", "--json")
+	if code != 0 {
+		s.PeersErr = fmt.Sprintf("a2a peers exited %d: %s", code, strings.TrimSpace(se))
+	} else if err := json.Unmarshal([]byte(so), &s.Peers); err != nil {
+		s.PeersErr = fmt.Sprintf("a2a peers gave unreadable output: %v", err)
+	}
+	if withLog {
+		s.LogTail = h.LogTail(15)
+	}
+	return s
+}
+
+// WaitReady waits until each listening side has been dialled successfully by
+// the other. The wait is bounded by readiness.Bound, which comes from the
+// spec's start-up timings (jitter, first probe interval, one sync interval)
+// plus slack for a loaded host; see the readiness package for the arithmetic.
+// It logs progress about every readiness.LogEvery, and how long the bench took
+// when it is ready, so the margin to the bound is visible in every run. A
+// daemon that has died fails the wait at once; a timeout fails the test with a
+// report on both sides.
+func (b *Bench) WaitReady() time.Duration {
+	b.t.Helper()
+	start := time.Now()
+	lastLog := start
+	for {
+		a, bs := b.A.side(false), b.B.side(false)
+		if readiness.Ready(a, bs, b.A.Listen != "", b.B.Listen != "") {
+			d := time.Since(start)
+			b.t.Logf("bench ready after %s (bound %s); %s; %s", d.Round(time.Millisecond), readiness.Bound,
+				readiness.Summary(a), readiness.Summary(bs))
+			return d
+		}
+		elapsed := time.Since(start)
+		if !a.Alive || !bs.Alive || elapsed >= readiness.Bound {
+			b.t.Fatalf("%s", readiness.Timeout(elapsed, b.A.side(true), b.B.side(true)))
+		}
+		if time.Since(lastLog) >= readiness.LogEvery {
+			b.t.Log(readiness.Progress(elapsed, a, bs))
+			lastLog = time.Now()
+		}
+		time.Sleep(readiness.Poll)
+	}
+}
+
+// Status mirrors localapi.Status.
+type Status struct {
+	MsgID         string   `json:"msg_id"`
+	State         string   `json:"state"`
+	Attempts      int      `json:"attempts"`
+	ReceiptStages []string `json:"receipt_stages"`
+	Outcome       string   `json:"outcome"`
+}
+
+// Message mirrors localapi.Message.
+type Message struct {
+	MsgID        string `json:"msg_id"`
+	From         string `json:"from"`
+	Text         string `json:"text"`
+	State        string `json:"state"`
+	AttemptsSeen int    `json:"attempts_seen"`
+}
+
+// StatusOf returns the outbox status of one message on h.
+func (h *Host) StatusOf(id string) Status {
+	h.t.Helper()
+	var s []Status
+	h.MustJSON(&s, "status", id)
+	if len(s) != 1 {
+		h.t.Fatalf("%s: status %s returned %d rows", h.Name, id, len(s))
+	}
+	return s[0]
+}
+
+// WaitState polls until message id reaches one of states or the timeout passes.
+func (h *Host) WaitState(id string, timeout time.Duration, states ...string) (Status, time.Duration) {
+	h.t.Helper()
+	start := time.Now()
+	for {
+		s := h.StatusOf(id)
+		for _, want := range states {
+			if s.State == want {
+				return s, time.Since(start)
+			}
+		}
+		if time.Since(start) > timeout {
+			h.t.Fatalf("%s: %s is %s after %s, want %v", h.Name, id, s.State, timeout, states)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// copyDir copies a data directory (for tamper tests).
+func copyDir(src, dst string) error {
+	return filepath.Walk(src, func(p string, fi os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(src, p)
+		target := filepath.Join(dst, rel)
+		if fi.IsDir() {
+			return os.MkdirAll(target, 0o700)
+		}
+		in, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, fi.Mode())
+		if err != nil {
+			return err
+		}
+		defer out.Close()
+		_, err = io.Copy(out, in)
+		return err
+	})
+}
