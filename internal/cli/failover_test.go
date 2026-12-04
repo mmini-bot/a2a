@@ -60,7 +60,7 @@ func TestFailoverNoteIsSignedAndSurvivesVerify(t *testing.T) {
 	out := filepath.Join(dir, "roster.json")
 	args := append(failoverSignArgs(t, f, dir, doc, out),
 		"--failover", "--reason", "captain unreachable since the rack move",
-		"--captain-last-seen", "2026-12-04T10:11:12Z")
+		"--captain-last-seen", "2026-12-04T10:11:12Z", "--unverified-contact")
 
 	var stdout, stderr bytes.Buffer
 	if code := Run(args, &stdout, &stderr); code != ExitOK {
@@ -205,5 +205,49 @@ func TestFailoverRefusesWhenNoNodeIsTheActiveHost(t *testing.T) {
 	}
 	if msg := stderr.String() + stdout.String(); !strings.Contains(msg, captainRole) {
 		t.Errorf("refusal does not say which role is missing: %q", msg)
+	}
+}
+
+func TestFailoverRefusesWithoutAMeasuredVerdict(t *testing.T) {
+	f := failoverFixture(t) // no fakePeers: nothing answers on the local API
+	dir := t.TempDir()
+	doc := unsignedDoc(t, f, nil)
+	out := filepath.Join(dir, "roster.json")
+	args := append(failoverSignArgs(t, f, dir, doc, out),
+		"--failover", "--reason", "Captain silent", "--captain-last-seen", "2026-12-04T10:11:12Z")
+
+	var stdout, stderr bytes.Buffer
+	code := Run(args, &stdout, &stderr)
+	if code == ExitOK {
+		t.Fatal("failover was signed on an unmeasured view: a reachable Captain cannot be ruled out")
+	}
+	if msg := stderr.String() + stdout.String(); !strings.Contains(msg, "--unverified-contact") {
+		t.Errorf("refusal does not name the escape hatch: %q", msg)
+	}
+}
+
+func TestFailoverSignsUnmeasuredOnlyWhenTheOperatorSaysSo(t *testing.T) {
+	f := failoverFixture(t)
+	dir := t.TempDir()
+	doc := unsignedDoc(t, f, nil)
+	out := filepath.Join(dir, "roster.json")
+	args := append(failoverSignArgs(t, f, dir, doc, out),
+		"--failover", "--reason", "Captain silent", "--captain-last-seen", "2026-12-04T10:11:12Z",
+		"--unverified-contact")
+
+	var stdout, stderr bytes.Buffer
+	if code := Run(args, &stdout, &stderr); code != ExitOK {
+		t.Fatalf("--unverified-contact sign: exit %d, stderr %q", code, stderr.String())
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := roster.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Failover == nil || r.Failover.CaptainLastSeen != "2026-12-04T10:11:12Z" {
+		t.Fatalf("failover note = %+v, want the supplied time", r.Failover)
 	}
 }

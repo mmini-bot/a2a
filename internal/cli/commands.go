@@ -816,6 +816,7 @@ func runRoster(args []string, stdout, stderr io.Writer) error {
 		failover := fs.Bool("failover", false, "sign while the Captain is unavailable; the roster carries the failover note")
 		reason := fs.String("reason", "", "why this node signs while the Captain is unavailable (required with --failover)")
 		lastSeen := fs.String("captain-last-seen", "", "when the Captain was last contacted, RFC3339 (default: this node's last successful contact from the store)")
+		unverified := fs.Bool("unverified-contact", false, "sign failover when no daemon answered: the note then rests on the store's contact time, not a measured verdict (only with --failover, during a real outage)")
 		if _, err := parse(fs, args); err != nil {
 			return err
 		}
@@ -829,7 +830,7 @@ func runRoster(args []string, stdout, stderr io.Writer) error {
 			if *prepare || *partial || *combine {
 				return usageErr("--failover is a direct signing step; it does not combine with --prepare, --partial or --combine")
 			}
-		} else if *reason != "" || *lastSeen != "" {
+		} else if *reason != "" || *lastSeen != "" || *unverified {
 			return usageErr("--reason and --captain-last-seen only apply with --failover")
 		}
 		if *prepare || *partial || *combine {
@@ -881,7 +882,7 @@ func runRoster(args []string, stdout, stderr io.Writer) error {
 			}
 		}
 		return rosterSign(*dd, signerFiles{captain: *key, mate: *mate, offline: *offline}, *in, *out, *prev, *downgrade,
-			keyPassphrase, failoverRequest{enabled: *failover, reason: *reason, lastSeen: *lastSeen}, stdout, stderr)
+			keyPassphrase, failoverRequest{enabled: *failover, reason: *reason, lastSeen: *lastSeen, unverified: *unverified}, stdout, stderr)
 	case "install":
 		bootstrapSeq := fs.Uint64("bootstrap-seq", 0, "the sequence this node bootstraps from when it holds no roster and is joining an existing chain (default 1, the genesis)")
 		pos, err := parse(fs, args)
@@ -1085,6 +1086,9 @@ type failoverRequest struct {
 	enabled  bool
 	reason   string
 	lastSeen string
+	// unverified is the operator's explicit acceptance that no daemon
+	// answered, so the note rests on the store's contact time.
+	unverified bool
 }
 
 // readPassphraseFile reads a passphrase from a file. One trailing newline (LF
@@ -1216,7 +1220,14 @@ func failoverNote(dataDir string, prevRaw []byte, req failoverRequest, stderr io
 			return nil, withCode(ExitRejected, fmt.Errorf("the active host %q is UP (mode %s, %s): signing failover while the Captain is reachable would create a second roster, not a failover", active.ID, row.Mode, row.Reason))
 		}
 	} else {
-		fmt.Fprintf(stderr, "WARN: no running daemon answered, so there is no measured pair-mode verdict for %q; the failover note uses the store's contact time\n", active.ID)
+		// Fail closed: without a measured row there is nothing that says the
+		// active host is unreachable, and a failover roster signed into a live
+		// fleet is a second source of truth. The operator can accept the risk
+		// explicitly, which is the only case where the store time is enough.
+		if !req.unverified {
+			return nil, withCode(ExitRejected, fmt.Errorf("no running daemon answered, so there is no measured verdict for %q; refusing to sign failover on an unmeasured view (pass --unverified-contact to sign from the stored contact time anyway)", active.ID))
+		}
+		fmt.Fprintf(stderr, "WARN: --unverified-contact: no measured verdict for %q; the failover note rests on the store's contact time\n", active.ID)
 	}
 	seen := strings.TrimSpace(req.lastSeen)
 	if seen == "" {
