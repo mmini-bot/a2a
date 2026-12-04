@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,8 @@ import (
 	"a2a/internal/localapi"
 	"a2a/internal/notimpl"
 	"a2a/internal/opview"
+	"a2a/internal/peerview"
+	"a2a/internal/probe"
 	"a2a/internal/roster"
 	"a2a/internal/service"
 	"a2a/internal/store"
@@ -774,13 +777,24 @@ func runRoster(args []string, stdout, stderr io.Writer) error {
 	switch sub {
 	case "keygen":
 		out := fs.String("out", "", "coordinator key file to create")
+		passFile := fs.String("passphrase-file", "", "encrypt the key with the passphrase in this file (scrypt + XChaCha20-Poly1305); without it the key is a plaintext PKCS8 PEM")
 		if _, err := parse(fs, args); err != nil {
 			return err
 		}
 		if *out == "" {
 			return usageErr("--out is required")
 		}
-		pub, err := identity.GenerateCoordinatorKey(*out)
+		var pub string
+		var err error
+		if *passFile != "" {
+			pass, perr := readPassphraseFile(*passFile)
+			if perr != nil {
+				return perr
+			}
+			pub, err = identity.GenerateCoordinatorKeyEncrypted(*out, pass)
+		} else {
+			pub, err = identity.GenerateCoordinatorKey(*out)
+		}
 		if err != nil {
 			return err
 		}
@@ -798,11 +812,25 @@ func runRoster(args []string, stdout, stderr io.Writer) error {
 		combine := fs.Bool("combine", false, "assemble the --sig files over --in into --out, verifying each signature")
 		sigList := fs.String("sig", "", "comma-separated partial signature files for --combine (at least two)")
 		downgrade := fs.String("downgrade-to", "", "v1: write the older one-signature envelope deliberately (refused unless this node holds no roster)")
+		keyPass := fs.String("key-passphrase-file", "", "passphrase file for an encrypted private key (required when the key file is passphrase-encrypted)")
+		failover := fs.Bool("failover", false, "sign while the Captain is unavailable; the roster carries the failover note")
+		reason := fs.String("reason", "", "why this node signs while the Captain is unavailable (required with --failover)")
+		lastSeen := fs.String("captain-last-seen", "", "when the Captain was last contacted, RFC3339 (default: this node's last successful contact from the store)")
 		if _, err := parse(fs, args); err != nil {
 			return err
 		}
 		if *in == "" || *out == "" {
 			return usageErr("--in and --out are required")
+		}
+		if *failover {
+			if strings.TrimSpace(*reason) == "" {
+				return usageErr("--failover requires --reason: a failover roster records why the Captain was treated as unavailable")
+			}
+			if *prepare || *partial || *combine {
+				return usageErr("--failover is a direct signing step; it does not combine with --prepare, --partial or --combine")
+			}
+		} else if *reason != "" || *lastSeen != "" {
+			return usageErr("--reason and --captain-last-seen only apply with --failover")
 		}
 		if *prepare || *partial || *combine {
 			if countNonEmpty(*key, *mate, *offline) > 0 && *combine {
@@ -810,6 +838,9 @@ func runRoster(args []string, stdout, stderr io.Writer) error {
 			}
 			if *prepare && (*partial || *combine) {
 				return usageErr("--prepare writes an unsigned document; it does not sign or combine")
+			}
+			if *keyPass != "" && (*prepare || *combine) {
+				return usageErr("--prepare and --combine read no private key; --key-passphrase-file does not apply")
 			}
 		}
 		if *prev == "" && !*combine {
@@ -824,7 +855,14 @@ func runRoster(args []string, stdout, stderr io.Writer) error {
 			if countNonEmpty(*key, *mate, *offline) != 1 {
 				return usageErr("--partial signs with exactly one key: name one of --key, --mate-key, --offline-key")
 			}
-			return rosterSignPartial(signerFiles{captain: *key, mate: *mate, offline: *offline}, *in, *out, *prev, stdout)
+			var pass []byte
+			if *keyPass != "" {
+				var perr error
+				if pass, perr = readPassphraseFile(*keyPass); perr != nil {
+					return perr
+				}
+			}
+			return rosterSignPartial(signerFiles{captain: *key, mate: *mate, offline: *offline}, *in, *out, *prev, pass, stdout)
 		case *combine:
 			sigs := splitList(*sigList)
 			if len(sigs) < 2 {
@@ -835,7 +873,15 @@ func runRoster(args []string, stdout, stderr io.Writer) error {
 		if countNonEmpty(*key, *mate, *offline) == 0 {
 			return usageErr("name at least one key: --key (captain), --mate-key, --offline-key")
 		}
-		return rosterSign(*dd, signerFiles{captain: *key, mate: *mate, offline: *offline}, *in, *out, *prev, *downgrade, stdout, stderr)
+		var keyPassphrase []byte
+		if *keyPass != "" {
+			var perr error
+			if keyPassphrase, perr = readPassphraseFile(*keyPass); perr != nil {
+				return perr
+			}
+		}
+		return rosterSign(*dd, signerFiles{captain: *key, mate: *mate, offline: *offline}, *in, *out, *prev, *downgrade,
+			keyPassphrase, failoverRequest{enabled: *failover, reason: *reason, lastSeen: *lastSeen}, stdout, stderr)
 	case "install":
 		bootstrapSeq := fs.Uint64("bootstrap-seq", 0, "the sequence this node bootstraps from when it holds no roster and is joining an existing chain (default 1, the genesis)")
 		pos, err := parse(fs, args)
@@ -857,7 +903,7 @@ func runRoster(args []string, stdout, stderr io.Writer) error {
 		if strings.TrimSpace(*why) == "" {
 			return usageErr("--why is required: a re-baseline records why the old chain stopped verifying")
 		}
-		signers, err := loadSigners(signerFiles{captain: *key, mate: *mate, offline: *offline})
+		signers, err := loadSigners(signerFiles{captain: *key, mate: *mate, offline: *offline}, nil)
 		if err != nil {
 			return err
 		}
@@ -1015,7 +1061,7 @@ func countNonEmpty(s ...string) int {
 // does not decide whether the set is acceptable: the signing rule (two keys of
 // the three-key set) is applied by roster.Sign/checkSignerSet, so a one-key
 // rebaseline is refused as a signature problem, in that rule's words.
-func loadSigners(f signerFiles) ([]roster.Signer, error) {
+func loadSigners(f signerFiles, passphrase []byte) ([]roster.Signer, error) {
 	var signers []roster.Signer
 	for _, k := range []struct{ id, path string }{
 		{roster.KeyCaptain, f.captain},
@@ -1025,13 +1071,168 @@ func loadSigners(f signerFiles) ([]roster.Signer, error) {
 		if k.path == "" {
 			continue
 		}
-		sk, err := identity.LoadEd25519(k.path)
+		sk, err := identity.LoadEd25519WithPassphrase(k.path, passphrase)
 		if err != nil {
 			return nil, fmt.Errorf("%s signing key: %w", k.id, err)
 		}
 		signers = append(signers, roster.Signer{KeyID: k.id, Key: sk})
 	}
 	return signers, nil
+}
+
+// failoverRequest is what the --failover flags of `roster sign` asked for.
+type failoverRequest struct {
+	enabled  bool
+	reason   string
+	lastSeen string
+}
+
+// readPassphraseFile reads a passphrase from a file. One trailing newline (LF
+// or CRLF) is removed because that is what an editor or echo leaves behind; the
+// rest is the passphrase byte for byte, and an empty one is refused rather than
+// used as if the file were absent.
+func readPassphraseFile(path string) ([]byte, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("passphrase file: %w", err)
+	}
+	b = bytes.TrimSuffix(b, []byte("\n"))
+	b = bytes.TrimSuffix(b, []byte("\r"))
+	if len(b) == 0 {
+		return nil, errors.New("the passphrase file is empty")
+	}
+	return b, nil
+}
+
+// captainRole is the roster role that names the active host. The A2A roster has
+// no separate captain field (SPEC 2 keeps the role in the cluster roster), and
+// the role string is what a signed roster can carry; the same convention names
+// the Keeper for delegation.
+const captainRole = "captain"
+
+// captainIn finds the node the roster designates as the active host. No
+// designation, or two, is refused rather than guessed: the whole point of the
+// --failover gate is that this node can prove which host it is replacing.
+func captainIn(r *roster.Roster) (*roster.Node, error) {
+	var found *roster.Node
+	for i := range r.Nodes {
+		if !strings.EqualFold(strings.TrimSpace(r.Nodes[i].Role), captainRole) {
+			continue
+		}
+		if found != nil {
+			return nil, fmt.Errorf("nodes %q and %q both carry role %q; the active host is ambiguous", found.ID, r.Nodes[i].ID, captainRole)
+		}
+		found = &r.Nodes[i]
+	}
+	if found == nil {
+		return nil, fmt.Errorf("the roster marks no node with role %q, so this node cannot establish that the active host is unavailable", captainRole)
+	}
+	return found, nil
+}
+
+// livePeerRows asks the running daemon for its pair-mode view. Only the daemon
+// holds measured evidence; the file view has none, which is why a daemon that
+// does not answer leaves the UP gate un-run (and says so) instead of pretending
+// every peer is silent.
+func livePeerRows(dataDir string) ([]localapi.PathInfo, bool) {
+	c, err := client(dataDir)
+	if err != nil {
+		return nil, false
+	}
+	var rows []localapi.PathInfo
+	if err := c.Do("GET", "/local/v1/peers", nil, &rows); err != nil {
+		return nil, false
+	}
+	return rows, true
+}
+
+func rowFor(rows []localapi.PathInfo, id string) (localapi.PathInfo, bool) {
+	for _, row := range rows {
+		if row.Peer == id {
+			return row, true
+		}
+	}
+	return localapi.PathInfo{}, false
+}
+
+// lastContact is the most recent successful exchange this node has recorded
+// with id: mail accepted (LastRx, which outlives a daemon restart in the
+// inbox), the peer's last probe (LastContact) or this node's last successful
+// dial (LastDialOK). It is the default for captain_last_seen when the operator
+// does not name a time.
+func lastContact(dataDir, id string, rows []localapi.PathInfo, live bool) (time.Time, bool) {
+	var newest time.Time
+	add := func(s string) {
+		if t, err := time.Parse(time.RFC3339, s); err == nil && t.After(newest) {
+			newest = t
+		}
+	}
+	if live {
+		if row, ok := rowFor(rows, id); ok {
+			add(row.LastContact)
+			add(row.LastDialOK)
+			add(row.LastRx)
+		}
+	}
+	if newest.IsZero() {
+		if fileRows, err := peerview.FromFiles(dataDir); err == nil {
+			if row, ok := rowFor(fileRows, id); ok {
+				add(row.LastRx)
+			}
+		}
+	}
+	return newest, !newest.IsZero()
+}
+
+// failoverNote builds the note a failover roster carries and applies the rules
+// that stop one being written while it would be unsafe: no reason, an unclear
+// active host, a reachable active host, or no time at all.
+func failoverNote(dataDir string, prevRaw []byte, req failoverRequest, stderr io.Writer) (*roster.Failover, error) {
+	self, err := config.Load(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	if prevRaw == nil {
+		return nil, withCode(ExitRejected, errors.New("--failover needs the roster being superseded: without it this node cannot name the host it is replacing"))
+	}
+	prev, err := roster.Parse(prevRaw)
+	if err != nil {
+		return nil, err
+	}
+	active, err := captainIn(prev)
+	if err != nil {
+		return nil, withCode(ExitRejected, err)
+	}
+	if active.ID == self.NodeID {
+		return nil, withCode(ExitRejected, fmt.Errorf("this node (%s) is the active host; a failover roster is signed by the Mate, not by the host it replaces", self.NodeID))
+	}
+	rows, live := livePeerRows(dataDir)
+	if live {
+		row, ok := rowFor(rows, active.ID)
+		if !ok {
+			return nil, withCode(ExitRejected, fmt.Errorf("the running daemon reports no pair-mode row for the active host %q; refusing to sign failover on an unread view", active.ID))
+		}
+		if row.Verdict == string(probe.Up) {
+			return nil, withCode(ExitRejected, fmt.Errorf("the active host %q is UP (mode %s, %s): signing failover while the Captain is reachable would create a second roster, not a failover", active.ID, row.Mode, row.Reason))
+		}
+	} else {
+		fmt.Fprintf(stderr, "WARN: no running daemon answered, so there is no measured pair-mode verdict for %q; the failover note uses the store's contact time\n", active.ID)
+	}
+	seen := strings.TrimSpace(req.lastSeen)
+	if seen == "" {
+		t, ok := lastContact(dataDir, active.ID, rows, live)
+		if !ok {
+			return nil, usageErr("--captain-last-seen is required: the store holds no successful contact with the active host %q", active.ID)
+		}
+		seen = t.UTC().Format(time.RFC3339)
+	} else {
+		t, err := time.Parse(time.RFC3339, seen)
+		if err != nil {
+			return nil, usageErr("--captain-last-seen must be RFC3339, got %q", seen)
+		}
+		seen = t.UTC().Format(time.RFC3339)
+	}
+	return &roster.Failover{SignedOn: self.NodeID, CaptainLastSeen: seen, Reason: strings.TrimSpace(req.reason)}, nil
 }
 
 // rosterSign signs a roster with the keys it was given. It signs what the
@@ -1043,8 +1244,8 @@ func loadSigners(f signerFiles) ([]roster.Signer, error) {
 // this data directory belongs to holds no roster: a node that holds a roster
 // refuses a v1 document outright, so writing one there is a file nothing will
 // install.
-func rosterSign(dataDir string, files signerFiles, in, out, prevFile, downgrade string, stdout, stderr io.Writer) error {
-	signers, err := loadSigners(files)
+func rosterSign(dataDir string, files signerFiles, in, out, prevFile, downgrade string, keyPassphrase []byte, fo failoverRequest, stdout, stderr io.Writer) error {
+	signers, err := loadSigners(files, keyPassphrase)
 	if err != nil {
 		return err
 	}
@@ -1082,6 +1283,16 @@ func rosterSign(dataDir string, files signerFiles, in, out, prevFile, downgrade 
 			return err
 		}
 	}
+	// The failover note is built here, before anything is signed: it needs the
+	// roster being superseded to know who the Captain is, and the local peer
+	// view to know whether this node can still see it. A normal sign passes nil
+	// and setVersion clears any note the input document carried.
+	var failover *roster.Failover
+	if fo.enabled {
+		if failover, err = failoverNote(dataDir, prevRaw, fo, stderr); err != nil {
+			return err
+		}
+	}
 	// Refuse if any reachable node holds a higher seq (SPEC 2).
 	if c, err := client(dataDir); err == nil && prevRaw != nil {
 		var peers []localapi.PathInfo
@@ -1106,14 +1317,14 @@ func rosterSign(dataDir string, files signerFiles, in, out, prevFile, downgrade 
 	}
 	var raw []byte
 	if len(signers) == 1 {
-		raw, err = roster.SignV1(&r, signers[0].Key, prevRaw, nil)
+		raw, err = roster.SignV1(&r, signers[0].Key, prevRaw, failover)
 		if err == nil {
 			fmt.Fprintln(stderr, "DEPRECATED: signing a v1 roster (one coordinator signature); every node refuses one once it holds a v2 roster, so sign with two of the three keys")
 		}
 	} else {
 		r.Epoch = roster.NextEpoch(prevRoster, signers)
 		r.Recovery = roster.HasRecovery(signers)
-		raw, err = roster.Sign(&r, signers, prevRaw, nil)
+		raw, err = roster.Sign(&r, signers, prevRaw, failover)
 	}
 	if err != nil {
 		return err
@@ -1159,8 +1370,8 @@ func rosterPrepare(in, out, prevFile string, stdout io.Writer) error {
 
 // rosterSignPartial signs one key's share of a prepared document and writes a
 // signature file. A private key never leaves the machine it lives on.
-func rosterSignPartial(files signerFiles, in, out, prevFile string, stdout io.Writer) error {
-	signers, err := loadSigners(files)
+func rosterSignPartial(files signerFiles, in, out, prevFile string, keyPassphrase []byte, stdout io.Writer) error {
+	signers, err := loadSigners(files, keyPassphrase)
 	if err != nil {
 		return err
 	}
