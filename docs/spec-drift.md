@@ -26,7 +26,7 @@ SPEC gap by relaxing the code without saying so.
 
 | # | Requirement | Current state | Severity |
 |---|---|---|---|
-| B1 | `a2a roster sign --failover` exists and the Mate copy of the coordinator key is passphrase-encrypted; `GenerateCoordinatorKey` writes a protected file | No `--failover` flag; `GenerateCoordinatorKey` writes an unencrypted PEM | **High**: a failover path that does not exist is worse than one that is documented as absent, and an unencrypted coordinator key on disk contradicts §1. |
+| B1 | `a2a roster sign --failover` exists and the Mate copy of the coordinator key is passphrase-encrypted; `GenerateCoordinatorKey` writes a protected file | **Done** in 4fac215: `--failover --reason [--captain-last-seen]`, refused while the active host is UP, and refused outright when no daemon measured a verdict unless the operator passes `--unverified-contact`; `roster keygen --passphrase-file` writes scrypt + XChaCha20-Poly1305, loaded only by `roster sign --key-passphrase-file` | Closed |
 | B2 | The module path identifies the project | `module a2a`; a consumer cannot import it | Medium, mechanical: one `sed` over imports, but it touches every file, so it needs a full test run. |
 | B3 | `inbox` offers a cursor or long poll | One `GET` returns everything | Medium: an adapter on a large inbox re-reads the whole store every tick. |
 | B4 | `roster derive` | returns "not implemented" | Medium: either implement or remove the subcommand and say so in the SPEC. |
