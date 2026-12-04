@@ -144,6 +144,25 @@ func readPKCS8(path string) (any, error) {
 	return x509.ParsePKCS8PrivateKey(blk.Bytes)
 }
 
+// parseEd25519PEM reads a plaintext PKCS8 PEM Ed25519 key. It is the one
+// decoder both LoadEd25519 and the encrypted-or-plaintext loader use, so a
+// plaintext key is read exactly as it was before passphrase support existed.
+func parseEd25519PEM(b []byte, path string) (ed25519.PrivateKey, error) {
+	blk, _ := pem.Decode(b)
+	if blk == nil {
+		return nil, fmt.Errorf("%s: no PEM block", path)
+	}
+	k, err := x509.ParsePKCS8PrivateKey(blk.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	sk, ok := k.(ed25519.PrivateKey)
+	if !ok {
+		return nil, errors.New("not an Ed25519 key")
+	}
+	return sk, nil
+}
+
 // Load reads this node's keys from dataDir/keys.
 func Load(dataDir string) (*Keys, error) {
 	dir := keyDir(dataDir)
