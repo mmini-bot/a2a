@@ -1,0 +1,45 @@
+# SPEC drift: what the implementation does that the SPEC does not say
+
+Source: independent review of `main` at ac3686b, re-checked against the code at
+7cc2b65. Each row records what the code does, where, and what should change.
+"SPEC" means the normative document `docs/SPEC.md`; "code" means the Go tree.
+
+Principle: where the implementation's choice is defensible, the SPEC is what is
+wrong (it is silent, not contradicted). Where the implementation misses a
+requirement the SPEC states plainly, the code is what is wrong. Do not fix a
+SPEC gap by relaxing the code without saying so.
+
+## A. SPEC is silent, implementation is defensible: update the SPEC
+
+| # | What the code does | Where | SPEC should say |
+|---|---|---|---|
+| A1 | Steady-state sync batch is 256 envelopes or 8 MiB; request body cap 32 MiB | `internal/exchange/exchange.go:86-88` | §3 states only the first sync after a restart (64 envelopes / 1 MiB). Add the steady-state numbers and the body cap beside them, so the two are read together. |
+| A2 | Roster piggyback carries 8 versions / 32 KiB; exceeding it drops the piggyback and does not fail the exchange | `internal/roster`, `internal/exchange` | §2 says nothing about piggyback size. State the limit and that exceeding it is not an exchange failure. |
+| A3 | Path freshness: contact fresh 150 s, reach fresh 180 s; verdict UP within 180 s; STALE up to 600 s; `health` needs three probe intervals | `internal/pairmode/pairmode.go:28-33` | §4 talks about "recently" without seconds. The numbers are what operators see in `peers`; put them in. |
+| A4 | Three peer endpoints the SPEC does not list: `POST /v1/blob/session`, `POST /v1/blob/push`, `GET /v1/roster/{seq}` | `internal/daemon` | §3 and §6 must list the full peer surface; an unlisted endpoint is a protocol nobody can implement against. |
+| A5 | Exchange session timeout 20 s, idle 5 s | `internal/daemon` | §3. |
+| A6 | Deadline cap 7 days; local API default `127.0.0.1:7442` (SPEC 9 still shows a `<<IP>>` placeholder); exit codes 4/5/6/7/10; `DISK_LOW` is any failed outbox commit | `internal/pairmode`, `internal/localapi`, `internal/cli` | §5 and §9. An exit code table belongs in the SPEC: adapters branch on those numbers. |
+| A7 | Default data directory is a system path (`/var/lib/a2a` on Linux) | `internal/config` | §9 should name the default per OS, or say explicitly that the installer chooses and the CLI defaults are examples. |
+| A8 | `DESIGN.md`, `DESIGN-v2.md`, `CONVERGENCE.md` are referenced by the SPEC and are not in this repository | `docs/SPEC.md` | Done in 7cc2b65: a note now says they are not part of the repository and the list exists for traceability. |
+
+## B. SPEC states a requirement the code does not meet: change the code
+
+| # | Requirement | Current state | Severity |
+|---|---|---|---|
+| B1 | `a2a roster sign --failover` exists and the Mate copy of the coordinator key is passphrase-encrypted; `GenerateCoordinatorKey` writes a protected file | No `--failover` flag; `GenerateCoordinatorKey` writes an unencrypted PEM | **High**: a failover path that does not exist is worse than one that is documented as absent, and an unencrypted coordinator key on disk contradicts §1. |
+| B2 | The module path identifies the project | `module a2a`; a consumer cannot import it | Medium, mechanical: one `sed` over imports, but it touches every file, so it needs a full test run. |
+| B3 | `inbox` offers a cursor or long poll | One `GET` returns everything | Medium: an adapter on a large inbox re-reads the whole store every tick. |
+| B4 | `roster derive` | returns "not implemented" | Medium: either implement or remove the subcommand and say so in the SPEC. |
+
+## C. Fixed already
+
+- Host paths in `scripts/batch*-red.py` (leaked `/home/mark/work/...`) — now relative (7cc2b65).
+- `docs/architecture.md` listed the MCP server surface as not built, contradicting `docs/adapters.md` and `internal/mcp` (7cc2b65).
+- `.gitignore` matched `cmd/a2a`, so the main package was never committed (858d2b3).
+
+## D. Naming
+
+A1 / A4 / A10 in this project's operational vocabulary are acceptance checks run
+against a live pair, not `go test` names. The repository's automated gate is
+`go test ./...`; the operational checks live in the deployment runbook. Do not
+rename one to match the other.
