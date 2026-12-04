@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime/debug"
 	"sort"
 
 	"a2a/internal/config"
@@ -31,6 +32,38 @@ const (
 
 // Version is set at build time with -ldflags.
 var Version = "0.1.0-slice1"
+
+// Commit is set at build time with
+//
+//	-ldflags "-X a2a/internal/cli.Commit=<sha>"
+//
+// When it is empty the build information is consulted instead: a binary built
+// inside a Git checkout carries the VCS revision, and a binary built from a
+// release tarball carries nothing, which is reported as "unknown" rather than
+// guessed. Provenance is a deployment requirement (D3), so the version output
+// states the commit and whether the tree was dirty, never just the version.
+var Commit = ""
+
+// buildCommit returns the commit the binary was built from and whether the
+// source tree had uncommitted changes. Both empty and unknown are honest.
+func buildCommit() (commit string, dirty bool, known bool) {
+	if Commit != "" {
+		return Commit, false, true
+	}
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "", false, false
+	}
+	for _, s := range bi.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			commit = s.Value
+		case "vcs.modified":
+			dirty = s.Value == "true"
+		}
+	}
+	return commit, dirty, commit != ""
+}
 
 // Command is one subcommand.
 type Command struct {
@@ -69,7 +102,15 @@ var Commands = []Command{
 }
 
 func runVersion(args []string, stdout, stderr io.Writer) error {
-	fmt.Fprintln(stdout, "a2a", Version)
+	commit, dirty, known := buildCommit()
+	switch {
+	case !known:
+		fmt.Fprintln(stdout, "a2a", Version, "commit unknown")
+	case dirty:
+		fmt.Fprintln(stdout, "a2a", Version, "commit", commit, "dirty")
+	default:
+		fmt.Fprintln(stdout, "a2a", Version, "commit", commit)
+	}
 	return nil
 }
 

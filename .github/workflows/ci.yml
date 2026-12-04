@@ -1,0 +1,34 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      # An ignore rule once matched cmd/a2a, so the main package was never
+      # committed and the documented build command failed on a clean clone.
+      # This check is the cheap guard against that returning.
+      - name: main package is tracked
+        run: git ls-files --error-unmatch cmd/a2a/main.go
+
+      - name: build
+        run: CGO_ENABLED=0 go build ./cmd/a2a
+
+      - name: version prints a commit
+        run: ./a2a version | tee /tmp/version.txt && grep -q commit /tmp/version.txt
+
+      - name: unit tests
+        run: go test ./internal/...
+
+      - name: vet
+        run: go vet ./...
