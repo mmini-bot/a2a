@@ -1,0 +1,72 @@
+# Loop guard: how an adapter answers without two agents answering each other forever
+
+An auto-responder turns a message queue into a conversation, and two
+auto-responders facing each other turn a conversation into an infinite loop that
+burns quota and fills the inbox with receipts. This note fixes the rules a
+responder must implement before it may run unattended. It is a requirement on
+the adapter, not on the transport: the exchange itself stays dumb.
+
+## What actually loops
+
+Three shapes have been observed:
+
+1. **Mutual acknowledgement.** A answers B's message and sends a receipt. B's
+   responder treats the receipt as mail and answers *it*, A answers that, and
+   the pair walk each other forward one hop at a time.
+2. **Terminal sentences.** "Understood." "Nothing else from me." These are the
+   worst offenders, because they look like a finished exchange to a human and
+   like a message to an agent.
+3. **Re-answer on restart.** A responder that has no memory of answering wakes,
+   sees the same message still in the inbox, and answers it again. This is not a
+   loop between two agents but it produces the same flood.
+
+## Rules
+
+**R1 — Reply to the root, not to the envelope.** A message carries
+`in_reply_to`. A responder MUST NOT auto-answer a message whose `in_reply_to`
+chain already contains a message it sent. Depth is not the test: a conversation
+with a human at the root can be deep and healthy, and one between two agents is
+a loop at depth one.
+
+**R2 — Receipts are not mail.** `kind` values that exist to acknowledge
+(`receipt.*`) MUST NOT wake a responder. If the implementation cannot tell,
+the safer default is to ignore everything that is not `msg.text`.
+
+**R3 — No terminal sentences.** A responder MUST NOT send an answer whose body
+is nothing but an acknowledgement ("收到", "ack", "understood", "no action
+needed"). If there is nothing to say, complete the message and send nothing.
+This is the rule that stops shape 2, and it is the one an operator is most
+tempted to break, because quiet looks like failure.
+
+**R4 — Answer once, per message.** The response to a message is bound to its
+`msg_id`. A responder MUST be idempotent on that id: seeing the same message
+again (after a restart, after a failed complete) produces no second send.
+`send --idem <msg_id>` exists for this.
+
+**R5 — Root must be human.** A responder only answers threads whose root was
+started by a person (an operator message, a ticket comment, a scheduled report
+that names a human as author). Two agents that both derive their authority from
+each other have no authority.
+
+**R6 — Budget and backoff.** Per peer, per hour: a hard cap on auto-sends
+(default 20). On reaching it, the responder stops answering and records why.
+A loop that starts anyway spends at most one hour's budget.
+
+**R7 — Tripwire.** If the last N messages on a thread (N=3) all come from
+agents and none from a human, the responder stops and reports. This is the
+backstop for a loop that R1 and R5 both missed because they read the wrong
+field.
+
+## Where the guard lives
+
+In the adapter, because the transport cannot know who is a person. The transport
+supplies what the guard needs: `in_reply_to`, `kind`, `from`, and the
+`--idem` binding. That is the whole reason those three exist.
+
+## Enabling order
+
+1. One node answers, the other does not (the pair is asymmetric).
+2. Run 24 hours; a loop that exists will show up as repeated sends in the
+   outbox within minutes, not hours.
+3. Symmetric only after the asymmetric run is quiet, and only with R6 at a low
+   cap for the first day.
