@@ -7,10 +7,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -23,7 +26,9 @@ import (
 	"a2a/internal/identity"
 	"a2a/internal/localapi"
 	"a2a/internal/notimpl"
+	"a2a/internal/opview"
 	"a2a/internal/roster"
+	"a2a/internal/service"
 	"a2a/internal/store"
 )
 
@@ -73,7 +78,94 @@ func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 	if err := fs.Parse(flags); err != nil {
 		return nil, withCode(ExitUsage, err)
 	}
+	// A command that reads a node and was given no --data-dir describes the
+	// instance that is there, and says so in one line (batch twenty-four,
+	// item A). A record that looked like the answer and was not is named
+	// first, so the fallback has a reason a person can read (batch
+	// twenty-five).
+	if !noInstanceResolution(fs) {
+		inst := resolveFor(fs)
+		for _, w := range inst.Warnings {
+			fmt.Fprintln(fs.Output(), w)
+		}
+		if inst.Note != "" {
+			fmt.Fprintln(fs.Output(), inst.Note)
+		}
+	}
 	return pos, nil
+}
+
+// noInstanceResolution lists the commands that never resolve an instance.
+// `init` creates the default instance, `daemon` runs the one it was told to
+// run, `service install` and `service uninstall` write and remove the
+// registration resolution reads (`service status` does resolve: it asks about
+// the node that is installed, not the default path), and `doctor` resolves on
+// its own because "no instance" is one of the answers it has to phrase (batch
+// twenty-four, item A).
+//
+// `roster keygen` belongs here for a different reason: it touches no node, and
+// its stdout is a public key. Resolution's one line goes to stderr, but a
+// caller that captures both streams to read the key (`key=$(a2a roster keygen
+// --out k 2>&1)`) would get the line glued to the key - which is how this list
+// was found. A command whose stdout is a value does not get resolved here.
+func noInstanceResolution(fs *flag.FlagSet) bool {
+	name := strings.TrimPrefix(fs.Name(), "a2a ")
+	if strings.HasPrefix(name, "service ") {
+		return name != "service status"
+	}
+	return name == "init" || name == "daemon" || name == "doctor" || name == "roster keygen"
+}
+
+// instancePlan is the plan resolution reads: the running OS, this account and
+// its home. A test stages it, so no real unit path on the build host is read.
+var instancePlan = func() service.Plan {
+	p := service.Plan{OS: runtime.GOOS, UID: os.Getuid()}
+	p.Home, _ = os.UserHomeDir()
+	if p.Home == "" {
+		p.Home = os.Getenv("HOME")
+	}
+	return p
+}
+
+// resolveFor turns "no --data-dir was given" into the node the operator means.
+// It sets the flag, so every command that reads the data directory afterwards
+// sees the resolved one, and it returns how the answer was reached so the
+// caller can say so in one line.
+func resolveFor(fs *flag.FlagSet) service.Instance {
+	f := fs.Lookup("data-dir")
+	if f == nil {
+		return service.Instance{Source: service.SourceNone}
+	}
+	inst := service.Resolve(instancePlan())
+	given := flagGiven(fs, "data-dir") || os.Getenv("A2A_DATA_DIR") != ""
+	if given {
+		// --data-dir wins. Two instances on one host is legitimate; a
+		// directory that is not the installed one is stated, not refused.
+		inst.Note = ""
+		cur := f.Value.String()
+		if (inst.Source == service.SourceLive || inst.Source == service.SourceInstalled) &&
+			filepath.Clean(inst.Dir) != filepath.Clean(cur) {
+			inst.Note = fmt.Sprintf("note: --data-dir %s differs from the installed instance at %s; using %s", cur, inst.Dir, cur)
+		}
+		return inst
+	}
+	if inst.Source != service.SourceNone {
+		_ = f.Value.Set(inst.Dir)
+	}
+	return inst
+}
+
+// flagGiven reports whether the operator named the flag, as opposed to taking
+// the default. A defaulted value cannot be told from a stated one any other
+// way.
+func flagGiven(fs *flag.FlagSet, name string) bool {
+	given := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			given = true
+		}
+	})
+	return given
 }
 
 func printJSON(w io.Writer, v any) error {
@@ -90,15 +182,24 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 	listen := fs.String("listen", "", "peer listener bind address host:port (empty: no listener)")
 	adv := fs.String("advertise", "", "listen URL to declare in the roster (default https://<listen>; 'none' for no declaration)")
 	api := fs.String("api", localapi.DefaultAddr, "local API address (loopback only)")
-	coord := fs.String("coordinator-key", "", "coordinator public key to pin, ed25519:<hex>")
+	coord := fs.String("coordinator-key", "", "coordinator (captain) public key to pin, ed25519:<hex>")
+	mate := fs.String("mate-key", "", "mate public key to pin, ed25519:<hex> (v2 rosters)")
+	recovery := fs.String("recovery-key", "", "offline recovery public key to pin, ed25519:<hex> (v2 rosters)")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
 	if !identity.ValidNodeID(*node) {
 		return usageErr("--node must be a short lowercase id")
 	}
-	if _, err := identity.ParseSignKey(*coord); err != nil {
-		return usageErr("--coordinator-key: %v", err)
+	for _, k := range []struct{ flag, val string }{
+		{"--coordinator-key", *coord}, {"--mate-key", *mate}, {"--recovery-key", *recovery},
+	} {
+		if k.val == "" {
+			continue
+		}
+		if _, err := identity.ParseSignKey(k.val); err != nil {
+			return usageErr("%s: %v", k.flag, err)
+		}
 	}
 	advertise := *adv
 	switch {
@@ -112,7 +213,8 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 			return usageErr("--advertise must be an https:// URL")
 		}
 	}
-	cfg := &config.Config{NodeID: *node, Listen: *listen, Advertise: advertise, APIAddr: *api, CoordinatorKey: *coord}
+	cfg := &config.Config{NodeID: *node, Listen: *listen, Advertise: advertise, APIAddr: *api,
+		CoordinatorKey: *coord, MateKey: *mate, RecoveryKey: *recovery}
 	if err := config.Init(*dd, cfg); err != nil {
 		return withCode(ExitConfig, err)
 	}
@@ -131,8 +233,22 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 
 func runDaemon(args []string, stdout, stderr io.Writer) error {
 	fs, dd, _ := newFlags("daemon", stderr)
+	asService := fs.Bool("service", false, "run as a Windows service: the Service Control Manager owns the lifecycle (the form `a2a service install` runs). Without it the daemon is a console process, which is how a person debugs a node")
 	if _, err := parse(fs, args); err != nil {
 		return err
+	}
+	// Two forms, and the console one must not touch the SCM at all: it is how
+	// a human runs a node, and a supervisor call from it would be a second,
+	// invisible owner of the same process (batch thirty, item 2).
+	if *asService {
+		code, err := daemon.RunService(*dd, Version, stderr)
+		if err != nil {
+			return err
+		}
+		if code != 0 {
+			return withCode(code, errors.New(service.ServiceExitMessage(code)))
+		}
+		return nil
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -151,6 +267,7 @@ func runSend(args []string, stdout, stderr io.Writer) error {
 	fs.StringVar(&req.InReplyTo, "reply-to", "", "msg_id this answers")
 	fs.StringVar(&req.IdempotencyKey, "idem", "", "idempotency key")
 	fs.StringVar(&req.FromAgent, "from-agent", "", "sending agent name")
+	fs.StringVar(&req.Delegation, "delegation", "", "re-delegation record id this message's data moves under")
 	fs.BoolVar(&req.RequirePath, "require-path", false, "fail (exit 3) instead of WAITING_PATH")
 	fs.StringVar(&req.Attach, "attach", "", "file to send as a blob (kind defaults to file)")
 	deadline := fs.Duration("deadline", 24*time.Hour, "deadline, e.g. 60s, 2h")
@@ -253,6 +370,7 @@ func runInbox(args []string, stdout, stderr io.Writer) error {
 	fs, dd, js := newFlags("inbox", stderr)
 	agent := fs.String("agent", "", "only messages for this agent (plus node-wide ones)")
 	all := fs.Bool("all", false, "include taken, completed and expired messages")
+	stale := fs.Bool("stale", false, "only messages unacknowledged longer than the backlog threshold, oldest first")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
@@ -264,7 +382,12 @@ func runInbox(args []string, stdout, stderr io.Writer) error {
 	if *agent != "" {
 		q.Set("agent", *agent)
 	}
-	if *all {
+	switch {
+	case *stale:
+		// Delivered and never read (batch twenty-four, item B): the rows past
+		// the same threshold doctor warns about, oldest first.
+		q.Set("stale", "1")
+	case *all:
 		q.Set("all", "1")
 	}
 	var res []localapi.Message
@@ -273,6 +396,15 @@ func runInbox(args []string, stdout, stderr io.Writer) error {
 	}
 	if *js {
 		return printJSON(stdout, res)
+	}
+	if *stale {
+		tw := tabwriter.NewWriter(stdout, 2, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "MSG_ID	FROM	KIND	STATE	READABLE	AGE")
+		for _, m := range res {
+			fmt.Fprintf(tw, "%s	%s	%s	%s	%s	%s\n", m.MsgID, m.From, m.Kind, m.State,
+				m.ReadableAt, opview.FormatAge(time.Duration(m.AgeS)*time.Second))
+		}
+		return tw.Flush()
 	}
 	tw := tabwriter.NewWriter(stdout, 2, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "MSG_ID\tFROM\tKIND\tSTATE\tTEXT")
@@ -400,13 +532,45 @@ func runStatus(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+// printPeers is the one-line-per-peer table. REFUSED counts requests this
+// sender had refused over its per-sender budget since the daemon started
+// (`-` when none); the time of the last one is in `a2a peers --json`. A sender
+// with a growing count is being throttled, not unreachable: the two are
+// different problems and must not look alike (SPEC 3).
 func printPeers(stdout io.Writer, res []localapi.PathInfo) error {
 	tw := tabwriter.NewWriter(stdout, 2, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "PEER\tMODE\tVERDICT\tEVIDENCE_AGE\tPENDING\tREASON")
+	fmt.Fprintln(tw, "PEER	MODE	VERDICT	EVIDENCE_AGE	PENDING	ENDPOINTS	DURABILITY	REFUSED	REASON")
 	for _, p := range res {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%ds\t%d\t%s\n", p.Peer, p.Mode, p.Verdict, p.EvidenceAgeS, p.OutboxPending, p.Reason)
+		refused := "-"
+		if p.QuotaRefused > 0 {
+			refused = strconv.FormatInt(p.QuotaRefused, 10)
+		}
+		fmt.Fprintf(tw, "%s	%s	%s	%ds	%d	%s	%s	%s	%s\n", p.Peer, p.Mode, p.Verdict, p.EvidenceAgeS, p.OutboxPending,
+			endpointSummary(p.Endpoints), p.Durability, refused, p.Reason)
 	}
 	return tw.Flush()
+}
+
+// endpointSummary is the ENDPOINTS column: how many endpoints a peer has when
+// none of them is failing, and otherwise only the failing ones, each with its
+// consecutive failures and when it may be tried again. The full per-endpoint
+// state is in `a2a peers --json`.
+func endpointSummary(eps []localapi.EndpointInfo) string {
+	var failing []string
+	for _, e := range eps {
+		if e.Failures == 0 {
+			continue
+		}
+		due := e.BackoffUntil
+		if due == "" {
+			due = "now"
+		}
+		failing = append(failing, fmt.Sprintf("%s failures=%d due=%s", e.Endpoint, e.Failures, due))
+	}
+	if len(failing) == 0 {
+		return fmt.Sprintf("%d, none failing", len(eps))
+	}
+	return fmt.Sprintf("%d of %d failing: %s", len(failing), len(eps), strings.Join(failing, "; "))
 }
 
 func runPeers(args []string, stdout, stderr io.Writer) error {
@@ -425,7 +589,24 @@ func runPeers(args []string, stdout, stderr io.Writer) error {
 	if *js {
 		return printJSON(stdout, res)
 	}
-	return printPeers(stdout, res)
+	if err := printPeers(stdout, res); err != nil {
+		return err
+	}
+	// One line a script can read without parsing the table: delivered and
+	// never acknowledged is otherwise invisible (batch twenty-four, item B).
+	return printBacklog(stdout, c)
+}
+
+// printBacklog is the peers summary line. A daemon that does not serve the
+// endpoint says so in the line rather than failing a working command.
+func printBacklog(stdout io.Writer, c *localapi.Client) error {
+	var b opview.Backlog
+	if err := c.Do("GET", "/local/v1/backlog", nil, &b); err != nil {
+		fmt.Fprintf(stdout, "backlog: unknown (%v)\n", err)
+		return nil
+	}
+	fmt.Fprintln(stdout, opview.Summary(b))
+	return nil
 }
 
 func runFleet(args []string, stdout, stderr io.Writer) error {
@@ -497,12 +678,87 @@ func runHealth(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+// runStop asks the running daemon to perform its orderly stop through the local
+// API, then waits, bounded, for the process that answered to be gone. It never
+// escalates to a kill: a stop that needs one is a finding for the operator, not
+// a command's quiet fallback (batch thirty-two).
+func runStop(args []string, stdout, stderr io.Writer) error {
+	fs, dd, _ := newFlags("stop", stderr)
+	wait := fs.Duration("wait", 10*time.Second, "how long to wait for the process to exit")
+	noWait := fs.Bool("no-wait", false, "return once the daemon has accepted the stop; the caller owns the bound")
+	if _, err := parse(fs, args); err != nil {
+		return err
+	}
+	c, err := client(*dd)
+	if err != nil {
+		return err
+	}
+	start := time.Now()
+	hdr, err := c.DoResponse("POST", "/local/v1/stop", nil, nil)
+	if err != nil {
+		return err
+	}
+	pid, _ := strconv.Atoi(hdr.Get(localapi.HeaderPID))
+	// --no-wait is for a caller with its own bound (the ceremony, which waits
+	// on the child it started): the command's exit says whether the daemon was
+	// asked, and the caller decides whether it then went. Without it a daemon
+	// that was asked and did not go exits non-zero, which reads exactly like a
+	// daemon that could not be asked at all.
+	if *noWait {
+		fmt.Fprintf(stdout, "asked the daemon (pid %d) to stop; not waiting (--no-wait)\n", pid)
+		return nil
+	}
+	if err := waitForExit(c.Addr, pid, *wait); err != nil {
+		if pid > 0 {
+			return fmt.Errorf("the daemon (pid %d) accepted the stop request but %v; it was not killed", pid, err)
+		}
+		return fmt.Errorf("the daemon accepted the stop request but %v; it was not killed", err)
+	}
+	fmt.Fprintf(stdout, "asked the daemon (pid %d) to stop; it exited after %d ms\n", pid, time.Since(start).Milliseconds())
+	return nil
+}
+
+// waitForExit waits, bounded, for the daemon that answered to be gone. The
+// process is the evidence when the daemon named one (the A2A-Pid header); the
+// address is the fallback for a daemon that predates the header.
+func waitForExit(addr string, pid int, within time.Duration) error {
+	start := time.Now()
+	for {
+		if processGone(addr, pid) {
+			return nil
+		}
+		if time.Since(start) > within {
+			return fmt.Errorf("is still running after %s", within)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+// processGone reports whether the daemon that answered is no longer there. Two
+// facts are used, and either is enough: the pid no longer exists, or the
+// loopback address no longer accepts a connection. The address is the daemon's
+// own door - nothing answering means it has stopped serving - and the pid adds
+// the one thing the address cannot show.
+func processGone(addr string, pid int) bool {
+	if pid > 0 {
+		if _, err := service.ProcessStart(pid); errors.Is(err, service.ErrNoSuchProcess) {
+			return true
+		}
+	}
+	conn, err := net.DialTimeout("tcp", addr, 250*time.Millisecond)
+	if err != nil {
+		return true
+	}
+	conn.Close()
+	return false
+}
+
 func runRoster(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return usageErr("usage: a2a roster keygen|sign|install|show|verify|derive ...")
+		return usageErr("usage: a2a roster keygen|sign|install|rebaseline|show|verify|derive ...")
 	}
 	sub, args := args[0], args[1:]
-	fs, dd, _ := newFlags("roster "+sub, stderr)
+	fs, dd, js := newFlags("roster "+sub, stderr)
 	switch sub {
 	case "keygen":
 		out := fs.String("out", "", "coordinator key file to create")
@@ -519,43 +775,152 @@ func runRoster(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintln(stdout, pub)
 		return nil
 	case "sign":
-		key := fs.String("key", "", "coordinator private key file")
+		key := fs.String("key", "", "Captain (coordinator) private key file")
+		mate := fs.String("mate-key", "", "Mate private key file")
+		offline := fs.String("offline-key", "", "offline recovery private key file: a recovery roster with --mate-key, the emergency roster with --key")
 		in := fs.String("in", "", "unsigned roster JSON ({\"nodes\":[...]})")
 		out := fs.String("out", "", "signed roster output")
 		prev := fs.String("prev", "", "signed roster being superseded (default: current roster of --data-dir, if any)")
+		prepare := fs.Bool("prepare", false, "fill seq, prev and issued_at and write the document, signing nothing (the two-party ceremony needs one prepared file)")
+		partial := fs.Bool("partial", false, "sign one key's share of a prepared v2 document; write a signature file, not a roster")
+		combine := fs.Bool("combine", false, "assemble the --sig files over --in into --out, verifying each signature")
+		sigList := fs.String("sig", "", "comma-separated partial signature files for --combine (at least two)")
+		downgrade := fs.String("downgrade-to", "", "v1: write the older one-signature envelope deliberately (refused unless this node holds no roster)")
 		if _, err := parse(fs, args); err != nil {
 			return err
 		}
-		if *key == "" || *in == "" || *out == "" {
-			return usageErr("--key, --in and --out are required")
+		if *in == "" || *out == "" {
+			return usageErr("--in and --out are required")
 		}
-		if *prev == "" {
+		if *prepare || *partial || *combine {
+			if countNonEmpty(*key, *mate, *offline) > 0 && *combine {
+				return usageErr("--combine verifies against the public keys pinned by --data-dir; it reads no private key")
+			}
+			if *prepare && (*partial || *combine) {
+				return usageErr("--prepare writes an unsigned document; it does not sign or combine")
+			}
+		}
+		if *prev == "" && !*combine {
 			if _, err := os.Stat(filepath.Join(*dd, "roster", "current.json")); err == nil {
 				*prev = filepath.Join(*dd, "roster", "current.json")
 			}
 		}
-		return rosterSign(*dd, *key, *in, *out, *prev, stdout)
+		switch {
+		case *prepare:
+			return rosterPrepare(*in, *out, *prev, stdout)
+		case *partial:
+			if countNonEmpty(*key, *mate, *offline) != 1 {
+				return usageErr("--partial signs with exactly one key: name one of --key, --mate-key, --offline-key")
+			}
+			return rosterSignPartial(signerFiles{captain: *key, mate: *mate, offline: *offline}, *in, *out, *prev, stdout)
+		case *combine:
+			sigs := splitList(*sigList)
+			if len(sigs) < 2 {
+				return usageErr("--combine needs at least two --sig files (comma-separated)")
+			}
+			return rosterCombine(*dd, *in, *out, sigs, stdout)
+		}
+		if countNonEmpty(*key, *mate, *offline) == 0 {
+			return usageErr("name at least one key: --key (captain), --mate-key, --offline-key")
+		}
+		return rosterSign(*dd, signerFiles{captain: *key, mate: *mate, offline: *offline}, *in, *out, *prev, *downgrade, stdout, stderr)
 	case "install":
+		bootstrapSeq := fs.Uint64("bootstrap-seq", 0, "the sequence this node bootstraps from when it holds no roster and is joining an existing chain (default 1, the genesis)")
 		pos, err := parse(fs, args)
 		if err != nil {
 			return err
 		}
 		if len(pos) != 1 {
-			return usageErr("usage: a2a roster install <file>")
+			return usageErr("usage: a2a roster install [--bootstrap-seq N] <file>")
 		}
-		return rosterInstall(*dd, pos[0], stdout)
+		return rosterInstall(*dd, pos[0], *bootstrapSeq, stdout)
+	case "rebaseline":
+		key := fs.String("key", "", "Captain (coordinator) private key file")
+		mate := fs.String("mate-key", "", "Mate private key file")
+		offline := fs.String("offline-key", "", "offline recovery private key file")
+		why := fs.String("why", "", "why the old chain stopped verifying (required; recorded)")
+		if _, err := parse(fs, args); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*why) == "" {
+			return usageErr("--why is required: a re-baseline records why the old chain stopped verifying")
+		}
+		signers, err := loadSigners(signerFiles{captain: *key, mate: *mate, offline: *offline})
+		if err != nil {
+			return err
+		}
+		cfg, err := config.Load(*dd)
+		if err != nil {
+			return err
+		}
+		kr, err := cfg.Keyring()
+		if err != nil {
+			return err
+		}
+		// A re-baseline changes the current roster directly. A running daemon
+		// holds its own copy in memory and will not see it, so the two would
+		// disagree until a restart; refuse rather than split the node's view.
+		if err := os.MkdirAll(filepath.Join(*dd, "run"), 0o700); err != nil {
+			return err
+		}
+		lk, err := config.AcquireLock(filepath.Join(*dd, "run", "daemon.lock"))
+		if err != nil {
+			return withCode(ExitError, fmt.Errorf("a2a daemon is running in this data directory: stop it before re-baselining, because the re-baseline changes the current roster directly and a running daemon would keep the old one"))
+		}
+		defer lk.Release()
+		rs, err := roster.OpenStore(*dd, kr)
+		if err != nil {
+			return err
+		}
+		bl, err := rs.Rebaseline(signers, *why)
+		if err != nil && !errors.Is(err, roster.ErrNotDurable) {
+			return withCode(ExitRejected, err)
+		}
+		cur, _ := rs.Current()
+		epoch := uint64(0)
+		if cur != nil {
+			epoch = cur.Epoch
+		}
+		fmt.Fprintf(stdout, "re-baselined: seq %d epoch %d signers=%s failed_seq=%d prev_chain=%s stored=%s\n",
+			bl.Seq, epoch, strings.Join(bl.Signers, ","), bl.FailedSeq, bl.ExpectedParent, bl.StoredHash)
+		fmt.Fprintf(stdout, "reason recorded: %s\n", bl.Why)
+		if errors.Is(err, roster.ErrNotDurable) {
+			fmt.Fprintf(stderr, "WARN: the baseline roster is in effect but its durability could not be confirmed: %v\n", err)
+		}
+		return nil
 	case "show":
 		if _, err := parse(fs, args); err != nil {
 			return err
 		}
-		b, err := os.ReadFile(filepath.Join(*dd, "roster", "current.json"))
+		var doc opview.RosterDocument
+		found, why, err := daemonFirst(*dd, &doc, "/local/v1/roster", 0)
 		if err != nil {
 			return err
 		}
-		_, err = stdout.Write(b)
+		if !found {
+			if doc, err = opview.Roster(*dd); err != nil {
+				return directReadFailure(*dd, why, err)
+			}
+			directReadNote(stderr, *dd, why)
+		}
+		if *js {
+			return printJSON(stdout, doc)
+		}
+		// What is printed is what was verified: the document below is the
+		// exact signed bytes, and the line above says which sequence and
+		// signers they came out as. A document that does not verify is not
+		// shown as "the roster" at all (batch twenty-two, item 15).
+		if !doc.Verified {
+			return withCode(ExitRejected, fmt.Errorf("the installed roster at %s does not verify against this node's pinned keys: %s",
+				doc.Path, doc.VerifyError))
+		}
+		fmt.Fprintf(stderr, "verified: seq %d epoch %d signers=%s hash=%s\n", doc.Seq, doc.Epoch, strings.Join(doc.Signers, ","), doc.Hash)
+		_, err = stdout.Write(doc.Document)
 		return err
 	case "verify":
-		ck := fs.String("coordinator-key", "", "coordinator public key ed25519:<hex> (default: pinned key of --data-dir)")
+		ck := fs.String("coordinator-key", "", "captain public key ed25519:<hex> (default: pinned key of --data-dir)")
+		mk := fs.String("mate-key", "", "mate public key ed25519:<hex> (default: pinned key of --data-dir)")
+		rk := fs.String("recovery-key", "", "offline recovery public key ed25519:<hex> (default: pinned key of --data-dir)")
 		pos, err := parse(fs, args)
 		if err != nil {
 			return err
@@ -563,27 +928,55 @@ func runRoster(args []string, stdout, stderr io.Writer) error {
 		if len(pos) != 1 {
 			return usageErr("usage: a2a roster verify <file>")
 		}
-		if *ck == "" {
+		// The pins come from --data-dir unless the flags name them; the
+		// successors belong to the same node config and are read with it, so a
+		// file a rotation produced verifies where the node that retired the old
+		// key would accept it (batch fourteen, item 4).
+		c := &config.Config{CoordinatorKey: *ck, MateKey: *mk, RecoveryKey: *rk}
+		if *ck == "" || *mk == "" || *rk == "" {
 			cfg, err := config.Load(*dd)
 			if err != nil {
 				return err
 			}
-			*ck = cfg.CoordinatorKey
+			if *ck == "" {
+				c.CoordinatorKey = cfg.CoordinatorKey
+			}
+			if *mk == "" {
+				c.MateKey = cfg.MateKey
+			}
+			if *rk == "" {
+				c.RecoveryKey = cfg.RecoveryKey
+			}
+			c.CoordinatorKeyNext = cfg.CoordinatorKeyNext
+			c.MateKeyNext = cfg.MateKeyNext
+			c.RecoveryKeyNext = cfg.RecoveryKeyNext
+			c.KeyRotationStart = cfg.KeyRotationStart
 		}
-		pub, err := identity.ParseSignKey(*ck)
+		kr, err := c.Keyring()
 		if err != nil {
+			return err
+		}
+		// A key this node retired still verifies history and signs nothing that
+		// becomes current; the offline check must give the installing node's
+		// answer, so its retirement records are read too (batch fourteen,
+		// item 4).
+		if kr, err = roster.AddRetiredPins(*dd, kr); err != nil {
 			return err
 		}
 		raw, err := os.ReadFile(pos[0])
 		if err != nil {
 			return err
 		}
-		r, err := roster.Verify(raw, pub)
+		r, err := roster.Verify(raw, kr)
 		if err != nil {
 			return withCode(ExitRejected, err)
 		}
 		h, _ := roster.Hash(raw)
-		fmt.Fprintf(stdout, "OK seq=%d nodes=%d hash=%s\n", r.Seq, len(r.Nodes), h)
+		fmt.Fprintf(stdout, "OK seq=%d roster_v=%d epoch=%d signers=%s nodes=%d hash=%s\n",
+			r.Seq, r.RosterV, r.Epoch, strings.Join(r.Signers, ","), len(r.Nodes), h)
+		if r.RosterV < roster.RosterV2 {
+			fmt.Fprintf(stdout, "DEPRECATED: this is a v1 roster (one signature); it is accepted only while the fleet moves to v2\n")
+		}
 		return nil
 	case "derive":
 		return fmt.Errorf("%w (cluster roster format is SPEC open item 1)", notimpl.ErrNotImplemented)
@@ -591,14 +984,85 @@ func runRoster(args []string, stdout, stderr io.Writer) error {
 	return usageErr("unknown roster subcommand %q", sub)
 }
 
-func rosterSign(dataDir, keyFile, in, out, prevFile string, stdout io.Writer) error {
-	sk, err := identity.LoadEd25519(keyFile)
+// signerFiles are the three private key files a v2 roster may be signed with;
+// at least two must be given. The recovery key lives on no node: its file is
+// named on the command line only when the operator is using it.
+type signerFiles struct{ captain, mate, offline string }
+
+func countNonEmpty(s ...string) int {
+	n := 0
+	for _, x := range s {
+		if x != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// loadSigners reads whichever of the three private key files were named. It
+// does not decide whether the set is acceptable: the signing rule (two keys of
+// the three-key set) is applied by roster.Sign/checkSignerSet, so a one-key
+// rebaseline is refused as a signature problem, in that rule's words.
+func loadSigners(f signerFiles) ([]roster.Signer, error) {
+	var signers []roster.Signer
+	for _, k := range []struct{ id, path string }{
+		{roster.KeyCaptain, f.captain},
+		{roster.KeyMate, f.mate},
+		{roster.KeyRecovery, f.offline},
+	} {
+		if k.path == "" {
+			continue
+		}
+		sk, err := identity.LoadEd25519(k.path)
+		if err != nil {
+			return nil, fmt.Errorf("%s signing key: %w", k.id, err)
+		}
+		signers = append(signers, roster.Signer{KeyID: k.id, Key: sk})
+	}
+	return signers, nil
+}
+
+// rosterSign signs a roster with the keys it was given. It signs what the
+// document says it is: a document that declares roster_v 2 is a v2 roster, and
+// a single key is refused rather than quietly written as a v1 one (batch
+// fourteen, item 2) - a silent downgrade produces a document that looks like a
+// legitimate v1 roster, which is how the fork in the live run was made. The
+// downgrade path is explicit, names the version, and is refused unless the node
+// this data directory belongs to holds no roster: a node that holds a roster
+// refuses a v1 document outright, so writing one there is a file nothing will
+// install.
+func rosterSign(dataDir string, files signerFiles, in, out, prevFile, downgrade string, stdout, stderr io.Writer) error {
+	signers, err := loadSigners(files)
 	if err != nil {
 		return err
 	}
 	var r roster.Roster
 	if err := fsutil.ReadJSON(in, &r); err != nil {
 		return err
+	}
+	// The version the document declares is read before anything is signed. The
+	// tool may not decide that a v2 document is a v1 one because only one key
+	// was named; that decision belongs to the operator, spelled as a flag.
+	declared := r.RosterV
+	switch {
+	case downgrade != "":
+		if downgrade != "1" && downgrade != "v1" {
+			return usageErr("--downgrade-to takes v1: it is the only older envelope this tool writes")
+		}
+		if len(signers) != 1 || signers[0].KeyID != roster.KeyCaptain {
+			return usageErr("--downgrade-to v1 writes the one-signature envelope; name exactly the captain key with --key")
+		}
+		if declared < roster.RosterV2 {
+			return usageErr("the document already declares roster_v %d; there is nothing to downgrade", declared)
+		}
+		if _, err := os.Stat(filepath.Join(dataDir, "roster", "current.json")); err == nil {
+			return withCode(ExitRejected, fmt.Errorf("this node holds a roster, and a node that holds one refuses a v1 roster outright: the downgrade is refused here. Going back to a single signature is a fleet decision, not a signing step"))
+		}
+		fmt.Fprintln(stderr, "WARN: --downgrade-to v1: writing the older one-signature envelope on purpose; every node that holds a v2 roster will refuse it")
+	case len(signers) == 1 && declared >= roster.RosterV2:
+		return withCode(ExitRejected, fmt.Errorf("the document declares roster_v %d, so it is a v2 roster: a v2 roster needs two signatures from the three-key set, and only %q was offered. Name a second key (--mate-key or --offline-key), or pass --downgrade-to v1 to write the older one-signature envelope deliberately", declared, signers[0].KeyID))
+	case len(signers) == 1 && signers[0].KeyID != roster.KeyCaptain:
+		return usageErr("a v1 roster is signed by the captain key (--key) only; a roster signed by %q alone is not a roster any verifier reads", signers[0].KeyID)
 	}
 	var prevRaw []byte
 	if prevFile != "" {
@@ -618,18 +1082,176 @@ func rosterSign(dataDir, keyFile, in, out, prevFile string, stdout io.Writer) er
 			}
 		}
 	}
-	raw, err := roster.Sign(&r, sk, prevRaw, nil)
+	// One key is the v1 envelope an existing deployment still signs; two or
+	// more is v2. The epoch follows from the key set: unchanged for the
+	// routine pair, one more when the offline recovery key signs, and the
+	// recovery flag says which of the two this roster is.
+	var prevRoster *roster.Roster
+	if prevRaw != nil {
+		if prevRoster, err = roster.Parse(prevRaw); err != nil {
+			return err
+		}
+	}
+	var raw []byte
+	if len(signers) == 1 {
+		raw, err = roster.SignV1(&r, signers[0].Key, prevRaw, nil)
+		if err == nil {
+			fmt.Fprintln(stderr, "DEPRECATED: signing a v1 roster (one coordinator signature); every node refuses one once it holds a v2 roster, so sign with two of the three keys")
+		}
+	} else {
+		r.Epoch = roster.NextEpoch(prevRoster, signers)
+		r.Recovery = roster.HasRecovery(signers)
+		raw, err = roster.Sign(&r, signers, prevRaw, nil)
+	}
 	if err != nil {
 		return err
 	}
-	if err := fsutil.WriteFileAtomic(out, raw, 0o644); err != nil {
+	if _, err := fsutil.WriteFileAtomic(out, raw, 0o644); err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "signed seq=%d prev=%s -> %s\n", r.Seq, r.Prev, out)
+	ids := make([]string, 0, len(signers))
+	for _, s := range signers {
+		ids = append(ids, s.KeyID)
+	}
+	fmt.Fprintf(stdout, "signed seq=%d epoch=%d recovery=%v signers=%s prev=%s -> %s\n",
+		r.Seq, r.Epoch, r.Recovery, strings.Join(ids, ","), r.Prev, out)
 	return nil
 }
 
-func rosterInstall(dataDir, file string, stdout io.Writer) error {
+// rosterPrepare writes the document every signer of the two-party ceremony will
+// sign: seq, prev and issued_at are filled once, here, so the bytes cannot
+// differ between the machines that hold the keys.
+func rosterPrepare(in, out, prevFile string, stdout io.Writer) error {
+	var r roster.Roster
+	if err := fsutil.ReadJSON(in, &r); err != nil {
+		return err
+	}
+	var prevRaw []byte
+	if prevFile != "" {
+		b, err := os.ReadFile(prevFile)
+		if err != nil {
+			return err
+		}
+		prevRaw = b
+	}
+	raw, err := roster.Prepare(&r, prevRaw)
+	if err != nil {
+		return withCode(ExitRejected, err)
+	}
+	if _, err := fsutil.WriteFileAtomic(out, raw, 0o644); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "prepared seq=%d prev=%s -> %s (unsigned: every signer signs this same file)\n", r.Seq, r.Prev, out)
+	return nil
+}
+
+// rosterSignPartial signs one key's share of a prepared document and writes a
+// signature file. A private key never leaves the machine it lives on.
+func rosterSignPartial(files signerFiles, in, out, prevFile string, stdout io.Writer) error {
+	signers, err := loadSigners(files)
+	if err != nil {
+		return err
+	}
+	if len(signers) != 1 {
+		return usageErr("--partial signs with exactly one key")
+	}
+	raw, err := os.ReadFile(in)
+	if err != nil {
+		return err
+	}
+	if prevFile != "" {
+		prevRaw, err := os.ReadFile(prevFile)
+		if err != nil {
+			return err
+		}
+		r, err := roster.Parse(raw)
+		if err != nil {
+			return err
+		}
+		p, err := roster.Parse(prevRaw)
+		if err != nil {
+			return err
+		}
+		h, err := roster.Hash(prevRaw)
+		if err != nil {
+			return err
+		}
+		if r.Seq != p.Seq+1 || r.Prev != h {
+			return withCode(ExitRejected, fmt.Errorf("the document is seq %d with prev %q and does not continue %s (seq %d, %s): sign the prepared successor, not another version", r.Seq, r.Prev, prevFile, p.Seq, h))
+		}
+	}
+	part, err := roster.SignPartial(raw, signers[0])
+	if err != nil {
+		return withCode(ExitRejected, err)
+	}
+	if _, err := fsutil.WriteFileAtomic(out, part, 0o644); err != nil {
+		return err
+	}
+	var ps roster.PartialSignature
+	if err := fsutil.ReadJSON(out, &ps); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "signed %s as %s -> %s (a partial signature, not a roster)\n", ps.DocHash, ps.KeyID, out)
+	return nil
+}
+
+// rosterCombine assembles partial signatures into a roster. Every signature is
+// verified against the pinned public key of its id before the file is written,
+// so a wrong key, a different document or a duplicate signer fails here, not on
+// every node the roster reaches.
+func rosterCombine(dataDir, in, out string, sigPaths []string, stdout io.Writer) error {
+	cfg, err := config.Load(dataDir)
+	if err != nil {
+		return err
+	}
+	kr, err := cfg.Keyring()
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(in)
+	if err != nil {
+		return err
+	}
+	var parts [][]byte
+	for _, p := range sigPaths {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		parts = append(parts, b)
+	}
+	rosterRaw, err := roster.CombineSignatures(raw, parts, kr)
+	if err != nil {
+		return withCode(ExitRejected, err)
+	}
+	if _, err := fsutil.WriteFileAtomic(out, rosterRaw, 0o644); err != nil {
+		return err
+	}
+	r, err := roster.Parse(rosterRaw)
+	if err != nil {
+		return err
+	}
+	ids := make([]string, 0, len(r.Sigs))
+	for _, s := range r.Sigs {
+		ids = append(ids, s.KeyID)
+	}
+	h, _ := roster.Hash(rosterRaw)
+	fmt.Fprintf(stdout, "combined seq=%d epoch=%d signers=%s hash=%s -> %s\n", r.Seq, r.Epoch, strings.Join(ids, ","), h, out)
+	return nil
+}
+
+// splitList splits a comma-separated flag value, dropping empty items.
+func splitList(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func rosterInstall(dataDir, file string, bootstrapSeq uint64, stdout io.Writer) error {
 	raw, err := os.ReadFile(file)
 	if err != nil {
 		return err
@@ -638,17 +1260,20 @@ func rosterInstall(dataDir, file string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	pub, err := identity.ParseSignKey(cfg.CoordinatorKey)
+	kr, err := cfg.Keyring()
 	if err != nil {
 		return err
 	}
-	if _, err := roster.Verify(raw, pub); err != nil {
+	if _, err := roster.Verify(raw, kr); err != nil {
 		return withCode(ExitRejected, err)
 	}
 	// If the daemon runs, carry the file to it; it applies the same rules.
 	if lk, err := config.AcquireLock(filepath.Join(dataDir, "run", "daemon.lock")); err != nil {
+		if bootstrapSeq != 0 {
+			return withCode(ExitRejected, fmt.Errorf("a daemon is running in this data directory, and the sequence a node bootstraps from is named to the store, not carried to a running daemon: stop the daemon, install with --bootstrap-seq %d, and start it again", bootstrapSeq))
+		}
 		dst := filepath.Join(dataDir, "roster", "incoming", filepath.Base(file))
-		if err := fsutil.WriteFileAtomic(dst, raw, 0o644); err != nil {
+		if _, err := fsutil.WriteFileAtomic(dst, raw, 0o644); err != nil {
 			return err
 		}
 		fmt.Fprintln(stdout, "daemon running: carried to", dst)
@@ -656,9 +1281,14 @@ func rosterInstall(dataDir, file string, stdout io.Writer) error {
 	} else {
 		defer lk.Release()
 	}
-	rs, err := roster.OpenStore(dataDir, pub)
+	rs, err := roster.OpenStore(dataDir, kr)
 	if err != nil {
 		return err
+	}
+	if bootstrapSeq != 0 {
+		if err := rs.SetBootstrapSeq(bootstrapSeq); err != nil {
+			return withCode(ExitRejected, err)
+		}
 	}
 	ok, err := rs.Install(raw, nil)
 	if ok && errors.Is(err, roster.ErrNotDurable) {

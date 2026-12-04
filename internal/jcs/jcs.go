@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,6 +35,37 @@ func Transform(raw []byte) ([]byte, error) {
 	return Encode(x)
 }
 
+// Unmarshal decodes one JSON document into v through the same parser Decode
+// uses, so a document is read exactly as the canonicaliser reads it. This is
+// the only door a signed document is decoded by. Typed decoding alone
+// (encoding/json) would accept a member name in another case, drop a member it
+// does not know, and keep the last of two identical names, so a document's
+// meaning could differ between the parser and the canonical form that is
+// signed. Here a member name that is not an exact match for a field is
+// refused, and so is everything else Decode refuses.
+func Unmarshal(raw []byte, v any) error {
+	x, err := Decode(raw)
+	if err != nil {
+		return err
+	}
+	if err := exactMembers(x, reflect.TypeOf(v)); err != nil {
+		return err
+	}
+	c, err := Encode(x)
+	if err != nil {
+		return err
+	}
+	// Decode already proved there is one value and nothing after it; the
+	// canonical bytes are that value with every member name exactly as it must
+	// be written.
+	dec := json.NewDecoder(bytes.NewReader(c))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("jcs: %w", err)
+	}
+	return nil
+}
+
 // Decode parses one JSON text keeping numbers exact, and refuses every input
 // that two readers could take for different documents, or that would make two
 // different texts canonicalise alike:
@@ -42,8 +74,8 @@ func Transform(raw []byte) ([]byte, error) {
 //     escapes are read, so "a" and "a" are the same name);
 //   - input that is not valid UTF-8, and a \u escape for half of a surrogate
 //     pair that is not part of a pair (valid pairs are one character);
-//   - a number whose value is not exactly a binary64 value, or lies outside
-//     plus or minus (2^53 - 1) (see checkNumber);
+//   - a number that is not an integer, or whose value lies outside plus or
+//     minus (2^53 - 1) (see checkNumber);
 //   - nesting deeper than maxDepth.
 //
 // What it accepts decodes exactly as before.
@@ -138,30 +170,35 @@ func decodeValue(dec *json.Decoder, depth int) (any, error) {
 // exactly, together with all the integers below it.
 var maxSafe = new(big.Rat).SetInt64(1<<53 - 1)
 
-// checkNumber is the number rule: the value a number is written as must be
-// exactly a binary64 value, and lie within plus or minus (2^53 - 1). So any
-// integer in that range is accepted however it is written (100, 1.5e2,
-// 100.0), as is a fraction with an exact binary value (0.5, 0.0625); a number
-// binary64 would round (0.1, 1e-7, 9007199254740993) or that lies beyond the
-// range (2^53, 1e21) is refused. Every accepted number therefore converts to
-// binary64 without loss, and its canonical form is unchanged from before. An
-// exponent beyond 400 is refused before the value is built: no number with
-// one can pass the rule, and building it could take unbounded memory.
+// checkNumber is the number rule: a number MUST be an integer, and its value
+// MUST lie within plus or minus (2^53 - 1). The value decides, not the way it
+// is written: 100, 1.5e2 and 100.0 are the same integer and all are accepted,
+// while 0.1 and 0.5 are fractions and are refused even though binary64 holds
+// 0.5 exactly. The canonical form of an accepted number is the integer in
+// decimal, so "integers only" is a rule a second implementation can meet
+// without reproducing binary64 formatting; every accepted number also
+// converts to binary64 without loss. An exponent beyond 400 is refused before
+// the value is built: no number with one can pass the rule, and building it
+// could take unbounded memory. Every refusal names the rule, so a peer whose
+// document was turned away can see what to change.
 func checkNumber(s string) error {
 	if i := strings.IndexAny(s, "eE"); i >= 0 {
 		if e, err := strconv.Atoi(s[i+1:]); err != nil || e > 400 || e < -400 {
-			return fmt.Errorf("jcs: number %s is outside the range plus or minus (2^53 - 1)", quoteShort(s))
+			return fmt.Errorf("jcs: number %s is outside the range plus or minus (2^53 - 1); "+
+				"numbers are integers only, within plus or minus (2^53 - 1)", quoteShort(s))
 		}
 	}
 	r, ok := new(big.Rat).SetString(s)
 	if !ok {
 		return fmt.Errorf("jcs: %s is not a number", quoteShort(s))
 	}
-	if new(big.Rat).Abs(r).Cmp(maxSafe) > 0 {
-		return fmt.Errorf("jcs: number %s is outside the range plus or minus (2^53 - 1)", quoteShort(s))
+	if !r.IsInt() {
+		return fmt.Errorf("jcs: number %s is not an integer; "+
+			"numbers are integers only, within plus or minus (2^53 - 1)", quoteShort(s))
 	}
-	if _, exact := r.Float64(); !exact {
-		return fmt.Errorf("jcs: number %s has no exact binary64 value and would be rounded", quoteShort(s))
+	if new(big.Rat).Abs(r).Cmp(maxSafe) > 0 {
+		return fmt.Errorf("jcs: number %s is outside the range plus or minus (2^53 - 1); "+
+			"numbers are integers only, within plus or minus (2^53 - 1)", quoteShort(s))
 	}
 	return nil
 }

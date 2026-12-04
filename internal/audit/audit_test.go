@@ -28,12 +28,16 @@ import (
 	"a2a/internal/store"
 )
 
-// bench is node "a" (the auditor) with a peer "b".
+// bench is node "a" (the auditor) with a peer "b". The roster is the v2
+// envelope signed by the routine pair: a fresh node refuses a v1 roster
+// (batch eleven, item 1), and these tests build the store from empty.
 type bench struct {
 	t       *testing.T
 	dir     string
 	coordSK ed25519.PrivateKey
 	coord   ed25519.PublicKey
+	mateSK  ed25519.PrivateKey
+	mate    ed25519.PublicKey
 	a       *identity.Keys
 	rs      *roster.Store
 	raws    [][]byte // raws[i] is roster seq i+1, as installed
@@ -51,7 +55,16 @@ func newBench(t *testing.T) *bench {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := config.Init(dir, &config.Config{NodeID: "a", APIAddr: "127.0.0.1:0", CoordinatorKey: coordPub}); err != nil {
+	mateFile := filepath.Join(t.TempDir(), "mate.key")
+	matePub, err := identity.GenerateCoordinatorKey(mateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mateSK, err := identity.LoadEd25519(mateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Init(dir, &config.Config{NodeID: "a", APIAddr: "127.0.0.1:0", CoordinatorKey: coordPub, MateKey: matePub}); err != nil {
 		t.Fatal(err)
 	}
 	a, err := identity.Init(dir, "a")
@@ -59,11 +72,15 @@ func newBench(t *testing.T) *bench {
 		t.Fatal(err)
 	}
 	coord := sk.Public().(ed25519.PublicKey)
-	rs, err := roster.OpenStore(dir, coord)
+	mpub, err := identity.ParseSignKey(matePub)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &bench{t: t, dir: dir, coordSK: sk, coord: coord, a: a, rs: rs}
+	rs, err := roster.OpenStore(dir, roster.Keyring{Captain: coord, Mate: mpub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &bench{t: t, dir: dir, coordSK: sk, coord: coord, mateSK: mateSK, mate: mpub, a: a, rs: rs}
 }
 
 // peerKeys makes a fresh identity for node "b": each call is a new key.
@@ -90,7 +107,8 @@ func (b *bench) publish(k *identity.Keys) []byte {
 		prev = b.raws[len(b.raws)-1]
 	}
 	role := fmt.Sprintf("v%d", len(b.raws)+1)
-	raw, err := roster.Sign(&roster.Roster{Nodes: []roster.Node{entry(b.a, ""), entry(k, role)}}, b.coordSK, prev, nil)
+	raw, err := roster.Sign(&roster.Roster{Nodes: []roster.Node{entry(b.a, ""), entry(k, role)}},
+		[]roster.Signer{{KeyID: roster.KeyCaptain, Key: b.coordSK}, {KeyID: roster.KeyMate, Key: b.mateSK}}, prev, nil)
 	if err != nil {
 		b.t.Fatal(err)
 	}
@@ -174,7 +192,7 @@ func TestAuditIgnoresKeysFromAHistoryFileNotSignedByTheCoordinator(t *testing.T)
 
 	attacker := b.peerKey()
 	_, otherSK, _ := ed25519.GenerateKey(nil)
-	forged, err := roster.Sign(&roster.Roster{Nodes: []roster.Node{entry(b.a, ""), entry(attacker, "forged")}}, otherSK, nil, nil)
+	forged, err := roster.SignV1(&roster.Roster{Nodes: []roster.Node{entry(b.a, ""), entry(attacker, "forged")}}, otherSK, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +219,7 @@ func TestAuditIgnoresKeysFromVersionsThatDoNotChainToCurrent(t *testing.T) {
 		b.publish(honest)
 		b.publish(honest)
 		attacker := b.peerKey()
-		stray, err := roster.Sign(&roster.Roster{Nodes: []roster.Node{entry(b.a, ""), entry(attacker, "stray")}}, b.coordSK, nil, nil)
+		stray, err := roster.SignV1(&roster.Roster{Nodes: []roster.Node{entry(b.a, ""), entry(attacker, "stray")}}, b.coordSK, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -225,7 +243,7 @@ func TestAuditIgnoresKeysFromVersionsThatDoNotChainToCurrent(t *testing.T) {
 		attacker := b.peerKey()
 		// A genuine, coordinator-signed seq 2 that follows seq 1, but is not
 		// the seq 2 that seq 3 names as its parent.
-		rival, err := roster.Sign(&roster.Roster{Nodes: []roster.Node{entry(b.a, ""), entry(attacker, "rival")}}, b.coordSK, b.raws[0], nil)
+		rival, err := roster.SignV1(&roster.Roster{Nodes: []roster.Node{entry(b.a, ""), entry(attacker, "rival")}}, b.coordSK, b.raws[0], nil)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -9,10 +9,12 @@ package store
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -42,6 +44,11 @@ const (
 	AnswerAccepted = "accepted"
 	AnswerRejected = "rejected"
 	AnswerRetry    = "retry"
+	// AnswerUndeliverable: the receiver cannot open the envelope at all - the
+	// key its payload names is gone - so it hands the message back. Final for
+	// the sender, which records FAILED_UNDELIVERED rather than retrying a
+	// ciphertext that no key will ever open.
+	AnswerUndeliverable = "undeliverable"
 )
 
 // Transition is one state change, kept on the record.
@@ -85,6 +92,19 @@ type OutRecord struct {
 	Envelope       json.RawMessage      `json:"envelope"`
 }
 
+// Claim is the idempotency claim of one accepted message. It is stored inside
+// the inbox row it belongs to (InRecord.Claim), so the row and its claim are
+// one atomic write: a task whose row is on disk has its claim on disk, with no
+// window between them for a crash to land in. It is also the form a claim
+// takes when it outlives its row (see Store.Purge and IdemRecord.Retained).
+type Claim struct {
+	Key      string    `json:"key"`
+	At       time.Time `json:"at"`
+	Deadline time.Time `json:"deadline,omitempty"`
+	Outcome  string    `json:"outcome,omitempty"`
+	Detail   string    `json:"detail,omitempty"`
+}
+
 // InRecord is one inbox row, the dedupe entry and the receiver's audit row.
 type InRecord struct {
 	From           string                 `json:"from"`
@@ -95,6 +115,7 @@ type InRecord struct {
 	CorrelationID  string                 `json:"correlation_id,omitempty"`
 	InReplyTo      string                 `json:"in_reply_to,omitempty"`
 	IdempotencyKey string                 `json:"idempotency_key,omitempty"`
+	Claim          *Claim                 `json:"claim,omitempty"` // committed with the row
 	CreatedAt      string                 `json:"created_at"`
 	Deadline       time.Time              `json:"deadline"`
 	State          envelope.ReceiverState `json:"state,omitempty"` // empty when rejected
@@ -115,18 +136,28 @@ type InRecord struct {
 	BlobError      string                 `json:"blob_error,omitempty"`
 	BlobVerifiedAt string                 `json:"blob_verified_at,omitempty"`
 	Answer         Answer                 `json:"answer"`
-	History        []Transition           `json:"history"`
-	Envelope       json.RawMessage        `json:"envelope"`
+	// PendingReceipt is a signed receipt this node owes the sender, committed
+	// in the same write as the state change that made it due. The outbox row
+	// is derived from it (Node.flushReceipts) and the field is cleared once
+	// that row exists; a crash in between costs nothing, because the receipt
+	// bytes are on disk and the promotion is idempotent by message ID.
+	PendingReceipt json.RawMessage `json:"pending_receipt,omitempty"`
+	History        []Transition    `json:"history"`
+	Envelope       json.RawMessage `json:"envelope"`
 }
 
-// IdemRecord remembers (from, idempotency_key) for 30 days.
+// IdemRecord is the lookup form of an idempotency claim, remembered for 30
+// days. Since an accepted message carries its claim inside its own row
+// (InRecord.Claim), the claim is not a second file: the index below is built
+// from committed rows at start-up, so a runnable task can never exist without
+// the claim that names it.
 //
-// A claim is written before the inbox row it belongs to (see
-// daemon.acceptInbound). Deadline is the deadline of that row; with it a claim
-// whose row never landed (a crash between the two writes) can be told apart
-// from a claim whose row was purged long ago: it is an orphan while the row
-// could still exist but does not. Claims written before this field existed
-// have a zero Deadline and are never treated as orphans.
+// A claim outlives its row. When Purge removes an inbox row it first writes
+// the claim here as a standalone record with Retained set, so the 30-day
+// idempotency window is not shortened to the inbox retention window. Records
+// written by an older version (claim file plus row file) still load and are
+// treated as before: a claim whose row never landed is an orphan and must not
+// suppress anything, which the Deadline field makes detectable.
 type IdemRecord struct {
 	From     string    `json:"from"`
 	Key      string    `json:"key"`
@@ -135,7 +166,17 @@ type IdemRecord struct {
 	Deadline time.Time `json:"deadline,omitempty"`
 	Outcome  string    `json:"outcome,omitempty"`
 	Detail   string    `json:"detail,omitempty"`
+	// Retained marks a claim that outlived its row on purpose. It is never an
+	// orphan: its row was removed because the dedupe window ended, not because
+	// a commit failed.
+	Retained bool `json:"retained,omitempty"`
 }
+
+// DedupWindow is how long an idempotency record lives (SPEC 5). It is also the
+// retention a retired encryption key gets (internal/enckeys): a queued message
+// is inside the dedup window by construction, so keeping a key for that long
+// covers every ciphertext this node can still be offered as new.
+const DedupWindow = 30 * 24 * time.Hour
 
 // inboxKeep is how long an inbox row outlives its deadline before Purge
 // removes it (SPEC 5: the dedupe window).
@@ -144,11 +185,23 @@ const inboxKeep = 120*time.Second + 24*time.Hour
 // claimOrphanLocked reports whether ir names a row that should still exist
 // but does not. Caller holds s.mu.
 func (s *Store) claimOrphanLocked(ir *IdemRecord, now time.Time) bool {
+	if ir.Retained {
+		return false // moved out of its row at purge time; it outlives the row on purpose
+	}
 	if ir.Deadline.IsZero() || now.After(ir.Deadline.Add(inboxKeep)) {
 		return false
 	}
-	_, has := s.in[ir.From+"/"+ir.MsgID]
-	return !has
+	if _, has := s.in[ir.From+"/"+ir.MsgID]; has {
+		return false
+	}
+	// The row's file may be in place even though memory does not hold it: a
+	// write whose rename landed and whose directory sync then failed reports
+	// an error but leaves a row a restart would load. Its claim is therefore
+	// not orphaned.
+	if _, err := os.Stat(s.inPath(ir.From, ir.MsgID)); err == nil {
+		return false
+	}
+	return true
 }
 
 // Store is the per-host state.
@@ -161,20 +214,42 @@ type Store struct {
 	in       map[string]*InRecord // key from/msg_id
 	idem     map[string]*IdemRecord
 	auditMu  sync.Mutex
+	problems []string // state files the store could not use, reported at start-up
+
+	// jr is the per-peer append-only journal (Windows only, SPEC 5). It is
+	// the authority for the acceptance record, its idempotency claim and the
+	// receipt this node owes; the JSON row is a rebuildable view.
+	jr        *journal
+	journaled map[string]bool // keys the journal replayed
+	warnings  []string        // journal problems, logged at start-up
 }
 
 // ErrNotFound is returned for unknown records.
 var ErrNotFound = errors.New("not found")
 
-// Open loads the store from dataDir for the daemon.
+// ErrDuplicate means a record with that identity is already stored. Committing
+// the same derived record twice (a receipt promoted again after a restart) is
+// therefore harmless.
+var ErrDuplicate = errors.New("duplicate msg_id")
+
+// Open loads the store from dataDir for the daemon, with the journal when the
+// platform needs one (Windows).
 func Open(dataDir string) (*Store, error) { return open(dataDir, false) }
 
 // ReadOnly loads the store for offline inspection; writes fail.
 func ReadOnly(dataDir string) (*Store, error) { return open(dataDir, true) }
 
-func open(dataDir string, ro bool) (*Store, error) {
+// OpenJournaled loads the store with the per-peer journal switched on whatever
+// the platform. It is what Open does on Windows; a test on another platform
+// opens a store this way to exercise the same code path.
+func OpenJournaled(dataDir string) (*Store, error) { return openWith(dataDir, false, true) }
+
+func open(dataDir string, ro bool) (*Store, error) { return openWith(dataDir, ro, journalOn()) }
+
+func openWith(dataDir string, ro, journaled bool) (*Store, error) {
 	s := &Store{dir: filepath.Join(dataDir, "state"), auditLog: filepath.Join(dataDir, "log", "audit.log"),
-		readOnly: ro, out: map[string]*OutRecord{}, in: map[string]*InRecord{}, idem: map[string]*IdemRecord{}}
+		readOnly: ro, out: map[string]*OutRecord{}, in: map[string]*InRecord{}, idem: map[string]*IdemRecord{},
+		journaled: map[string]bool{}}
 	if !ro {
 		for _, d := range []string{"outbox", "inbox", "idem"} {
 			if err := os.MkdirAll(filepath.Join(s.dir, d), 0o700); err != nil {
@@ -200,19 +275,34 @@ func open(dataDir string, ro bool) (*Store, error) {
 		case "outbox":
 			var r OutRecord
 			if err := fsutil.ReadJSON(p, &r); err != nil {
-				return err
+				s.problems = append(s.problems, fmt.Sprintf("%s: %v", rel, err))
+				return nil
+			}
+			if r.MsgID == "" {
+				s.problems = append(s.problems, fmt.Sprintf("%s: no msg_id", rel))
+				return nil
 			}
 			s.out[r.MsgID] = &r
 		case "inbox":
 			var r InRecord
 			if err := fsutil.ReadJSON(p, &r); err != nil {
-				return err
+				s.problems = append(s.problems, fmt.Sprintf("%s: %v", rel, err))
+				return nil
+			}
+			if r.From == "" || r.MsgID == "" {
+				s.problems = append(s.problems, fmt.Sprintf("%s: no from or msg_id", rel))
+				return nil
 			}
 			s.in[r.From+"/"+r.MsgID] = &r
 		case "idem":
 			var r IdemRecord
 			if err := fsutil.ReadJSON(p, &r); err != nil {
-				return err
+				s.problems = append(s.problems, fmt.Sprintf("%s: %v", rel, err))
+				return nil
+			}
+			if r.From == "" || r.Key == "" {
+				s.problems = append(s.problems, fmt.Sprintf("%s: no from or key", rel))
+				return nil
 			}
 			s.idem[r.From+"/"+r.Key] = &r
 		}
@@ -221,7 +311,61 @@ func open(dataDir string, ro bool) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A state file the store could not read is a fault to report, not a reason
+	// to refuse to start: the file is left on disk (it may hold the only copy
+	// of a message) and every record it held is invisible to this run, which
+	// is exactly what the audit's enqueue cross-check is for.
+	for _, pr := range s.problems {
+		_ = s.Audit(map[string]any{"side": "store", "event": "state_unreadable", "file": pr})
+	}
+	// The journal is the authority for the records it was written for: replay
+	// it over the rows on disk before the claim index is built, so an
+	// acceptance whose row file never landed is still there, with its claim
+	// and its answer.
+	if journaled {
+		if ro {
+			// A reader (doctor, audit) walks the journal but never creates
+			// it: opening a store for inspection must not change what it
+			// inspects.
+			s.jr = &journal{dir: filepath.Join(s.dir, "journal"), files: map[string]*os.File{}}
+		} else {
+			j, err := newJournal(filepath.Join(s.dir, "journal"))
+			if err != nil {
+				return nil, err
+			}
+			s.jr = j
+		}
+		if err := s.loadJournal(); err != nil {
+			return nil, err
+		}
+		s.reportRowsOutsideTheJournal()
+	}
+	// The claim index is rebuilt from committed state: every loaded row that
+	// carries a claim is the authority for it. A claim also has a file of its
+	// own only when it outlived its row (Retained) or was written by an older
+	// version, so a row always wins over a file for the same key.
+	for _, r := range s.in {
+		s.indexClaimLocked(r)
+	}
 	return s, nil
+}
+
+// Problems returns the state files this run could not read, one line each. The
+// daemon logs them at start-up; the files are kept.
+func (s *Store) Problems() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.problems...)
+}
+
+// indexClaimLocked points the claim index at r's claim, when it has one.
+// Caller holds s.mu.
+func (s *Store) indexClaimLocked(r *InRecord) {
+	if r.Claim == nil || r.Claim.Key == "" {
+		return
+	}
+	s.idem[r.From+"/"+r.Claim.Key] = &IdemRecord{From: r.From, Key: r.Claim.Key, MsgID: r.MsgID,
+		At: r.Claim.At, Deadline: r.Claim.Deadline, Outcome: r.Claim.Outcome, Detail: r.Claim.Detail}
 }
 
 func (s *Store) outPath(id string) string { return filepath.Join(s.dir, "outbox", safe(id)+".json") }
@@ -243,11 +387,54 @@ func safe(id string) string {
 	}, id)
 }
 
+// ErrNotDurable means written, not proven durable: the record's file is in
+// place and a restart will load it, but the write reported an error after the
+// rename (a directory sync failed), so a crash now may lose it. PutOut and
+// UpdateOut return it wrapped with the cause, having updated memory as on
+// success.
+var ErrNotDurable = errors.New("written, not proven durable")
+
 func (s *Store) write(path string, v any) error {
 	if s.readOnly {
 		return errors.New("store opened read-only")
 	}
-	return fsutil.WriteJSONAtomic(path, v, 0o600)
+	b, err := encodeRecord(v)
+	if err != nil {
+		return err
+	}
+	_, err = fsutil.WriteFileAtomic(path, b, 0o600)
+	return err
+}
+
+// encodeRecord is the exact bytes a record is written as (the same form
+// fsutil.WriteJSONAtomic writes), so a readback can compare against it.
+func encodeRecord(v any) ([]byte, error) {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+// writeChecked writes v to path, and if the write reports an error reads the
+// file back (SPEC 5, write durability). When the file already holds exactly
+// what was written - the rename landed and a later step, such as the
+// directory sync, failed - the record is in place and a restart will load it:
+// the result is ErrNotDurable wrapped with the cause. Otherwise the write did
+// not take effect and the plain error is returned.
+func (s *Store) writeChecked(path string, v any) error {
+	err := s.write(path, v)
+	if err == nil || s.readOnly {
+		return err
+	}
+	want, merr := encodeRecord(v)
+	if merr != nil {
+		return err
+	}
+	if got, rerr := os.ReadFile(path); rerr == nil && bytes.Equal(got, want) {
+		return fmt.Errorf("%w: %w", ErrNotDurable, err)
+	}
+	return err
 }
 
 func cloneOut(r *OutRecord) *OutRecord {
@@ -259,6 +446,11 @@ func cloneOut(r *OutRecord) *OutRecord {
 
 func cloneIn(r *InRecord) *InRecord {
 	c := *r
+	if r.Claim != nil {
+		cl := *r.Claim
+		c.Claim = &cl
+	}
+	c.PendingReceipt = append(json.RawMessage(nil), r.PendingReceipt...)
 	c.History = append([]Transition(nil), r.History...)
 	c.BlobRefs = append([]envelope.BlobRef(nil), r.BlobRefs...)
 	return &c
@@ -287,14 +479,17 @@ func (s *Store) PutOut(r *OutRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.out[r.MsgID]; ok {
-		return errors.New("duplicate msg_id")
+		return ErrDuplicate
 	}
-	if err := s.write(s.outPath(r.MsgID), r); err != nil {
+	err := s.writeChecked(s.outPath(r.MsgID), r)
+	if err != nil && !errors.Is(err, ErrNotDurable) {
 		return err
 	}
+	// Written (durably, or in place but not proven durable): memory follows
+	// the disk, because a restart will load the file.
 	s.out[r.MsgID] = cloneOut(r)
 	s.Audit(map[string]any{"side": "sender", "event": "enqueue", "msg_id": r.MsgID, "peer": r.Peer, "kind": r.Kind, "state": r.State})
-	return nil
+	return err
 }
 
 // GetOut returns a copy of an outbox row.
@@ -321,15 +516,16 @@ func (s *Store) UpdateOut(id string, fn func(r *OutRecord) error) error {
 	if err := fn(c); err != nil {
 		return err
 	}
-	if err := s.write(s.outPath(id), c); err != nil {
-		return err
+	werr := s.writeChecked(s.outPath(id), c)
+	if werr != nil && !errors.Is(werr, ErrNotDurable) {
+		return werr
 	}
-	s.out[id] = c
+	s.out[id] = c // memory follows the disk, as in PutOut
 	if c.State != before {
-		s.Audit(map[string]any{"side": "sender", "event": "state", "msg_id": id, "peer": c.Peer,
+		_ = s.Audit(map[string]any{"side": "sender", "event": "state", "msg_id": id, "peer": c.Peer,
 			"from_state": before, "state": c.State, "attempts": c.Attempts})
 	}
-	return nil
+	return werr
 }
 
 // ListOut returns copies of outbox rows matching keep, oldest first.
@@ -366,13 +562,47 @@ func (tx *InboxTx) Get(from, id string) (*InRecord, bool) {
 	return cloneIn(r), true
 }
 
-// Put commits an inbox row.
+// Put commits an inbox row, and with it any idempotency claim the row carries
+// (InRecord.Claim): one file, one atomic write, so a row an agent can take
+// always has its claim on disk. It reports store.ErrNotDurable when the file
+// is in place but the write could not be proven durable; memory follows the
+// disk in that case, as everywhere else in this store, and the caller must not
+// acknowledge anything.
 func (tx *InboxTx) Put(r *InRecord) error {
-	if err := tx.s.write(tx.s.inPath(r.From, r.MsgID), r); err != nil {
+	s := tx.s
+	if j := s.journalFor(); j != nil {
+		// The journal is the authority: once this append is flushed the
+		// acceptance is durable, whether or not the view lands.
+		if err := j.append(&journalRecord{T: journalAccept, At: ids.Now(), From: r.From, MsgID: r.MsgID, Row: cloneIn(r)}); err != nil {
+			return fmt.Errorf("inbox journal append for %s: %w", r.MsgID, err)
+		}
+		if err := s.writeChecked(s.inPath(r.From, r.MsgID), r); err != nil {
+			// Written, not proven durable, is the normal Windows answer; a
+			// write that failed outright leaves a row a restart rebuilds from
+			// the journal. Neither refuses the acceptance.
+			s.warn(fmt.Sprintf("inbox row %s: the view could not be proven durable (%v); the journal holds the acceptance", r.MsgID, err))
+		}
+		s.in[r.From+"/"+r.MsgID] = cloneIn(r)
+		s.indexClaimLocked(r)
+		return nil
+	}
+	err := tx.s.writeChecked(tx.s.inPath(r.From, r.MsgID), r)
+	if err != nil && !errors.Is(err, ErrNotDurable) {
 		return err
 	}
 	tx.s.in[r.From+"/"+r.MsgID] = cloneIn(r)
-	return nil
+	tx.s.indexClaimLocked(r)
+	return err
+}
+
+// SetAnswer replaces the stored row's answer in memory, without writing. It is
+// for the one case in which the row's file is in place but its commit is not
+// proven durable: the row must stay in the store (so a retry finds it and its
+// claim, and no second task is made) while the sender is told to try again.
+func (tx *InboxTx) SetAnswer(from, id string, a Answer) {
+	if r, ok := tx.s.in[from+"/"+id]; ok {
+		r.Answer = a
+	}
 }
 
 // Idem returns the idempotency record for (from, key).
@@ -420,9 +650,11 @@ func (tx *InboxTx) DeleteIdem(from, key string) error {
 	return nil
 }
 
-// RepairClaims removes orphan claims (a claim whose inbox row never landed,
-// left by a crash between the two writes of one commit) and returns how many.
-// It looks only at the in-memory index, so it is cheap enough for start-up.
+// RepairClaims removes orphan claims (a claim of the older two-file form whose
+// inbox row never landed) and returns how many. Claims carried inside a row
+// cannot be orphaned, so on a data directory written by this version it finds
+// nothing. It looks only at the in-memory index, so it is cheap enough for
+// start-up.
 func (s *Store) RepairClaims(now time.Time) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -451,7 +683,8 @@ func (s *Store) FindIn(id string) (*InRecord, bool) {
 	return nil, false
 }
 
-// UpdateIn applies fn to an inbox row and persists it.
+// UpdateIn applies fn to an inbox row and persists it, keeping the claim index
+// in step with the row it is derived from.
 func (s *Store) UpdateIn(from, id string, fn func(r *InRecord) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -464,15 +697,27 @@ func (s *Store) UpdateIn(from, id string, fn func(r *InRecord) error) error {
 	if err := fn(c); err != nil {
 		return err
 	}
-	if err := s.write(s.inPath(from, id), c); err != nil {
-		return err
+	werr := s.writeChecked(s.inPath(from, id), c)
+	if werr != nil && !errors.Is(werr, ErrNotDurable) {
+		return werr
 	}
-	s.in[from+"/"+id] = c
+	if j := s.journalFor(); j != nil && !bytes.Equal(cur.PendingReceipt, c.PendingReceipt) {
+		// The receipt this node owes (or its promotion) is one of the records
+		// the journal is the authority for: it must be durable before the
+		// transition is reported as done.
+		if jerr := j.append(&journalRecord{T: journalUpdate, At: ids.Now(), From: from, MsgID: id, Row: cloneIn(c)}); jerr != nil {
+			s.in[from+"/"+id] = c // the row is at least in place; memory follows the disk
+			s.indexClaimLocked(c)
+			return fmt.Errorf("inbox journal append for the receipt owed on %s: %w", id, jerr)
+		}
+	}
+	s.in[from+"/"+id] = c // memory follows the disk, as in PutOut
+	s.indexClaimLocked(c)
 	if c.State != before {
-		s.Audit(map[string]any{"side": "receiver", "event": "state", "msg_id": id, "peer": from,
+		_ = s.Audit(map[string]any{"side": "receiver", "event": "state", "msg_id": id, "peer": from,
 			"from_state": before, "state": c.State})
 	}
-	return nil
+	return werr
 }
 
 // ListIn returns copies of inbox rows matching keep, oldest first.
@@ -491,41 +736,108 @@ func (s *Store) ListIn(keep func(r *InRecord) bool) []*InRecord {
 
 // Purge removes inbox rows whose dedupe window ended and idempotency records
 // older than 30 days (SPEC 5).
+//
+// A row that carries a claim does not take it with it: the row is removed only
+// after the claim has been written as a standalone, Retained record, so the
+// 30-day idempotency window survives the shorter inbox retention. If that
+// write fails the row is kept and the next purge tries again; losing the claim
+// would let a legitimate retry become a second task.
 func (s *Store) Purge(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for k, r := range s.in {
 		if now.After(r.Deadline.Add(inboxKeep)) {
+			if r.Claim != nil && r.Claim.Key != "" {
+				tomb := &IdemRecord{From: r.From, Key: r.Claim.Key, MsgID: r.MsgID, At: r.Claim.At,
+					Outcome: r.Claim.Outcome, Detail: r.Claim.Detail, Retained: true}
+				if err := s.write(s.idemPath(r.From, r.Claim.Key), tomb); err != nil {
+					continue
+				}
+				s.idem[r.From+"/"+r.Claim.Key] = tomb
+			}
 			os.Remove(s.inPath(r.From, r.MsgID))
 			delete(s.in, k)
 		}
 	}
 	for k, r := range s.idem {
-		if now.Sub(r.At) > 30*24*time.Hour {
+		if now.Sub(r.At) > DedupWindow {
 			os.Remove(s.idemPath(r.From, r.Key))
 			delete(s.idem, k)
 		}
 	}
 }
 
-// Audit appends one JSON line to log/audit.log.
-func (s *Store) Audit(ev map[string]any) {
+// Audit appends one JSON line to log/audit.log and does not return until the
+// line is durable. An error says the line is not on stable storage: the caller
+// must not treat the event as recorded. Read-only stores (the offline audit)
+// keep no log and return nil.
+func (s *Store) Audit(ev map[string]any) error {
 	if s.readOnly {
-		return
+		return nil
 	}
 	ev["ts"] = ids.Now()
 	b, err := json.Marshal(ev)
 	if err != nil {
-		return
+		return err
 	}
 	s.auditMu.Lock()
 	defer s.auditMu.Unlock()
+	_, statErr := os.Stat(s.auditLog)
+	created := errors.Is(statErr, os.ErrNotExist)
 	f, err := os.OpenFile(s.auditLog, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
-		return
+		return err
+	}
+	if _, err := f.Write(append(b, '\n')); err != nil {
+		f.Close()
+		return err
+	}
+	if err := fsutil.SyncFile(f); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if created {
+		// The entry for a file made just now is durable only once its
+		// directory is synced.
+		_, err := fsutil.SyncDir(filepath.Dir(s.auditLog))
+		return err
+	}
+	return nil
+}
+
+// EnqueuedIDs returns the message IDs every "enqueue" line in audit.log names,
+// in file order and without repeats. PutOut writes that line only after the
+// row's file is in place, so an enqueued ID with no outbox row names a row
+// that has since vanished.
+func EnqueuedIDs(dataDir string) ([]string, error) {
+	f, err := os.Open(filepath.Join(dataDir, "log", "audit.log"))
+	if err != nil {
+		return nil, err
 	}
 	defer f.Close()
-	f.Write(append(b, '\n'))
+	var ids []string
+	seen := map[string]bool{}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 1<<24)
+	for sc.Scan() {
+		var ev struct {
+			Side  string `json:"side"`
+			Event string `json:"event"`
+			MsgID string `json:"msg_id"`
+		}
+		if json.Unmarshal(sc.Bytes(), &ev) != nil || ev.Event != "enqueue" || ev.MsgID == "" {
+			continue
+		}
+		if seen[ev.MsgID] {
+			continue
+		}
+		seen[ev.MsgID] = true
+		ids = append(ids, ev.MsgID)
+	}
+	return ids, sc.Err()
 }
 
 // AuditLines returns audit.log lines mentioning msgID.

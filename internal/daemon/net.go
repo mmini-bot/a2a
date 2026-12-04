@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -27,15 +28,20 @@ import (
 
 // startListener serves /v1/sync, /v1/probe and /v1/roster over TLS with the
 // node's self-signed certificate (pinned by SPKI in the roster).
-func (n *Node) startListener() (*http.Server, error) {
+// bindListener binds the peer listener and builds its server without serving.
+// The daemon start binds it before anything is published; startListener is the
+// bind-and-serve shape the wire tests use.
+func (n *Node) bindListener() (net.Listener, *http.Server, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/sync", n.admit(n.handleSync))
 	mux.HandleFunc("POST /v1/probe", n.admit(n.handleProbe))
 	mux.HandleFunc("GET /v1/roster/{seq}", n.admit(n.handleRoster))
 	mux.HandleFunc("POST /v1/blob/session", n.admit(n.handleBlobSession))
-	mux.HandleFunc("GET /v1/blob/{hash}", n.admit(n.handleBlobGet))
+	mux.HandleFunc("GET /v1/blob/{hash}", n.admitWith(n.handleBlobGet, admitOpts{selector: blobGetSelector}))
 	mux.HandleFunc("POST /v1/blob/push", n.admit(n.handleBlobPush))
-	mux.HandleFunc("PUT /v1/blob/{hash}", n.admit(n.handleBlobPut))
+	// A blob PUT streams its body: the handler reads it, so the body is not
+	// read here and the signed body hash is the hash of no body.
+	mux.HandleFunc("PUT /v1/blob/{hash}", n.admitWith(n.handleBlobPut, admitOpts{streamBody: true, selector: blobPutSelector}))
 	srv := &http.Server{
 		Handler:           mux,
 		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{n.keys.TLS}, MinVersion: tls.VersionTLS13},
@@ -49,19 +55,89 @@ func (n *Node) startListener() (*http.Server, error) {
 	}
 	ln, err := net.Listen("tcp", n.cfg.Listen)
 	if err != nil {
-		return nil, fmt.Errorf("peer listener: %w", err)
+		return nil, nil, fmt.Errorf("peer listener: %w", err)
 	}
+	return ln, srv, nil
+}
+
+// serveListener serves TLS on a bound peer listener.
+func (n *Node) serveListener(ln net.Listener, srv *http.Server) {
 	go func() {
 		if err := srv.ServeTLS(&trackedListener{Listener: ln, t: n.conns}, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			n.fatal <- fmt.Errorf("peer listener: %w", err)
 		}
 	}()
+}
+
+// startListener binds and serves the peer listener.
+func (n *Node) startListener() (*http.Server, error) {
+	ln, srv, err := n.bindListener()
+	if err != nil {
+		return nil, err
+	}
+	n.serveListener(ln, srv)
 	return srv, nil
 }
 
-// admit enforces the 8-session listener limit (SPEC 3).
-func (n *Node) admit(h http.HandlerFunc) http.HandlerFunc {
+// authedHandler is a peer request handler. It only runs for a request whose
+// sender has been authenticated, whose budget allowed it, and for which an
+// inbound processing slot is held.
+type authedHandler func(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields)
+
+// admitOpts says how a route's request has to be read before it can be
+// authenticated.
+type admitOpts struct {
+	// streamBody: the handler reads r.Body itself, as a stream (the blob PUT
+	// path). The body is not read here, and the signed body hash is the hash of
+	// no body, which is what the sender signs for such a request.
+	streamBody bool
+	// selector rebuilds the signed selector string from the request as
+	// received (see auth.Selector). Nil means the request carries none.
+	selector func(*http.Request) string
+}
+
+// admit registers a peer handler whose request carries no signed selector.
+func (n *Node) admit(h authedHandler) http.HandlerFunc { return n.admitWith(h, admitOpts{}) }
+
+// admitWith serves one peer request. The order is the point (SPEC 3, review
+// finding 6):
+//
+//  1. read the body, within the size bound;
+//  2. authenticate the sender - signature, target, body hash, nonce;
+//  3. spend one token of that sender's per-sender budget;
+//  4. only then reserve one of the 8 inbound sessions and run the handler.
+//
+// A slot is processing capacity, and a connection that has not proved who it
+// is may not hold any of it: an unauthenticated connection can make us read a
+// bounded body and nothing more. The budget is checked before the slot for the
+// same reason - a refusal costs no capacity, and nothing is queued for a
+// sender over its budget.
+func (n *Node) admitWith(h authedHandler, o admitOpts) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		var body []byte
+		if !o.streamBody {
+			var err error
+			body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, exchange.MaxBodyBytes))
+			if err != nil {
+				http.Error(w, "body: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+		sel := ""
+		if o.selector != nil {
+			sel = o.selector(r)
+		}
+		f, err := n.verifier.VerifyRequestSelector(r.Header.Get(auth.HeaderName), r.Method, r.URL.Path, sel, body, n.keyLookup)
+		if err != nil {
+			n.log.Warn("unauthenticated peer request", "path", r.URL.Path, "remote", r.RemoteAddr, "err", err.Error())
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		peerID := f.Node
+		n.touchContact(peerID)
+		if !n.withinBudget(w, peerID, r.URL.Path) {
+			return
+		}
 		select {
 		case n.inSem <- struct{}{}:
 			defer func() { <-n.inSem }()
@@ -81,29 +157,110 @@ func (n *Node) admit(h http.HandlerFunc) http.HandlerFunc {
 					http.Error(w, "internal error", http.StatusInternalServerError)
 				}
 			}()
-			h(w, r)
+			h(w, r, peerID, body, f)
 		default:
 			w.Header().Set("Retry-After", strconv.Itoa(exchange.RetryAfter()))
+			n.log.Warn("peer busy: every inbound session is in use", "peer", peerID, "path", r.URL.Path)
 			http.Error(w, "busy", http.StatusServiceUnavailable)
 		}
 	}
 }
 
-// readAuthed reads and authenticates a peer request.
-func (n *Node) readAuthed(w http.ResponseWriter, r *http.Request) (string, []byte, *auth.Fields, bool) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, exchange.MaxBodyBytes))
-	if err != nil {
-		http.Error(w, "body: "+err.Error(), http.StatusBadRequest)
-		return "", nil, nil, false
+// Reason codes a sender can act on. They are carried in A2A-Reason as well as
+// in the body, so a sender that only looks at headers still gets the reason.
+const (
+	reasonHeader = "A2A-Reason"
+	// ReasonSenderQuota: this sender is over its per-sender budget. The
+	// request was not processed and is not queued - slow down. It is never
+	// the answer to a broken peer, so a sender can tell the two apart.
+	ReasonSenderQuota = "SENDER_QUOTA"
+)
+
+// withinBudget spends one token of peerID's per-sender budget. Over budget it
+// answers 429 with ReasonSenderQuota and a Retry-After, and returns false: the
+// refusal is immediate and nothing is buffered for the sender.
+func (n *Node) withinBudget(w http.ResponseWriter, peerID, path string) bool {
+	ok, wait := n.limiter().Allow(peerID)
+	if ok {
+		return true
 	}
-	f, err := n.verifier.VerifyRequest(r.Header.Get(auth.HeaderName), r.Method, r.URL.Path, body, n.keyLookup)
-	if err != nil {
-		n.log.Warn("unauthenticated peer request", "path", r.URL.Path, "remote", r.RemoteAddr, "err", err.Error())
-		http.Error(w, err.Error(), http.StatusUnauthorized)
-		return "", nil, nil, false
+	secs := int(math.Ceil(wait.Seconds()))
+	if secs < 1 {
+		secs = 1
 	}
-	n.touchContact(f.Node)
-	return f.Node, body, f, true
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(reasonHeader, ReasonSenderQuota)
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	w.WriteHeader(http.StatusTooManyRequests)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"code":          ReasonSenderQuota,
+		"retry_after_s": secs,
+		"message":       "per-sender request budget exhausted; this request was not processed and not queued",
+	})
+	n.noteQuotaRefusal(peerID, path)
+	return false
+}
+
+// QuotaRefusalAuditInterval is the shortest interval between two audit lines
+// for one sender's quota refusals. Every refusal is in the daemon log, which
+// rotates with the rest of the log; the audit trail, which is what an auditor
+// reads, carries at most one line per sender per this interval, saying how many
+// were refused since the previous line. An attacker who can make us write a
+// durable audit line per request can fill the disk; a counter cannot (SPEC 3).
+const QuotaRefusalAuditInterval = time.Minute
+
+// noteQuotaRefusal counts one refused request against its sender and, at most
+// once per interval, makes that count durable in the audit trail and writes one
+// log line. The count itself is reported in `a2a peers`, so "is someone
+// hammering us" is answered without a line per refused request. There is no
+// per-refusal audit event: an attacker who can make us write one would fill the
+// disk.
+func (n *Node) noteQuotaRefusal(peerID, path string) {
+	now := time.Now()
+	n.mu.Lock()
+	p, known := n.peers[peerID]
+	if !known {
+		// A refusal is only ever reached after the sender authenticated, so
+		// this is a node built without peers (tests); nothing to report.
+		n.mu.Unlock()
+		return
+	}
+	p.quotaRefused++
+	p.quotaSinceAudit++
+	p.quotaLastRefused = now
+	emit := p.quotaAuditAt.IsZero() || now.Sub(p.quotaAuditAt) >= QuotaRefusalAuditInterval
+	var line map[string]any
+	var since, total int64
+	var elapsed int64
+	if emit {
+		if !p.quotaAuditAt.IsZero() {
+			elapsed = int64(now.Sub(p.quotaAuditAt) / time.Second)
+		}
+		since, total = p.quotaSinceAudit, p.quotaRefused
+		line = map[string]any{
+			"side": "receiver", "event": "quota_refused", "peer": peerID,
+			"refused_since_last": since, "refused_total": total,
+			"interval_s": elapsed, "path": path,
+		}
+		p.quotaAuditAt = now
+		p.quotaSinceAudit = 0
+	}
+	n.mu.Unlock()
+	if line != nil {
+		// Written outside the lock: it is a durable append, and holding the
+		// node's mutex across a disk sync would stall every other handler.
+		n.audit(line)
+		n.log.Warn("per-sender budget refusals", "peer", peerID, "refused_since_last", since,
+			"refused_total", total, "interval_s", elapsed, "path", path)
+	}
+}
+
+// audit writes one audit line. A line that cannot be made durable is logged:
+// the event it describes did happen, and losing its record must not be silent.
+func (n *Node) audit(ev map[string]any) {
+	if err := n.st.Audit(ev); err != nil {
+		n.log.Warn("audit line not made durable", "event", fmt.Sprint(ev["event"]), "err", err.Error())
+	}
 }
 
 func (n *Node) writeSigned(w http.ResponseWriter, r *http.Request, peerID, reqNonce string, v any) {
@@ -122,11 +279,7 @@ func (n *Node) writeSigned(w http.ResponseWriter, r *http.Request, peerID, reqNo
 	w.Write(body)
 }
 
-func (n *Node) handleProbe(w http.ResponseWriter, r *http.Request) {
-	peerID, body, f, ok := n.readAuthed(w, r)
-	if !ok {
-		return
-	}
+func (n *Node) handleProbe(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
 	var req probe.Request
 	_ = json.Unmarshal(body, &req)
 	now := time.Now()
@@ -147,11 +300,7 @@ func (n *Node) handleProbe(w http.ResponseWriter, r *http.Request) {
 	n.maybeFetchRoster(peerID, req.RosterSeq)
 }
 
-func (n *Node) handleRoster(w http.ResponseWriter, r *http.Request) {
-	peerID, _, f, ok := n.readAuthed(w, r)
-	if !ok {
-		return
-	}
+func (n *Node) handleRoster(w http.ResponseWriter, r *http.Request, peerID string, _ []byte, f *auth.Fields) {
 	var raw []byte
 	if s := r.PathValue("seq"); s == "current" {
 		_, raw = n.rs.Current()
@@ -163,6 +312,22 @@ func (n *Node) handleRoster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n.writeSigned(w, r, peerID, f.Nonce, raw)
+}
+
+// quotaRefusal is the peer's answer that this sender is over one of its
+// per-sender budgets: the request was not processed and is not queued. It is
+// never a fault of the path, so it is not recorded against an endpoint; the
+// caller backs off for the window it was given, which is how a sender tells
+// "slow down" from "broken".
+type quotaRefusal struct {
+	peer   string
+	reason string
+	after  time.Duration
+}
+
+func (e *quotaRefusal) Error() string {
+	return fmt.Sprintf("peer %s refused the request over its per-sender budget (%s); retry after %s",
+		e.peer, e.reason, e.after)
 }
 
 // busyError carries a 503 Retry-After floor.
@@ -271,6 +436,12 @@ func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p 
 		if ctx.Err() != nil {
 			return nil, err // the caller gave up; that says nothing about the endpoint
 		}
+		var qr *quotaRefusal
+		if errors.As(err, &qr) {
+			// Slowness, not failure: nothing is recorded against this endpoint,
+			// and the caller waits out the window the peer asked for.
+			return nil, err
+		}
 		n.endpointFailed(p, base, err, refused, path == "/v1/probe", floor)
 		if refused {
 			refusal = err
@@ -316,6 +487,18 @@ func (n *Node) callEndpoint(ctx context.Context, c *http.Client, base string, p 
 		floor = time.Duration(s) * time.Second
 		return nil, true, floor, &busyError{after: floor}
 	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		// The peer is well and is asking for less traffic: one of its
+		// per-sender budgets is spent. It carries a reason code so this is
+		// never confused with a broken peer.
+		s, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
+		window := time.Duration(s) * time.Second
+		reason := resp.Header.Get(reasonHeader)
+		if reason == "" {
+			reason = ReasonSenderQuota
+		}
+		return nil, true, window, &quotaRefusal{peer: p.id, reason: reason, after: window}
+	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		// The host answered, so this is "reached but refused", not a network
 		// failure; it is a policy violation by the endpoint.
@@ -346,6 +529,10 @@ func (n *Node) probeOnce(ctx context.Context, p *peer) {
 			n.log.Debug("probe skipped: every endpoint is backing off", "peer", p.id, "until", backedOff.until.Format(time.RFC3339))
 		default:
 			n.log.Info("probe failed", "peer", p.id, "kind", errorKind(err), "err", err.Error())
+			// A refusal means the peer answered: the network works. Only a
+			// dial that never got an answer counts against the first-round
+			// diagnosis.
+			n.firstProbeResult(p.id, errorKind(err) == kindRefused)
 		}
 		return
 	}
@@ -355,6 +542,7 @@ func (n *Node) probeOnce(ctx context.Context, p *peer) {
 		return
 	}
 	n.dialOK(p)
+	n.firstProbeResult(p.id, true)
 	n.mu.Lock()
 	p.peerRosterSeq = resp.RosterSeq
 	p.failures, p.notBefore = 0, time.Time{}
@@ -390,4 +578,18 @@ func (n *Node) maybeFetchRoster(peerID string, seq uint64) {
 		}
 		n.installRoster(raw, fetch, "peer "+peerID)
 	}()
+}
+
+// RefusedAsQuota reports the quota reason when err is a peer's per-sender
+// budget refusal, and "" otherwise. It exists so a caller (and a test) can ask
+// the question without knowing the error type.
+func RefusedAsQuota(err error) string {
+	var qr *quotaRefusal
+	if errors.As(err, &qr) {
+		if qr.reason == "" {
+			return ReasonSenderQuota
+		}
+		return qr.reason
+	}
+	return ""
 }

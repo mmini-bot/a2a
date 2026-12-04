@@ -198,6 +198,12 @@ type PairOptions struct {
 	// (refused), a forwarder to Listen (path restored), or a listener that
 	// accepts and never answers (hung exchange).
 	DetourA bool
+	// V1 signs the old envelope - one coordinator signature - instead of the
+	// v2 roster the bench signs by default. A fresh node refuses a v1 roster
+	// (batch eleven, item 1), so a bench that asks for V1 has to seed each
+	// node's store rather than install on it; nothing does today, and the
+	// flag is kept for the transition work rather than for ordinary tests.
+	V1 bool
 }
 
 var (
@@ -250,9 +256,25 @@ func NewLocalBench(t *testing.T, o PairOptions) *Bench {
 		t.Fatalf("roster keygen: %v", err)
 	}
 	coord := strings.TrimSpace(string(out))
+	keyArgs := []string{"--coordinator-key", coord}
+	signArgs := []string{"--key", keyFile}
+	if !o.V1 {
+		mateFile := filepath.Join(dir, "mate.key")
+		mo, err := exec.Command(binPath, "roster", "keygen", "--out", mateFile).Output()
+		if err != nil {
+			t.Fatalf("roster keygen (mate): %v", err)
+		}
+		offFile := filepath.Join(dir, "recovery.key")
+		oo, err := exec.Command(binPath, "roster", "keygen", "--out", offFile).Output()
+		if err != nil {
+			t.Fatalf("roster keygen (recovery): %v", err)
+		}
+		keyArgs = append(keyArgs, "--mate-key", strings.TrimSpace(string(mo)), "--recovery-key", strings.TrimSpace(string(oo)))
+		signArgs = append(signArgs, "--mate-key", mateFile)
+	}
 	mk := func(name string, listen bool, env []string) *Host {
 		h := &Host{t: t, Name: name, Dir: filepath.Join(dir, name), API: freePort(t), Env: env}
-		args := []string{"init", "--data-dir", h.Dir, "--node", name, "--api", h.API, "--coordinator-key", coord}
+		args := append([]string{"init", "--data-dir", h.Dir, "--node", name, "--api", h.API}, keyArgs...)
 		if name == "a" && o.DetourA {
 			h.Listen, h.Advertised = freePort(t), freePort(t)
 			args = append(args, "--listen", h.Listen, "--advertise", "https://"+h.Advertised)
@@ -282,8 +304,9 @@ func NewLocalBench(t *testing.T, o PairOptions) *Bench {
 	unsigned, _ := json.Marshal(map[string]any{"nodes": nodes})
 	os.WriteFile(filepath.Join(dir, "roster.unsigned.json"), unsigned, 0o600)
 	signed := filepath.Join(dir, "roster.signed.json")
-	if out, err := exec.Command(binPath, "roster", "sign", "--key", keyFile, "--in", filepath.Join(dir, "roster.unsigned.json"),
-		"--out", signed, "--data-dir", filepath.Join(dir, "nowhere")).CombinedOutput(); err != nil {
+	signCmd := append([]string{"roster", "sign"}, signArgs...)
+	signCmd = append(signCmd, "--in", filepath.Join(dir, "roster.unsigned.json"), "--out", signed, "--data-dir", filepath.Join(dir, "nowhere"))
+	if out, err := exec.Command(binPath, signCmd...).CombinedOutput(); err != nil {
 		t.Fatalf("roster sign: %v: %s", err, out)
 	}
 	for _, h := range []*Host{b.A, b.B} {

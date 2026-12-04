@@ -81,11 +81,7 @@ type putResponse struct {
 
 // handleBlobPush opens a push session for a blob that a message this node
 // accepted from the caller references; it answers with the committed offset.
-func (n *Node) handleBlobPush(w http.ResponseWriter, r *http.Request) {
-	peerID, body, f, ok := n.readAuthed(w, r)
-	if !ok {
-		return
-	}
+func (n *Node) handleBlobPush(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
 	var req pushRequest
 	if json.Unmarshal(body, &req) != nil || !blob.ValidHash(req.Hash) || req.Wrap == nil {
 		http.Error(w, "bad push request", http.StatusBadRequest)
@@ -152,24 +148,25 @@ func (n *Node) handleBlobPush(w http.ResponseWriter, r *http.Request) {
 // streamed, so the A2A-Auth request signature covers the headers (body hash
 // of an empty body); every chunk is authenticated by the session key, which
 // arrived wrapped to this node in the signed session request.
-func (n *Node) handleBlobPut(w http.ResponseWriter, r *http.Request) {
-	f, err := n.verifier.VerifyRequest(r.Header.Get(auth.HeaderName), r.Method, r.URL.Path, nil, n.keyLookup)
-	if err != nil {
-		n.log.Warn("unauthenticated peer request", "path", r.URL.Path, "remote", r.RemoteAddr, "err", err.Error())
-		http.Error(w, err.Error(), http.StatusUnauthorized)
-		return
-	}
-	peerID := f.Node
-	n.touchContact(peerID)
+// blobPutSelector rebuilds the signed selector of a blob PUT: the session and
+// the offset are part of the signature, so a captured PUT cannot be re-pointed
+// at another offset.
+func blobPutSelector(r *http.Request) string {
+	return auth.Selector("session", r.Header.Get(headerSession), "offset", r.URL.Query().Get("offset"))
+}
+
+func (n *Node) handleBlobPut(w http.ResponseWriter, r *http.Request, peerID string, _ []byte, f *auth.Fields) {
+	sid := r.Header.Get(headerSession)
+	rawOff := r.URL.Query().Get("offset")
 	hash := r.PathValue("hash")
 	n.blobs.mu.Lock()
-	s, ok := n.blobs.pushSessions[r.Header.Get(headerSession)]
+	s, ok := n.blobs.pushSessions[sid]
 	n.blobs.mu.Unlock()
 	if !ok || s.peer != peerID || s.hash != hash || time.Now().After(s.expires) {
 		http.Error(w, "unknown or expired push session", http.StatusNotFound)
 		return
 	}
-	off, err := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
+	off, err := strconv.ParseInt(rawOff, 10, 64)
 	if err != nil || off < 0 {
 		http.Error(w, "offset must be a committed byte offset", http.StatusBadRequest)
 		return
@@ -464,7 +461,8 @@ func (n *Node) blobPutOnce(ctx context.Context, client *http.Client, listen []st
 		}
 		fr := &frameReader{n: n, f: f, c: c, hash: hash, txKey: p.id + "/" + hash, off: off, size: size,
 			until: time.Now().Add(blobServeWindow), chunk: make([]byte, blob.ChunkSize)}
-		hdr, nonce := auth.SignRequest(n.keys, http.MethodPut, path, nil, p.id)
+		sel := auth.Selector("session", sid, "offset", strconv.FormatInt(off, 10))
+		hdr, nonce := auth.SignRequestSelector(n.keys, http.MethodPut, path, sel, nil, p.id)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, u.String(), fr)
 		if err != nil {
 			lastErr = err
@@ -643,24 +641,24 @@ func (n *Node) senderStall(o *store.OutRecord, now time.Time) {
 	key := "out/" + o.MsgID
 	if done || now.Sub(last) <= blobStallGrace {
 		if o.State == envelope.BlobWaiting {
-			_ = n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
+			n.outboxWritten(o.MsgID, "blob moving again", n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
 				if r.State == envelope.BlobWaiting {
 					r.SetState(envelope.Accepted, "blob moving again")
 				}
 				return nil
-			})
+			}))
 			n.log.Info("blob moving again", "side", "sender", "msg_id", o.MsgID, "peer", o.Peer, "all_sent", done)
 		}
 		return
 	}
 	why, age := n.OutboundWait(o, now)
 	if o.State == envelope.Accepted {
-		_ = n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
+		n.outboxWritten(o.MsgID, "blob waiting", n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
 			if r.State == envelope.Accepted {
 				r.SetState(envelope.BlobWaiting, why)
 			}
 			return nil
-		})
+		}))
 		n.log.Warn("blob waiting", "side", "sender", "msg_id", o.MsgID, "peer", o.Peer, "waiting_s", age, "reason", why)
 		n.blobs.mu.Lock()
 		n.blobs.waitLogged[key] = now

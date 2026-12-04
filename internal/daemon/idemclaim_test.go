@@ -131,26 +131,27 @@ func claimFiles(n *reachNode, from string) int {
 	return count
 }
 
-// The whole story in order: the claim cannot be written, then the sender
+// The whole story in order: the commit cannot be written, then the sender
 // retries under a new message ID, then a third envelope with the same key
 // carries different work.
 //
-// Expected to fail on the current code at:
+// The commit is one file (the row carries its claim), so the failure under test
+// is the row write itself: a blocked state/idem/ directory no longer stops
+// anything, because nothing is written there while a row is alive.
+//
+// Expected to fail on the code the reviewer saw at:
 //   - sync.go:380, the inbox record is committed first, AVAILABLE and
 //     visible to agents, before the claim is attempted;
 //   - sync.go:386-391, the claim write that follows has its error discarded,
 //     so the envelope is still answered "accepted" with no claim behind it.
-//
-// Step 1 therefore sees an accepted answer and a runnable row. Steps 2 and 3
-// then also fail, because the stray row from step 1 makes two runnable tasks.
 func TestIdempotencyClaimAndRecordCommitTogether(t *testing.T) {
 	pr := newSyncPair(t)
 	a, b := pr.a, pr.b
 	const key = "build-report-42"
 
-	// Step 1: only the claim write is blocked; the inbox write works.
+	// Step 1: the commit itself cannot be written.
 	m1 := sendKeyed(t, a, "b", "first copy", key)
-	restore := obstruct(t, filepath.Join(b.dataDir, "state", "idem", "a"))
+	restore := obstruct(t, filepath.Join(b.dataDir, "state", "inbox", "a"))
 	ans1 := b.acceptInbound("a", wrapFor(t, a, m1), pathPushedByPeer)
 	if ans1.Status == "accepted" {
 		t.Errorf("step 1: the receiver answered accepted although it could not store the idempotency claim")
@@ -184,8 +185,13 @@ func TestIdempotencyClaimAndRecordCommitTogether(t *testing.T) {
 	if ir, ok := claimOf(b, "a", key); !ok || ir.MsgID != m2 {
 		t.Errorf("step 2: the claim should belong to %s, got %+v (present: %v)", m2, ir, ok)
 	}
-	if n := claimFiles(b, "a"); n != 1 {
-		t.Errorf("step 2: %d claim file(s) on disk, want exactly 1", n)
+	// The claim is inside the row, not a file of its own: one write, one
+	// record, so the two can never disagree after a crash.
+	if got, ok := rowOnDisk(t, b.dataDir, "a", m2)["claim"]; !ok || got == nil {
+		t.Errorf("step 2: the accepted row on disk carries no claim")
+	}
+	if n := claimFiles(b, "a"); n != 0 {
+		t.Errorf("step 2: %d standalone claim file(s) for a live row, want 0", n)
 	}
 
 	// Step 3: the same key again, but different work.
@@ -206,8 +212,8 @@ func TestIdempotencyClaimAndRecordCommitTogether(t *testing.T) {
 	if ir, _ := claimOf(b, "a", key); ir == nil || ir.MsgID != m2 {
 		t.Errorf("step 3: the claim moved away from %s: %+v", m2, ir)
 	}
-	if n := claimFiles(b, "a"); n != 1 {
-		t.Errorf("step 3: %d claim file(s) on disk, want exactly 1", n)
+	if n := claimFiles(b, "a"); n != 0 {
+		t.Errorf("step 3: %d standalone claim file(s) for a live row, want 0", n)
 	}
 }
 

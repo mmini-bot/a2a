@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"a2a/internal/fsutil"
+	"a2a/internal/secretfile"
 )
 
 // Node is the public identity of this node, in roster string form.
@@ -100,10 +101,10 @@ func Init(dataDir, nodeID string) (*Keys, error) {
 	}
 	tlsPEM := append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
 		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: tkDER})...)
-	if err := fsutil.WriteFileAtomic(filepath.Join(dir, "tls.pem"), tlsPEM, 0o600); err != nil {
+	if _, err := secretfile.Write(filepath.Join(dir, "tls.pem"), tlsPEM, 0o600, secretfile.Key); err != nil {
 		return nil, err
 	}
-	if err := fsutil.WriteFileAtomic(filepath.Join(dir, "node.id"), []byte(nodeID+"\n"), 0o644); err != nil {
+	if _, err := fsutil.WriteFileAtomic(filepath.Join(dir, "node.id"), []byte(nodeID+"\n"), 0o644); err != nil {
 		return nil, err
 	}
 	return Load(dataDir)
@@ -114,7 +115,21 @@ func writePKCS8(path string, key any) error {
 	if err != nil {
 		return err
 	}
-	return fsutil.WriteFileAtomic(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600)
+	_, err = secretfile.Write(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600, secretfile.Key)
+	return err
+}
+
+// writePKCS8Exclusive writes a private key only if no file is there yet, and
+// makes the file appear whole or not at all. Two callers creating the same key
+// at once get exactly one success; the other gets os.ErrExist (batch twenty,
+// item 10).
+func writePKCS8Exclusive(path string, key any) error {
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return err
+	}
+	_, err = secretfile.CreateExclusive(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600, secretfile.Key)
+	return err
 }
 
 func readPKCS8(path string) (any, error) {

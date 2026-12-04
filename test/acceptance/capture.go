@@ -141,22 +141,44 @@ func Analyze(pkts []Packet, k Known) ([]*Flow, []string) {
 			c, ok := byClientPort[cp]
 			switch {
 			case !ok:
+				// No daemon claims this client port, so there is no record to
+				// compare with: a listener reached from nowhere is a failure
+				// whatever the kernel did with port numbers.
 				f.Reason = fmt.Sprintf("listener of %s reached from client port %d that no daemon recorded", server, cp)
-			case c.Node == server:
-				f.Reason = fmt.Sprintf("daemon %s dialled its own listener", server)
-			case c.RemotePort != sp:
-				f.Reason = fmt.Sprintf("client port %d of %s was recorded dialling port %d, not %d", cp, c.Node, c.RemotePort, sp)
-			default:
+			case isPeerConnection(f, k, c):
 				f.Class = "A2A"
 				f.Reason = fmt.Sprintf("%s -> %s: %s's listener, %s's recorded client port", c.Node, server, server, c.Node)
 				a2aSeen[cp] = true
+			default:
+				// The port number is one a daemon used, but this flow is not
+				// the connection it recorded (see isPeerConnection): it is
+				// another socket that was handed the number. Listed, not
+				// charged to the daemon.
+				f.Class = "unrelated"
+				f.Reason = "not attributed to " + c.Node + ": " + whyNotPeer(f, k, c)
 			}
 		default:
-			if c, ok := byClientPort[cp]; ok {
-				f.Reason = fmt.Sprintf("daemon %s's client port %d reached port %d, which is not a peer listener", c.Node, cp, sp)
-			} else {
+			c, ok := byClientPort[cp]
+			switch {
+			case !ok:
 				f.Reason = "unclassified: not between the two daemons, not the local API, not a test control dial"
+			case isPeerConnection(f, k, c):
+				// isPeerConnection requires a roster listener as the
+				// destination, so this branch is only reachable if that rule
+				// and this one disagree; fail rather than guess.
+				f.Reason = fmt.Sprintf("recorded peer connection of %s to port %d, which is not a listener", c.Node, sp)
+			default:
+				f.Class = "unrelated"
+				f.Reason = "not attributed to " + c.Node + ": " + whyNotPeer(f, k, c)
 			}
+		}
+		// A flow that only shares a port number with a recorded connection is
+		// not evidence about the daemons, but it is not explained either:
+		// strict mode, which fails every flow that is neither A2A nor
+		// excluded, keeps failing it, with the reason it is not the daemon's.
+		if f.Class == "unrelated" && k.Strict {
+			f.Class = "FAIL"
+			f.Reason = "strict (A2A_T5_STRICT=1): " + f.Reason
 		}
 		// Scope: a failing flow that touches no daemon endpoint (listener,
 		// local API, recorded client port) and not the observer has nothing to
@@ -173,12 +195,46 @@ func Analyze(pkts []Packet, k Known) ([]*Flow, []string) {
 		}
 	}
 
+	// A recorded peer client port can be handed by the kernel to a later
+	// control dial once its peer connection has closed, so one port number
+	// belongs to two different sockets. The capture shows them apart: the peer
+	// connection is its own flow, and the two flows do not overlap in time.
+	// Only in that case is a recorded client port reaching a local API a reuse
+	// of a port number rather than peer traffic; anything else still fails.
+	for _, f := range failing {
+		if f.Proto != "tcp" {
+			continue
+		}
+		cp, sp := f.Client.Port(), f.Server.Port()
+		api, isAPI := k.API[sp]
+		if !isAPI {
+			continue
+		}
+		c, recorded := byClientPort[cp]
+		if !recorded {
+			continue
+		}
+		peer := peerFlow(order, k, c)
+		if peer == nil || !disjointInTime(f, peer) {
+			continue
+		}
+		f.Class = "excluded"
+		f.Reason = fmt.Sprintf("daemon %s's recorded client port %d reused by a local dial to the API of %s: a different socket, "+
+			"the peer connection on that port is its own flow and the two do not overlap in time", c.Node, cp, api)
+	}
 	for _, f := range failing {
 		if f.Class == "FAIL" {
 			problems = append(problems, fmt.Sprintf("%s: %s", f.tuple(), f.Reason))
 		}
 	}
 	for _, c := range k.Clients {
+		// A daemon that recorded a connection to its own listener dialled
+		// itself. The record proves it; the capture need not show it.
+		if server, ok := k.Listen[c.RemotePort]; ok && server == c.Node {
+			problems = append(problems, fmt.Sprintf("daemon %s dialled its own listener (recorded client port %d to port %d)",
+				c.Node, c.LocalPort, c.RemotePort))
+			continue
+		}
 		if !a2aSeen[c.LocalPort] {
 			problems = append(problems, fmt.Sprintf("daemon %s recorded connection 127.0.0.1:%d -> 127.0.0.1:%d at %s, but the capture "+
 				"has no A2A flow for it (capture not on loopback, started late, or filtered)", c.Node, c.LocalPort, c.RemotePort,
@@ -192,15 +248,70 @@ func Analyze(pkts []Packet, k Known) ([]*Flow, []string) {
 	return order, problems
 }
 
-// a2aFlowOfClientPort returns the flow that carried the recorded peer
-// connection of clientPort, if the capture shows it.
-func a2aFlowOfClientPort(flows []*Flow, clientPort uint16) *Flow {
+// peerFlow returns the flow that carried recorded connection c, if the
+// capture shows it.
+func peerFlow(flows []*Flow, k Known, c ClientConn) *Flow {
 	for _, f := range flows {
-		if f.Class == "A2A" && f.Client.Port() == clientPort {
+		if isPeerConnection(f, k, c) {
 			return f
 		}
 	}
 	return nil
+}
+
+// isPeerConnection reports whether f can be the connection c that a daemon
+// recorded opening. All three conditions are needed, and each is here because
+// relaxing it makes T5 accuse the code of the one thing T5 exists to disprove:
+//
+//  1. The whole 4-tuple must match the record, not just the client port. The
+//     kernel hands a port number to another socket as soon as one closes, so a
+//     client port alone names no socket: in a parallel run, another test's
+//     connection can hold the number before the daemon's does, and matching on
+//     the number alone charged that flow to the daemon.
+//  2. The destination must be the peer's configured listen port - a listener
+//     of another roster node, not a port nobody listens on and not the
+//     dialling daemon's own. Without this, a flow from the recorded port to a
+//     third party would be read as our peer traffic, which is the shape of the
+//     failure T5 must report and must never invent.
+//  3. The flow must have started inside the capture window. A connection first
+//     seen before the window opened existed before this run began, so it
+//     cannot be what the daemons did during it; a flow that merely had packets
+//     in the window is not evidence that the daemon opened it.
+//
+// A flow that fails any of the three is not the recorded connection and is
+// listed as unrelated; it is never charged to the daemon.
+func isPeerConnection(f *Flow, k Known, c ClientConn) bool {
+	if f.Proto != "tcp" {
+		return false
+	}
+	if f.Client.Addr() != k.Loopback || f.Server.Addr() != k.Loopback {
+		return false
+	}
+	if f.Client.Port() != c.LocalPort || f.Server.Port() != c.RemotePort {
+		return false
+	}
+	if peer := k.Listen[f.Server.Port()]; peer == "" || peer == c.Node {
+		return false
+	}
+	return !f.First.Before(k.WindowStart)
+}
+
+// whyNotPeer names the condition a flow on a recorded client port failed, so
+// the flow table says why it was not counted as the peer connection.
+func whyNotPeer(f *Flow, k Known, c ClientConn) string {
+	switch {
+	case f.Server.Port() != c.RemotePort:
+		return fmt.Sprintf("port %d is a client port %s recorded, but that connection was recorded to port %d, "+
+			"so this flow is a different socket", c.LocalPort, c.Node, c.RemotePort)
+	case k.Listen[f.Server.Port()] == "":
+		return fmt.Sprintf("port %d is not the listen port of any node in the roster", f.Server.Port())
+	case k.Listen[f.Server.Port()] == c.Node:
+		return fmt.Sprintf("port %d is %s's own listener, not a peer's", f.Server.Port(), c.Node)
+	case f.First.Before(k.WindowStart):
+		return fmt.Sprintf("it was already open at %s, before the capture window opened at %s, so it predates "+
+			"the connection %s opened", f.First.UTC().Format("15:04:05.000"), k.WindowStart.UTC().Format("15:04:05.000"), c.Node)
+	}
+	return "its 4-tuple is not the recorded connection's"
 }
 
 // disjointInTime reports whether two flows cannot be the same socket: no

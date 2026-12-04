@@ -30,6 +30,11 @@ func volumeID(dir string) (string, error) {
 type Lock struct{ h syscall.Handle }
 
 // AcquireLock opens path with no sharing, which Windows enforces until close.
+// ErrLocked means another daemon already holds this data directory. It is a
+// configuration error (exit 78), but not a refused configuration: nothing is
+// wrong with the files, so a restart marker is left alone (batch twenty-nine).
+var ErrLocked = errors.New("another a2a daemon holds the lock on this data directory")
+
 func AcquireLock(path string) (*Lock, error) {
 	p, err := syscall.UTF16PtrFromString(path)
 	if err != nil {
@@ -38,7 +43,7 @@ func AcquireLock(path string) (*Lock, error) {
 	h, err := syscall.CreateFile(p, syscall.GENERIC_READ|syscall.GENERIC_WRITE, 0, nil,
 		syscall.OPEN_ALWAYS, syscall.FILE_ATTRIBUTE_NORMAL, 0)
 	if err != nil {
-		return nil, errors.New("another a2a daemon holds the lock on this data directory")
+		return nil, ErrLocked
 	}
 	return &Lock{h: h}, nil
 }

@@ -83,37 +83,46 @@ func TestTransformRefusesInvalidUTF8AndLoneSurrogates(t *testing.T) {
 	mustCanonicalise(t, "an escaped backslash before u is not an escape", `"\\ud800"`, `"\\ud800"`)
 }
 
-// Numbers. The rule: a number is accepted only if the value it is written as
-// is exactly a binary64 value and lies within plus or minus (2^53 - 1). So
-// every integer from -(2^53-1) to 2^53-1 is accepted however it is written
-// (100, 1.5e2, 100.0), as is a fraction with an exact binary value (0.5,
-// 0.0625); a number that would be rounded on the way into binary64 (0.1,
-// 1e-7, 9007199254740993) or that is beyond the range (2^53, 1e21) is
-// refused, and the error repeats the number as written.
+// Numbers are integers only. The canonical form never writes a fraction, so
+// the input rule is the plain one a second implementation can meet: the value
+// must be an integer, and it must lie within plus or minus (2^53 - 1), the
+// range every binary64 reader holds exactly. An integer may be written in any
+// form that denotes it (100, 1.5e2, 100.0); a fraction (0.1, 0.5, 2.5E-1) or
+// an exponent that denotes one is refused, and the error names the rule so a
+// peer can see what to fix.
 //
-// Expected to fail on the code before the fix: every number was converted
-// with ParseFloat and rounded silently.
-func TestTransformAcceptsOnlyExactNumbersInTheSafeRange(t *testing.T) {
+// Expected to fail on the code before the fix: the rule was "the value must
+// be exactly a binary64 value", which accepted 0.5 and 2^-20.
+func TestTransformAcceptsOnlyIntegersInTheSafeRange(t *testing.T) {
 	for _, n := range []string{
-		"9007199254740993", "-9007199254740993", // rounded to 2^53 by binary64
+		"9007199254740993", "-9007199254740993", // beyond the safe range
 		"9007199254740992", "-9007199254740992", // exact, but outside the safe range
 		"1e21", "1e400", "-1e400", // beyond the range, the last two beyond binary64 too
-		"0.1", "1e-7", "1.00000000000000000001", "1e-400", // not exact in binary64
-		"9007199254740990.5", // inside the range, but binary64 has no fractions this large
-		"1e999999999",        // absurd exponent, refused without building the number
+		"1e999999999", // absurd exponent, refused without building the number
+		// Fractions, including ones binary64 holds exactly: numbers are
+		// integers only.
+		"0.1", "1e-7", "1.00000000000000000001", "1e-400",
+		"0.5", "0.0625", "2.5E-1", "9.5367431640625e-7",
+		"9007199254740990.5",
 	} {
 		mustReject(t, n, `{"n":`+n+`}`, n)
 	}
+	// The refusal names the rule, not just the number.
+	for _, n := range []string{"0.5", "0.1", "1e-7"} {
+		if _, err := Transform([]byte(`{"n":` + n + `}`)); err == nil || !strings.Contains(err.Error(), "numbers are integers only") {
+			t.Errorf("%s was refused without naming the rule (numbers are integers only): %v", n, err)
+		}
+	}
+	if _, err := Transform([]byte(`{"n":1e21}`)); err == nil || !strings.Contains(err.Error(), "within plus or minus (2^53 - 1)") {
+		t.Errorf("1e21 was refused without naming the range: %v", err)
+	}
 	for in, want := range map[string]string{
-		"9007199254740991":   "9007199254740991",
-		"-9007199254740991":  "-9007199254740991",
-		"100":                "100",
-		"1.5e2":              "150",
-		"100.0":              "100",
-		"0.5":                "0.5",
-		"2.5E-1":             "0.25",
-		"9.5367431640625e-7": "9.5367431640625e-7", // 2^-20, exact
-		"-0":                 "0",
+		"9007199254740991":  "9007199254740991",
+		"-9007199254740991": "-9007199254740991",
+		"100":               "100",
+		"1.5e2":             "150",
+		"100.0":             "100",
+		"-0":                "0",
 	} {
 		mustCanonicalise(t, in, `{"n":`+in+`}`, `{"n":`+want+`}`)
 	}

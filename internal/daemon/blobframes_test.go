@@ -122,8 +122,15 @@ func (r *blobRig) assertRefused(t *testing.T, err error, want string, boundary i
 	if lerr != nil {
 		t.Fatal(lerr)
 	}
-	if saved.Offset != boundary {
-		t.Errorf("the saved resume point is %d, want it left at %d", saved.Offset, boundary)
+	// An invalid resume point (out of bounds or off a chunk boundary) is now
+	// refused by LoadPartial itself, which hands back a fresh state at 0; a
+	// valid one must be preserved.
+	wantSaved := boundary
+	if boundary < 0 || boundary > r.part.Size || boundary%int64(blob.ChunkSize) != 0 {
+		wantSaved = 0
+	}
+	if saved.Offset != wantSaved {
+		t.Errorf("the saved resume point is %d, want it left at %d", saved.Offset, wantSaved)
 	}
 	if st, serr := os.Stat(blob.PartPath(r.n.dataDir, r.hash)); serr == nil && st.Size() > boundary {
 		t.Errorf("the partial file holds %d bytes, past the last accepted chunk at %d", st.Size(), boundary)

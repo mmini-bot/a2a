@@ -11,11 +11,13 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -97,7 +99,7 @@ func newReachNodeWith(t *testing.T, id, coordPub string, listening bool) *reachN
 	if err != nil {
 		t.Fatal(err)
 	}
-	rs, err := roster.OpenStore(dir, coord)
+	rs, err := roster.OpenStore(dir, roster.Keyring{Captain: coord})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,17 +193,55 @@ func newRosterSigner(t *testing.T) *rosterSigner {
 // publish signs the next roster version and installs it on every node.
 func (s *rosterSigner) publish(nodes []roster.Node, on ...*reachNode) {
 	s.t.Helper()
-	raw, err := roster.Sign(&roster.Roster{Nodes: nodes}, s.sk, s.prev, nil)
+	raw, err := roster.SignV1(&roster.Roster{Nodes: nodes}, s.sk, s.prev, nil)
 	if err != nil {
 		s.t.Fatal(err)
 	}
 	s.prev = raw
 	for _, n := range on {
+		if n.rs.Seq() == 0 {
+			// The node has never held a roster: it is presented as one that
+			// has been running since before the v1 rule, because a node with
+			// no roster refuses a v1 roster (batch eleven, item 1).
+			seedRoster(s.t, n, raw)
+			n.ensurePeers()
+			continue
+		}
 		if ok, err := n.rs.Install(raw, nil); err != nil || !ok {
 			s.t.Fatalf("%s: roster install: ok=%v err=%v", n.cfg.NodeID, ok, err)
 		}
 		n.ensurePeers()
 	}
+}
+
+// seedRoster writes raw as the roster a node already holds and reopens its
+// store over it: the state of a node that has been running, which is the only
+// way a v1 roster can be present on a node now that a fresh node refuses one.
+func seedRoster(t *testing.T, n *reachNode, raw []byte) {
+	t.Helper()
+	r, err := roster.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(n.dataDir, "roster")
+	if err := os.MkdirAll(filepath.Join(dir, "history"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "history", fmt.Sprintf("%06d.json", r.Seq)), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "current.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	kr, err := n.cfg.Keyring()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := roster.OpenStore(n.dataDir, kr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.rs = st
 }
 
 func withListen(n roster.Node, listen ...string) roster.Node {

@@ -9,8 +9,8 @@ import (
 
 // The slice-1 subcommand list is part of the deliverable; changing it must be deliberate.
 func TestSubcommandList(t *testing.T) {
-	want := []string{"ack", "audit", "blob", "complete", "daemon", "fleet", "health", "help",
-		"inbox", "init", "mcp", "peers", "reach", "roster", "send", "service", "status", "version"}
+	want := []string{"ack", "agent", "audit", "blob", "complete", "daemon", "delegation", "doctor", "fleet", "health", "help",
+		"inbox", "init", "keys", "mcp", "peers", "reach", "roster", "selftest", "send", "service", "status", "stop", "version"}
 	if got := Names(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("subcommands = %v, want %v", got, want)
 	}
@@ -37,7 +37,7 @@ func TestExitCodes(t *testing.T) {
 		{[]string{"send", "--data-dir", empty, "--to", "b", "--text", "x"}, ExitNoDaemon},
 		{[]string{"send", "--data-dir", empty}, ExitUsage},
 		{[]string{"daemon", "--data-dir", empty}, ExitConfig}, // never creates a store
-		{[]string{"mcp"}, ExitNotImplemented},
+		{[]string{"mcp", "--nope"}, ExitUsage},
 	}
 	for _, c := range cases {
 		out.Reset()

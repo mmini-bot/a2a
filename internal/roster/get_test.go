@@ -37,7 +37,7 @@ func TestGetReturnsOnlyAuthenticatedVersions(t *testing.T) {
 
 	// A version signed by another key, planted beyond current.
 	_, other, _ := ed25519.GenerateKey(rand.Reader)
-	stray, err := Sign(&Roster{Nodes: []Node{{ID: "z"}}}, other, c.at(12), nil)
+	stray, err := SignV1(&Roster{Nodes: []Node{{ID: "z"}}}, other, c.at(12), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

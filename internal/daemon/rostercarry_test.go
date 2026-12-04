@@ -119,7 +119,7 @@ func assertRosterChain(t *testing.T, rs *rosterSigner, n *reachNode, want uint64
 			t.Errorf("%s: roster seq %d is missing from history: %v", name, seq, err)
 			return
 		}
-		r, err := roster.Verify(b, pub)
+		r, err := roster.Verify(b, roster.Keyring{Captain: pub})
 		if err != nil || r.Seq != seq {
 			t.Errorf("%s: history seq %d does not verify against the coordinator key (%v)", name, seq, err)
 			return
@@ -379,7 +379,7 @@ func TestRosterCarriageIsNotAuthority(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.Nodes[0].Role = "not-the-real-version-11"
-			out, err := roster.Sign(r, pr.rs.sk, v10, nil)
+			out, err := roster.SignV1(r, pr.rs.sk, v10, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

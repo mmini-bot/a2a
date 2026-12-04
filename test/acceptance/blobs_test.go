@@ -177,24 +177,32 @@ func TestT3File(t *testing.T) {
 			if time.Now().After(deadline) {
 				t.Fatalf("not AVAILABLE after 3 min:\n%s", b.B.LogTail(10))
 			}
-			if m, ok := findMsg(t, b.B, id, false); ok {
-				if m.State != "AVAILABLE" {
-					t.Fatalf("agent inbox lists %s in state %s", id, m.State)
-				}
-				if _, err := os.Stat(blobFile(b.B, want)); err != nil {
-					t.Fatalf("message AVAILABLE but verified blob is not in the store: %v", err)
-				}
-				availAt = time.Now()
-				break
+			// One sample, one read: the state this iteration asserts on is
+			// the state it saw. Two listings (the agent view, then the full
+			// inbox) let the row become AVAILABLE between them, and the
+			// second read then convicted a state the first had not seen.
+			m, ok := findMsg(t, b.B, id, true)
+			if !ok {
+				continue
 			}
-			if m, ok := findMsg(t, b.B, id, true); ok {
-				if m.State != "ACCEPTED" {
-					t.Fatalf("before AVAILABLE the state is %s, want ACCEPTED", m.State)
-				}
+			if m.State == "ACCEPTED" {
 				if p, ok := readPartial(b.B, want); ok && p.Offset > 0 && p.Offset < size {
 					midTransfer++
 				}
+				continue
 			}
+			if m.State != "AVAILABLE" {
+				t.Fatalf("before AVAILABLE the state is %s, want ACCEPTED", m.State)
+			}
+			// AVAILABLE is stable from here on, so the agent view may be
+			// read after it without a race.
+			if am, ok := findMsg(t, b.B, id, false); !ok || am.State != "AVAILABLE" {
+				t.Fatalf("inbox --all says AVAILABLE but the agent inbox does not list %s as AVAILABLE", id)
+			}
+			if _, err := os.Stat(blobFile(b.B, want)); err != nil {
+				t.Fatalf("message AVAILABLE but verified blob is not in the store: %v", err)
+			}
+			availAt = time.Now()
 		}
 		if midTransfer == 0 {
 			t.Fatal("never observed the message ACCEPTED (not AVAILABLE) with a partial transfer on disk")
@@ -242,7 +250,7 @@ func TestT3File(t *testing.T) {
 		}
 		rssA, rssB := b.A.maxRSS(t), b.B.maxRSS(t)
 		t.Logf("T3 PASS: %d bytes, source %s = B store = exported copy; ACCEPTED %s, blob verified %s, AVAILABLE %s "+
-			"(%d samples ACCEPTED mid-transfer, agent inbox never listed it before verify); send->AVAILABLE %s; "+
+			"(%d samples read as ACCEPTED mid-transfer in one read each; every AVAILABLE read was also listed for agents); send->AVAILABLE %s; "+
 			"peak RSS A %.1f MiB, B %.1f MiB", size, want, accAt.UTC().Format("15:04:05.000Z"), verAt.UTC().Format("15:04:05.000Z"),
 			avAt.UTC().Format("15:04:05.000Z"), midTransfer, availAt.Sub(start).Round(time.Millisecond),
 			float64(rssA)/mib, float64(rssB)/mib)

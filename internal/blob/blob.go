@@ -171,20 +171,38 @@ func PartPath(dataDir, hash string) string { return partialBase(dataDir, hash) +
 // PartJSONPath is the resume-state file.
 func PartJSONPath(dataDir, hash string) string { return partialBase(dataDir, hash) + ".part.json" }
 
-// LoadPartial returns the resume state, or a fresh one at offset 0.
+// LoadPartial returns the resume state, or a fresh one at offset 0. A sidecar
+// belongs to one sender and one message: if it names a different sender or
+// message, or its offset is outside the blob or off a chunk boundary, it is
+// refused (a fresh state is returned, so the caller starts from zero and the
+// file is truncated) rather than resumed. Two senders of the same hash must
+// never share a mixed partial.
 func LoadPartial(dataDir, hash string, size int64, from, msgID string) (*Partial, error) {
+	fresh := &Partial{Hash: hash, Size: size, ChunkSize: ChunkSize, From: from, MsgID: msgID}
 	var p Partial
 	err := fsutil.ReadJSON(PartJSONPath(dataDir, hash), &p)
-	if errors.Is(err, os.ErrNotExist) || err == nil && (p.Hash != hash || p.Size != size || p.ChunkSize != ChunkSize) {
-		return &Partial{Hash: hash, Size: size, ChunkSize: ChunkSize, From: from, MsgID: msgID}, nil
+	if errors.Is(err, os.ErrNotExist) {
+		return fresh, nil
 	}
-	return &p, err
+	if err != nil {
+		// An unreadable sidecar is not trusted: start over from zero.
+		return fresh, nil
+	}
+	if p.Hash != hash || p.Size != size || p.ChunkSize != ChunkSize ||
+		p.From != from || p.MsgID != msgID {
+		return fresh, nil
+	}
+	if p.Offset < 0 || p.Offset > size || p.Offset%int64(ChunkSize) != 0 {
+		return fresh, nil
+	}
+	return &p, nil
 }
 
 // SavePartial commits the resume state atomically.
 func SavePartial(dataDir string, p *Partial) error {
 	p.Updated = ids.Now()
-	return fsutil.WriteJSONAtomic(PartJSONPath(dataDir, p.Hash), p, 0o600)
+	_, err := fsutil.WriteJSONAtomic(PartJSONPath(dataDir, p.Hash), p, 0o600)
+	return err
 }
 
 // DropPartial removes a partial transfer.
@@ -306,10 +324,44 @@ func WriteFrame(w io.Writer, ct []byte) (int, error) {
 	return 4 + n, err
 }
 
+// maxStalledReads bounds how many times a frame read may return (0, nil)
+// before it is treated as stalled. io.ReadFull would loop forever on such a
+// reader; a frame must make progress or fail.
+const maxStalledReads = 100
+
+// readFullBounded fills buf, failing with a stall error if the reader keeps
+// returning (0, nil). A clean EOF before any byte is io.EOF; a short read after
+// some bytes is io.ErrUnexpectedEOF, as io.ReadFull reports.
+func readFullBounded(r io.Reader, buf []byte) error {
+	n, stalls := 0, 0
+	for n < len(buf) {
+		nn, err := r.Read(buf[n:])
+		if nn > 0 {
+			n += nn
+			stalls = 0
+		} else if err == nil {
+			stalls++
+			if stalls >= maxStalledReads {
+				return fmt.Errorf("frame reader stalled: no progress for %d reads at byte %d of %d", stalls, n, len(buf))
+			}
+		}
+		if err != nil {
+			if n == 0 {
+				return err
+			}
+			if err == io.EOF {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+	}
+	return nil
+}
+
 // ReadFrame reads one frame; io.EOF at a clean frame boundary.
 func ReadFrame(r io.Reader) ([]byte, error) {
 	var hdr [4]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+	if err := readFullBounded(r, hdr[:]); err != nil {
 		return nil, err
 	}
 	n := binary.BigEndian.Uint32(hdr[:])
@@ -317,7 +369,7 @@ func ReadFrame(r io.Reader) ([]byte, error) {
 		return nil, fmt.Errorf("frame of %d bytes exceeds chunk limit", n)
 	}
 	ct := make([]byte, n)
-	if _, err := io.ReadFull(r, ct); err != nil {
+	if err := readFullBounded(r, ct); err != nil {
 		if err == io.EOF {
 			err = io.ErrUnexpectedEOF
 		}

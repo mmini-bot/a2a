@@ -65,6 +65,10 @@ func peerKeys(rs *roster.Store) (map[string][]ed25519.PublicKey, []string, error
 	}
 	var notes []string
 	for _, p := range problems {
+		if p.Explained {
+			notes = append(notes, "roster history (not a fault): "+p.Reason)
+			continue
+		}
 		notes = append(notes, "roster history: "+p.Reason)
 	}
 	return keys, notes, nil
@@ -80,13 +84,23 @@ func Verify(dataDir string) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	coord, err := identity.ParseSignKey(cfg.CoordinatorKey)
+	// The key set is the one the node pinned, not the captain key alone: an
+	// audit pins what the node pins, or it cannot read a v2 roster at all
+	// (a v2 roster is signed by two keys, and one of them is the Mate's).
+	kr, err := cfg.Keyring()
 	if err != nil {
 		return nil, err
 	}
-	// Roster versions are trusted only if the pinned coordinator signed them
-	// and they chain to the current roster; the store decides which.
-	rs, err := roster.OpenStore(dataDir, coord)
+	if kr.Captain == nil {
+		if coord, perr := identity.ParseSignKey(cfg.CoordinatorKey); perr == nil {
+			kr.Captain = coord
+		} else {
+			return nil, perr
+		}
+	}
+	// Roster versions are trusted only if the pinned keys signed them and
+	// they chain to the current roster; the store decides which.
+	rs, err := roster.OpenStore(dataDir, kr)
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +113,12 @@ func Verify(dataDir string) (*Report, error) {
 		return nil, err
 	}
 	rep := &Report{Node: cfg.NodeID, RosterProblems: rosterProblems}
+	present := map[string]bool{}
+	for _, o := range st.ListOut(nil) {
+		present[o.MsgID] = true
+	}
 	for _, o := range st.ListOut(func(o *store.OutRecord) bool { return !o.IsReceipt }) {
+		present[o.MsgID] = true
 		row := Row{MsgID: o.MsgID, Peer: o.Peer, State: string(o.State), Attempts: o.Attempts, Receipts: len(o.Receipts), Stages: []string{}}
 		have := map[string]string{}
 		for i, raw := range o.Receipts {
@@ -148,6 +167,21 @@ func Verify(dataDir string) (*Report, error) {
 			rep.Failures++
 		}
 		rep.Rows = append(rep.Rows, row)
+	}
+	// A row the store no longer holds is reported, not skipped: the audit log
+	// records an enqueue for every outbox row, and PutOut writes that line
+	// after the file is in place, so an enqueue without a row is a row that
+	// vanished (a bad restore, a deletion, a state file the store could not
+	// read). It is a failure: the sender can no longer show what it sent.
+	if enq, err := store.EnqueuedIDs(dataDir); err == nil {
+		for _, id := range enq {
+			if present[id] {
+				continue
+			}
+			rep.Failures++
+			rep.Rows = append(rep.Rows, Row{MsgID: id, Problems: []string{
+				"enqueued in the audit log but no outbox row exists"}})
+		}
 	}
 	return rep, nil
 }

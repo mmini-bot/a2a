@@ -40,8 +40,6 @@ type Command struct {
 	Run     func(args []string, stdout, stderr io.Writer) error
 }
 
-func stub(args []string, stdout, stderr io.Writer) error { return notimpl.ErrNotImplemented }
-
 // Commands is the slice-1 subcommand table.
 var Commands = []Command{
 	{"init", "1", "create node keys and data directory", runInit},
@@ -55,11 +53,17 @@ var Commands = []Command{
 	{"reach", "4", "can I reach peer X now, and how old is the evidence", runReach},
 	{"fleet", "3,4", "this node's row of the fleet matrix: modes, liveness, roster seqs", runFleet},
 	{"blob", "6", "put a file into, or get one from, the blob store", runBlob},
-	{"roster", "2", "keygen | sign | install | show | verify | derive", runRoster},
+	{"keys", "5", "retained: encryption keys still usable, and when they expire", runKeys},
+	{"agent", "3", "keygen --agent <id> | list: the per-agent signing keys on this host", runAgent},
+	{"delegation", "7", "show <message-id>: the chain a message's data moved under", runDelegation},
+	{"roster", "2", "keygen | sign | install | rebaseline | show | verify | derive", runRoster},
 	{"audit", "5", "verify | trace | export", runAudit},
 	{"health", "3", "exit non-zero if no peer has observed this host recently", runHealth},
-	{"mcp", "B2", "stdio MCP server for MCP clients", stub},
-	{"service", "9", "install | uninstall | status, delegating to per-OS adapters", stub},
+	{"stop", "9", "ask the running daemon to perform its orderly stop", runStop},
+	{"doctor", "9", "read-only health and configuration checks; non-zero exit on any failure", runDoctor},
+	{"selftest", "2", "run the roster ceremony end to end on loopback, one verdict per step", runSelftest},
+	{"mcp", "B2", "stdio MCP server for MCP clients", runMcp},
+	{"service", "9", "install | uninstall | status of the per-OS service unit", runService},
 	{"version", "-", "print version", runVersion},
 	{"help", "-", "list subcommands", nil},
 }
@@ -107,6 +111,11 @@ func (e *exitError) Unwrap() error { return e.err }
 
 func withCode(code int, err error) error { return &exitError{code: code, err: err} }
 
+// errPrinted is carried by a command that has already said what there was to
+// say in its own words; Run must not prefix the same sentence with
+// "a2a <command>: " and print it twice.
+var errPrinted = errors.New("already reported")
+
 func usageErr(format string, a ...any) error { return withCode(ExitUsage, fmt.Errorf(format, a...)) }
 
 // codeFor maps an error to the process exit code.
@@ -132,6 +141,8 @@ func codeFor(err error) int {
 			return ExitDiskLow
 		case localapi.CodeBadRequest:
 			return ExitUsage
+		case localapi.CodeAgentScope:
+			return ExitUsage
 		}
 	}
 	return ExitError
@@ -154,7 +165,9 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return ExitUsage
 	}
 	if err := c.Run(args[1:], stdout, stderr); err != nil {
-		fmt.Fprintf(stderr, "a2a %s: %v\n", c.Name, err)
+		if !errors.Is(err, errPrinted) {
+			fmt.Fprintf(stderr, "a2a %s: %v\n", c.Name, err)
+		}
 		return codeFor(err)
 	}
 	return ExitOK

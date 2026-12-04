@@ -51,6 +51,9 @@ type endpointState struct {
 	notBefore time.Time
 	okAt      time.Time
 	lastErr   string
+	// failingSince is when the current run of failures began (zero while
+	// failures is 0). It is only reported, in the recovery log line.
+	failingSince time.Time
 }
 
 // serviceError marks an error from an endpoint that answered: the host is
@@ -178,12 +181,19 @@ func (n *Node) endpointsToTry(p *peer, listen []string, now time.Time) (try []st
 	return try, earliest
 }
 
-// endpointOK records a verified answer from one endpoint.
+// endpointOK records a verified answer from one endpoint. The first success
+// after a run of failures is logged once, at INFO; further successes are not.
 func (n *Node) endpointOK(p *peer, base string) {
 	n.mu.Lock()
 	st := p.epLocked(base)
+	prev, since := st.failures, st.failingSince
 	st.failures, st.notBefore, st.lastErr, st.okAt = 0, time.Time{}, "", time.Now()
+	st.failingSince = time.Time{}
 	n.mu.Unlock()
+	if prev > 0 {
+		n.log.Info("peer endpoint recovered", "peer", p.id, "endpoint", base, "failures", prev,
+			"failing_for", time.Since(since).Round(time.Millisecond).String())
+	}
 	n.dialOK(p)
 }
 
@@ -196,6 +206,7 @@ func (n *Node) endpointOK(p *peer, base string) {
 func (n *Node) endpointFailed(p *peer, base string, err error, refused, evidence bool, floor time.Duration) {
 	n.mu.Lock()
 	st := p.epLocked(base)
+	first := st.failures == 0
 	st.failures++
 	d := endpointBackoff(st.failures)
 	if floor > endpointRetryAfterCap {
@@ -204,9 +215,20 @@ func (n *Node) endpointFailed(p *peer, base string, err error, refused, evidence
 	if floor > d {
 		d = floor
 	}
-	st.notBefore = time.Now().Add(d)
+	now := time.Now()
+	st.notBefore = now.Add(d)
 	st.lastErr = err.Error()
+	if first {
+		st.failingSince = now
+	}
+	due := st.notBefore
 	n.mu.Unlock()
+	// Logged once, when the endpoint enters backoff; the failures after it
+	// only show in the peers view, or the log would grow with every probe.
+	if first {
+		n.log.Warn("peer endpoint backing off", "peer", p.id, "endpoint", base, "failures", 1,
+			"next_due", due.UTC().Format(time.RFC3339), "err", err.Error())
+	}
 	switch {
 	case !evidence:
 	case refused:

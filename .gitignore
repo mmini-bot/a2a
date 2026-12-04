@@ -1,4 +1,6 @@
 a2a
+*.exe
 *.test
 *.out
 .DS_Store
+.claude/

@@ -44,7 +44,7 @@ func newChain(t *testing.T, n int) *chain {
 	c := &chain{pub: pub, sk: sk}
 	var prev []byte
 	for i := 1; i <= n; i++ {
-		raw, err := Sign(&Roster{Nodes: []Node{{ID: "a"}, {ID: fmt.Sprintf("n%d", i)}}}, sk, prev, nil)
+		raw, err := SignV1(&Roster{Nodes: []Node{{ID: "a"}, {ID: fmt.Sprintf("n%d", i)}}}, sk, prev, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -60,24 +60,20 @@ func (c *chain) at(seq uint64) []byte { return c.v[seq-1] }
 // same seq as at(prevSeq+1) and different content.
 func (c *chain) alt(t *testing.T, prevSeq uint64, id string) []byte {
 	t.Helper()
-	raw, err := Sign(&Roster{Nodes: []Node{{ID: "a"}, {ID: id}}}, c.sk, c.at(prevSeq), nil)
+	raw, err := SignV1(&Roster{Nodes: []Node{{ID: "a"}, {ID: id}}}, c.sk, c.at(prevSeq), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return raw
 }
 
-// storeAt returns a fresh store whose current roster is version seq.
+// storeAt returns a store on an existing v1 deployment whose current roster is
+// version seq. It is seeded rather than installed: a node with no roster
+// refuses a v1 roster (batch eleven, item 1), so a v1 test base is the state a
+// node that has been running already holds.
 func storeAt(t *testing.T, c *chain, seq uint64) *Store {
 	t.Helper()
-	s, err := OpenStore(t.TempDir(), c.pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := s.Install(c.at(seq), nil); !ok || err != nil {
-		t.Fatalf("setup: installing seq %d: %v %v", seq, ok, err)
-	}
-	return s
+	return seedStore(t, t.TempDir(), Keyring{Captain: c.pub}, c.at(seq))
 }
 
 type installResult struct {

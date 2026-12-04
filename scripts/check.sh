@@ -17,4 +17,9 @@ for os in linux darwin windows; do
     CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -o /dev/null ./cmd/a2a
   done
 done
-go test ./...
+echo "docs:"
+./scripts/check-docs.sh
+# -count=1: a cached "ok" is not evidence about this tree. The acceptance
+# suite builds the binary from source at run time, which the test cache cannot
+# see, so a green that says "(cached)" can describe a build that is gone.
+go test -count=1 ./...

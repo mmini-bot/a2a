@@ -153,11 +153,11 @@ func TestARequestWhoseNonceCannotBeRecordedIsRefused(t *testing.T) {
 }
 
 // NonceKeep and the clock. A request's timestamp must be inside Skew (15 min)
-// and NonceKeep is 30 min, so with honest clocks the same request can never be
-// valid again once its nonce has expired: the case "recorded outside
-// NonceKeep but timestamp inside Skew" cannot happen as written. These tests
-// move the clock the verifier records nonces with instead, which is exactly
-// the rule being tested; the timestamp check still uses the real clock.
+// of the verification time and NonceKeep is 30 min, so with honest clocks the
+// same request can never be valid again once its nonce has expired. These
+// tests move the verifier's clock, which is the rule being tested: the
+// verification time is the later of the wall clock and the monotonic floor, and
+// a request signed at the verifier's clock is accepted after a step.
 func TestNonceKeepIsHonouredAndTheClockMovingBackDoesNotForget(t *testing.T) {
 	k := peerKeys(t)
 	t0 := time.Now()
@@ -181,7 +181,7 @@ func TestNonceKeepIsHonouredAndTheClockMovingBackDoesNotForget(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "nonces")
 		v := durable(t, dir)
 		at(v, 0)
-		old1, old2 := newRequest(k), newRequest(k)
+		old1, old2 := requestAt(t, k, t0), requestAt(t, k, t0)
 		if err := old1.verify(v, k); err != nil {
 			t.Fatal(err)
 		}
@@ -189,7 +189,7 @@ func TestNonceKeepIsHonouredAndTheClockMovingBackDoesNotForget(t *testing.T) {
 			t.Fatal(err)
 		}
 		at(v, NonceKeep+time.Minute)
-		if err := newRequest(k).verify(v, k); err != nil {
+		if err := requestAt(t, k, t0.Add(NonceKeep+time.Minute)).verify(v, k); err != nil {
 			t.Fatal(err)
 		}
 		if v.Seen(k.NodeID, old2.nonce) {
@@ -198,8 +198,10 @@ func TestNonceKeepIsHonouredAndTheClockMovingBackDoesNotForget(t *testing.T) {
 		if records, _ := recordFiles(t, dir); len(records) != 1 {
 			t.Errorf("want only the newest record left on disk after pruning, found %d", len(records))
 		}
-		if err := old1.verify(v, k); err != nil {
-			t.Errorf("an expired nonce was refused: %v", err)
+		// The record is gone; the timestamp is now outside the floor's window,
+		// so the request is refused as stale rather than accepted as a replay.
+		if err := old1.verify(v, k); err == nil {
+			t.Errorf("a purged nonce was accepted after the clock moved on")
 		}
 	})
 

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -27,9 +28,12 @@ const (
 	CodeTooLarge      = "TOO_LARGE"
 	CodeDiskLow       = "DISK_LOW"
 	CodeBadRequest    = "BAD_REQUEST"
-	CodeNotFound      = "NOT_FOUND"
-	CodeConflict      = "CONFLICT"
-	CodeInternal      = "INTERNAL"
+	// CodeAgentScope: the bearer token is scoped to one agent and the request
+	// would act as another one (SPEC 3, review finding 19).
+	CodeAgentScope = "AGENT_SCOPE"
+	CodeNotFound   = "NOT_FOUND"
+	CodeConflict   = "CONFLICT"
+	CodeInternal   = "INTERNAL"
 )
 
 // Error is the JSON error body.
@@ -50,11 +54,63 @@ type SendRequest struct {
 	CorrelationID  string `json:"correlation_id,omitempty"`
 	InReplyTo      string `json:"in_reply_to,omitempty"`
 	IdempotencyKey string `json:"idempotency_key,omitempty"`
-	DeadlineS      int64  `json:"deadline_s,omitempty"`
-	RequirePath    bool   `json:"require_path,omitempty"`
+	// Delegation is the re-delegation record this message's data moves under
+	// (SPEC 7). Empty on the non-dispatch path.
+	Delegation  string `json:"delegation,omitempty"`
+	DeadlineS   int64  `json:"deadline_s,omitempty"`
+	RequirePath bool   `json:"require_path,omitempty"`
 	// Attach is a local file path; the daemon stores it as a blob and the
 	// envelope references it (SPEC 6).
 	Attach string `json:"attach,omitempty"`
+}
+
+// GrantRequest is POST /local/v1/delegation/grant: the signed bytes of a Keeper
+// authorisation, and the node the caller says holds Keeper authority. The
+// authority is an argument (batch thirteen): the ledger does not read it from
+// the document.
+type GrantRequest struct {
+	Keeper string          `json:"keeper"`
+	Grant  json.RawMessage `json:"grant"`
+}
+
+// GrantResponse names the recorded authorisation and the ledger position it was
+// recorded at.
+type GrantResponse struct {
+	Grant         string `json:"grant"`
+	LedgerEntries uint64 `json:"ledger_entries"`
+	LedgerTip     string `json:"ledger_tip,omitempty"`
+}
+
+// RecordRequest is POST /local/v1/delegation/record: the signed bytes of one
+// re-delegation, with the two facts that live outside the document - the data's
+// authoritative label and the worker's clearance.
+type RecordRequest struct {
+	Record          json.RawMessage `json:"record"`
+	DataLabel       string          `json:"data_label,omitempty"`
+	WorkerClearance string          `json:"worker_clearance,omitempty"`
+}
+
+// RecordResponse names the recorded transit and the ledger position.
+type RecordResponse struct {
+	Record        string `json:"record"`
+	LedgerEntries uint64 `json:"ledger_entries"`
+	LedgerTip     string `json:"ledger_tip,omitempty"`
+}
+
+// AgentKeygenRequest is POST /local/v1/agents/keygen: enrol one agent's own
+// signing key on this host (batch nineteen, part B).
+type AgentKeygenRequest struct {
+	Agent string `json:"agent"`
+}
+
+// AgentKeygenResponse names the key that was created, and says what still has
+// to happen before peers accept it.
+type AgentKeygenResponse struct {
+	Agent   string `json:"agent"`
+	KeyID   string `json:"key_id"`
+	SignKey string `json:"sign_key"`
+	Since   string `json:"since"`
+	Note    string `json:"note,omitempty"`
 }
 
 // BlobRef is a blob reference as shown to agents.
@@ -93,11 +149,57 @@ type PathInfo struct {
 	LastError     string `json:"last_error,omitempty"`
 	LastErrorKind string `json:"last_error_kind,omitempty"`
 	LastContact   string `json:"last_contact,omitempty"`
-	EvidenceAgeS  int64  `json:"evidence_age_s"`
+	// LastRx is when the most recent envelope from this peer was accepted,
+	// whichever way it came: pushed by the peer, or pulled back by this node
+	// over a connection it opened. LastContact is only the first of the two,
+	// so a peer whose mail always comes back on our own dials has a LastRx and
+	// no LastContact. A redelivery or a rejection does not set it. MsgsRx is
+	// how many envelopes from this peer the running daemon accepted since it
+	// started: in memory, like QuotaRefused, and 0 after a restart. LastRx
+	// starts, at daemon start, from the inbox rows those acceptances wrote, so
+	// a restart and the daemonless file view report the same time.
+	LastRx       string `json:"last_rx,omitempty"`
+	MsgsRx       int64  `json:"msgs_rx"`
+	EvidenceAgeS int64  `json:"evidence_age_s"`
 	Verdict       string `json:"verdict"`
 	PeerRosterSeq uint64 `json:"peer_roster_seq,omitempty"`
 	OutboxPending int    `json:"outbox_pending"`
-	FirstContact  bool   `json:"first_contact_done"`
+	// Durability is this node's guarantee for the records it keeps of the
+	// peer's messages (SPEC 5): "full" where a directory can be synced,
+	// "journal-only" where an append-and-flush journal is the authority.
+	// It is a property of this node's store, repeated on every row.
+	Durability   string `json:"durability"`
+	FirstContact bool   `json:"first_contact_done"`
+	// QuotaRefused is how many requests this sender had refused over its
+	// per-sender budget since this daemon started, and QuotaLastRefused when
+	// the last one was. The count answers "is someone hammering us" without
+	// the audit trail paying one durable line per refused request (SPEC 3).
+	QuotaRefused     int64  `json:"quota_refused"`
+	QuotaLastRefused string `json:"quota_last_refused,omitempty"`
+	// Endpoints is one entry per endpoint the roster advertises for the peer,
+	// in roster order.
+	Endpoints []EndpointInfo `json:"endpoints"`
+}
+
+// RotationPending is an encryption-key rotation the signed roster has not
+// caught up with yet: the roster still names a key this node retains but no
+// longer holds as current (SPEC 9). It is a warning only inside a bounded
+// window; past the window the node refuses to start, so this state never
+// becomes a permanent warning nobody reads.
+type RotationPending struct {
+	EncKey   string `json:"enc_key"`  // the key id the roster names
+	Since    string `json:"since"`    // when that key was retired: the rotation's start
+	Deadline string `json:"deadline"` // Since + the window; the next start after it refuses
+}
+
+// EndpointInfo is what this node knows about one advertised endpoint of a
+// peer. Empty strings mean "none": no error, never succeeded, not backing off.
+type EndpointInfo struct {
+	Endpoint     string `json:"endpoint"`      // as the roster advertises it
+	LastError    string `json:"last_error"`    // the last failure's error, cleared by a success
+	Failures     int    `json:"failures"`      // consecutive failures, 0 after a success
+	LastOK       string `json:"last_ok"`       // time of the last verified answer
+	BackoffUntil string `json:"backoff_until"` // when it may be tried again, if it is backing off now
 }
 
 // SendResponse is the answer to send.
@@ -131,6 +233,10 @@ type Message struct {
 	// seconds since it was accepted.
 	BlobWait     string `json:"blob_wait,omitempty"`
 	BlobWaitAgeS int64  `json:"blob_wait_age_s,omitempty"`
+	// ReadableAt and AgeS are set on the rows `inbox --stale` lists: when the
+	// message became readable and how long it has waited (batch twenty-four).
+	ReadableAt string `json:"readable_at,omitempty"`
+	AgeS       int64  `json:"age_s,omitempty"`
 }
 
 // AckRequest is POST /local/v1/ack.
@@ -178,54 +284,148 @@ type Client struct {
 	HTTP  *http.Client
 }
 
-// ErrNoDaemon means the daemon is not running for this data directory.
-var ErrNoDaemon = errors.New("daemon not running")
+// ErrNoDaemon means no daemon answered for this data directory: either none is
+// running, or its run/ files (the loopback address and the bearer token) cannot
+// be read by this account. The error text names which.
+var ErrNoDaemon = errors.New("no usable daemon")
+
+// ErrRunFilesUnreadable means the daemon's run/ files exist and this account
+// may not open them. It is separated from ErrNoDaemon because the operator's
+// next step is different: start the service, or run as the account that owns
+// the data directory (batch twenty-two, item 9).
+var ErrRunFilesUnreadable = errors.New("the daemon's runtime files are not readable by this account")
+
+// ErrNotLoopback means the address the client was asked to use is not a
+// loopback address. The bearer token in run/api.token is a credential, and it
+// is never sent anywhere but this machine, whatever the file says.
+var ErrNotLoopback = errors.New("refusing to send the bearer token to a non-loopback address")
+
+// ErrNotServed means a daemon is running but does not serve this endpoint: it
+// predates the build that added it. A caller may read the data directory
+// instead, but has to say that it did.
+var ErrNotServed = errors.New("the running daemon does not serve this endpoint (restart it after installing this build)")
+
+// LoopbackProblem reports whether addr is a loopback IP address with a port.
+// Only an IP is accepted: a name, even "localhost", is resolved by something
+// other than this check, and the token must not ride on that.
+func LoopbackProblem(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("%w: %q is not host:port", ErrNotLoopback, addr)
+	}
+	if port == "" {
+		return fmt.Errorf("%w: %q names no port", ErrNotLoopback, addr)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("%w: the address file names %q; only 127.0.0.0/8 or ::1 is accepted", ErrNotLoopback, host)
+	}
+	return nil
+}
+
+// readRunFile reads one file the daemon leaves in run/, naming a permission
+// problem as what it is instead of as "no daemon".
+func readRunFile(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", runFileError(path, err)
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+// runFileError keeps the two reasons apart: a file this account may not open
+// ("run as the account that owns the data directory") and a file that is not
+// there ("start the service").
+func runFileError(path string, err error) error {
+	if os.IsPermission(err) {
+		return fmt.Errorf("%w (%s: %v)", ErrRunFilesUnreadable, path, err)
+	}
+	return fmt.Errorf("%w (%s: %v)", ErrNoDaemon, path, err)
+}
 
 // NewClient reads run/api.addr and run/api.token from dataDir.
 func NewClient(dataDir string) (*Client, error) {
-	addr, err1 := os.ReadFile(filepath.Join(dataDir, "run", "api.addr"))
-	tok, err2 := os.ReadFile(filepath.Join(dataDir, "run", "api.token"))
-	if err1 != nil || err2 != nil {
-		return nil, fmt.Errorf("%w (no run/api.addr in %s)", ErrNoDaemon, dataDir)
+	addrPath := filepath.Join(dataDir, "run", "api.addr")
+	tokPath := filepath.Join(dataDir, "run", "api.token")
+	addr, err1 := readRunFile(addrPath)
+	tok, err2 := readRunFile(tokPath)
+	switch {
+	case err1 != nil && err2 != nil:
+		return nil, fmt.Errorf("%w; %w", err1, err2)
+	case err1 != nil:
+		return nil, err1
+	case err2 != nil:
+		return nil, fmt.Errorf("%v (the bearer token: %v)", err1, err2)
 	}
-	return &Client{Addr: strings.TrimSpace(string(addr)), Token: strings.TrimSpace(string(tok)),
-		HTTP: &http.Client{Timeout: 30 * time.Second}}, nil
+	if err := LoopbackProblem(addr); err != nil {
+		return nil, err
+	}
+	return &Client{Addr: addr, Token: tok, HTTP: &http.Client{Timeout: 30 * time.Second}}, nil
 }
+
+// HeaderPID and HeaderStarted are what every local API response says about the
+// process that answered: its pid and its start time. They exist so a reader can
+// tell whether the daemon that answered is the process its supervisor runs
+// (batch twenty-nine, item 7) - a replacement daemon in the same data directory
+// answers the same routes.
+const (
+	HeaderPID     = "A2A-Pid"
+	HeaderStarted = "A2A-Started"
+)
 
 // Do calls method path with body in (may be nil) and decodes into out.
 func (c *Client) Do(method, path string, in, out any) error {
+	_, err := c.DoResponse(method, path, in, out)
+	return err
+}
+
+// DoResponse is Do, plus the response headers: the caller that needs to know
+// which process answered reads HeaderPID and HeaderStarted from them.
+func (c *Client) DoResponse(method, path string, in, out any) (http.Header, error) {
+	// Checked again, not only in NewClient: a Client is a struct, and a
+	// caller that changed Addr must not be able to send the token off this
+	// machine.
+	if err := LoopbackProblem(c.Addr); err != nil {
+		return nil, err
+	}
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		body = bytes.NewReader(b)
 	}
 	req, err := http.NewRequest(method, "http://"+c.Addr+path, body)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrNoDaemon, err)
+		return nil, fmt.Errorf("%w: %v", ErrNoDaemon, err)
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return err
+		return resp.Header, err
 	}
 	if resp.StatusCode >= 300 {
 		var e Error
 		if json.Unmarshal(b, &e) == nil && e.Code != "" {
-			return &e
+			return resp.Header, &e
 		}
-		return &Error{Code: CodeInternal, Message: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))}
+		if resp.StatusCode == http.StatusNotFound {
+			// Not one of ours: a daemon from before this endpoint existed
+			// answers 404 with a plain body, and that is worth its own
+			// sentence rather than an HTTP status.
+			return resp.Header, fmt.Errorf("%w: %s", ErrNotServed, path)
+		}
+		return resp.Header, &Error{Code: CodeInternal, Message: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))}
 	}
 	if out != nil {
-		return json.Unmarshal(b, out)
+		return resp.Header, json.Unmarshal(b, out)
 	}
-	return nil
+	return resp.Header, nil
 }

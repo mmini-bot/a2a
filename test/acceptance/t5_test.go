@@ -548,11 +548,6 @@ func TestCaptureAnalysisCatches(t *testing.T) {
 		{"daemon listener talking to a non-loopback address", func(p []synthPkt) []synthPkt {
 			return append(p, synthPkt{at: 5 * time.Second, src: "192.0.2.7:41000", dst: "127.0.0.1:21001", syn: true})
 		}, nil, "tcp 192.0.2.7:41000 -> 127.0.0.1:21001: third address"},
-		// With two daemons, a recorded client port reaching the other listener
-		// than recorded is always reaching its own daemon's listener.
-		{"listener reached by its own daemon (recorded port, wrong listener)", func(p []synthPkt) []synthPkt {
-			return append(p, synthPkt{at: 5 * time.Second, src: "127.0.0.1:40002", dst: "127.0.0.1:21001", syn: true})
-		}, nil, "tcp 127.0.0.1:40002 -> 127.0.0.1:21001: daemon a dialled its own listener"},
 		{"listener reached by its own daemon", func(p []synthPkt) []synthPkt {
 			return append(p, synthPkt{at: 5 * time.Second, src: "127.0.0.1:40003", dst: "127.0.0.1:21001", syn: true})
 		}, func(k Known) Known {
@@ -562,9 +557,6 @@ func TestCaptureAnalysisCatches(t *testing.T) {
 		{"listener reached by an unrecorded client", func(p []synthPkt) []synthPkt {
 			return append(p, synthPkt{at: 5 * time.Second, src: "127.0.0.1:41234", dst: "127.0.0.1:21001", syn: true})
 		}, nil, "tcp 127.0.0.1:41234 -> 127.0.0.1:21001: listener of a reached from client port 41234 that no daemon recorded"},
-		{"daemon client port used for a non-peer port", func(p []synthPkt) []synthPkt {
-			return append(p, synthPkt{at: 5 * time.Second, src: "127.0.0.1:40002", dst: "127.0.0.1:22222", syn: true})
-		}, nil, "daemon a's client port 40002 reached port 22222, which is not a peer listener"},
 		// The same port number can belong to two sockets: the peer connection
 		// closes and the kernel hands the port to a control dial. When the
 		// capture shows both flows and they do not overlap, it is a port
@@ -663,6 +655,121 @@ func TestCaptureAnalysisPortReuse(t *testing.T) {
 		t.Fatalf("the API flow on the reused port is %+v, want excluded as a reuse\n%s", reuse, FlowTable(flows))
 	}
 	t.Logf("reuse listed and not failed: %s -> %s", reuse.tuple(), reuse.Reason)
+}
+
+// A flow that shares a recorded client port but is not the recorded 4-tuple
+// must not be charged to the daemon, not even to a listener or to the
+// daemon's own listener: the port number may have been handed to another
+// socket. Both shapes used to fail; both are listed and not failed now. A dial
+// to its own listener is proved by the daemon's own record (see
+// TestCaptureAnalysisCatches), not inferred from a port number.
+func TestCaptureAnalysisDoesNotChargeAReusedPort(t *testing.T) {
+	base := time.Now().Truncate(time.Second)
+	for _, dst := range []string{"127.0.0.1:22222", "127.0.0.1:21001"} {
+		p := filepath.Join(t.TempDir(), "reused.pcap")
+		writePcap(t, p, linkEthernet, binary.LittleEndian, false, base, append(cleanSynth(),
+			synthPkt{at: 5 * time.Second, src: "127.0.0.1:40002", dst: dst, syn: true}))
+		flows, problems, _ := analyzeFile(t, p, synthKnown(base))
+		if len(problems) != 0 {
+			t.Fatalf("a flow to %s on a reused client port was charged to the daemon: %v\n%s", dst, problems, FlowTable(flows))
+		}
+		var f *Flow
+		for _, x := range flows {
+			if x.Client.Port() == 40002 && x.Server.String() == dst {
+				f = x
+			}
+		}
+		if f == nil || f.Class != "unrelated" || !strings.Contains(f.Reason, "recorded to port 21002") {
+			t.Fatalf("the flow to %s is %+v, want unrelated with the reason it is not the peer connection\n%s", dst, f, FlowTable(flows))
+		}
+		t.Logf("not charged to the daemon: %s -> %s", f.tuple(), f.Reason)
+
+		// Strict mode still fails an unexplained flow, but the reason still
+		// says it is not the daemon's connection.
+		k := synthKnown(base)
+		k.Strict = true
+		_, problems, _ = analyzeFile(t, p, k)
+		if len(problems) != 1 || !strings.Contains(problems[0], "strict (A2A_T5_STRICT=1): not attributed to a") {
+			t.Fatalf("strict mode: want one unexplained-flow problem naming why it is not the daemon's, got %v", problems)
+		}
+	}
+}
+
+// The false positive that T5 produced in a parallel run: another test's
+// connection used an ephemeral port, its socket closed, the kernel handed the
+// port number to daemon a's next connection, and the analysis attributed the
+// earlier flow to a. The earlier flow shares only a port number with the
+// record: its destination is not the recorded one (and it started before the
+// capture window opened), so it is not that connection and must not fail the
+// test that exists to prove we never talk to a third party.
+//
+// Expected to fail on the code before the fix: any flow whose client port was
+// a recorded one was charged to that daemon ("daemon a's client port 40002
+// reached port 26900, which is not a peer listener").
+func TestCaptureAnalysisPortReuseIsNotAttributedToTheDaemon(t *testing.T) {
+	base := time.Now().Truncate(time.Second)
+	pkts := append([]synthPkt{
+		// Another test's connection, open before T5's window and still sending
+		// inside it: port 40002, destination not a listener of ours.
+		{at: -4 * time.Second, src: "127.0.0.1:40002", dst: "127.0.0.1:26900", syn: true},
+		{at: 1 * time.Second, src: "127.0.0.1:40002", dst: "127.0.0.1:26900", ack: true},
+	}, cleanSynth()...)
+	p := filepath.Join(t.TempDir(), "reuse-across-tests.pcap")
+	writePcap(t, p, linkEthernet, binary.LittleEndian, false, base, pkts)
+	flows, problems, _ := analyzeFile(t, p, synthKnown(base))
+	if len(problems) != 0 {
+		t.Fatalf("the port number another test used was attributed to daemon a: %v\n%s", problems, FlowTable(flows))
+	}
+	var reused *Flow
+	for _, f := range flows {
+		if f.Client.Port() == 40002 && f.Server.Port() == 26900 {
+			reused = f
+		}
+	}
+	if reused == nil || reused.Class != "unrelated" || !strings.Contains(reused.Reason, "recorded to port 21002") {
+		t.Fatalf("the flow on the reused port is %+v, want it listed as unrelated and saying why it is not the peer connection\n%s",
+			reused, FlowTable(flows))
+	}
+	t.Logf("not attributed, and still listed: %s -> %s", reused.tuple(), reused.Reason)
+}
+
+// Each of the three conditions that make a flow the recorded peer connection
+// is necessary on its own. Without the first, any flow on a reused port is
+// ours; without the second, a connection to a third party on the recorded
+// port is ours; without the third, a socket that existed before the run is
+// ours.
+func TestPeerConnectionAttributionNeedsAllThree(t *testing.T) {
+	base := time.Now().Truncate(time.Second)
+	k := synthKnown(base)
+	c := ClientConn{Node: "b", LocalPort: 40010, RemotePort: 21001, Opened: base.Add(time.Second)}
+	flow := func(client, server string, at time.Duration) *Flow {
+		return &Flow{Proto: "tcp", Client: netip.MustParseAddrPort(client), Server: netip.MustParseAddrPort(server),
+			DirKnown: true, First: base.Add(at), Last: base.Add(at + time.Second), InWindow: 1}
+	}
+	noListener := k
+	noListener.Listen = map[uint16]string{21002: "b"}
+	cases := []struct {
+		name string
+		k    Known
+		f    *Flow
+		want bool
+	}{
+		{"the recorded 4-tuple, to the peer's listener, inside the window", k,
+			flow("127.0.0.1:40010", "127.0.0.1:21001", time.Second), true},
+		{"the same client port to another destination", k,
+			flow("127.0.0.1:40010", "127.0.0.1:26900", time.Second), false},
+		{"another client port to the peer's listener", k,
+			flow("127.0.0.1:40011", "127.0.0.1:21001", time.Second), false},
+		{"a destination outside the 4-tuple's loopback peer", noListener,
+			flow("127.0.0.1:40010", "127.0.0.1:21001", time.Second), false},
+		{"a flow first seen before the window opened", k,
+			flow("127.0.0.1:40010", "127.0.0.1:21001", -2*time.Second), false},
+	}
+	for _, cse := range cases {
+		if got := isPeerConnection(cse.f, cse.k, c); got != cse.want {
+			t.Errorf("%s: isPeerConnection = %v, want %v", cse.name, got, cse.want)
+		}
+	}
 }
 
 // A capture file that tcpdump is still writing ends mid-record; the reader

@@ -93,7 +93,7 @@ func TestVerifyRejectsEndpointsThatAreNotHTTPSOrigins(t *testing.T) {
 				{ID: "a"},
 				{ID: "b", Listen: []string{"https://10.0.0.6:9443", endpoint}}, // a good one beside the bad one
 			}}, sk, nil)
-			_, err := Verify(raw, pub)
+			_, err := Verify(raw, Keyring{Captain: pub})
 			if err == nil {
 				t.Fatalf("a roster with the endpoint %q verified", endpoint)
 			}
@@ -115,7 +115,7 @@ func TestInstallRejectsAnHTTPEndpointAndChangesNothing(t *testing.T) {
 	bad := signUnchecked(t, &Roster{Nodes: []Node{{ID: "a"}, {ID: "b", Listen: []string{"http://10.0.0.6:9443"}}}}, sk, good)
 
 	t.Run("as the first roster", func(t *testing.T) {
-		s, err := OpenStore(t.TempDir(), pub)
+		s, err := OpenStore(t.TempDir(), Keyring{Captain: pub})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -133,13 +133,7 @@ func TestInstallRejectsAnHTTPEndpointAndChangesNothing(t *testing.T) {
 	})
 
 	t.Run("on top of a good one", func(t *testing.T) {
-		s, err := OpenStore(t.TempDir(), pub)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ok, err := s.Install(good, nil); !ok || err != nil {
-			t.Fatalf("setup: %v %v", ok, err)
-		}
+		s := seedStore(t, t.TempDir(), Keyring{Captain: pub}, good)
 		ok, err := s.Install(bad, nil)
 		if ok || err == nil || !strings.Contains(err.Error(), "http://10.0.0.6:9443") {
 			t.Fatalf("Install = %v, %v; want a refusal that names the endpoint", ok, err)
@@ -164,13 +158,7 @@ func TestInstallSegmentRejectsAnHTTPEndpoint(t *testing.T) {
 	pub, sk := keyPair(t)
 	good := signUnchecked(t, &Roster{Nodes: []Node{{ID: "a"}}}, sk, nil)
 	bad := signUnchecked(t, &Roster{Nodes: []Node{{ID: "a", Listen: []string{"http://10.0.0.6:9443"}}}}, sk, good)
-	s, err := OpenStore(t.TempDir(), pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := s.Install(good, nil); !ok || err != nil {
-		t.Fatalf("setup: %v %v", ok, err)
-	}
+	s := seedStore(t, t.TempDir(), Keyring{Captain: pub}, good)
 	n, err := s.InstallSegment([][]byte{bad})
 	if n != 0 || err == nil || !strings.Contains(err.Error(), "http://10.0.0.6:9443") {
 		t.Fatalf("InstallSegment = %d, %v; want a refusal that names the endpoint", n, err)
@@ -193,14 +181,21 @@ func TestVerifyStillAcceptsHTTPSOriginsAndNonListeningNodes(t *testing.T) {
 		{ID: "c", Listen: []string{"https://c.example.net", "https://10.0.0.7:9443/"}},
 		{ID: "d", Listen: []string{}},
 	}}, sk, nil)
-	if _, err := Verify(raw, pub); err != nil {
+	if _, err := Verify(raw, Keyring{Captain: pub}); err != nil {
 		t.Fatalf("a roster with https endpoints and a non-listening node was refused: %v", err)
 	}
-	s, err := OpenStore(t.TempDir(), pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := s.Install(raw, nil); !ok || err != nil {
+	// Install, on top of an existing deployment: the same roster as its
+	// successor, so the v1 transition rule (a fresh node refuses v1) does not
+	// get in the way of what this test is about.
+	base := signUnchecked(t, &Roster{Nodes: []Node{{ID: "a"}, {ID: "b"}}}, sk, nil)
+	next := signUnchecked(t, &Roster{Nodes: []Node{
+		{ID: "a"},
+		{ID: "b", Listen: []string{"https://10.0.0.6:9443"}},
+		{ID: "c", Listen: []string{"https://c.example.net", "https://10.0.0.7:9443/"}},
+		{ID: "d", Listen: []string{}},
+	}}, sk, base)
+	s := seedStore(t, t.TempDir(), Keyring{Captain: pub}, base)
+	if ok, err := s.Install(next, nil); !ok || err != nil {
 		t.Fatalf("Install = %v, %v", ok, err)
 	}
 }

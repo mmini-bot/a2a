@@ -32,7 +32,7 @@ func assertDiskAgreesWithMemory(t *testing.T, s *Store, c *chain) {
 	if _, err := s.Get(onDisk.Seq); err != nil {
 		t.Errorf("current.json on disk names seq %d, whose history file is missing", onDisk.Seq)
 	}
-	fresh, err := OpenStore(filepath.Dir(s.dir), c.pub)
+	fresh, err := OpenStore(filepath.Dir(s.dir), Keyring{Captain: c.pub})
 	if err != nil {
 		t.Fatal(err)
 	}

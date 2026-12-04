@@ -46,11 +46,18 @@ const (
 	headerStart     = "A2A-Blob-Start"
 )
 
+// blobAuthRecheckEvery is how often a running GET re-checks that its message
+// is still live and its peer still in the roster.
+const blobAuthRecheckEvery = time.Second
+
+// errBlobRevoked ends a response whose grant was withdrawn while it streamed.
+var errBlobRevoked = errors.New("the blob grant was withdrawn mid-stream")
+
 type blobSession struct {
-	peer, hash string
-	key        []byte
-	size       int64
-	expires    time.Time
+	peer, hash, msgID string
+	key               []byte
+	size              int64
+	expires           time.Time
 }
 
 // blobState is the blob mover's in-memory state.
@@ -200,14 +207,14 @@ func (n *Node) finishBlob(from, msgID string, part *blob.Partial, how string) er
 		if errors.Is(err, blob.ErrHashMismatch) {
 			n.log.Error("blob hash mismatch; message not AVAILABLE, partial deleted, will transfer again from zero",
 				"msg_id", msgID, "peer", from, "via", how, "err", err.Error())
-			n.st.Audit(map[string]any{"side": "receiver", "event": "blob_hash_mismatch", "msg_id": msgID,
+			n.audit(map[string]any{"side": "receiver", "event": "blob_hash_mismatch", "msg_id": msgID,
 				"peer": from, "hash": part.Hash, "via": how, "err": err.Error()})
 		}
 		return err
 	}
 	n.log.Info("blob verified", "msg_id", msgID, "peer", from, "hash", part.Hash, "size", part.Size,
 		"wire_bytes", part.WireBytes, "sessions", part.Sessions, "via", how)
-	n.st.Audit(map[string]any{"side": "receiver", "event": "blob_verified", "msg_id": msgID, "peer": from,
+	n.audit(map[string]any{"side": "receiver", "event": "blob_verified", "msg_id": msgID, "peer": from,
 		"hash": part.Hash, "size": part.Size, "wire_bytes": part.WireBytes, "via": how})
 	return nil
 }
@@ -215,13 +222,15 @@ func (n *Node) finishBlob(from, msgID string, part *blob.Partial, how string) er
 // markAvailable moves a message to AVAILABLE once every referenced blob is
 // in the verified store.
 func (n *Node) markAvailable(from, msgID string) {
+	bad := ""
 	err := n.st.UpdateIn(from, msgID, func(r *store.InRecord) error {
 		if r.State != envelope.RxAccepted && r.State != envelope.RxBlobWaiting {
 			return fmt.Errorf("state is %s", r.State)
 		}
 		for _, ref := range r.BlobRefs {
-			if !blob.Has(n.dataDir, ref.Hash) {
-				return errors.New("blobs still missing")
+			if ok, why := n.blobStored(ref); !ok {
+				bad = why
+				return errors.New(why)
 			}
 		}
 		r.BlobError, r.BlobVerifiedAt = "", ids.Now()
@@ -230,6 +239,15 @@ func (n *Node) markAvailable(from, msgID string) {
 	})
 	if err == nil {
 		n.log.Info("message available", "msg_id", msgID, "peer", from)
+		return
+	}
+	if bad != "" {
+		// The row stays where it is; the reason is written on it in its own
+		// commit, so the operator and the next transfer attempt both see it.
+		if uerr := n.st.UpdateIn(from, msgID, func(r *store.InRecord) error { r.BlobError = bad; return nil }); uerr != nil {
+			n.log.Warn("could not record why the message is not available", "msg_id", msgID, "peer", from, "err", uerr.Error())
+		}
+		n.log.Warn("message not available: a referenced blob is not usable", "msg_id", msgID, "peer", from, "why", bad)
 	}
 }
 
@@ -255,11 +273,17 @@ type sessionResponse struct {
 }
 
 // mayServe: a blob goes only to a node named as `to` in an unexpired envelope
-// that references it (SPEC 6).
-func (n *Node) mayServe(peerID, hash string) bool {
+// that references it (SPEC 6). The grant is per message: the blob is served
+// for msgID only while that message is unexpired, so a session opened for one
+// message cannot carry another with the same hash, and a message whose peer
+// leaves the roster stops being served.
+func (n *Node) mayServe(peerID, msgID, hash string) bool {
+	if _, ok := n.rosterNode(peerID); !ok {
+		return false // the peer is no longer in the roster
+	}
 	now := time.Now()
 	return len(n.st.ListOut(func(o *store.OutRecord) bool {
-		if o.Peer != peerID || !now.Before(o.Deadline) {
+		if o.MsgID != msgID || o.Peer != peerID || !now.Before(o.Deadline) {
 			return false
 		}
 		for _, h := range o.BlobHashes {
@@ -271,17 +295,31 @@ func (n *Node) mayServe(peerID, hash string) bool {
 	})) > 0
 }
 
-func (n *Node) handleBlobSession(w http.ResponseWriter, r *http.Request) {
-	peerID, body, f, ok := n.readAuthed(w, r)
-	if !ok {
-		return
+// blobStored reports whether the verified store holds the blob with the size
+// the signed envelope declares. A file under the right content address with
+// another size is not that content: it must not be served, and it must not
+// make a message AVAILABLE.
+func (n *Node) blobStored(ref envelope.BlobRef) (bool, string) {
+	fi, err := os.Stat(blob.Path(n.dataDir, ref.Hash))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, "blob missing"
+		}
+		return false, err.Error()
 	}
+	if fi.Size() != ref.Size {
+		return false, fmt.Sprintf("stored blob is %d bytes, the message declares %d", fi.Size(), ref.Size)
+	}
+	return true, ""
+}
+
+func (n *Node) handleBlobSession(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
 	var req sessionRequest
 	if json.Unmarshal(body, &req) != nil || !blob.ValidHash(req.Hash) {
 		http.Error(w, "bad session request", http.StatusBadRequest)
 		return
 	}
-	if !n.mayServe(peerID, req.Hash) || !blob.Has(n.dataDir, req.Hash) {
+	if !n.mayServe(peerID, req.MsgID, req.Hash) || !blob.Has(n.dataDir, req.Hash) {
 		n.log.Warn("blob refused", "peer", peerID, "hash", req.Hash)
 		http.Error(w, "not addressed to you", http.StatusForbidden)
 		return
@@ -311,7 +349,7 @@ func (n *Node) handleBlobSession(w http.ResponseWriter, r *http.Request) {
 			delete(n.blobs.sessions, id)
 		}
 	}
-	n.blobs.sessions[sid] = &blobSession{peer: peerID, hash: req.Hash, key: key, size: fi.Size(), expires: now.Add(blobSessionTTL)}
+	n.blobs.sessions[sid] = &blobSession{peer: peerID, hash: req.Hash, msgID: req.MsgID, key: key, size: fi.Size(), expires: now.Add(blobSessionTTL)}
 	n.blobs.mu.Unlock()
 	n.log.Info("blob session opened", "peer", peerID, "hash", req.Hash, "msg_id", req.MsgID, "size", fi.Size())
 	n.writeSigned(w, r, peerID, f.Nonce, sessionResponse{Session: sid, Hash: req.Hash, Size: fi.Size(), ChunkSize: blob.ChunkSize, Wrap: wrap})
@@ -330,24 +368,31 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 
 // handleBlobGet streams encrypted chunks from the Range start for at most
 // blobServeWindow; the receiver continues with another ranged GET.
-func (n *Node) handleBlobGet(w http.ResponseWriter, r *http.Request) {
-	peerID, _, _, ok := n.readAuthed(w, r)
-	if !ok {
-		return
-	}
+// blobGetSelector rebuilds the signed selector of a blob GET from the request
+// as received, so a captured GET cannot be re-pointed at other bytes by
+// editing its Range header or its session id.
+func blobGetSelector(r *http.Request) string {
+	return auth.Selector("session", r.Header.Get(headerSession), "msg_id", r.URL.Query().Get("msg_id"),
+		"range", r.Header.Get("Range"))
+}
+
+func (n *Node) handleBlobGet(w http.ResponseWriter, r *http.Request, peerID string, _ []byte, _ *auth.Fields) {
 	hash := r.PathValue("hash")
+	sid := r.Header.Get(headerSession)
+	msgID := r.URL.Query().Get("msg_id")
+	rawRange := r.Header.Get("Range")
 	n.blobs.mu.Lock()
-	s, ok := n.blobs.sessions[r.Header.Get(headerSession)]
+	s, ok := n.blobs.sessions[sid]
 	n.blobs.mu.Unlock()
-	if !ok || s.peer != peerID || s.hash != hash || time.Now().After(s.expires) {
+	if !ok || s.peer != peerID || s.hash != hash || s.msgID != msgID || time.Now().After(s.expires) {
 		http.Error(w, "unknown or expired blob session", http.StatusNotFound)
 		return
 	}
-	if !n.mayServe(peerID, hash) {
+	if !n.mayServe(peerID, msgID, hash) {
 		http.Error(w, "not addressed to you", http.StatusForbidden)
 		return
 	}
-	spec, ok := strings.CutPrefix(r.Header.Get("Range"), "bytes=")
+	spec, ok := strings.CutPrefix(rawRange, "bytes=")
 	startS, _, _ := strings.Cut(spec, "-")
 	start, err := strconv.ParseInt(startS, 10, 64)
 	if !ok || err != nil || start < 0 || start >= s.size || start%blob.ChunkSize != 0 {
@@ -371,9 +416,27 @@ func (n *Node) handleBlobGet(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	cw := &countingWriter{w: w}
 	buf := make([]byte, blob.ChunkSize)
-	off, chunks, began := start, 0, time.Now()
+	off, chunks, began, lastAuth := start, 0, time.Now(), time.Now()
 	var serveErr error
 	for off < s.size && time.Since(began) < blobServeWindow {
+		// Every write is bounded, so a peer that stops reading cannot hold the
+		// handler open. The deadline is renewed per chunk: a full serve window
+		// for each write, no more.
+		if err := rc.SetWriteDeadline(time.Now().Add(blobServeWindow)); err != nil {
+			serveErr = err
+			break
+		}
+		// The grant is re-checked while the bytes move, at most once a second:
+		// a message that expires, or a peer removed from the roster, stops
+		// being served inside the same response.
+		if time.Since(lastAuth) >= blobAuthRecheckEvery {
+			if !n.mayServe(peerID, msgID, hash) {
+				serveErr = errBlobRevoked
+				n.log.Warn("blob serve stopped: the grant was withdrawn mid-stream", "peer", peerID, "hash", hash, "msg_id", msgID, "offset", off)
+				break
+			}
+			lastAuth = time.Now()
+		}
 		idx := off / blob.ChunkSize
 		ln := blob.ChunkLen(s.size, idx)
 		if _, serveErr = f.ReadAt(buf[:ln], off); serveErr != nil && serveErr != io.EOF {
@@ -490,7 +553,7 @@ func (n *Node) blobFailed(rec *store.InRecord, err error, backoff bool) {
 
 func (n *Node) fetchMessageBlobs(ctx context.Context, rec *store.InRecord) {
 	for _, ref := range rec.BlobRefs {
-		if blob.Has(n.dataDir, ref.Hash) {
+		if ok, _ := n.blobStored(ref); ok {
 			continue
 		}
 		if err := n.fetchBlob(ctx, rec, ref); err != nil {
@@ -509,6 +572,11 @@ func (n *Node) fetchMessageBlobs(ctx context.Context, rec *store.InRecord) {
 
 // errReceiveBusy: the other transfer direction is writing this blob.
 var errReceiveBusy = errors.New("another transfer is writing this blob")
+
+// maxBlobSessionRenewals bounds how many times one attempt replaces a session
+// the sender no longer knows, so a sender that never keeps one cannot spin the
+// receiver.
+const maxBlobSessionRenewals = 3
 
 // fetchBlob resumes (or starts) one blob transfer from its committed offset.
 func (n *Node) fetchBlob(ctx context.Context, rec *store.InRecord, ref envelope.BlobRef) error {
@@ -563,10 +631,19 @@ func (n *Node) fetchBlob(ctx context.Context, rec *store.InRecord, ref envelope.
 	if err := openSession(); err != nil {
 		return err
 	}
+	renewed := 0
 	for part.Offset < ref.Size {
 		began := time.Now()
-		body, start, status, err := n.blobGet(ctx, p, ref.Hash, sid, part.Offset)
+		before := part.Offset
+		body, start, status, err := n.blobGet(ctx, p, ref.Hash, rec.MsgID, sid, part.Offset)
 		if status == http.StatusNotFound {
+			// A session the sender no longer knows is renewed, a bounded
+			// number of times: an expired session is worth one new one, a
+			// sender that keeps forgetting is not worth an endless loop.
+			renewed++
+			if renewed > maxBlobSessionRenewals {
+				return fmt.Errorf("the sender forgot the blob session %d times in one attempt", renewed)
+			}
 			if err := openSession(); err != nil {
 				return err
 			}
@@ -585,6 +662,13 @@ func (n *Node) fetchBlob(ctx context.Context, rec *store.InRecord, ref envelope.
 		if ferr != nil {
 			n.exchangeFailed(rec.From, "blob-get", began, ferr)
 			return ferr
+		}
+		if part.Offset == before {
+			// A clean end of stream that committed nothing: the sender has no
+			// more bytes at this offset. Asking again would spin.
+			err := fmt.Errorf("the sender ended the response with no progress at offset %d of %d", part.Offset, ref.Size)
+			n.exchangeFailed(rec.From, "blob-get", began, err)
+			return err
 		}
 		n.exchangeOK(rec.From, "blob-get")
 	}
@@ -606,7 +690,7 @@ func (b *semBody) Close() error {
 }
 
 // blobGet opens one ranged GET; it holds an outbound session slot until closed.
-func (n *Node) blobGet(ctx context.Context, p *peer, hash, sid string, off int64) (io.ReadCloser, int64, int, error) {
+func (n *Node) blobGet(ctx context.Context, p *peer, hash, msgID, sid string, off int64) (io.ReadCloser, int64, int, error) {
 	rn, ok := n.rosterNode(p.id)
 	if !ok || len(rn.Listen) == 0 {
 		return nil, 0, 0, errors.New("sender has no listen address")
@@ -625,12 +709,14 @@ func (n *Node) blobGet(ctx context.Context, p *peer, hash, sid string, off int64
 			lastErr = err
 			continue
 		}
-		u, err := url.Parse(strings.TrimRight(base, "/") + path)
+		u, err := url.Parse(strings.TrimRight(base, "/") + path + "?msg_id=" + url.QueryEscape(msgID))
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		hdr, _ := auth.SignRequest(n.keys, http.MethodGet, path, nil, p.id)
+		// The range, the session and the message are signed with the request.
+		sel := auth.Selector("session", sid, "msg_id", msgID, "range", fmt.Sprintf("bytes=%d-", off))
+		hdr, _ := auth.SignRequestSelector(n.keys, http.MethodGet, path, sel, nil, p.id)
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		req.Header.Set(auth.HeaderName, hdr)
 		req.Header.Set(headerSession, sid)

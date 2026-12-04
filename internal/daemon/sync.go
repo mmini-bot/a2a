@@ -10,11 +10,13 @@ import (
 	"runtime/debug"
 	"time"
 
+	"a2a/internal/auth"
 	"a2a/internal/blob"
 	"a2a/internal/envelope"
 	"a2a/internal/exchange"
 	"a2a/internal/identity"
 	"a2a/internal/ids"
+	"a2a/internal/jcs"
 	"a2a/internal/pairmode"
 	"a2a/internal/store"
 )
@@ -63,23 +65,31 @@ func wrapForSend(recs []*store.OutRecord) []envelope.Wrapper {
 // markAttempt records one more attempt on each record and wraps it. The
 // initiator calls it after the exchange went out (see syncOnce); the responder
 // calls it as it builds a response that is written straight away.
+//
+// The count is a fact about the wire, so it is always recorded. The state is
+// not: the record handed in may be a snapshot taken before the call, and by
+// now a receipt, an agent's ack or the sweeper may have advanced the row past
+// IN_FLIGHT. Writing IN_FLIGHT after that would hide the advance and let the
+// message be offered again.
 func (n *Node) markAttempt(recs []*store.OutRecord, path string) []envelope.Wrapper {
 	wraps := make([]envelope.Wrapper, 0, len(recs))
 	for _, o := range recs {
 		var w envelope.Wrapper
-		err := n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
+		werr := n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
 			now := ids.Now()
 			r.Attempts++
 			if r.FirstAttemptAt == "" {
 				r.FirstAttemptAt = now
 			}
 			r.LastAttemptAt, r.Path = now, path
-			r.SetState(envelope.InFlight, fmt.Sprintf("attempt %d (%s)", r.Attempts, path))
+			if r.State == envelope.InFlight || r.State.Undelivered() {
+				r.SetState(envelope.InFlight, fmt.Sprintf("attempt %d (%s)", r.Attempts, path))
+			}
 			w = envelope.Wrapper{Attempt: r.Attempts, SentAt: now, Envelope: r.Envelope}
 			return nil
 		})
-		if err == nil {
-			n.st.Audit(map[string]any{"side": "sender", "event": "attempt", "msg_id": o.MsgID, "peer": o.Peer,
+		if n.outboxWritten(o.MsgID, "attempt", werr) {
+			n.audit(map[string]any{"side": "sender", "event": "attempt", "msg_id": o.MsgID, "peer": o.Peer,
 				"attempt": w.Attempt, "path": path})
 			wraps = append(wraps, w)
 		}
@@ -87,15 +97,31 @@ func (n *Node) markAttempt(recs []*store.OutRecord, path string) []envelope.Wrap
 	return wraps
 }
 
+// outboxWritten reads the answer of an outbox write (store.PutOut or
+// UpdateOut) the way SPEC 5 requires: nil, or store.ErrNotDurable (the record
+// is in place and a restart will load it, but it is not proven durable), means
+// the write took effect; the second is logged once, at WARN, naming the
+// message. Any other error means it did not take effect.
+func (n *Node) outboxWritten(msgID, what string, err error) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, store.ErrNotDurable) {
+		n.log.Warn("outbox record written, but not proven durable", "msg_id", msgID, "write", what, "err", err.Error())
+		return true
+	}
+	return false
+}
+
 // requeue returns in-flight records whose exchange failed.
 func (n *Node) requeue(recs []*store.OutRecord, why string) {
 	for _, o := range recs {
-		_ = n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
+		n.outboxWritten(o.MsgID, "requeue", n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
 			if r.State == envelope.InFlight {
 				r.SetState(n.initialState(r.Peer), why)
 			}
 			return nil
-		})
+		}))
 	}
 }
 
@@ -153,9 +179,28 @@ func (n *Node) syncOnce(ctx context.Context, p *peer) error {
 		if ctx.Err() != nil {
 			return err
 		}
+		var qr *quotaRefusal
 		var busy *busyError
 		var floor time.Duration
-		if errors.As(err, &busy) {
+		switch {
+		case errors.As(err, &qr):
+			// The peer is healthy and asked for less traffic. Back off for the
+			// window it gave, and record no failure: this is not a broken path,
+			// and counting it as one would slowly mark a working peer unreachable.
+			floor = qr.after
+			if floor <= 0 {
+				floor = time.Second
+			}
+			n.mu.Lock()
+			if until := time.Now().Add(floor); until.After(p.notBefore) {
+				p.notBefore = until
+			}
+			p.lastErr = qr.Error()
+			n.mu.Unlock()
+			n.log.Info("peer asked us to slow down (per-sender budget); backing off", "peer", p.id,
+				"retry_in", floor.Round(time.Millisecond).String(), "reason", qr.reason)
+			return err
+		case errors.As(err, &busy):
 			floor = busy.after
 		}
 		n.syncFailed(p, err, floor)
@@ -206,11 +251,7 @@ func (n *Node) syncOnce(ctx context.Context, p *peer) error {
 
 // handleSync is the responder side of POST /v1/sync. Every envelope is
 // committed before the response is written.
-func (n *Node) handleSync(w http.ResponseWriter, r *http.Request) {
-	peerID, body, f, ok := n.readAuthed(w, r)
-	if !ok {
-		return
-	}
+func (n *Node) handleSync(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
 	var req exchange.Request
 	if err := json.Unmarshal(body, &req); err != nil || req.From != peerID || req.To != n.cfg.NodeID {
 		http.Error(w, "bad sync request", http.StatusBadRequest)
@@ -256,40 +297,44 @@ func (n *Node) handleSync(w http.ResponseWriter, r *http.Request) {
 	n.maybeFetchRoster(peerID, req.RosterSeq)
 }
 
-// validateInbound returns a rejection reason ("" if acceptable) and the plaintext.
-func (n *Node) validateInbound(peerID string, e *envelope.Envelope, raw []byte) (string, []byte) {
+// inboundVerdict is the result of validating one inbound envelope: a refusal
+// reason ("" when it is acceptable), the plaintext, and - when the reason is
+// that this node cannot open the ciphertext at all - the key id the payload
+// names, so the answer and the audit can name it.
+type inboundVerdict struct {
+	reason        string
+	plain         []byte
+	keyID         string
+	undeliverable bool
+}
+
+// validateInbound returns a verdict on one inbound envelope.
+func (n *Node) validateInbound(peerID string, e *envelope.Envelope, raw []byte) inboundVerdict {
 	if e.From != peerID {
-		return "from_does_not_match_authenticated_peer", nil
+		return inboundVerdict{reason: "from_does_not_match_authenticated_peer"}
 	}
 	if e.To != n.cfg.NodeID {
-		return "not_addressed_to_this_node", nil // never forwarded (no relay)
+		return inboundVerdict{reason: "not_addressed_to_this_node"} // never forwarded (no relay)
 	}
 	if e.V != envelope.Version {
-		return "unsupported_version", nil
+		return inboundVerdict{reason: "unsupported_version"}
 	}
 	if !envelope.ValidKind(e.Kind) {
-		return "unknown_kind", nil
+		return inboundVerdict{reason: "unknown_kind"}
 	}
-	pub, err := n.signKey(e.From)
-	if err != nil {
-		return "unknown_sender", nil
-	}
-	if e.KeyID != identity.Fingerprint(pub) {
-		return "unknown_key_id", nil
-	}
-	if _, err := envelope.VerifyRaw(raw, pub); err != nil {
-		return "bad_signature", nil
+	if reason, ok := n.checkEnvelopeSignature(e, raw); !ok {
+		return inboundVerdict{reason: reason}
 	}
 	dl, err := ids.Parse(e.Deadline)
 	if err != nil {
-		return "bad_deadline", nil
+		return inboundVerdict{reason: "bad_deadline"}
 	}
 	if time.Now().After(dl.Add(120 * time.Second)) {
-		return "expired", nil
+		return inboundVerdict{reason: "expired"}
 	}
 	for _, ref := range e.PayloadRefs {
 		if !blob.ValidHash(ref.Hash) || ref.Size <= 0 || ref.Size > blob.MaxSize {
-			return "bad_blob_ref", nil
+			return inboundVerdict{reason: "bad_blob_ref"}
 		}
 	}
 	// Everything acceptInbound reads from the payload is checked here, before
@@ -297,19 +342,95 @@ func (n *Node) validateInbound(peerID string, e *envelope.Envelope, raw []byte) 
 	// plaintext, whose hash a sender can sign, so the check cannot be left to
 	// the hash comparison below.
 	if e.Payload == nil {
-		return "missing_payload", nil
+		return inboundVerdict{reason: "missing_payload"}
 	}
 	if e.Payload.ContentType == "" || len(e.Payload.ContentType) > 255 {
-		return "bad_content_type", nil
+		return inboundVerdict{reason: "bad_content_type"}
 	}
-	plain, err := envelope.Open(e.Payload, n.keys.Enc)
+	// The ciphertext names the key it was sealed to. Resolve it against this
+	// node's retained key history: a message queued before a rotation is
+	// sealed to the key of that moment and must still open (SPEC 5, review
+	// finding 20). A key id that is neither the current key nor a retained one
+	// means the message can never be opened here: it is handed back as
+	// undeliverable and named in the audit, never dropped.
+	kid := e.Payload.RcptKey
+	if kid == "" {
+		return inboundVerdict{reason: "payload_key_id_missing"}
+	}
+	key, retained, ok := n.encryptionKey(kid)
+	if !ok {
+		return inboundVerdict{reason: "key_unavailable:" + kid, keyID: kid, undeliverable: true}
+	}
+	if retained {
+		n.log.Info("opened a payload sealed to a retained encryption key", "msg_id", e.MsgID, "peer", peerID, "key_id", kid)
+	}
+	plain, err := envelope.Open(e.Payload, key)
 	if err != nil {
-		return "payload_decrypt_failed", nil
+		return inboundVerdict{reason: "payload_decrypt_failed"}
 	}
 	if envelope.PayloadHash(plain) != e.PayloadHash {
-		return "payload_hash_mismatch", nil
+		return inboundVerdict{reason: "payload_hash_mismatch"}
 	}
-	return "", plain
+	return inboundVerdict{plain: plain}
+}
+
+// checkEnvelopeSignature answers who is allowed to have signed this envelope:
+// the sender's host key, or - when the roster pins one for that agent - the
+// agent's own key. The second half is batch nineteen, part B: the host key is
+// no longer enough to speak for an agent whose key is enrolled, and no key at
+// all is enough for an agent the roster does not give the sender.
+func (n *Node) checkEnvelopeSignature(e *envelope.Envelope, raw []byte) (reason string, ok bool) {
+	host, err := n.signKey(e.From)
+	if err != nil {
+		return "unknown_sender", false
+	}
+	if e.KeyID == identity.Fingerprint(host) {
+		if !isHostIdentity(e.FromAgent) {
+			rn, found := n.rosterNode(e.From)
+			if !found {
+				return "unknown_sender", false
+			}
+			if !rn.HasAgent(e.FromAgent) {
+				return "unknown_agent", false
+			}
+			if _, pinned := rn.AgentKey(e.FromAgent); pinned {
+				return "host_key_not_sufficient_for_agent", false
+			}
+		}
+		if _, err := envelope.VerifyRaw(raw, host); err != nil {
+			return "bad_signature", false
+		}
+		return "", true
+	}
+	// Not the host key. The only other key that may sign for an agent is the one
+	// the signed roster pins for it.
+	if isHostIdentity(e.FromAgent) {
+		return "unknown_key_id", false
+	}
+	rn, found := n.rosterNode(e.From)
+	if !found {
+		return "unknown_sender", false
+	}
+	if !rn.HasAgent(e.FromAgent) {
+		return "unknown_agent", false
+	}
+	pinned, has := rn.AgentKey(e.FromAgent)
+	if !has || pinned == "" {
+		// The agent's key is not enrolled in the signed roster, so no peer can
+		// know it: an envelope signed by it is not authenticated by anything.
+		return "agent_key_not_in_roster", false
+	}
+	agentPub, err := identity.ParseSignKey(pinned)
+	if err != nil {
+		return "agent_key_unreadable", false
+	}
+	if e.KeyID != identity.Fingerprint(agentPub) {
+		return "unknown_key_id", false
+	}
+	if _, err := envelope.VerifyRaw(raw, agentPub); err != nil {
+		return "bad_signature", false
+	}
+	return "", true
 }
 
 // acceptInbound commits one envelope (or recognises a redelivery) and returns
@@ -339,11 +460,22 @@ func (n *Node) acceptInbound(peerID string, w envelope.Wrapper, path string) (an
 			}
 		}
 	}()
-	return n.acceptInboundChecked(peerID, w, path)
+	var fresh time.Time
+	ans = n.acceptInboundChecked(peerID, w, path, &fresh)
+	// Received mail, recorded once, here, for both paths (pathPull and
+	// pathPushedByPeer): only a first acceptance counts - not a redelivery
+	// answered from dedupe, not a rejection, not a retry.
+	if !fresh.IsZero() {
+		n.noteRx(peerID, fresh)
+	}
+	return ans
 }
 
-// acceptInboundChecked is acceptInbound without the panic net.
-func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path string) store.Answer {
+// acceptInboundChecked is acceptInbound without the panic net. When this call
+// committed and accepted the envelope it sets *fresh to the acceptance time
+// the row records (its first_seen), so the running daemon and a reader of the
+// files hold the same time.
+func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path string, fresh *time.Time) store.Answer {
 	e, err := envelope.Parse(w.Envelope)
 	if err != nil {
 		return store.Answer{Status: "rejected", Reason: "malformed_envelope"}
@@ -352,16 +484,25 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 	defer n.acceptMu.Unlock()
 	var prev *store.InRecord
 	_ = n.st.WithInbox(func(tx *store.InboxTx) error {
-		if r, ok := tx.Get(peerID, e.MsgID); ok {
-			r.AttemptsSeen++
-			r.LastSeen = ids.Now()
-			prev = r
-			return tx.Put(r)
+		r, ok := tx.Get(peerID, e.MsgID)
+		if !ok {
+			return nil
 		}
-		return nil
+		prev = r
+		if r.Answer.Status == store.AnswerRetry {
+			// The row is in place but its commit was never proven durable, so
+			// the sender was told to offer it again and nothing was
+			// acknowledged. Handle the envelope once more below instead of
+			// serving the unacknowledged answer; the row (and whatever an
+			// agent has done with it) is kept.
+			return nil
+		}
+		r.AttemptsSeen++
+		r.LastSeen = ids.Now()
+		return tx.Put(r)
 	})
-	if prev != nil {
-		n.st.Audit(map[string]any{"side": "receiver", "event": "redelivery", "msg_id": e.MsgID, "peer": peerID,
+	if prev != nil && prev.Answer.Status != store.AnswerRetry {
+		n.audit(map[string]any{"side": "receiver", "event": "redelivery", "msg_id": e.MsgID, "peer": peerID,
 			"attempts_seen": prev.AttemptsSeen, "sender_attempt": w.Attempt, "answer": prev.Answer.Status})
 		n.log.Info("redelivery answered from dedupe", "msg_id", e.MsgID, "peer", peerID, "attempts_seen", prev.AttemptsSeen)
 		return prev.Answer
@@ -377,22 +518,37 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 	} else {
 		rec.Deadline = now.Add(24 * time.Hour)
 	}
-	reason, plain := n.validateInbound(peerID, e, w.Envelope)
-	if reason != "" {
+	v := n.validateInbound(peerID, e, w.Envelope)
+	if v.reason != "" {
 		rec.Rejected = true
-		rec.Answer = store.Answer{MsgID: e.MsgID, Status: "rejected", Reason: reason}
-		if e.Kind != envelope.KindReceipt && reason != "from_does_not_match_authenticated_peer" {
-			rec.Answer.Receipt, _ = n.makeReceipt(peerID, e.MsgID, envelope.StageRejected, "", reason)
+		status, stage, event := store.AnswerRejected, envelope.StageRejected, "rejected"
+		if v.undeliverable {
+			// Not a rejection of what the sender did: this node cannot open
+			// the ciphertext, and says so with the key id, so the sender stops
+			// retrying and the audit names the key.
+			status, stage, event = store.AnswerUndeliverable, envelope.StageUndeliverable, "undeliverable"
+		}
+		rec.Answer = store.Answer{MsgID: e.MsgID, Status: status, Reason: v.reason}
+		if e.Kind != envelope.KindReceipt && v.reason != "from_does_not_match_authenticated_peer" {
+			rec.Answer.Receipt, _ = n.makeReceipt(peerID, e.MsgID, stage, "", v.reason)
 		}
 		n.commitIn(rec)
-		n.st.Audit(map[string]any{"side": "receiver", "event": "rejected", "msg_id": e.MsgID, "peer": peerID, "reason": reason})
-		n.log.Warn("envelope rejected", "msg_id", e.MsgID, "peer", peerID, "reason", reason)
+		ev := map[string]any{"side": "receiver", "event": event, "msg_id": e.MsgID, "peer": peerID, "reason": v.reason}
+		if v.keyID != "" {
+			ev["key_id"] = v.keyID
+		}
+		n.audit(ev)
+		n.log.Warn("envelope not deliverable", "msg_id", e.MsgID, "peer", peerID, "reason", v.reason, "key_id", v.keyID)
 		return rec.Answer
 	}
+	plain := v.plain
 
 	if e.Kind == envelope.KindReceipt {
 		var rc envelope.Receipt
-		if err := json.Unmarshal(plain, &rc); err != nil {
+		// The receipt is a signed document: read it through the canonicaliser's
+		// parser, so a member name in another case or used twice is refused
+		// here exactly as it is when it is verified.
+		if err := jcs.Unmarshal(plain, &rc); err != nil {
 			rec.Rejected = true
 			rec.Answer = store.Answer{MsgID: e.MsgID, Status: "rejected", Reason: "bad_receipt"}
 		} else {
@@ -403,10 +559,14 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 			if err := n.applyReceipt(peerID, &rc, w.Envelope); err != nil {
 				return n.retryAnswer(e.MsgID, peerID, "receipt effect not stored: "+err.Error())
 			}
+			if prev != nil {
+				rec = prev // a receipt row an earlier attempt left unacknowledged
+			}
 			rec.Answer = store.Answer{MsgID: e.MsgID, Status: store.AnswerAccepted} // a receipt is never receipted
 			if err := n.commitIn(rec); err != nil {
 				return n.retryAnswer(e.MsgID, peerID, "receipt record not stored: "+err.Error())
 			}
+			*fresh = rowTime(rec)
 			return rec.Answer
 		}
 		n.commitIn(rec)
@@ -426,37 +586,59 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 		}
 	}
 
-	// One transaction decides and commits. The duplicate check, the idempotency
-	// claim and the inbox row happen under one hold of the store lock, and the
-	// claim is written before the row, so a row (which agents can see and take)
-	// can only exist if its claim is already durable. If the row write fails,
-	// the claim stays (see below). Nothing is exposed and nothing is
-	// acknowledged until this returns nil.
+	// One commit. The row, its idempotency claim and the state that makes it
+	// runnable are one file and one atomic write (store.InboxTx.Put writes the
+	// claim inside the row), so there is no window in which an agent can take
+	// a task whose claim is missing, and a restart loads either both or
+	// neither. Nothing is exposed and nothing is acknowledged until this
+	// returns nil.
+	//
+	// A row an earlier attempt left unacknowledged (its write was not proven
+	// durable) is not rebuilt from the envelope: it is kept as it is - an
+	// agent may already hold it - and only its answer and receipt are
+	// refreshed, so the retry costs no work and cannot duplicate any.
 	var dupOf *store.IdemRecord
 	err = n.st.WithInbox(func(tx *store.InboxTx) error {
+		if prev != nil {
+			rc2, rerr := n.makeReceipt(peerID, e.MsgID, envelope.StageAccepted, "", "")
+			if rerr != nil {
+				return rerr
+			}
+			prev.AttemptsSeen++
+			prev.LastSeen = ids.Now()
+			prev.Answer = store.Answer{MsgID: e.MsgID, Status: store.AnswerAccepted, Receipt: rc2}
+			if err := tx.Put(prev); err != nil {
+				if errors.Is(err, store.ErrNotDurable) {
+					tx.SetAnswer(prev.From, prev.MsgID, store.Answer{MsgID: e.MsgID, Status: store.AnswerRetry,
+						Reason: "commit not proven durable"})
+				}
+				return err
+			}
+			rec = prev
+			return nil
+		}
 		if e.IdempotencyKey != "" {
-			// A claim whose row never landed (crash between the two writes)
-			// is an orphan and claims nothing.
+			// A claim whose row never landed (older two-file form) is an
+			// orphan and claims nothing.
 			if ir, ok := tx.Idem(peerID, e.IdempotencyKey); ok && ir.MsgID != e.MsgID && !tx.IdemOrphan(ir, now) {
 				dupOf = ir
 			}
 		}
 		fillAccepted(rec, e, plain, dupOf, blobsMissing, rc)
-		if e.IdempotencyKey == "" || dupOf != nil {
-			return tx.Put(rec) // no claim to write
-		}
-		claim := &store.IdemRecord{From: peerID, Key: e.IdempotencyKey, MsgID: e.MsgID, At: now, Deadline: rec.Deadline}
-		if err := tx.PutIdem(claim); err != nil {
-			return err
+		if e.IdempotencyKey != "" && dupOf == nil {
+			// The claim travels with the row: one record, one write.
+			rec.Claim = &store.Claim{Key: e.IdempotencyKey, At: now, Deadline: rec.Deadline}
 		}
 		if err := tx.Put(rec); err != nil {
-			// The claim is not taken back. A failed row write may still have
-			// put the row's file in place (the rename landed but its
-			// directory sync failed), and a restart would load that row:
-			// without its claim it would be a task a retry under a new
-			// message ID could duplicate. Either way the claim is safe: with
-			// no row behind it, it is an orphan (ignored at use, removed at
-			// the next start); with its row, it is the claim the row needs.
+			if errors.Is(err, store.ErrNotDurable) {
+				// The file is in place and a restart would load it, but the
+				// commit is not proven durable: it is not acknowledged. The row
+				// stays in the store, with its claim, so a retry under either
+				// message ID finds it instead of making a second task; the
+				// answer it carries says so.
+				tx.SetAnswer(rec.From, rec.MsgID, store.Answer{MsgID: e.MsgID, Status: store.AnswerRetry,
+					Reason: "commit not proven durable"})
+			}
 			return err
 		}
 		return nil
@@ -467,8 +649,8 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 		// this is not a rejection.
 		return n.retryAnswer(e.MsgID, peerID, err.Error())
 	}
-	n.st.Audit(map[string]any{"side": "receiver", "event": "accepted", "msg_id": e.MsgID, "peer": peerID,
-		"kind": e.Kind, "path": path, "attempt": w.Attempt, "state": rec.State})
+	n.audit(map[string]any{"side": "receiver", "event": "accepted", "msg_id": e.MsgID, "peer": peerID,
+		"kind": e.Kind, "path": path, "attempt": w.Attempt, "state": rec.State, "durability": n.st.Durability()})
 	n.log.Info("envelope accepted", "msg_id", e.MsgID, "peer", peerID, "kind", string(e.Kind), "path", path,
 		"state", string(rec.State), "blobs", len(rec.BlobRefs))
 	if rec.State == envelope.RxAccepted && len(rec.BlobRefs) > 0 {
@@ -482,7 +664,19 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 		n.enqueueReceipt(peerID, e.MsgID, envelope.StageOutcome, outcome,
 			"duplicate idempotency_key, original msg_id "+dupOf.MsgID+": "+detail)
 	}
+	if rec.Answer.Status == store.AnswerAccepted {
+		*fresh = rowTime(rec)
+	}
 	return rec.Answer
+}
+
+// rowTime is the acceptance time an inbox row records (first_seen); a row
+// whose time does not parse - none does, the daemon writes it - counts as now.
+func rowTime(r *store.InRecord) time.Time {
+	if t, err := ids.Parse(r.FirstSeen); err == nil {
+		return t
+	}
+	return time.Now()
 }
 
 // fillAccepted sets the content, state and answer of the row for an envelope
@@ -541,7 +735,7 @@ func (n *Node) applyAnswer(peerID string, a store.Answer) {
 			rc = nil
 		}
 	}
-	_ = n.st.UpdateOut(a.MsgID, func(r *store.OutRecord) error {
+	n.outboxWritten(a.MsgID, "answer", n.st.UpdateOut(a.MsgID, func(r *store.OutRecord) error {
 		if rc != nil {
 			addReceipt(r, a.Receipt, rc)
 		}
@@ -562,6 +756,13 @@ func (n *Node) applyAnswer(peerID string, a store.Answer) {
 				r.Reason = a.Reason
 				r.SetState(envelope.Rejected, "rejected by "+peerID+": "+a.Reason)
 			}
+		case store.AnswerUndeliverable:
+			// Final: the receiver cannot open the ciphertext, so offering it
+			// again would be noise. The reason names the key that is gone.
+			if !r.State.Final() {
+				r.Reason = a.Reason
+				r.SetState(envelope.FailedUndelivered, "undeliverable at "+peerID+": "+a.Reason)
+			}
 		default:
 			// "retry", and any status this version does not know, is never
 			// final: the envelope stays open and is offered again after a
@@ -575,7 +776,7 @@ func (n *Node) applyAnswer(peerID string, a store.Answer) {
 			}
 		}
 		return nil
-	})
+	}))
 }
 
 // nextRetryAt is when to offer an envelope again after its failures-th retry
@@ -597,7 +798,7 @@ func nextRetryAt(failures int, now, deadline time.Time) time.Time {
 // retryAnswer is the answer for an envelope the receiver could not commit.
 func (n *Node) retryAnswer(msgID, peerID, why string) store.Answer {
 	n.log.Warn("could not store; asking the sender to retry", "msg_id", msgID, "peer", peerID, "err", why)
-	n.st.Audit(map[string]any{"side": "receiver", "event": "retry_requested", "msg_id": msgID, "peer": peerID, "reason": why})
+	n.audit(map[string]any{"side": "receiver", "event": "retry_requested", "msg_id": msgID, "peer": peerID, "reason": why})
 	return store.Answer{MsgID: msgID, Status: store.AnswerRetry, Reason: "receiver_store_error"}
 }
 
@@ -612,8 +813,6 @@ func addReceipt(r *store.OutRecord, raw []byte, rc *envelope.Receipt) {
 }
 
 var (
-	// errReceiptApplied: this exact receipt is already recorded on the row.
-	errReceiptApplied = errors.New("receipt already applied")
 	// errReceiptNotApplicable: the receipt can never be applied here (wrong
 	// sender). Retrying cannot help, so it is dropped, as before.
 	errReceiptNotApplicable = errors.New("receipt from a node that was not the receiver")
@@ -631,17 +830,23 @@ func hasReceipt(r *store.OutRecord, raw []byte) bool {
 
 // applyReceipt advances our outbox row from a receipt envelope. It is
 // idempotent: a receipt already on the row changes nothing, so a redelivery
-// adds no stage and moves no timestamp. It returns an error only when the
-// effect could not be stored (a write failure), in which case the caller must
-// not acknowledge the receipt. A receipt that can never apply (unknown
-// message, wrong sender) returns nil: there is nothing to retry.
+// adds no stage and moves no timestamp. It returns an error when the effect
+// could not be stored durably, in which case the caller must not acknowledge
+// the receipt; a redelivery then applies it again, which rewrites the row and
+// so gives the effect another chance to become durable. A receipt that can
+// never apply (unknown message, wrong sender) returns nil: there is nothing to
+// retry.
 func (n *Node) applyReceipt(peerID string, rc *envelope.Receipt, raw []byte) error {
 	err := n.st.UpdateOut(rc.For, func(r *store.OutRecord) error {
 		if r.Peer != peerID {
 			return errReceiptNotApplicable
 		}
 		if hasReceipt(r, raw) {
-			return errReceiptApplied
+			// Already recorded. A previous attempt may have written it without
+			// proving durability (its directory sync failed); returning nil
+			// here rewrites the same row, which is how the retry that follows
+			// an unacknowledged receipt makes the effect durable.
+			return nil
 		}
 		addReceipt(r, raw, rc)
 		switch rc.Stage {
@@ -675,6 +880,11 @@ func (n *Node) applyReceipt(peerID string, rc *envelope.Receipt, raw []byte) err
 				r.Reason = rc.Detail
 				r.SetState(envelope.Rejected, "rejected receipt: "+rc.Detail)
 			}
+		case envelope.StageUndeliverable:
+			if !r.State.Final() {
+				r.Reason = rc.Detail
+				r.SetState(envelope.FailedUndelivered, "undeliverable receipt: "+rc.Detail)
+			}
 		case envelope.StageExpired:
 			if r.State.Undelivered() || r.State == envelope.Accepted || r.State == envelope.BlobWaiting {
 				r.SetState(envelope.Unprocessed, "expired receipt: "+rc.Detail)
@@ -686,9 +896,15 @@ func (n *Node) applyReceipt(peerID string, rc *envelope.Receipt, raw []byte) err
 	case err == nil:
 		n.log.Info("receipt applied", "for", rc.For, "peer", peerID, "stage", rc.Stage, "outcome", rc.Outcome)
 		return nil
-	case errors.Is(err, errReceiptApplied):
-		n.log.Info("receipt already applied", "for", rc.For, "peer", peerID, "stage", rc.Stage)
-		return nil
+	case errors.Is(err, store.ErrNotDurable):
+		// The effect is in place on disk and in memory, but the write that
+		// put it there is not proven durable. It is not acknowledged: a
+		// receipt that exists only until the next crash is a silent loss, and
+		// the dedupe row the caller writes next would swallow the redelivery
+		// that could repair it.
+		n.log.Warn("receipt written, but not proven durable; not acknowledged", "for", rc.For, "peer", peerID,
+			"stage", rc.Stage, "err", err.Error())
+		return err
 	case errors.Is(err, errReceiptNotApplicable), errors.Is(err, store.ErrNotFound):
 		n.log.Warn("receipt not applied", "for", rc.For, "peer", peerID, "stage", rc.Stage, "err", err.Error())
 		return nil
@@ -701,6 +917,7 @@ func (n *Node) applyReceipt(peerID string, rc *envelope.Receipt, raw []byte) err
 // envOpts are the optional envelope header fields.
 type envOpts struct {
 	FromAgent, ToAgent, CorrelationID, InReplyTo, IdempotencyKey string
+	Delegation                                                   string
 	Deadline                                                     time.Time
 	Refs                                                         []envelope.BlobRef
 }
@@ -721,10 +938,17 @@ func (n *Node) makeEnvelope(to string, kind envelope.Kind, plain []byte, content
 	}
 	e := &envelope.Envelope{V: envelope.Version, MsgID: ids.UUIDv7(), From: n.cfg.NodeID, FromAgent: o.FromAgent,
 		To: to, ToAgent: o.ToAgent, Kind: kind, CorrelationID: o.CorrelationID, InReplyTo: o.InReplyTo,
-		IdempotencyKey: o.IdempotencyKey, CreatedAt: ids.Now(), Deadline: ids.Format(o.Deadline),
-		RosterSeq: n.rs.Seq(), Payload: p, PayloadHash: envelope.PayloadHash(plain), PayloadRefs: o.Refs,
-		KeyID: n.keys.KeyID()}
-	raw, err := envelope.Sign(e, n.keys.Sign)
+		IdempotencyKey: o.IdempotencyKey, Delegation: o.Delegation, CreatedAt: ids.Now(), Deadline: ids.Format(o.Deadline),
+		RosterSeq: n.rs.Seq(), Payload: p, PayloadHash: envelope.PayloadHash(plain), PayloadRefs: o.Refs}
+	// The agent the envelope names signs it with its own key when this host
+	// holds one (batch nineteen, part B). The host key still signs for an agent
+	// with no key, unless require_agent_keys says it may not.
+	pub, keyID, err := n.signerFor(o.FromAgent)
+	if err != nil {
+		return nil, nil, err
+	}
+	e.KeyID = keyID
+	raw, err := envelope.Sign(e, pub)
 	return e, raw, err
 }
 
@@ -744,14 +968,80 @@ func (n *Node) enqueueReceipt(peerID, forID, stage, outcome, detail string) {
 		n.log.Error("receipt not created", "for", forID, "err", err.Error())
 		return
 	}
-	e, _ := envelope.Parse(raw)
+	if !n.queueReceipt(peerID, forID, raw) {
+		n.log.Error("receipt not queued", "for", forID, "err", "outbox write failed")
+	}
+}
+
+// queueReceipt puts an already signed receipt envelope in the outbox as a row
+// of its own. It is idempotent by the receipt's message ID: queueing the same
+// receipt twice leaves one row, which is what lets a recorded-but-not-yet-
+// promoted receipt be promoted again after a restart.
+func (n *Node) queueReceipt(peerID, forID string, raw json.RawMessage) bool {
+	e, err := envelope.Parse(raw)
+	if err != nil {
+		n.log.Error("receipt is not an envelope", "for", forID, "err", err.Error())
+		return false
+	}
 	dl, _ := ids.Parse(e.Deadline)
 	o := &store.OutRecord{MsgID: e.MsgID, Peer: peerID, Kind: envelope.KindReceipt, IsReceipt: true, ReceiptFor: forID,
 		PayloadHash: e.PayloadHash, CreatedAt: e.CreatedAt, Deadline: dl, Envelope: raw}
-	o.SetState(n.initialState(peerID), "receipt "+stage)
-	if err := n.st.PutOut(o); err != nil {
-		n.log.Error("receipt not queued", "for", forID, "err", err.Error())
-		return
+	o.SetState(n.initialState(peerID), "receipt")
+	err = n.st.PutOut(o)
+	if err != nil && !errors.Is(err, store.ErrNotDurable) && !errors.Is(err, store.ErrDuplicate) {
+		return false
 	}
 	n.wakePeer(peerID)
+	return true
+}
+
+// commitReceipt answers one local transition and the receipt it owes the sender
+// as one durable write: the inbox row is updated and the signed receipt bytes
+// are stored in it, so a crash after the state change cannot leave the sender
+// with no receipt. flushReceipts then turns the recorded receipt into an outbox
+// row; if that is interrupted the next flush, including the one at start-up,
+// finishes the job.
+//
+// fn may return an error to reject the transition; the receipt is then not
+// recorded.
+func (n *Node) commitReceipt(peerID, forID, stage, outcome, detail string, fn func(r *store.InRecord) error) error {
+	raw, rerr := n.makeReceipt(peerID, forID, stage, outcome, detail)
+	if rerr != nil {
+		// No receipt can be built (the sender is no longer in the roster, say).
+		// The local transition still has to happen: refusing it would leave the
+		// work stuck in a state no agent can move. The sender finds the
+		// message unprocessed at its deadline, and the log says why.
+		n.log.Error("receipt cannot be built for a local transition", "for", forID, "peer", peerID,
+			"stage", stage, "err", rerr.Error())
+		return n.st.UpdateIn(peerID, forID, fn)
+	}
+	if err := n.st.UpdateIn(peerID, forID, func(r *store.InRecord) error {
+		if err := fn(r); err != nil {
+			return err
+		}
+		r.PendingReceipt = raw
+		return nil
+	}); err != nil {
+		return err
+	}
+	n.flushReceipts()
+	return nil
+}
+
+// flushReceipts promotes every receipt an inbox row records as owed into the
+// outbox, then clears the record. Both steps are idempotent, so a crash between
+// them costs at most a repeated promotion that finds its row already there.
+func (n *Node) flushReceipts() {
+	for _, r := range n.st.ListIn(func(r *store.InRecord) bool { return len(r.PendingReceipt) > 0 }) {
+		raw := r.PendingReceipt
+		if !n.queueReceipt(r.From, r.MsgID, raw) {
+			continue // the outbox cannot take it now; the next flush tries again
+		}
+		_ = n.st.UpdateIn(r.From, r.MsgID, func(x *store.InRecord) error {
+			if bytes.Equal(x.PendingReceipt, raw) {
+				x.PendingReceipt = nil
+			}
+			return nil
+		})
+	}
 }

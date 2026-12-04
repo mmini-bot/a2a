@@ -4,6 +4,7 @@
 package config
 
 import (
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net"
@@ -11,9 +12,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"a2a/internal/fsutil"
+	"a2a/internal/identity"
 	"a2a/internal/ids"
+	"a2a/internal/roster"
 )
 
 // ErrDataDirLost is returned when the data directory's volume or marker changed.
@@ -44,10 +48,81 @@ type Config struct {
 	// Advertise is the URL put in the roster for this node (empty: none).
 	Advertise string `json:"advertise"`
 	// APIAddr is the local API bind address; it must be loopback.
-	APIAddr        string `json:"api_addr"`
+	APIAddr string `json:"api_addr"`
+	// CoordinatorKey is the Captain's public key ("captain" in a v2 roster
+	// envelope); it is the one key a node cannot run without, and the only
+	// one a v1 roster needs.
 	CoordinatorKey string `json:"coordinator_key"`
-	Marker         string `json:"marker"`
-	Volume         string `json:"volume"`
+	// MateKey and RecoveryKey are the other two keys of the v2 roster set:
+	// the Mate's key and the offline recovery key. Empty means not pinned;
+	// a v2 roster signed by a key this node does not pin is refused.
+	MateKey     string `json:"mate_key,omitempty"`
+	RecoveryKey string `json:"recovery_key,omitempty"`
+	// CoordinatorKeyNext, MateKeyNext and RecoveryKeyNext are the declared
+	// successors during a key rotation: a node accepts a roster signed by the
+	// successor while both keys are pinned, and installing a roster the
+	// successor signed retires the old key (roster/rotation.json). The
+	// retirement record lives with the roster store, so these pins may be
+	// cleaned up after the rotation completes; until they are, both keys are
+	// accepted for stored history and only the successor signs new rosters.
+	CoordinatorKeyNext string `json:"coordinator_key_next,omitempty"`
+	MateKeyNext        string `json:"mate_key_next,omitempty"`
+	RecoveryKeyNext    string `json:"recovery_key_next,omitempty"`
+	// KeyRotationStart is when the successor keys were pinned (RFC 3339). The
+	// key a successor replaces signs rosters for 24 hours from here; a missing
+	// value means the window cannot be measured, and the old key is refused
+	// (fail closed). A value that cannot be read refuses the start.
+	KeyRotationStart string `json:"key_rotation_start,omitempty"`
+	// RequireAgentKeys turns the migration fallback off (batch nineteen, part
+	// B): with it set, a send as an agent that has no key of its own on this
+	// host is refused instead of being signed by the host key. The default is
+	// off so an existing host keeps working; `a2a doctor` names how many agents
+	// are still on the host key either way.
+	RequireAgentKeys bool `json:"require_agent_keys,omitempty"`
+	// InboxBacklogWarn is how old an unacknowledged inbox message may be
+	// before `a2a doctor` warns about it, as a duration ("12h", "2h"). Empty
+	// means half the protocol's message lifetime. The threshold is per node
+	// because a node that is asked continuously can afford a short one and a
+	// pure worker can use the deadline itself (batch twenty-four, item B).
+	InboxBacklogWarn string `json:"inbox_backlog_warn,omitempty"`
+	Marker           string `json:"marker"`
+	Volume           string `json:"volume"`
+}
+
+// Keyring returns the roster keys this node pins: the coordinator (captain)
+// key, plus the mate and offline recovery keys when they are configured. A
+// node with only the coordinator key can verify v1 rosters and nothing v2.
+func (c *Config) Keyring() (roster.Keyring, error) {
+	var kr roster.Keyring
+	for _, k := range []struct {
+		name string
+		val  string
+		dst  *ed25519.PublicKey
+	}{
+		{"coordinator_key", c.CoordinatorKey, &kr.Captain},
+		{"mate_key", c.MateKey, &kr.Mate},
+		{"recovery_key", c.RecoveryKey, &kr.Recovery},
+		{"coordinator_key_next", c.CoordinatorKeyNext, &kr.CaptainNext},
+		{"mate_key_next", c.MateKeyNext, &kr.MateNext},
+		{"recovery_key_next", c.RecoveryKeyNext, &kr.RecoveryNext},
+	} {
+		if k.val == "" {
+			continue
+		}
+		p, err := identity.ParseSignKey(k.val)
+		if err != nil {
+			return kr, fmt.Errorf("%s: %w", k.name, err)
+		}
+		*k.dst = p
+	}
+	if c.KeyRotationStart != "" {
+		t, err := time.Parse(time.RFC3339, c.KeyRotationStart)
+		if err != nil {
+			return kr, fmt.Errorf("key_rotation_start %q is not an RFC 3339 time: %w", c.KeyRotationStart, err)
+		}
+		kr.RotationStart = t
+	}
+	return kr, nil
 }
 
 const (
@@ -70,7 +145,7 @@ func Init(dataDir string, c *Config) error {
 		}
 	}
 	c.Marker = ids.Random(16)
-	if err := fsutil.WriteFileAtomic(filepath.Join(dataDir, markerFile), []byte(c.Marker+"\n"), 0o600); err != nil {
+	if _, err := fsutil.WriteFileAtomic(filepath.Join(dataDir, markerFile), []byte(c.Marker+"\n"), 0o600); err != nil {
 		return err
 	}
 	vol, err := volumeID(dataDir)
@@ -78,7 +153,8 @@ func Init(dataDir string, c *Config) error {
 		return err
 	}
 	c.Volume = vol
-	return fsutil.WriteJSONAtomic(filepath.Join(dataDir, configFile), c, 0o600)
+	_, err = fsutil.WriteJSONAtomic(filepath.Join(dataDir, configFile), c, 0o600)
+	return err
 }
 
 func isLoopback(host string) bool {

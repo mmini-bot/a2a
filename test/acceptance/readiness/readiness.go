@@ -62,6 +62,7 @@ type Peer struct {
 	EvidenceAgeS  int64  `json:"evidence_age_s"`
 	PeerRosterSeq uint64 `json:"peer_roster_seq"`
 	FirstContact  bool   `json:"first_contact_done"`
+	Durability    string `json:"durability"`
 }
 
 // Side is what the bench knows about one host at one moment.

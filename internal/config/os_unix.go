@@ -25,6 +25,11 @@ func volumeID(dir string) (string, error) {
 type Lock struct{ f *os.File }
 
 // AcquireLock takes an exclusive, non-blocking lock on path.
+// ErrLocked means another daemon already holds this data directory. It is a
+// configuration error (exit 78), but not a refused configuration: nothing is
+// wrong with the files, so a restart marker is left alone (batch twenty-nine).
+var ErrLocked = errors.New("another a2a daemon holds the lock on this data directory")
+
 func AcquireLock(path string) (*Lock, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -32,7 +37,7 @@ func AcquireLock(path string) (*Lock, error) {
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
-		return nil, errors.New("another a2a daemon holds the lock on this data directory")
+		return nil, ErrLocked
 	}
 	return &Lock{f: f}, nil
 }

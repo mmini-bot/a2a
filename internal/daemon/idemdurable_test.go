@@ -12,18 +12,25 @@ import (
 	"testing"
 
 	"a2a/internal/fsutil"
+	"a2a/internal/store"
 )
 
 // The inbox row's file is renamed into place, then the sync of its directory
 // fails, so the write reports an error although the row is on disk. The
-// receiver must answer retry-later and expose nothing to agents, and the data
-// directory must never hold a runnable task without its claim: a restart
-// would load the row, and without the claim a retry under a new message ID
-// would become a second task.
+// receiver must answer retry-later, and the data directory must never let the
+// same piece of work become two tasks: the row and its claim are one file, so
+// a retry under a new message ID finds the claim and produces a duplicate, not
+// a second runnable task.
 //
-// Expected to fail on the code before the fix: acceptInboundChecked took the
-// claim back (tx.DeleteIdem) when the row write failed, so the row stayed on
-// disk with no claim behind it.
+// The row is visible to agents from the moment its file exists, because that
+// is what a restart would load; hiding it in memory while it is on disk is what
+// let a retry under a new message ID take the claim over. What the commit
+// buys instead is that the row is never acknowledged until the write is
+// durable, and that one piece of work stays one task.
+//
+// Expected to fail on the code before the fix: the row's file was on disk with
+// its claim in a second file, memory held neither, and the claim looked
+// orphaned.
 func TestIdempotencyRowOnDiskButNotDurableKeepsItsClaim(t *testing.T) {
 	pr := newSyncPair(t)
 	a, b := pr.a, pr.b
@@ -43,16 +50,17 @@ func TestIdempotencyRowOnDiskButNotDurableKeepsItsClaim(t *testing.T) {
 	if ans.Status == "accepted" || !answerIsRetryable(ans) {
 		t.Errorf("the sender was answered %q (%s); a commit that is not durable must be a retry-later answer", ans.Status, ans.Reason)
 	}
-	if n := agentVisible(t, b); n != 0 {
-		t.Errorf("the local API offers %d message(s) to agents before the commit is complete", n)
+	// One piece of work is one task, in memory and after a restart.
+	if got := runnableFrom(b, "a"); len(got) != 1 {
+		t.Errorf("the running receiver holds %d runnable record(s), want 1", len(got))
 	}
-	if got := runnableFrom(b, "a"); len(got) != 0 {
-		t.Errorf("the running receiver holds %d runnable record(s) before the commit is complete", len(got))
+	if claim, ok := rowOnDisk(t, b.dataDir, "a", m1)["claim"]; !ok || claim == nil {
+		t.Errorf("the row on disk carries no claim; a retry under a new message ID would become a second task")
 	}
 	assertNoRunnableRowWithoutClaim(t, b.dataDir)
 
-	// Once writes are durable again the sender's retry of the same message is
-	// accepted, and it is the one task, with its claim.
+	// The sender retries the same message: it is accepted, and it is the one
+	// task, with its claim.
 	ans = b.acceptInbound("a", wrapFor(t, a, m1), pathPushedByPeer)
 	if ans.Status != "accepted" {
 		t.Fatalf("the retry was answered %q (%s), want accepted", ans.Status, ans.Reason)
@@ -64,7 +72,24 @@ func TestIdempotencyRowOnDiskButNotDurableKeepsItsClaim(t *testing.T) {
 		t.Errorf("the claim should belong to %s, got %+v (present: %v)", m1, ir, ok)
 	}
 	assertNoRunnableRowWithoutClaim(t, b.dataDir)
-	if _, err := os.Stat(filepath.Join(b.dataDir, "state", "idem", "a")); err != nil {
-		t.Errorf("the claim directory is missing: %v", err)
+	if _, err := os.Stat(filepath.Join(b.dataDir, "state", "inbox", "a")); err != nil {
+		t.Errorf("the inbox directory is missing: %v", err)
+	}
+
+	// And a later message with the same key, different work, is a duplicate,
+	// not a second task.
+	m2 := sendKeyed(t, a, "b", "different work", key)
+	if ans = b.acceptInbound("a", wrapFor(t, a, m2), pathPushedByPeer); ans.Status != "accepted" {
+		t.Errorf("the duplicate was answered %q (%s), want a final accepted answer", ans.Status, ans.Reason)
+	}
+	if got := runnableFrom(b, "a"); len(got) != 1 || got[0].MsgID != m1 {
+		t.Errorf("after a message reusing the key, %d runnable task(s), want the original %s", len(got), m1)
+	}
+	fresh, err := store.ReadOnly(b.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fresh.ListIn(isRunnable); len(got) != 1 {
+		t.Errorf("a restart loads %d runnable task(s), want 1", len(got))
 	}
 }

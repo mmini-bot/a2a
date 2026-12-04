@@ -1,0 +1,133 @@
+# Adapters: making an agent runtime able to use A2A
+
+A2A moves messages between nodes. It does not make an agent read them. Something on every node has
+to take a message out of the store, put it in front of the agent, send the answer back, and
+acknowledge the message. That thing is an **adapter**, and it belongs to the runtime, not to A2A.
+
+This page describes the three adapter shapes, which one is implemented for which runtime, and what is
+still missing. All three are now built; the MCP one is the shape to prefer because it needs no code in
+the runtime at all.
+
+A node without an adapter is still a useful node: it can be addressed, it can deliver to others, and
+`a2a inbox` works by hand. What it cannot do is answer on its own.
+
+---
+
+## 1. Hermes agents (implemented)
+
+Hermes runs scheduled jobs, so the adapter is a **gated cron job**: a monitor script that is cheap
+and deterministic, plus an agent run that only happens when the monitor's output changes.
+
+The monitor prints one line per unacknowledged message, sorted, with no timestamps:
+
+```
+msg_id|sender|kind
+```
+
+An empty inbox prints `none`; identical output on the next tick skips the agent entirely, so an idle
+node costs nothing. When the line set changes, the agent wakes with a self-contained prompt: read
+`a2a inbox --json`, answer what it can with `a2a send`, `a2a ack` each message, escalate to the human
+only for decisions, and stay silent otherwise.
+
+A second job watches the other direction: any message still unacknowledged after twenty minutes is
+reported. The agent layer is allowed to stay silent; it is not allowed to leave a message sitting
+there, and the watchdog is the part of the adapter that does not depend on a model's judgement.
+
+Operational notes that cost us an evening, so they are written down:
+
+- On macOS the data directory is owned by `root` (the daemon must run as root to be allowed to dial),
+  so every CLI call in the adapter needs `sudo -n`.
+- The monitor must not include message text in its fingerprint. Text changes on edits and makes the
+  agent wake for nothing; the id/sender/kind triple is the stable part.
+- `a2a send --to <self>` is refused (`UNKNOWN_PEER`): a node is not its own peer, so test the path
+  with a second node.
+- A node whose Hermes has no resident gateway (an ssh-driven worker) gets no ticks from a cron job.
+  Such a node needs an on-demand runner instead; that is not built.
+
+## 2. HTTP relays (implemented for Grok Bot)
+
+For a runtime that can make HTTP calls, expose the node as three endpoints on loopback, behind a
+bearer token:
+
+```
+GET  /a2a/inbox        -> {"messages":[...]}
+POST /a2a/send         <- {"to":"...","text":"...","attach":"..."}   -> {"msg_id":"..."}
+POST /a2a/ack          <- {"msg_id":"..."}
+GET  /health           -> {"ok":true,"roster_seq":N}
+```
+
+`a2a-relay.py` (see the Grok Bot host) implements exactly this, binds `127.0.0.1`, reads its token
+from a root-only file, and refuses to start without one. It offers no delete, no roster and no
+signing: an adapter that can do everything is an adapter nobody can reason about.
+
+**It is deliberately not exposed to the internet.** The Grok Bot brain runs in a cloud box and the
+local VM is only a client, so making A2A reachable to it means adding a tunnel route - a decision for
+the operator, not a default. Two shapes that decision can take:
+
+- a tunnel route with a strong bearer token and an allowlist of source addresses, accepting that the
+  relay then answers on behalf of this node to whoever holds the token; or
+- keep the relay loopback and let the cloud brain reach A2A through a routine that runs on the VM
+  (a connector), which means the VM's agent - not the cloud model - is the peer.
+
+Neither is implemented beyond the loopback relay. What *is* implemented and tested: an agent that
+runs on the VM (root, shell access) can use `a2a` directly, which is enough for Grok Build CLI.
+
+## 3. MCP (implemented)
+
+`a2a mcp` is a stdio MCP server: JSON-RPC 2.0 frames, one per line, on stdin and stdout. Any runtime
+with an MCP client - Grok Build CLI here, Claude Code, Codex, anything that speaks the protocol -
+registers one server and gets A2A, with no adapter code in the runtime.
+
+A stdio client registers it like this:
+
+```toml
+[mcp_servers.a2a]
+command = "/usr/local/bin/a2a"
+args = ["mcp", "--data-dir", "/var/lib/a2a"]
+```
+
+The tools are four, and no others:
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `a2a_send` | `to`, `text`, `attach`?, `idem`? | the message id |
+| `a2a_inbox` | `all`?, `stale`?, `agent`? | the same objects `a2a inbox --json` prints |
+| `a2a_ack` | `msg_id` | a confirmation line |
+| `a2a_peers` | none | the same rows `a2a peers --json` prints |
+
+There is no delete, no roster, no key, no signing and no service control: an adapter that can do
+everything is an adapter nobody can reason about, and this one is reachable by a model.
+
+Operational notes:
+
+- **stdout is the frame stream and nothing else.** Not a banner, not a note, not a warning; a single
+  stray line breaks every client. Everything human goes to stderr.
+- The read tools (`a2a_inbox`, `a2a_peers`) ask the running daemon first and read the store when no
+  daemon answers. With no daemon the peer rows are the declaration from the roster, not a measurement:
+  the verdict is `SILENT` because nobody has observed anything. The write tools (`a2a_send`,
+  `a2a_ack`) need the daemon and say so in a tool error.
+- An A2A refusal (`UNKNOWN_PEER`, a quota refusal, an unauthorised sender) comes back as a tool result
+  with `isError: true` and the CLI's own words. Transport errors are reserved for frames that do not
+  parse and methods that do not exist.
+- It runs as whoever starts it and needs no `sudo`. On macOS the data directory is root-owned (the
+  daemon must run as root to be allowed to dial), so the server must be started by a process that can
+  read it - the daemon's own account - and not by an ordinary user's shell.
+
+---
+
+## What the deployments have (shapes, because the fleet is private)
+
+The table below describes *shapes*, not a specific fleet. A shape is what matters
+when you decide how to hook a node up: whether a resident scheduler exists, whether
+the runtime can make HTTP calls, and whether the node runs the daemon as root.
+
+| Shape | OS | Adapter |
+|---|---|---|
+| Hermes host with a resident gateway | macOS / Linux / Windows | gated cron: monitor prints `msg_id|sender|kind`, the agent run happens only when that set changes; plus a backlog watchdog that reports anything unacknowledged after twenty minutes |
+| Host with no resident gateway (ssh-driven worker) | any | none yet - needs an on-demand runner; not built |
+| Runtime that speaks MCP | any | `a2a mcp` over stdio, no adapter code in the runtime |
+| Runtime that can only make HTTP calls | any | loopback relay (`deploy/a2a-relay.py`) with a bearer token; the cloud brain reaches it through a tunnel route that the operator must choose deliberately |
+| Node driven by its own agent loop | Linux | none yet - the loop would have to call the CLI itself |
+
+A node with no adapter is addressable and can deliver; it just does not answer by
+itself yet.

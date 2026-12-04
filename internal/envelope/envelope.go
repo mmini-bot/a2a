@@ -71,24 +71,30 @@ type Payload struct {
 
 // Envelope is the signed envelope (SPEC 5).
 type Envelope struct {
-	V              int       `json:"v"`
-	MsgID          string    `json:"msg_id"`
-	From           string    `json:"from"`
-	FromAgent      string    `json:"from_agent,omitempty"`
-	To             string    `json:"to"`
-	ToAgent        string    `json:"to_agent,omitempty"`
-	Kind           Kind      `json:"kind"`
-	CorrelationID  string    `json:"correlation_id,omitempty"`
-	InReplyTo      string    `json:"in_reply_to,omitempty"`
-	IdempotencyKey string    `json:"idempotency_key,omitempty"`
-	CreatedAt      string    `json:"created_at"`
-	Deadline       string    `json:"deadline"`
-	RosterSeq      uint64    `json:"roster_seq"`
-	Payload        *Payload  `json:"payload,omitempty"`
-	PayloadHash    string    `json:"payload_hash"`
-	PayloadRefs    []BlobRef `json:"payload_refs,omitempty"`
-	KeyID          string    `json:"key_id"`
-	Sig            string    `json:"sig"`
+	V              int    `json:"v"`
+	MsgID          string `json:"msg_id"`
+	From           string `json:"from"`
+	FromAgent      string `json:"from_agent,omitempty"`
+	To             string `json:"to"`
+	ToAgent        string `json:"to_agent,omitempty"`
+	Kind           Kind   `json:"kind"`
+	CorrelationID  string `json:"correlation_id,omitempty"`
+	InReplyTo      string `json:"in_reply_to,omitempty"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	CreatedAt      string `json:"created_at"`
+	Deadline       string `json:"deadline"`
+	RosterSeq      uint64 `json:"roster_seq"`
+	// Delegation names the re-delegation record whose slice this message
+	// carries (SPEC 7). It is the one link between a message and its
+	// accounting: without it an auditor can read every record but cannot tell
+	// which message moved under which one. Empty when the message carries no
+	// delegation (the non-dispatch path).
+	Delegation  string    `json:"delegation,omitempty"`
+	Payload     *Payload  `json:"payload,omitempty"`
+	PayloadHash string    `json:"payload_hash"`
+	PayloadRefs []BlobRef `json:"payload_refs,omitempty"`
+	KeyID       string    `json:"key_id"`
+	Sig         string    `json:"sig"`
 }
 
 // Wrapper is the unsigned per-attempt transport wrapper.
@@ -161,6 +167,11 @@ const (
 	StageOutcome   = "outcome"
 	StageRejected  = "rejected"
 	StageExpired   = "expired"
+	// StageUndeliverable: the receiver cannot open the payload, because the key
+	// it was sealed to (payload.rcpt_key) is neither its current key nor one it
+	// still retains. The message is returned to the sender rather than
+	// silently dropped (SPEC 5, review finding 20).
+	StageUndeliverable = "undeliverable"
 )
 
 // CanonicalRaw returns the RFC 8785 bytes that are signed: the document
@@ -199,10 +210,14 @@ func Sign(e *Envelope, sk ed25519.PrivateKey) (json.RawMessage, error) {
 	return json.Marshal(e)
 }
 
-// Parse decodes a raw envelope without verifying it.
+// Parse decodes a raw envelope without verifying it. It goes through the
+// canonicaliser's parser (jcs.Unmarshal), not encoding/json alone: a member
+// name in another case, a member the schema does not have, or a name used
+// twice is refused, so this decoder and the signature cannot disagree about
+// what the document says.
 func Parse(raw []byte) (*Envelope, error) {
 	var e Envelope
-	if err := json.Unmarshal(raw, &e); err != nil {
+	if err := jcs.Unmarshal(raw, &e); err != nil {
 		return nil, err
 	}
 	if e.MsgID == "" || e.From == "" || e.To == "" {
@@ -249,7 +264,7 @@ func VerifyReceipt(raw []byte, signer ed25519.PublicKey, from, to string, encPri
 		return nil, nil, errors.New("receipt payload_hash mismatch")
 	}
 	var rc Receipt
-	if err := json.Unmarshal(plain, &rc); err != nil {
+	if err := jcs.Unmarshal(plain, &rc); err != nil {
 		return nil, nil, err
 	}
 	return e, &rc, nil

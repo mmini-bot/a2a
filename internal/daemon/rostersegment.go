@@ -3,6 +3,7 @@ package daemon
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"a2a/internal/exchange"
 	"a2a/internal/roster"
@@ -86,7 +87,9 @@ func (n *Node) applyRosterSegment(peerID string, seg *exchange.RosterSegment) {
 		return
 	}
 	if installed > 0 {
-		n.log.Info("roster advanced by a carried segment", "peer", peerID, "versions", installed, "seq", n.rs.Seq())
+		r, _ := n.rs.Current()
+		n.log.Info("roster advanced by a carried segment", "peer", peerID, "versions", installed, "seq", n.rs.Seq(),
+			"roster_v", r.RosterV, "epoch", r.Epoch, "recovery", r.Recovery, "signers", strings.Join(r.Signers, ","))
 		if n.ctx != nil {
 			n.ensurePeers()
 		}
