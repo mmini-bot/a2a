@@ -476,20 +476,68 @@ func (r *InRecord) SetState(st envelope.ReceiverState, why string) {
 
 // PutOut commits a new outbox row (with its audit line).
 func (s *Store) PutOut(r *OutRecord) error {
+	_, _, err := s.putOut(r, false)
+	return err
+}
+
+// FindOutByIdem returns the oldest outbox row that carries key. The empty key
+// matches nothing: a send without an idempotency key is always a new message.
+// Receipt rows are not candidates. The returned row is a copy.
+func (s *Store) FindOutByIdem(key string) (*OutRecord, bool) {
+	if key == "" {
+		return nil, false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.out[r.MsgID]; ok {
-		return ErrDuplicate
+	r := s.outByIdem(key)
+	if r == nil {
+		return nil, false
 	}
-	err := s.writeChecked(s.outPath(r.MsgID), r)
+	return cloneOut(r), true
+}
+
+// PutOutNew commits r, unless r.IdempotencyKey is already present on an outbox
+// row. In that case it writes nothing and returns the existing row. An empty
+// key always inserts. The check and the insert share the store lock so two
+// retries cannot both become a row.
+func (s *Store) PutOutNew(r *OutRecord) (stored *OutRecord, reused bool, err error) {
+	return s.putOut(r, true)
+}
+
+func (s *Store) putOut(r *OutRecord, once bool) (stored *OutRecord, reused bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if once && r.IdempotencyKey != "" {
+		if prev := s.outByIdem(r.IdempotencyKey); prev != nil {
+			return cloneOut(prev), true, nil
+		}
+	}
+	if _, ok := s.out[r.MsgID]; ok {
+		return nil, false, ErrDuplicate
+	}
+	err = s.writeChecked(s.outPath(r.MsgID), r)
 	if err != nil && !errors.Is(err, ErrNotDurable) {
-		return err
+		return nil, false, err
 	}
 	// Written (durably, or in place but not proven durable): memory follows
 	// the disk, because a restart will load the file.
 	s.out[r.MsgID] = cloneOut(r)
 	s.Audit(map[string]any{"side": "sender", "event": "enqueue", "msg_id": r.MsgID, "peer": r.Peer, "kind": r.Kind, "state": r.State})
-	return err
+	return cloneOut(r), false, err
+}
+
+// outByIdem is the oldest non-receipt row with key. Caller holds s.mu.
+func (s *Store) outByIdem(key string) *OutRecord {
+	var best *OutRecord
+	for _, r := range s.out {
+		if r.IsReceipt || r.IdempotencyKey != key {
+			continue
+		}
+		if best == nil || r.MsgID < best.MsgID {
+			best = r
+		}
+	}
+	return best
 }
 
 // GetOut returns a copy of an outbox row.

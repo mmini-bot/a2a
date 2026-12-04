@@ -310,6 +310,18 @@ func runSend(args []string, stdout, stderr io.Writer) error {
 	}
 	var resp localapi.SendResponse
 	if err := c.Do("POST", "/local/v1/send", &req, &resp); err != nil {
+		// A repeated --idem whose body is not the one already queued must say
+		// so, and must still name the original message. The row is unchanged.
+		var le *localapi.Error
+		if errors.As(err, &le) && le.Code == localapi.CodeConflict && le.MsgID != "" {
+			if *js {
+				if jerr := printJSON(stdout, le); jerr != nil {
+					return jerr
+				}
+				return withCode(ExitError, errPrinted)
+			}
+			fmt.Fprintln(stdout, le.MsgID)
+		}
 		return err
 	}
 	if *js {

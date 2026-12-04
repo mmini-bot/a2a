@@ -73,7 +73,9 @@ func TestAcceptanceAndClaimAreOneCommit(t *testing.T) {
 	}
 
 	// The sender re-submits the same work under a new message ID, same key.
-	m2 := sendKeyed(t, a, "b", "the task", key)
+	// Local send would return m1; this id is the one a non-merging sender
+	// would have put on the wire.
+	m2 := mintOutbound(t, a, "b", "the task", key)
 	ans2 := b.acceptInbound("a", wrapFor(t, a, m2), pathPushedByPeer)
 	if ans2.Status != "accepted" {
 		t.Fatalf("the re-submission was answered %q (%s), want accepted", ans2.Status, ans2.Reason)

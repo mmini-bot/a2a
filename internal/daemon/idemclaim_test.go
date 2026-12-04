@@ -13,6 +13,7 @@ package daemon
 // read directly.
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"a2a/internal/envelope"
 	"a2a/internal/ids"
@@ -27,8 +29,10 @@ import (
 	"a2a/internal/store"
 )
 
-// sendKeyed queues a message with an idempotency key (each call is a new
-// message ID, as when a sender retries with a fresh message).
+// sendKeyed queues a message through local send. A second call with the same
+// key and the same body returns the first message id; a different body is a
+// conflict and does not queue another row. Receive-side tests that need a
+// second id for one key use mintOutbound.
 func sendKeyed(t *testing.T, n *reachNode, to, text, key string) string {
 	t.Helper()
 	body := fmt.Sprintf(`{"to":%q,"text":%q,"idempotency_key":%q}`, to, text, key)
@@ -37,6 +41,27 @@ func sendKeyed(t *testing.T, n *reachNode, to, text, key string) string {
 		t.Fatalf("send failed: %v", err)
 	}
 	return out.(*localapi.SendResponse).MsgID
+}
+
+// mintOutbound queues a new outbox row even when key is already in use, so a
+// receive-side test can present two message ids for one idempotency key the
+// way a peer that does not merge local sends would. It does not call apiSend.
+func mintOutbound(t *testing.T, n *reachNode, to, text, key string) string {
+	t.Helper()
+	dl := time.Now().Add(time.Hour)
+	e, raw, err := n.makeEnvelope(to, envelope.KindText, []byte(text), "text/plain; charset=utf-8", envOpts{
+		IdempotencyKey: key, Deadline: dl,
+	})
+	if err != nil {
+		t.Fatalf("mint envelope: %v", err)
+	}
+	o := &store.OutRecord{MsgID: e.MsgID, Peer: to, Kind: envelope.KindText, IdempotencyKey: key,
+		PayloadHash: e.PayloadHash, CreatedAt: e.CreatedAt, Deadline: dl, Envelope: raw}
+	o.SetState(n.initialState(to), "test: a second id for an idempotency key local send would have merged")
+	if err := n.st.PutOut(o); err != nil && !errors.Is(err, store.ErrNotDurable) {
+		t.Fatalf("mint outbox: %v", err)
+	}
+	return e.MsgID
 }
 
 // wrapFor returns the sender's stored envelope for a message, as one exchange
@@ -171,9 +196,10 @@ func TestIdempotencyClaimAndRecordCommitTogether(t *testing.T) {
 	}
 
 	// Step 2: writes work again; the sender comes back with a new message ID
-	// and the same key.
+	// and the same key. Local send would merge that retry, so the second id
+	// is minted the way a peer that already has two ids would present it.
 	restore()
-	m2 := sendKeyed(t, a, "b", "second copy", key)
+	m2 := mintOutbound(t, a, "b", "second copy", key)
 	ans2 := b.acceptInbound("a", wrapFor(t, a, m2), pathPushedByPeer)
 	if ans2.Status != "accepted" {
 		t.Errorf("step 2: the new message was answered %q (%s), want accepted", ans2.Status, ans2.Reason)
@@ -194,8 +220,8 @@ func TestIdempotencyClaimAndRecordCommitTogether(t *testing.T) {
 		t.Errorf("step 2: %d standalone claim file(s) for a live row, want 0", n)
 	}
 
-	// Step 3: the same key again, but different work.
-	m3 := sendKeyed(t, a, "b", "different work entirely", key)
+	// Step 3: the same key again, but different work, under a new message id.
+	m3 := mintOutbound(t, a, "b", "different work entirely", key)
 	ans3 := b.acceptInbound("a", wrapFor(t, a, m3), pathPushedByPeer)
 	if ans3.Status != "accepted" {
 		t.Errorf("step 3: the duplicate was answered %q (%s); the sender must get a final answer", ans3.Status, ans3.Reason)
@@ -252,7 +278,7 @@ func TestIdempotencyFailedRecordDoesNotSwallowTheRetry(t *testing.T) {
 	}
 
 	// A new message with the same key is now the duplicate.
-	m2 := sendKeyed(t, a, "b", "same key again", key)
+	m2 := mintOutbound(t, a, "b", "same key again", key)
 	b.acceptInbound("a", wrapFor(t, a, m2), pathPushedByPeer)
 	if rows = runnableFrom(b, "a"); len(rows) != 1 || rows[0].MsgID != m1 {
 		t.Errorf("after a later message with the same key there should still be one runnable record (%s), got %d", m1, len(rows))

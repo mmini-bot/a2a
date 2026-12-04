@@ -78,7 +78,7 @@ func TestIdempotencyRowOnDiskButNotDurableKeepsItsClaim(t *testing.T) {
 
 	// And a later message with the same key, different work, is a duplicate,
 	// not a second task.
-	m2 := sendKeyed(t, a, "b", "different work", key)
+	m2 := mintOutbound(t, a, "b", "different work", key)
 	if ans = b.acceptInbound("a", wrapFor(t, a, m2), pathPushedByPeer); ans.Status != "accepted" {
 		t.Errorf("the duplicate was answered %q (%s), want a final accepted answer", ans.Status, ans.Reason)
 	}

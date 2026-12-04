@@ -40,6 +40,9 @@ const (
 type Error struct {
 	Code    string `json:"error"`
 	Message string `json:"message"`
+	// MsgID is set when a local send reused an idempotency key for a different
+	// body: the original message is named, and it was not overwritten.
+	MsgID string `json:"msg_id,omitempty"`
 }
 
 func (e *Error) Error() string { return e.Code + ": " + e.Message }
@@ -158,9 +161,9 @@ type PathInfo struct {
 	// started: in memory, like QuotaRefused, and 0 after a restart. LastRx
 	// starts, at daemon start, from the inbox rows those acceptances wrote, so
 	// a restart and the daemonless file view report the same time.
-	LastRx       string `json:"last_rx,omitempty"`
-	MsgsRx       int64  `json:"msgs_rx"`
-	EvidenceAgeS int64  `json:"evidence_age_s"`
+	LastRx        string `json:"last_rx,omitempty"`
+	MsgsRx        int64  `json:"msgs_rx"`
+	EvidenceAgeS  int64  `json:"evidence_age_s"`
 	Verdict       string `json:"verdict"`
 	PeerRosterSeq uint64 `json:"peer_roster_seq,omitempty"`
 	OutboxPending int    `json:"outbox_pending"`

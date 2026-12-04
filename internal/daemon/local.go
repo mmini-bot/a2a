@@ -396,8 +396,26 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 	if ct == "" {
 		ct = "text/plain; charset=utf-8"
 	}
-	var refs []envelope.BlobRef
+	// The body an idempotency key binds is the plaintext and any attached
+	// blobs, addressed to one peer and agent as one kind. Deadline is not part
+	// of it: a retry computes "now + duration" again and must still be the
+	// same message. The hash is taken before the blob is stored so a conflict
+	// does not write a new outbox row or replace the original body.
+	payloadHash := envelope.PayloadHash([]byte(req.Text))
 	var hashes []string
+	if req.Attach != "" {
+		hash, _, err := blob.HashFile(req.Attach)
+		if err != nil {
+			return nil, apiErr(localapi.CodeBadRequest, "attach: %v", err)
+		}
+		hashes = []string{hash}
+	}
+	if req.IdempotencyKey != "" {
+		if existing, ok := n.st.FindOutByIdem(req.IdempotencyKey); ok {
+			return n.idemSendResult(existing, to, toAgent, kind, req.FromAgent, payloadHash, hashes)
+		}
+	}
+	var refs []envelope.BlobRef
 	if req.Attach != "" {
 		hash, size, err := blob.Put(n.dataDir, req.Attach)
 		if err != nil {
@@ -426,13 +444,50 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 	// A row that is in place but not proven durable is queued: a restart loads
 	// it and sends it, so the caller gets the answer of a successful send (and
 	// the daemon logs one WARN). Only a write that did not take effect is
-	// disk_low.
-	if err := n.st.PutOut(o); !n.outboxWritten(e.MsgID, "send", err) {
+	// disk_low. PutOutNew closes the race with another retry of the same key:
+	// the loser does not become a second row.
+	stored, reused, err := n.st.PutOutNew(o)
+	if reused {
+		return n.idemSendResult(stored, to, toAgent, kind, req.FromAgent, e.PayloadHash, hashes)
+	}
+	if !n.outboxWritten(e.MsgID, "send", err) {
 		return nil, apiErr(localapi.CodeDiskLow, "outbox commit failed: %v", err)
 	}
 	n.log.Info("message queued", "msg_id", e.MsgID, "peer", to, "kind", string(kind), "state", string(o.State), "mode", string(mode))
 	n.wakePeer(to)
 	return &localapi.SendResponse{MsgID: e.MsgID, State: string(o.State), Deadline: e.Deadline, Path: n.pathInfo(to)}, nil
+}
+
+// idemSendResult answers a local send whose idempotency key is already queued.
+// The same body returns that message's id and status and does not wake the
+// peer again. A different body, recipient, kind, or sending agent returns the
+// original id as a conflict and does not enqueue or overwrite anything.
+func (n *Node) idemSendResult(existing *store.OutRecord, to, toAgent string, kind envelope.Kind, fromAgent, payloadHash string, blobs []string) (any, error) {
+	if existing.Peer == to && existing.ToAgent == toAgent && existing.Kind == kind &&
+		existing.FromAgent == fromAgent && existing.PayloadHash == payloadHash && sameStrings(existing.BlobHashes, blobs) {
+		return &localapi.SendResponse{
+			MsgID: existing.MsgID, State: string(existing.State),
+			Deadline: ids.Format(existing.Deadline), Path: n.pathInfo(to),
+		}, nil
+	}
+	return nil, &localapi.Error{
+		Code:  localapi.CodeConflict,
+		MsgID: existing.MsgID,
+		Message: fmt.Sprintf("idempotency key %q already belongs to %s; a different body was not sent and the original message was left unchanged",
+			existing.IdempotencyKey, existing.MsgID),
+	}
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (n *Node) apiBlobPut(r *http.Request) (any, error) {
