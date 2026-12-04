@@ -24,10 +24,13 @@ import shutil
 import subprocess
 import sys
 
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 MOD = os.path.dirname(HERE)                 # .../a2a-design/a2a
 OUT = os.path.join(os.path.dirname(MOD), "batch34")
-GOCACHE = "/home/mark/work/a2a-design/.gocache"
+GOCACHE = str(ROOT / ".gocache")
 TREES = "/tmp/a2a-red34"
 
 DOCTOR = "internal/doctor/doctor.go"

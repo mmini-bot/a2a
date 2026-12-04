@@ -21,11 +21,14 @@ import shutil
 import subprocess
 import sys
 
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 MOD = os.path.dirname(HERE)                 # .../a2a-design/a2a
 OUT = os.path.join(os.path.dirname(MOD), "batch33")
 PRE = os.path.join(OUT, "pre-change")
-GOCACHE = "/home/mark/work/a2a-design/.gocache"
+GOCACHE = str(ROOT / ".gocache")
 # The copied trees are scratch: keep them outside the batch directory, which
 # holds only the logs and the artifact.
 TREES = "/tmp/a2a-red33"

@@ -7,10 +7,13 @@ passes with its rule removed is not proved, and this script exits non-zero.
 """
 import os, re, shutil, subprocess, sys
 
-SRC = "/home/mark/work/a2a-design/a2a"
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
+
+SRC = str(ROOT / "a2a")
 WORK = "/tmp/red21"
-LOGS = "/home/mark/work/a2a-design/batch21"
-GOCACHE = "/home/mark/work/a2a-design/.gocache"
+LOGS = str(ROOT / "batch21")
+GOCACHE = str(ROOT / ".gocache")
 ROSTER = "internal/roster/roster.go"
 
 

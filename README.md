@@ -99,7 +99,7 @@ without `A2A_PCAP`, T5 prints the exact commands to use.
 
 ## Data directory
 
-The layout follows DESIGN-v2 2.1:
+The layout follows SPEC 5:
 - `config.json` and `a2a.marker` for the DATA_DIR_LOST check.
 - `keys/`
 - `roster/{current.json,history,incoming}`

@@ -13,10 +13,13 @@ import shutil
 import subprocess
 import sys
 
-SRC = "/home/mark/work/a2a-design/a2a"
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
+
+SRC = str(ROOT / "a2a")
 WORK = "/tmp/red22"
-LOGS = "/home/mark/work/a2a-design/batch22"
-GOCACHE = "/home/mark/work/a2a-design/.gocache"
+LOGS = str(ROOT / "batch22")
+GOCACHE = str(ROOT / ".gocache")
 
 DOCTOR = "internal/doctor/doctor.go"
 SERVICE = "internal/service/service.go"

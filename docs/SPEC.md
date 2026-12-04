@@ -294,6 +294,9 @@ Only for a host where a service genuinely cannot be installed:
 
 ## Superseded
 
+`DESIGN.md`, `DESIGN-v2.md` and `CONVERGENCE.md` are not part of this
+repository. The list is kept so the numbered references stay traceable.
+
 Each line: DESIGN-v2 (or CONVERGENCE) location, then what replaces it.
 
 1. v2 0, 4.5, 15 D1-C: root-signed per-pair relay exception. Removed; no exception exists (D1).

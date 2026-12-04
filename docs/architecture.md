@@ -205,4 +205,4 @@ and no component whose absence stops delivery between two reachable hosts.
   runs across machines, and no NAT boundary has been crossed. macOS has been exercised by the
   operator, and its units are asserted, not loaded, by the test suite.
 - Approval traffic (`access.*`), which is slice 2.
-- The MCP server surface.
+- Windows service installation (the unit is specified; the installer is not written).

@@ -18,9 +18,12 @@ import shutil
 import subprocess
 import sys
 
-SRC = "/home/mark/work/a2a-design/a2a"
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
+
+SRC = str(ROOT / "a2a")
 WORK = "/tmp/red27"
-LOGS = "/home/mark/work/a2a-design/batch27"
+LOGS = str(ROOT / "batch27")
 GOCACHE = "/tmp/red27/.gocache"
 
 TOP_BATCH = re.compile(r"^batch\d+$")
