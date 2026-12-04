@@ -29,6 +29,11 @@ node costs nothing. When the line set changes, the agent wakes with a self-conta
 `a2a inbox --json`, answer what it can with `a2a send`, `a2a ack` each message, escalate to the human
 only for decisions, and stay silent otherwise.
 
+An adapter does not have to tick at all: `a2a inbox --wait 30s --json` holds the loopback
+connection until a matching message exists (or 30s pass), so the same job costs one request per
+arrival instead of one per interval. The answer says which of the two happened in `timed_out`, and
+the wait respects `--agent`, `--all` and `--stale` exactly as an immediate read does.
+
 A second job watches the other direction: any message still unacknowledged after twenty minutes is
 reported. The agent layer is allowed to stay silent; it is not allowed to leave a message sitting
 there, and the watchdog is the part of the adapter that does not depend on a model's judgement.

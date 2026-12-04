@@ -816,6 +816,13 @@ you find yourself chowning `state/` so a command works, the command is calling t
   `--stale` is the other question: only the messages that have been unacknowledged longer than
   the backlog threshold, oldest first, with the sender, the kind and when each became readable.
   Delivered and never read otherwise looks exactly like never delivered.
+  `--wait <duration>` is a long poll: the command blocks until a matching message exists or the
+  duration elapses, then prints the same list it would have printed at once. With messages already
+  present it returns immediately, so the common case pays no latency; with none it costs one
+  connection instead of a re-read every tick. The daemon caps the wait at 60s regardless of the
+  value asked for; `--json` answers (only when `--wait` was used) as `{"messages": [...],
+  "timed_out": bool}`, because an empty array alone cannot say whether nothing arrived or nothing
+  matched.
 - `a2a inbox --stale` and `a2a doctor`'s `inbox_backlog` check are the same set. The threshold
   defaults to half the message lifetime (12h with the default 24h `--deadline`) and is set per
   node in `config.json` as `inbox_backlog_warn` ("2h" for a node that is asked continuously,
