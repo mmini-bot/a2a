@@ -148,6 +148,13 @@ observed only within three probe intervals.
 - **Dedupe:**
   - By (`from`, `msg_id`), kept until `deadline` + 120 s + 1 day.
   - By (`from`, `idempotency_key`), kept 30 days.
+- **Sender-side idempotency:** a local `send` that names an `idempotency_key`
+  binds the plaintext, the attached blobs, the recipient (node and agent) and
+  the kind. A later send with the same key and the same binding returns the
+  original `msg_id` and its state, and creates no second outbox row and no
+  second envelope. A later send with the same key but a different binding is
+  refused with `409` and the original message id: nothing is enqueued and the
+  original row is unchanged. Without a key, every send is a new message.
 - **Receipts:** stages `accepted`, `processed`, `outcome`, `rejected` and
   `expired`, each signed by the receiving node and stored verbatim in the
   sender's audit.
