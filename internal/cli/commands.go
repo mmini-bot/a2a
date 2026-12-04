@@ -381,11 +381,25 @@ func runBlob(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+// waitDuration accepts both spellings a person types for --wait: a duration
+// ("20s", "1m") and a bare number of seconds ("20").
+func waitDuration(s string) (time.Duration, error) {
+	if d, err := time.ParseDuration(s); err == nil {
+		return d, nil
+	}
+	secs, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, fmt.Errorf("want a duration (20s) or a number of seconds")
+	}
+	return time.Duration(secs) * time.Second, nil
+}
+
 func runInbox(args []string, stdout, stderr io.Writer) error {
 	fs, dd, js := newFlags("inbox", stderr)
 	agent := fs.String("agent", "", "only messages for this agent (plus node-wide ones)")
 	all := fs.Bool("all", false, "include taken, completed and expired messages")
 	stale := fs.Bool("stale", false, "only messages unacknowledged longer than the backlog threshold, oldest first")
+	wait := fs.String("wait", "", "block until a matching message exists, or this long (e.g. 20s; capped at 60s)")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
@@ -405,12 +419,48 @@ func runInbox(args []string, stdout, stderr io.Writer) error {
 	case *all:
 		q.Set("all", "1")
 	}
+	// The wait is in whole seconds because the daemon's clock is the one that
+	// decides; a fraction rounds up, so `--wait 500ms` still asks for a poll
+	// rather than for no wait at all.
+	waitS := 0
+	if *wait != "" {
+		d, err := waitDuration(*wait)
+		if err != nil || d <= 0 {
+			return usageErr("--wait %q: want a duration above zero, e.g. 5s or 1m", *wait)
+		}
+		waitS = localapi.ClampInboxWaitS(int((d + time.Second - 1) / time.Second))
+		q.Set("wait", strconv.Itoa(waitS))
+		// The daemon holds the connection for the whole wait, so the client's
+		// own timeout has to outlast it or the wait would look like a dead
+		// daemon a few seconds early.
+		c.HTTP.Timeout = time.Duration(waitS)*time.Second + time.Minute
+	}
 	var res []localapi.Message
-	if err := c.Do("GET", "/local/v1/inbox?"+q.Encode(), nil, &res); err != nil {
+	timedOut := false
+	if waitS > 0 {
+		var wr localapi.InboxWaitResponse
+		if err := c.Do("GET", "/local/v1/inbox?"+q.Encode(), nil, &wr); err != nil {
+			return err
+		}
+		res, timedOut = wr.Messages, wr.TimedOut
+	} else if err := c.Do("GET", "/local/v1/inbox?"+q.Encode(), nil, &res); err != nil {
 		return err
 	}
 	if *js {
+		if waitS > 0 {
+			// A waiter gets the mark with the list: an empty array alone
+			// cannot say whether nothing arrived or nothing matched.
+			if res == nil {
+				res = []localapi.Message{}
+			}
+			return printJSON(stdout, localapi.InboxWaitResponse{Messages: res, TimedOut: timedOut})
+		}
 		return printJSON(stdout, res)
+	}
+	if timedOut {
+		// stdout keeps the shape it always had - the (empty) list - and the
+		// human is told why it is empty on stderr.
+		fmt.Fprintf(stderr, "no matching message within %s\n", *wait)
 	}
 	if *stale {
 		tw := tabwriter.NewWriter(stdout, 2, 4, 2, ' ', 0)

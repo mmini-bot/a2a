@@ -649,6 +649,9 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 		// this is not a rejection.
 		return n.retryAnswer(e.MsgID, peerID, err.Error())
 	}
+	// After the commit, never before: a long poll woken ahead of it reads the
+	// store it was already reading and goes back to sleep.
+	n.inboxWake.notify()
 	n.audit(map[string]any{"side": "receiver", "event": "accepted", "msg_id": e.MsgID, "peer": peerID,
 		"kind": e.Kind, "path": path, "attempt": w.Attempt, "state": rec.State, "durability": n.st.Durability()})
 	n.log.Info("envelope accepted", "msg_id", e.MsgID, "peer", peerID, "kind", string(e.Kind), "path", path,

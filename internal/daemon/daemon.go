@@ -137,6 +137,9 @@ type Node struct {
 	// probes tallies the first probe of each peer after start-up, to print one
 	// diagnostic when every one of them fails (see firstProbeResult).
 	probes *probeWatch
+	// inboxWake wakes the local API's long polls when an inbox row is
+	// committed (internal/daemon/inboxwait.go). Zero value is usable.
+	inboxWake inboxWake
 
 	ctx   context.Context
 	wg    sync.WaitGroup

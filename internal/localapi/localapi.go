@@ -242,6 +242,37 @@ type Message struct {
 	AgeS       int64  `json:"age_s,omitempty"`
 }
 
+// MaxInboxWaitS is the longest GET /local/v1/inbox?wait= may block. A longer
+// request is clamped, not refused: an adapter that asks for ten minutes wants
+// a long poll, and the node's answer to "how long is too long" is this.
+const MaxInboxWaitS = 60
+
+// ClampInboxWaitS applies MaxInboxWaitS to a requested wait, in seconds. A
+// negative value means "do not wait" so that a caller cannot slip a sleep past
+// the cap by asking for less than nothing.
+func ClampInboxWaitS(s int) int {
+	switch {
+	case s <= 0:
+		return 0
+	case s > MaxInboxWaitS:
+		return MaxInboxWaitS
+	}
+	return s
+}
+
+// InboxWaitResponse is GET /local/v1/inbox?wait=<seconds>: the list the caller
+// would have got anyway, plus the one fact a waiter needs and an ordinary read
+// cannot express - whether the wait ended on a message or on its clock. A read
+// without wait still answers the bare array, so nothing that exists today sees
+// a different shape; only a caller that asked to wait sees this object.
+type InboxWaitResponse struct {
+	Messages []Message `json:"messages"`
+	// TimedOut is true when the wait elapsed with nothing matching. Messages
+	// may still be empty with TimedOut false only if the client disconnected,
+	// which has no answer at all.
+	TimedOut bool `json:"timed_out"`
+}
+
 // AckRequest is POST /local/v1/ack.
 type AckRequest struct {
 	MsgID string `json:"msg_id"`

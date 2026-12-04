@@ -238,6 +238,10 @@ func (n *Node) markAvailable(from, msgID string) {
 		return nil
 	})
 	if err == nil {
+		// The row is AVAILABLE now; a waiter that skipped it while the blobs
+		// were in flight must look again (after the commit, like every other
+		// wake).
+		n.inboxWake.notify()
 		n.log.Info("message available", "msg_id", msgID, "peer", from)
 		return
 	}

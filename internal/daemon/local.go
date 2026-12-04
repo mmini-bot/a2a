@@ -524,8 +524,9 @@ func (n *Node) apiBlobGet(r *http.Request) (any, error) {
 
 func (n *Node) apiInbox(r *http.Request) (any, error) {
 	self := agentOf(r)
-	agent, all := r.URL.Query().Get("agent"), r.URL.Query().Get("all") != ""
-	if r.URL.Query().Get("stale") != "" {
+	q := r.URL.Query()
+	agent, all, stale := q.Get("agent"), q.Get("all") != "", q.Get("stale") != ""
+	if stale {
 		// The same scope rules as the inbox itself: one bearer, one agent,
 		// with the operator the one exception (and it is not silent there).
 		if agent != "" && agent != self && self != agenttok.OperatorAgent {
@@ -535,40 +536,114 @@ func (n *Node) apiInbox(r *http.Request) (any, error) {
 		if agent == "" {
 			agent = self
 		}
-		return n.staleInbox(agent), nil
 	}
 	privileged := false
-	if agent != "" && agent != self {
-		// One bearer, one agent - with one exception that is not silent: the
-		// human operator (root on this host, holding run/api.token) may read
-		// any local queue, and the read is audited naming both the reader and
-		// the queue's owner. Looking must not depend on borrowing an agent's
-		// credential, because a borrowed credential makes the audit trail lie
-		// about who read what (Mark's ruling, batch 8; SPEC 9).
-		if self != agenttok.OperatorAgent {
-			return nil, apiErr(localapi.CodeAgentScope,
-				"this bearer is scoped to agent %q and cannot read the queue of %q", self, agent)
+	if !stale {
+		if agent != "" && agent != self {
+			// One bearer, one agent - with one exception that is not silent: the
+			// human operator (root on this host, holding run/api.token) may read
+			// any local queue, and the read is audited naming both the reader and
+			// the queue's owner. Looking must not depend on borrowing an agent's
+			// credential, because a borrowed credential makes the audit trail lie
+			// about who read what (Mark's ruling, batch 8; SPEC 9).
+			if self != agenttok.OperatorAgent {
+				return nil, apiErr(localapi.CodeAgentScope,
+					"this bearer is scoped to agent %q and cannot read the queue of %q", self, agent)
+			}
+			privileged = true
+		} else {
+			// A scoped token sees its own queue plus node-wide messages; it does
+			// not see another agent's mail just because it left the filter empty.
+			agent = self
 		}
-		privileged = true
-	} else {
-		// A scoped token sees its own queue plus node-wide messages; it does
-		// not see another agent's mail just because it left the filter empty.
-		agent = self
 	}
-	now := time.Now()
-	res := []localapi.Message{}
-	for _, m := range n.st.ListIn(opview.InboxFilter(agent, all, now)) {
-		item := opview.InboxItem(m)
-		if len(m.BlobRefs) > 0 && (m.State == envelope.RxAccepted || m.State == envelope.RxBlobWaiting) {
-			item.BlobWait, item.BlobWaitAgeS = n.InboundWait(m, now)
+	// read is the one projection the ordinary answer and every wake of a long
+	// poll share: the wait re-evaluates the same filter, so a message for
+	// another agent cannot end it.
+	read := func(now time.Time) []localapi.Message {
+		if stale {
+			return n.staleInbox(agent)
 		}
-		res = append(res, item)
+		res := []localapi.Message{}
+		for _, m := range n.st.ListIn(opview.InboxFilter(agent, all, now)) {
+			item := opview.InboxItem(m)
+			if len(m.BlobRefs) > 0 && (m.State == envelope.RxAccepted || m.State == envelope.RxBlobWaiting) {
+				item.BlobWait, item.BlobWaitAgeS = n.InboundWait(m, now)
+			}
+			res = append(res, item)
+		}
+		return res
 	}
-	if privileged {
-		n.audit(map[string]any{"side": "receiver", "event": "privileged_read",
-			"reader": self, "owner": agent, "messages": len(res), "all_states": all})
+	// finish is the one exit: the audit names the request once, however many
+	// times the wait looked, and only a request that asked to wait gets the
+	// object that carries the timeout mark.
+	finish := func(res []localapi.Message, waited, timedOut bool) any {
+		if privileged {
+			n.audit(map[string]any{"side": "receiver", "event": "privileged_read",
+				"reader": self, "owner": agent, "messages": len(res), "all_states": all})
+		}
+		if !waited {
+			return res
+		}
+		if res == nil {
+			res = []localapi.Message{}
+		}
+		return &localapi.InboxWaitResponse{Messages: res, TimedOut: timedOut}
 	}
-	return res, nil
+	waitS := 0
+	if v := q.Get("wait"); v != "" {
+		secs, err := strconv.Atoi(v)
+		if err != nil {
+			return nil, apiErr(localapi.CodeBadRequest, "wait must be a whole number of seconds, got %q", v)
+		}
+		waitS = localapi.ClampInboxWaitS(secs)
+	}
+	if waitS == 0 {
+		return finish(read(time.Now()), false, false), nil
+	}
+	res, timedOut, err := n.waitInbox(r.Context(), read, waitS)
+	if err != nil {
+		// The caller left and its connection with it: there is nobody to
+		// answer, and this is not a failure of the inbox.
+		return nil, apiErr(localapi.CodeBadRequest, "the wait ended without an answer: %v", err)
+	}
+	return finish(res, true, timedOut), nil
+}
+
+// waitInbox is the long poll behind GET /local/v1/inbox?wait=. It returns as
+// soon as read finds a row, when the wait elapses, or when the client goes
+// away; timedOut says which of the first two ended it, and a disconnect is an
+// error because it has no answer.
+func (n *Node) waitInbox(ctx context.Context, read func(time.Time) []localapi.Message, waitS int) ([]localapi.Message, bool, error) {
+	deadline := time.Now().Add(time.Duration(waitS) * time.Second)
+	timer := time.NewTimer(time.Duration(waitS) * time.Second)
+	defer timer.Stop()
+	for {
+		// Subscribe before reading. A commit after this line is caught by the
+		// read below or by the closed channel it leaves behind; a commit
+		// before it is already visible to the read.
+		wake := n.inboxWake.wait()
+		if res := read(time.Now()); len(res) > 0 {
+			return res, false, nil
+		}
+		if !time.Now().Before(deadline) {
+			return nil, true, nil
+		}
+		select {
+		case <-wake:
+			// Look again. The arrival may be another agent's message, in which
+			// case the filter still matches nothing and the wait goes on.
+		case <-timer.C:
+			// The clock ran out. One last read catches a commit that landed
+			// between the read above and the timer.
+			if res := read(time.Now()); len(res) > 0 {
+				return res, false, nil
+			}
+			return nil, true, nil
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+	}
 }
 
 // staleInbox lists the messages that have waited past the backlog threshold,
