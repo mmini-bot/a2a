@@ -80,10 +80,22 @@ def safe_id(value: str) -> str:
     return "".join(chars)
 
 
+class ReadDenied(Exception):
+    """A store file exists but this user may not read it.
+
+    Reported separately from "not found" because the two have different fixes:
+    a missing message is the caller's mistake, an unreadable one is a
+    permission problem (the daemon writes its records mode 0600 as root, so a
+    responder running as its own user cannot read them without sudo).
+    """
+
+
 def _read_json(path: Path):
     try:
         with open(path, encoding="utf-8") as fh:
             doc = json.load(fh)
+    except PermissionError as exc:
+        raise ReadDenied("%s: %s" % (path, exc.strerror or "permission denied")) from exc
     except (OSError, ValueError):
         return None
     return doc if isinstance(doc, dict) else None
@@ -492,6 +504,15 @@ def main(argv=None) -> int:
         if args.command == "stats":
             print(format_stats(stats(data_dir, db_path)))
             return 0
+    except ReadDenied as exc:
+        print("a2a-mem: cannot read the store: %s" % exc, file=sys.stderr)
+        print(
+            "a2a-mem: the daemon writes records mode 0600; run this with sudo, "
+            "or point --data-dir at a store you own",
+            file=sys.stderr,
+        )
+        return 2
+
     except LookupError as exc:
         print("a2a-mem: %s" % exc, file=sys.stderr)
         return 1

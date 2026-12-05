@@ -326,6 +326,22 @@ class MemoryTest(unittest.TestCase):
         self.assertIn("The peer answered 7443.", lines[1])
         self.assertTrue(lines[0].startswith("[turn 1, peer mmini2, "))
 
+    @unittest.skipIf(os.geteuid() == 0, "root can read anything")
+    def test_unreadable_store_file_is_not_reported_as_missing(self):
+        # The daemon writes records 0600 as root. A responder running as its own
+        # user gets a permission error, which used to be reported as "not found"
+        # and sent the operator looking for a message that was right there.
+        path = self.write_message("locked-1")
+        path.chmod(0o000)
+        self.addCleanup(path.chmod, 0o600)
+        code, out, err = self.run_main(
+            "record", "--msg-id", "locked-1", "--conclusion", "x",
+            "--data-dir", str(self.data),
+        )
+        self.assertEqual(code, 2, (out, err))
+        self.assertIn("sudo", err)
+        self.assertNotIn("not found", err)
+
     def test_data_dir_flag_is_used_without_the_environment(self):
         # The first version read getattr(args, "data-dir") while argparse stores
         # data_dir, so the flag was ignored and the tool looked in the OS default
