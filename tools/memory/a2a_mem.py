@@ -466,7 +466,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
-    data_dir = resolve_data_dir(getattr(args, "data-dir", None))
+    # argparse turns --data-dir into args.data_dir; reading the dashed name
+    # returns None and silently falls back to the OS default, which is how the
+    # first version of this CLI looked in the wrong store.
+    data_dir = resolve_data_dir(getattr(args, "data_dir", None))
     db_override = getattr(args, "db", None)
     db_path = Path(db_override).expanduser() if db_override else None
 

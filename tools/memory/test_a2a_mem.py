@@ -326,6 +326,23 @@ class MemoryTest(unittest.TestCase):
         self.assertIn("The peer answered 7443.", lines[1])
         self.assertTrue(lines[0].startswith("[turn 1, peer mmini2, "))
 
+    def test_data_dir_flag_is_used_without_the_environment(self):
+        # The first version read getattr(args, "data-dir") while argparse stores
+        # data_dir, so the flag was ignored and the tool looked in the OS default
+        # store. Every other test sets A2A_DATA_DIR, which hid it.
+        os.environ.pop("A2A_DATA_DIR", None)
+        self.write_message("root-1")
+        code, out, err = self.run_main(
+            "record", "--msg-id", "root-1", "--conclusion", "flag only",
+            "--data-dir", str(self.data),
+        )
+        self.assertEqual(code, 0, err)
+        code, out, err = self.run_main(
+            "context", "--msg-id", "root-1", "--data-dir", str(self.data),
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("flag only", out)
+
     def test_limit_returns_the_newest_turns_oldest_first(self):
         parent = None
         for i in range(1, 6):
