@@ -416,6 +416,24 @@ func NewClient(dataDir string) (*Client, error) {
 	return &Client{Addr: addr, Token: tok, HTTP: &http.Client{Timeout: 30 * time.Second}}, nil
 }
 
+// NewClientWithToken is NewClient with the bearer read from tokenFile instead
+// of run/api.token. It exists for a service account that holds an agent bearer
+// but must not be able to read the operator token.
+func NewClientWithToken(dataDir, tokenFile string) (*Client, error) {
+	addr, err := readRunFile(filepath.Join(dataDir, "run", "api.addr"))
+	if err != nil {
+		return nil, err
+	}
+	tok, err := readRunFile(tokenFile)
+	if err != nil {
+		return nil, fmt.Errorf("bearer token: %w", err)
+	}
+	if err := LoopbackProblem(addr); err != nil {
+		return nil, err
+	}
+	return &Client{Addr: addr, Token: tok, HTTP: &http.Client{Timeout: 30 * time.Second}}, nil
+}
+
 // HeaderPID and HeaderStarted are what every local API response says about the
 // process that answered: its pid and its start time. They exist so a reader can
 // tell whether the daemon that answered is the process its supervisor runs

@@ -179,6 +179,15 @@ func printJSON(w io.Writer, v any) error {
 
 func client(dataDir string) (*localapi.Client, error) { return localapi.NewClient(dataDir) }
 
+// clientWithToken reads the bearer from tokenFile when one is named, so a
+// service account can use its agent token without read access to api.token.
+func clientWithToken(dataDir, tokenFile string) (*localapi.Client, error) {
+	if tokenFile == "" {
+		return client(dataDir)
+	}
+	return localapi.NewClientWithToken(dataDir, tokenFile)
+}
+
 func runInit(args []string, stdout, stderr io.Writer) error {
 	fs, dd, _ := newFlags("init", stderr)
 	node := fs.String("node", "", "node id (lowercase)")
@@ -265,6 +274,7 @@ func runSend(args []string, stdout, stderr io.Writer) error {
 	fs.StringVar(&req.Kind, "kind", "msg.text", "msg.text | msg.task | msg.reply | knowledge")
 	fs.StringVar(&req.Text, "text", "", "payload text")
 	textFile := fs.String("text-file", "", "read payload from file ('-' for stdin)")
+	tokenFile := fs.String("token-file", "", "bearer file")
 	fs.StringVar(&req.ContentType, "content-type", "", "payload content type")
 	fs.StringVar(&req.CorrelationID, "corr", "", "correlation id")
 	fs.StringVar(&req.InReplyTo, "reply-to", "", "msg_id this answers")
@@ -304,7 +314,7 @@ func runSend(args []string, stdout, stderr io.Writer) error {
 		req.Text = string(b)
 	}
 	req.DeadlineS = int64(deadline.Seconds())
-	c, err := client(*dd)
+	c, err := clientWithToken(*dd, *tokenFile)
 	if err != nil {
 		return err
 	}
@@ -400,10 +410,11 @@ func runInbox(args []string, stdout, stderr io.Writer) error {
 	all := fs.Bool("all", false, "include taken, completed and expired messages")
 	stale := fs.Bool("stale", false, "only messages unacknowledged longer than the backlog threshold, oldest first")
 	wait := fs.String("wait", "", "block until a matching message exists, or this long (e.g. 20s; capped at 60s)")
+	tokenFile := fs.String("token-file", "", "bearer file")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
-	c, err := client(*dd)
+	c, err := clientWithToken(*dd, *tokenFile)
 	if err != nil {
 		return err
 	}
@@ -487,6 +498,7 @@ func runAck(args []string, stdout, stderr io.Writer) error {
 	fs, dd, js := newFlags("ack", stderr)
 	claim := fs.String("claim-id", "", "per-row claim id")
 	claimOnly := fs.Bool("claim-only", false, "check the claim without taking an AVAILABLE row")
+	tokenFile := fs.String("token-file", "", "bearer file")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -494,12 +506,22 @@ func runAck(args []string, stdout, stderr io.Writer) error {
 	if len(pos) != 1 {
 		return usageErr("usage: a2a ack <msg_id> [--claim-id <uuid>] [--claim-only]")
 	}
-	c, err := client(*dd)
+	c, err := clientWithToken(*dd, *tokenFile)
 	if err != nil {
 		return err
 	}
 	var m localapi.Message
 	if err := c.Do("POST", "/local/v1/ack", &localapi.AckRequest{MsgID: pos[0], ClaimID: *claim, ClaimOnly: *claimOnly}, &m); err != nil {
+		if *js {
+			var e *localapi.Error
+			if errors.As(err, &e) && (e.Code == localapi.CodeNotFound || e.Code == localapi.CodeConflict) {
+				status := http.StatusNotFound
+				if e.Code == localapi.CodeConflict {
+					status = http.StatusConflict
+				}
+				return printJSON(stdout, map[string]any{"status": status, "code": e.Code})
+			}
+		}
 		return err
 	}
 	if *js {
@@ -514,6 +536,7 @@ func runComplete(args []string, stdout, stderr io.Writer) error {
 	outcome := fs.String("outcome", "done", "done | failed | rejected")
 	text := fs.String("text", "", "short outcome text")
 	claim := fs.String("claim-id", "", "per-row claim id")
+	tokenFile := fs.String("token-file", "", "bearer file")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -521,12 +544,23 @@ func runComplete(args []string, stdout, stderr io.Writer) error {
 	if len(pos) != 1 {
 		return usageErr("usage: a2a complete <msg_id> --outcome done|failed|rejected [--text ...] [--claim-id <uuid>]")
 	}
-	c, err := client(*dd)
+	c, err := clientWithToken(*dd, *tokenFile)
 	if err != nil {
 		return err
 	}
 	var m localapi.Message
 	if err := c.Do("POST", "/local/v1/complete", &localapi.CompleteRequest{MsgID: pos[0], Outcome: *outcome, Text: *text, ClaimID: *claim}, &m); err != nil {
+		if *js {
+			var e *localapi.Error
+			if errors.As(err, &e) {
+				status := http.StatusConflict
+				code := e.Code
+				if e.Code == localapi.CodeNotFound {
+					status, code = http.StatusNotFound, "NOT_TAKEN"
+				}
+				return printJSON(stdout, map[string]any{"status": status, "code": code})
+			}
+		}
 		return err
 	}
 	if *js {
@@ -538,10 +572,11 @@ func runComplete(args []string, stdout, stderr io.Writer) error {
 
 func runWhoami(args []string, stdout, stderr io.Writer) error {
 	fs, dd, _ := newFlags("whoami", stderr)
+	tokenFile := fs.String("token-file", "", "bearer file")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
-	c, err := client(*dd)
+	c, err := clientWithToken(*dd, *tokenFile)
 	if err != nil {
 		return err
 	}
@@ -557,11 +592,12 @@ func runStatus(args []string, stdout, stderr io.Writer) error {
 	corr := fs.String("corr", "", "only this correlation id")
 	all := fs.Bool("all", false, "include receipt envelopes")
 	idem := fs.String("idem", "", "look up one answer by its idempotency key")
+	tokenFile := fs.String("token-file", "", "bearer file")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
-	c, err := client(*dd)
+	c, err := clientWithToken(*dd, *tokenFile)
 	if err != nil {
 		return err
 	}
