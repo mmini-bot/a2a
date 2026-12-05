@@ -25,7 +25,6 @@ import (
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/jcs"
-	"github.com/mmini-bot/a2a/internal/notimpl"
 	"github.com/mmini-bot/a2a/internal/quota"
 )
 
@@ -369,10 +368,6 @@ func (r *Roster) Lookup(id string) (*Node, bool) {
 	}
 	return nil, false
 }
-
-// Derive maps the cluster roster file to an unsigned A2A roster. Blocked on
-// SPEC open item 1 (cluster roster format).
-func Derive(clusterRosterPath string) (*Roster, error) { return nil, notimpl.ErrNotImplemented }
 
 // Hash is the sha256 of the canonical signed document: the identical form the
 // signatures cover, with both signature members removed, so a roster's identity

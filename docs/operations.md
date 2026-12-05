@@ -172,8 +172,9 @@ else does not clear the marker. Do not edit files in
 read its fork record refuses to start, and a record whose competing document no longer
 authenticates is refused the same way.
 
-`a2a roster derive` is not implemented in this build (exit 10); the roster file is written
-by hand as above.
+There is no `a2a roster derive`: no cluster-roster file format is defined, and the local
+store holds no peer public keys or listen addresses, so a roster entry cannot be derived
+from traffic. The roster file is written by hand as above.
 
 ## 4a. Re-baseline after an in-place upgrade
 
