@@ -23,7 +23,7 @@ import (
 	"testing"
 	"time"
 
-	"a2a/test/acceptance/readiness"
+	"github.com/mmini-bot/a2a/test/acceptance/readiness"
 )
 
 // binPath is the a2a binary built once by TestMain; observerPath is the T5

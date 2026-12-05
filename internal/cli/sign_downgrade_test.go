@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 func writePreparedDoc(t *testing.T, f *chainFixture, dir string) string {

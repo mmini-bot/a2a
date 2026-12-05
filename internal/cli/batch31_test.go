@@ -23,8 +23,8 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/daemon"
-	"a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/daemon"
+	"github.com/mmini-bot/a2a/internal/fsutil"
 )
 
 // The sentence doctor must print on a journal-only platform, word for word.

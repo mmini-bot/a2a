@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/service"
+	"github.com/mmini-bot/a2a/internal/service"
 )
 
 func TestTheRunRecordCarriesTheProcessThatWroteIt(t *testing.T) {

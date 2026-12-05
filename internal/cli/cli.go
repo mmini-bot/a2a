@@ -9,10 +9,10 @@ import (
 	"runtime/debug"
 	"sort"
 
-	"a2a/internal/config"
-	"a2a/internal/daemon"
-	"a2a/internal/localapi"
-	"a2a/internal/notimpl"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/daemon"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/notimpl"
 )
 
 // Exit codes. 0-7 follow DESIGN-v2 2.3; 10 is "not built yet"; 78 is the
@@ -35,7 +35,7 @@ var Version = "0.1.0-slice1"
 
 // Commit is set at build time with
 //
-//	-ldflags "-X a2a/internal/cli.Commit=<sha>"
+//	-ldflags "-X github.com/mmini-bot/a2a/internal/cli.Commit=<sha>"
 //
 // When it is empty the build information is consulted instead: a binary built
 // inside a Git checkout carries the VCS revision, and a binary built from a

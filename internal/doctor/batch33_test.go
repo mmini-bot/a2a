@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/secretfile"
+	"github.com/mmini-bot/a2a/internal/secretfile"
 )
 
 func secretFilesCheck(t *testing.T, rep *Report) Check {

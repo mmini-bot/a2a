@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 func writeStartFileForTest(t *testing.T, dir, version string, seq uint64, hash string) string {

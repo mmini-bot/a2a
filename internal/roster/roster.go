@@ -21,12 +21,12 @@ import (
 	"sync"
 	"time"
 
-	"a2a/internal/fsutil"
-	"a2a/internal/identity"
-	"a2a/internal/ids"
-	"a2a/internal/jcs"
-	"a2a/internal/notimpl"
-	"a2a/internal/quota"
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/jcs"
+	"github.com/mmini-bot/a2a/internal/notimpl"
+	"github.com/mmini-bot/a2a/internal/quota"
 )
 
 // ErrFork is the hard stop: two rosters with the same seq and different content.

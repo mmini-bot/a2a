@@ -38,9 +38,9 @@ import (
 	"strings"
 	"sync"
 
-	"a2a/internal/fsutil"
-	"a2a/internal/ids"
-	"a2a/internal/jcs"
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/jcs"
 )
 
 const (

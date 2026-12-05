@@ -24,7 +24,7 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/daemon"
+	"github.com/mmini-bot/a2a/internal/daemon"
 )
 
 // runRecord is the shape of run/instance.json, read here as a reader would.

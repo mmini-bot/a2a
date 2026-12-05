@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/enckeys"
-	"a2a/internal/envelope"
-	"a2a/internal/identity"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/enckeys"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // initDataDir creates a node in a fresh directory, the way an operator does.

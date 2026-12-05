@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/localapi"
 )
 
 // launchd follows the marker the daemon owns, not the exit status: it cannot

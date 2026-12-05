@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/config"
-	"a2a/internal/fsutil"
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 func TestKeyRotationOnALiveNode(t *testing.T) {

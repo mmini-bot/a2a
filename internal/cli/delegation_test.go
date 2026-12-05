@@ -13,12 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/delegation"
-	"a2a/internal/envelope"
-	"a2a/internal/identity"
-	"a2a/internal/ids"
-	"a2a/internal/roster"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/delegation"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // delegationFixture is a node with a pinned captain key, one roster holding

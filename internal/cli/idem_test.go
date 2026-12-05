@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/daemon"
+	"github.com/mmini-bot/a2a/internal/daemon"
 )
 
 func TestSendIdemFlagMergesRetries(t *testing.T) {

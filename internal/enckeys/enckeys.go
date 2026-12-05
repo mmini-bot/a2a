@@ -28,10 +28,10 @@ import (
 	"sync"
 	"time"
 
-	"a2a/internal/fsutil"
-	"a2a/internal/identity"
-	"a2a/internal/secretfile"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/secretfile"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // Dir is where retained keys live, under the data directory.

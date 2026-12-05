@@ -26,11 +26,11 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/agenttok"
-	"a2a/internal/enckeys"
-	"a2a/internal/identity"
-	"a2a/internal/quota"
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/enckeys"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/quota"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 // auditEvents returns every audit line whose event is event.

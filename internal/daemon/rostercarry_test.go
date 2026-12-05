@@ -34,8 +34,8 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/auth"
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/auth"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 // Carriage limits the tests assert. One sync exchange may move at most

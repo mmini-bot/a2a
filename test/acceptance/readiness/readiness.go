@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"a2a/internal/exchange"
-	"a2a/internal/pairmode"
-	"a2a/internal/probe"
+	"github.com/mmini-bot/a2a/internal/exchange"
+	"github.com/mmini-bot/a2a/internal/pairmode"
+	"github.com/mmini-bot/a2a/internal/probe"
 )
 
 // The bound on the wait for start-up, from the spec's timing rules, not from a

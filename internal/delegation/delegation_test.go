@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/ids"
 )
 
 const testDataset = "orders"

@@ -22,10 +22,10 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/auth"
-	"a2a/internal/exchange"
-	"a2a/internal/quota"
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/auth"
+	"github.com/mmini-bot/a2a/internal/exchange"
+	"github.com/mmini-bot/a2a/internal/quota"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 // signedProbe sends a correctly signed probe from -> to and returns the answer.

@@ -22,9 +22,9 @@ import (
 	"sync"
 	"time"
 
-	"a2a/internal/envelope"
-	"a2a/internal/fsutil"
-	"a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/ids"
 )
 
 // Answer is the receiver's answer to one envelope; the first answer is stored

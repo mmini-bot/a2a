@@ -13,9 +13,9 @@ import (
 	"fmt"
 	"time"
 
-	"a2a/internal/config"
-	"a2a/internal/opview"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/opview"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 func checkInboxBacklog(rep *Report, dataDir string, cfg *config.Config) {

@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/fsutil"
-	"a2a/internal/service"
-	"a2a/internal/service/servicetest"
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/service"
+	"github.com/mmini-bot/a2a/internal/service/servicetest"
 )
 
 // windowsPlan stages a Windows install under a temporary root: the definition

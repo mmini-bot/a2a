@@ -26,7 +26,7 @@ import (
 	"sync"
 	"time"
 
-	"a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/fsutil"
 )
 
 // The value of the durability field an operator sees (SPEC 5, write durability).

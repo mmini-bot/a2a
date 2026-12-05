@@ -25,7 +25,7 @@ import (
 	"os"
 	"sync"
 
-	"a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/fsutil"
 )
 
 // The kinds of secret file a node holds. The kind only picks the sentence a

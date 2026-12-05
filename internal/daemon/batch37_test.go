@@ -19,11 +19,11 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/agenttok"
-	"a2a/internal/envelope"
-	"a2a/internal/ids"
-	"a2a/internal/localapi"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // inboxWaitFixture is one node with a served local API, the pair it receives

@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/ids"
 )
 
 // connTracker records every peer connection this daemon accepts or dials,

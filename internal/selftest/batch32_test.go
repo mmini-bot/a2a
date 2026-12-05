@@ -29,8 +29,8 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/localapi"
-	"a2a/internal/service"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/service"
 )
 
 func TestMain(m *testing.M) {

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/config"
 )
 
 func TestThresholdIsHalfTheLifetimeUnlessTheNodeSaysOtherwise(t *testing.T) {

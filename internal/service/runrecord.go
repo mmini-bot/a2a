@@ -36,7 +36,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/fsutil"
 )
 
 // RunRecord is what a running daemon says about itself: the process, when it

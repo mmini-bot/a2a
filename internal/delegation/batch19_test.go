@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/ids"
 )
 
 // factsLedger is newLedger plus the fake roster, returned so a test can move it.

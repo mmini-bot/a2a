@@ -9,14 +9,14 @@ import (
 	"fmt"
 	"time"
 
-	"a2a/internal/config"
-	"a2a/internal/envelope"
-	"a2a/internal/ids"
-	"a2a/internal/localapi"
-	"a2a/internal/pairmode"
-	"a2a/internal/probe"
-	"a2a/internal/roster"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/pairmode"
+	"github.com/mmini-bot/a2a/internal/probe"
+	"github.com/mmini-bot/a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // LastRx is when the newest envelope from peer was accepted, as the inbox rows

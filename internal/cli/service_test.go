@@ -22,7 +22,7 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/service"
+	"github.com/mmini-bot/a2a/internal/service"
 )
 
 // fakeServiceRunner records the supervisor commands. Install and uninstall are

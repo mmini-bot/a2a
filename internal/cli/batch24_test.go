@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/service"
+	"github.com/mmini-bot/a2a/internal/service"
 )
 
 // stageResolution points resolution at a temporary root: its unit files, its

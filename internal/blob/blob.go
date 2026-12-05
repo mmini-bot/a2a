@@ -30,8 +30,8 @@ import (
 
 	"golang.org/x/crypto/chacha20poly1305"
 
-	"a2a/internal/fsutil"
-	"a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/ids"
 )
 
 // ChunkSize is the authenticated transfer chunk size.

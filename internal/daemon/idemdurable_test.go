@@ -11,8 +11,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"a2a/internal/fsutil"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // The inbox row's file is renamed into place, then the sync of its directory

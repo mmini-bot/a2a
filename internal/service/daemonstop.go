@@ -14,7 +14,7 @@ import (
 	"strconv"
 	"time"
 
-	"a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/localapi"
 )
 
 // askDaemonToStop asks the daemon whose run files are in dataDir to perform its

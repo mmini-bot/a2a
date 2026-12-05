@@ -19,11 +19,11 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/config"
-	"a2a/internal/identity"
-	"a2a/internal/localapi"
-	"a2a/internal/roster"
-	"a2a/internal/service"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/service"
 )
 
 // batch29Node initialises a data directory that `daemon.Run` accepts: config,

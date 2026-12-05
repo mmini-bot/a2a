@@ -22,9 +22,9 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/envelope"
-	"a2a/internal/fsutil"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // rowOnDisk reads one inbox row's file as a restart would, without going

@@ -16,7 +16,7 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/secretfile"
+	"github.com/mmini-bot/a2a/internal/secretfile"
 )
 
 // fakeWindows is a Windows platform whose ACL lives beside the file: the apply

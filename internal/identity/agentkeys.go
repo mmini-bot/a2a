@@ -31,8 +31,8 @@ import (
 	"sort"
 	"strings"
 
-	"a2a/internal/fsutil"
-	"a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/ids"
 )
 
 // AgentNameRe is the shape an agent name must have: the same rule the roster

@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/localapi"
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 // Every advertised endpoint answers: PASS.

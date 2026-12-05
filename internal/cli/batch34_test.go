@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 // writeStartRecordForRoster is the start record a daemon of this build writes:

@@ -13,7 +13,7 @@ package doctor
 // It never fails. Doctor's exit code is the deployment gate, and a record left
 // by a crash is a fact about the past; the crash itself is somebody else's row.
 
-import "a2a/internal/service"
+import "github.com/mmini-bot/a2a/internal/service"
 
 func checkRunRecord(rep *Report, dataDir string) {
 	const name = "stale_run_record"

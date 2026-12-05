@@ -24,10 +24,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"a2a/internal/delegation"
-	"a2a/internal/identity"
-	"a2a/internal/localapi"
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/delegation"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 // keeperRole is the roster role that designates the Keeper. The A2A roster has

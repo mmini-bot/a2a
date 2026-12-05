@@ -8,11 +8,11 @@ import (
 	"fmt"
 	"sort"
 
-	"a2a/internal/config"
-	"a2a/internal/envelope"
-	"a2a/internal/identity"
-	"a2a/internal/roster"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // Row is the verification result for one sent message.

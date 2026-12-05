@@ -25,16 +25,16 @@ import (
 
 	"crypto/ed25519"
 
-	"a2a/internal/agenttok"
-	"a2a/internal/config"
-	"a2a/internal/enckeys"
-	"a2a/internal/fsutil"
-	"a2a/internal/identity"
-	"a2a/internal/localapi"
-	"a2a/internal/roster"
-	"a2a/internal/secretfile"
-	"a2a/internal/startcheck"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/enckeys"
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/secretfile"
+	"github.com/mmini-bot/a2a/internal/startcheck"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // Statuses, in the words the one-line output uses.

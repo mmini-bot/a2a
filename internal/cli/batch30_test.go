@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/service"
-	"a2a/internal/service/servicetest"
+	"github.com/mmini-bot/a2a/internal/service"
+	"github.com/mmini-bot/a2a/internal/service/servicetest"
 )
 
 func TestConsoleDaemonNeverAsksTheServiceManager(t *testing.T) {

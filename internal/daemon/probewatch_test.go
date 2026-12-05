@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 func TestProbeWatchDecidesAfterTheWholeFirstRound(t *testing.T) {

@@ -22,8 +22,8 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/auth"
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/auth"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 // The JSON for a peer with two endpoints, the first dead and the second

@@ -30,13 +30,13 @@ import (
 	"strings"
 	"time"
 
-	"a2a/internal/config"
-	"a2a/internal/daemon"
-	"a2a/internal/fsutil"
-	"a2a/internal/identity"
-	"a2a/internal/localapi"
-	"a2a/internal/roster"
-	"a2a/internal/service"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/daemon"
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/service"
 )
 
 // Options configures one ceremony run.

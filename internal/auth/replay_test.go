@@ -22,8 +22,8 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/fsutil"
-	"a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/identity"
 )
 
 const receiver = "receiver"

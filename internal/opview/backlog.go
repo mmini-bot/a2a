@@ -16,10 +16,10 @@ import (
 	"strings"
 	"time"
 
-	"a2a/internal/config"
-	"a2a/internal/envelope"
-	"a2a/internal/ids"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 const (

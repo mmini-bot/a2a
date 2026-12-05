@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"a2a/internal/service"
+	"github.com/mmini-bot/a2a/internal/service"
 )
 
 // Service is one service's state inside the fake, as a test inspects it.

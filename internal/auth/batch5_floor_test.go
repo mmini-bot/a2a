@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/identity"
-	"a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/ids"
 )
 
 // requestAt is a captured request signed with an explicit timestamp, as a peer

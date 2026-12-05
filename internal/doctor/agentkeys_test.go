@@ -20,9 +20,9 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/config"
-	"a2a/internal/identity"
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 // doctorFixture writes a one-node data directory: config, keys, and a signed

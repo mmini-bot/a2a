@@ -29,7 +29,7 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/fsutil"
 )
 
 // installChain builds a store from the given versions in order.

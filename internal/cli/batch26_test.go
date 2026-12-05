@@ -21,7 +21,7 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/service"
+	"github.com/mmini-bot/a2a/internal/service"
 )
 
 // oneJSONDocument is the contract: stdout parses as exactly one JSON value.

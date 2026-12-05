@@ -17,9 +17,9 @@ import (
 	"sync"
 	"time"
 
-	"a2a/internal/fsutil"
-	"a2a/internal/identity"
-	"a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/ids"
 )
 
 // HeaderName is the HTTP header that carries the signature.

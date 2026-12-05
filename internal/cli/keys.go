@@ -18,7 +18,7 @@ import (
 	"io"
 	"text/tabwriter"
 
-	"a2a/internal/opview"
+	"github.com/mmini-bot/a2a/internal/opview"
 )
 
 // ShortKeyLife is the warning line for queued ciphertext: a key this close to

@@ -16,14 +16,14 @@ import (
 	"sync"
 	"time"
 
-	"a2a/internal/auth"
-	"a2a/internal/blob"
-	"a2a/internal/envelope"
-	"a2a/internal/exchange"
-	"a2a/internal/identity"
-	"a2a/internal/ids"
-	"a2a/internal/pairmode"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/auth"
+	"github.com/mmini-bot/a2a/internal/blob"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/exchange"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/pairmode"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // FaultCorruptBlobChunk is a test-only fault: the sender flips one byte of

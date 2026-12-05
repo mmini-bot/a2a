@@ -15,9 +15,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"a2a/internal/localapi"
-	"a2a/internal/service"
-	"a2a/internal/service/servicetest"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/service"
+	"github.com/mmini-bot/a2a/internal/service/servicetest"
 )
 
 // stageRunFiles writes the "the daemon's door" files a local API client reads.

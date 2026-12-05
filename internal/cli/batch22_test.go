@@ -13,9 +13,9 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/identity"
-	"a2a/internal/localapi"
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 // fakePeers answers /local/v1/peers for the data directory, so doctor's

@@ -9,11 +9,11 @@ package opview
 import (
 	"time"
 
-	"a2a/internal/agenttok"
-	"a2a/internal/envelope"
-	"a2a/internal/ids"
-	"a2a/internal/localapi"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // InboxItem projects one stored message into the inbox object.

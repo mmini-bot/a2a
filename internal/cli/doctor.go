@@ -19,8 +19,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"a2a/internal/doctor"
-	"a2a/internal/service"
+	"github.com/mmini-bot/a2a/internal/doctor"
+	"github.com/mmini-bot/a2a/internal/service"
 )
 
 // DoctorTimeout bounds the daemon's answer. Doctor dials every advertised
