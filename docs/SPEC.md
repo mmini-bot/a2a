@@ -42,6 +42,10 @@ no relay exception, and no queue that waits for someone else to forward.
   `a2a roster sign --failover` with the same coordinator key. The document
   MUST carry
   `"failover": {"signed_on": "<mate id>", "captain_last_seen": "<time>", "reason": "<text>"}`.
+  It MUST refuse to sign while the active host is `UP` or `STALE` (STALE means
+  heard from 180-600 s ago, which is not an absence); a note that does not rest
+  on a measured silence MUST say so, by ending `reason` with
+  ` [unverified: no daemon verdict]`.
   On return, the Captain MUST install the Mate's latest roster before it
   signs again.
 - **Acceptance on every node:**
