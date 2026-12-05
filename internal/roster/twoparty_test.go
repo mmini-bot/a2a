@@ -202,3 +202,64 @@ func TestPartialRefusesAnUnpreparedDocument(t *testing.T) {
 		t.Errorf("refusal = %v; want it to say to prepare the document", err)
 	}
 }
+
+// A prepared document that carries a failover note keeps it through the
+// combination: --failover is a direct signing step, so the ceremony is how a
+// failover roster gets signed with keys on two machines, and the note is part
+// of what everyone signed. A note naming a party this combination does not
+// contain is refused rather than attested to.
+func TestCombineKeepsTheFailoverNote(t *testing.T) {
+	k := newV2Keys(t)
+	note := &Failover{SignedOn: "a", CaptainLastSeen: "2026-12-04T10:11:12Z", Reason: "captain gone"}
+	doc, err := Prepare(&Roster{Nodes: []Node{{ID: "a"}, {ID: "b"}}, Failover: note}, nil)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	prepared, err := Parse(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prepared.Failover == nil || prepared.Failover.SignedOn != "a" {
+		t.Fatalf("the prepared document lost the note: %+v", prepared.Failover)
+	}
+	capSig, err := SignPartial(doc, Signer{KeyID: KeyCaptain, Key: k.cap})
+	if err != nil {
+		t.Fatalf("partial captain: %v", err)
+	}
+	mateSig, err := SignPartial(doc, Signer{KeyID: KeyMate, Key: k.mate})
+	if err != nil {
+		t.Fatalf("partial mate: %v", err)
+	}
+	combined, err := CombineSignatures(doc, [][]byte{capSig, mateSig}, k.kr)
+	if err != nil {
+		t.Fatalf("combine: %v", err)
+	}
+	r, err := Parse(combined)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Failover == nil || *r.Failover != *note {
+		t.Fatalf("the combined roster's note = %+v, want %+v", r.Failover, note)
+	}
+
+	// A note naming a node this document does not contain, and no signature
+	// does either: nothing in the combination supports the claim.
+	stranger := &Failover{SignedOn: "zz", CaptainLastSeen: "2026-12-04T10:11:12Z", Reason: "captain gone"}
+	badDoc, err := Prepare(&Roster{Nodes: []Node{{ID: "a"}, {ID: "b"}}, Failover: stranger}, nil)
+	if err != nil {
+		t.Fatalf("prepare the stranger's document: %v", err)
+	}
+	capSig, err = SignPartial(badDoc, Signer{KeyID: KeyCaptain, Key: k.cap})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mateSig, err = SignPartial(badDoc, Signer{KeyID: KeyMate, Key: k.mate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CombineSignatures(badDoc, [][]byte{capSig, mateSig}, k.kr); err == nil {
+		t.Fatal("combine attested to a failover note naming a stranger")
+	} else if !strings.Contains(err.Error(), `"zz"`) {
+		t.Errorf("the refusal does not name the stranger: %v", err)
+	}
+}

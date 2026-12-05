@@ -263,3 +263,38 @@ func TestRebaselineRefusesWhileAForkStands(t *testing.T) {
 		t.Fatalf("rebaseline over a standing fork = %v, want ErrFork", err)
 	}
 }
+
+// A re-baseline is a signing event like any other, and a failover note records
+// one: the baseline roster carries no note, even when the roster it supersedes
+// did. Keeping it would leave a failover claim on the chain long after the
+// failover it describes.
+func TestRebaselineClearsTheFailoverNote(t *testing.T) {
+	k := newV2Keys(t)
+	pair := []string{KeyCaptain, KeyMate}
+	// v2 was signed against a v1 that is not the one kept on disk: the join
+	// does not link, which is what a re-baseline exists for.
+	alt := signV2(t, k, &Roster{Nodes: []Node{{ID: "a"}, {ID: "alt"}}}, pair, nil)
+	v1 := signV2(t, k, &Roster{Nodes: []Node{{ID: "a"}, {ID: "n1"}}}, pair, nil)
+	v2 := signV2(t, k, &Roster{Nodes: []Node{{ID: "a"}, {ID: "n2"}}}, pair, alt)
+	note := &Failover{SignedOn: "a", CaptainLastSeen: "2026-12-04T10:11:12Z", Reason: "captain gone"}
+	v3, err := Sign(&Roster{Nodes: []Node{{ID: "a"}, {ID: "n3"}}, Failover: note}, k.signers(pair...), v2, note)
+	if err != nil {
+		t.Fatalf("sign the version carrying the note: %v", err)
+	}
+	s, _ := seedHistory(t, k.kr, [][]byte{v1, v2, v3})
+	cur, _ := s.Current()
+	if cur == nil || cur.Failover == nil {
+		t.Fatalf("the seeded current roster does not carry the note: %+v", cur)
+	}
+
+	if _, err := s.Rebaseline(k.signers(pair...), "the signed form changed in this build"); err != nil {
+		t.Fatalf("rebaseline: %v", err)
+	}
+	after, _ := s.Current()
+	if after == nil {
+		t.Fatal("no current roster after the re-baseline")
+	}
+	if after.Failover != nil {
+		t.Fatalf("the baseline roster kept the failover note: %+v", after.Failover)
+	}
+}
