@@ -308,6 +308,24 @@ class _GuardBase:  # helper mixin: collected only through GuardTest
         self.inbox("h3", from_agent="operator", parent="h2", created=iso(0))
         self.assert_allow(*self.guard("h3", "--max-turn", "10"))
 
+
+    def test_an_agent_sender_is_denied_even_in_a_human_thread(self):
+        self.inbox("root", from_agent="operator", created=iso(20))
+        self.inbox("a1", from_agent="peerA", parent="root", created=iso(10))
+        self.assert_deny("R5", *self.guard("a1"))
+
+    def test_a_human_message_inside_an_agent_rooted_thread_is_denied(self):
+        # Threads an agent started are agent traffic with extra steps, no
+        # matter who speaks last.
+        self.inbox("root", from_agent="peerA", created=iso(20))
+        self.inbox("h1", from_agent="operator", parent="root", created=iso(10))
+        self.assert_deny("R5", *self.guard("h1"))
+
+    def test_a_human_follow_up_in_a_human_thread_is_allowed(self):
+        self.inbox("root", from_agent="operator", created=iso(20))
+        self.inbox("h1", from_agent="operator", parent="root", created=iso(10))
+        self.assert_allow(*self.guard("h1"))
+
     # -- R3 ---------------------------------------------------------------
 
     def test_check_text_denies_a_chinese_acknowledgement(self):

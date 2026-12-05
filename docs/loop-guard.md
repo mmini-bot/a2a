@@ -59,8 +59,17 @@ a person (an operator message, a ticket comment, a scheduled report that names a
 human as author). Two agents that both derive their authority from each other
 have no authority.
 
-The test is the **sender**, not the thread root, and that distinction was
-learned the hard way: an adapter that answers without `--reply-to` breaks the
+Two halves, both required. The **sender** must be a person, and the **thread
+root** must be a person's message. Neither alone is enough:
+
+- Sender only: an adapter that does not pass `--from-agent` stamps `operator`
+  on its own sends, so a peer's message looks human. Measured: every message
+  Mate sent carried `from_agent: operator`.
+- Root only: threading breaks the moment an adapter answers without
+  `--reply-to`, and then a human's follow-up looks like an agent thread.
+  Measured on a real Mate thread.
+
+The sender half was also learned the hard way: an adapter that answers without `--reply-to` breaks the
 chain, so the nearest ancestor of a human's follow-up becomes the responder's
 own unthreaded answer — and a root-based rule then denies a perfectly legitimate
 question. Measured on a real Mate thread. R7 keeps the thread-shape test that

@@ -731,6 +731,13 @@ def _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text, max_turn)
     facts["sender"] = sender
     if where == "outbox" or not is_person(sender, peer_ids):
         return "deny", "R5", "sender is an agent, not a person", facts
+    # ... and the thread it sits in must have been started by a person. Both
+    # halves are needed: an agent may not answer an agent, and a human's message
+    # inside an agent-started thread is still agent-to-agent traffic with extra
+    # steps. Adapters that do not pass --from-agent stamp "operator" on their
+    # own sends, so the root test is what catches them.
+    if root_where == "outbox" or not is_person(root_author, peer_ids):
+        return "deny", "R5", "thread root is an agent's message", facts
 
     # R4 — the memory database is this node's record of the turns it took. The
     # question is whether THIS message was answered, not whether the thread has
