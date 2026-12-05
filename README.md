@@ -112,6 +112,10 @@ The layout follows SPEC 5:
 - `log/a2a.log` and `log/audit.log`
 - `run/{api.addr,api.token,daemon.lock}`
 
+## Tools
+
+- [`tools/memory/a2a_mem.py`](tools/memory/README.md): adapter-side conversation memory; `context` before answering a message, `record` the conclusion after.
+
 ## Where each requirement lands
 
 | SPEC | Package |
