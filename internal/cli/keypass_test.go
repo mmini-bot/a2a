@@ -1,8 +1,9 @@
 package cli
 
 // Part 2 of SPEC 1: the Mate's copy of the coordinator key is written
-// passphrase-encrypted and the signer can load it without ever writing the
-// plaintext PKCS8 to disk.
+// passphrase-encrypted, the signer can load it without ever writing the
+// plaintext PKCS8 to disk, and SPEC 1's rule holds: that copy is loaded only by
+// `a2a roster sign --failover`.
 
 import (
 	"bytes"
@@ -13,59 +14,84 @@ import (
 	"testing"
 
 	"a2a/internal/identity"
+	"a2a/internal/localapi"
+	"a2a/internal/probe"
 	"a2a/internal/roster"
 )
 
-func TestKeygenWithPassphraseSignsFromTheEncryptedFile(t *testing.T) {
+// standbyFixture is the Mate host's shape: the captain key is the
+// passphrase-encrypted stand-by copy, the mate key is plaintext, the data dir's
+// current roster names node b the active host, and the daemon measures it
+// SILENT.
+type standbyFixture struct {
+	dd, capPath, passPath, matePath, doc, out string
+	kr                                        roster.Keyring
+}
+
+func encryptedStandby(t *testing.T) standbyFixture {
+	t.Helper()
 	dir := t.TempDir()
 	passPath := filepath.Join(dir, "pass")
 	if err := os.WriteFile(passPath, []byte("open sesame\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	capPath := filepath.Join(dir, "captain.key")
-	matePath := filepath.Join(dir, "mate.key")
-
-	var stdout, stderr bytes.Buffer
-	if code := Run([]string{"roster", "keygen", "--out", capPath, "--passphrase-file", passPath}, &stdout, &stderr); code != ExitOK {
-		t.Fatalf("encrypted keygen: exit %d, stderr %q", code, stderr.String())
+	gen := func(name string, encrypt bool) (path, pub string) {
+		t.Helper()
+		path = filepath.Join(dir, name)
+		args := []string{"roster", "keygen", "--out", path}
+		if encrypt {
+			args = append(args, "--passphrase-file", passPath)
+		}
+		var so, se bytes.Buffer
+		if code := Run(args, &so, &se); code != ExitOK {
+			t.Fatalf("keygen %s: exit %d, stderr %q", name, code, se.String())
+		}
+		return path, strings.TrimSpace(so.String())
 	}
-	capPubStr := strings.TrimSpace(stdout.String())
-	stdout.Reset()
-	stderr.Reset()
-	if code := Run([]string{"roster", "keygen", "--out", matePath}, &stdout, &stderr); code != ExitOK {
-		t.Fatalf("plaintext keygen: exit %d, stderr %q", code, stderr.String())
-	}
-	matePubStr := strings.TrimSpace(stdout.String())
+	capPath, capPubStr := gen("captain.key", true)
+	matePath, matePubStr := gen("mate.key", false)
+	_, recPubStr := gen("recovery.key", false)
 
-	b, err := os.ReadFile(capPath)
+	dd := t.TempDir()
+	var so, se bytes.Buffer
+	if code := Run([]string{"init", "--data-dir", dd, "--node", "a",
+		"--coordinator-key", capPubStr, "--mate-key", matePubStr, "--recovery-key", recPubStr}, &so, &se); code != ExitOK {
+		t.Fatalf("init: exit %d, stderr %q", code, se.String())
+	}
+	var self roster.Node
+	if err := json.Unmarshal(so.Bytes(), &self); err != nil {
+		t.Fatalf("init output: %v", err)
+	}
+	capSK, err := identity.LoadEd25519WithPassphrase(capPath, []byte("open sesame"))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("loading the encrypted captain key: %v", err)
 	}
-	if bytes.Contains(b, []byte("PRIVATE KEY")) {
-		t.Fatal("the encrypted key file contains a PEM private-key marker")
+	mateSK, err := identity.LoadEd25519(matePath)
+	if err != nil {
+		t.Fatalf("loading the mate key: %v", err)
 	}
+	other := roster.Node{ID: "b", Role: captainRole, SignKey: "ed25519:" + hexOf(pubOf(t)), EncKey: encKeyString(t), Listen: []string{}}
+	nodes := []roster.Node{self, other}
+	raw, err := roster.Sign(&roster.Roster{Nodes: nodes}, []roster.Signer{
+		{KeyID: roster.KeyCaptain, Key: capSK},
+		{KeyID: roster.KeyMate, Key: mateSK},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("sign current roster: %v", err)
+	}
+	writeChain(t, dd, raw)
 
-	unsigned, err := json.Marshal(&roster.Roster{Nodes: []roster.Node{{ID: "a"}, {ID: "b"}}})
+	docRaw, err := json.Marshal(&roster.Roster{Nodes: nodes})
 	if err != nil {
 		t.Fatal(err)
 	}
 	doc := filepath.Join(dir, "doc.json")
-	if err := os.WriteFile(doc, unsigned, 0o600); err != nil {
+	if err := os.WriteFile(doc, docRaw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	out := filepath.Join(dir, "roster.json")
-	stdout.Reset()
-	stderr.Reset()
-	code := Run([]string{"roster", "sign", "--in", doc, "--out", out,
-		"--key", capPath, "--key-passphrase-file", passPath, "--mate-key", matePath,
-		"--data-dir", dir}, &stdout, &stderr)
-	if code != ExitOK {
-		t.Fatalf("sign with the encrypted key: exit %d, stderr %q", code, stderr.String())
-	}
-	raw, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fakePeers(t, dd, []localapi.PathInfo{{
+		Peer: "b", Mode: "NO_PATH_MEASURED", Verdict: string(probe.Silent), Reason: "peer silent",
+	}})
 	capPub, err := identity.ParseSignKey(capPubStr)
 	if err != nil {
 		t.Fatal(err)
@@ -74,68 +100,76 @@ func TestKeygenWithPassphraseSignsFromTheEncryptedFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := roster.Verify(raw, roster.Keyring{Captain: capPub, Mate: matePub}); err != nil {
+	return standbyFixture{
+		dd: dd, capPath: capPath, passPath: passPath, matePath: matePath,
+		doc: doc, out: filepath.Join(dir, "roster.json"),
+		kr: roster.Keyring{Captain: capPub, Mate: matePub},
+	}
+}
+
+func (f standbyFixture) signArgs(t *testing.T) []string {
+	t.Helper()
+	return []string{"roster", "sign", "--in", f.doc, "--out", f.out,
+		"--key", f.capPath, "--key-passphrase-file", f.passPath,
+		"--mate-key", f.matePath, "--data-dir", f.dd}
+}
+
+func TestKeygenWithPassphraseSignsTheFailover(t *testing.T) {
+	f := encryptedStandby(t)
+	args := append(f.signArgs(t), "--failover", "--reason", "captain silent",
+		"--captain-last-seen", "2026-12-04T10:11:12Z")
+
+	var stdout, stderr bytes.Buffer
+	if code := Run(args, &stdout, &stderr); code != ExitOK {
+		t.Fatalf("sign with the encrypted key: exit %d, stderr %q", code, stderr.String())
+	}
+	raw, err := os.ReadFile(f.out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := roster.Verify(raw, f.kr)
+	if err != nil {
 		t.Fatalf("the roster signed from the encrypted key does not verify: %v", err)
+	}
+	if r.Failover == nil || r.Failover.Reason != "captain silent" {
+		t.Fatalf("failover note = %+v, want the reason given", r.Failover)
 	}
 }
 
 func TestSignWithAWrongPassphraseFailsHard(t *testing.T) {
-	dir := t.TempDir()
-	right := filepath.Join(dir, "right")
-	wrong := filepath.Join(dir, "wrong")
-	if err := os.WriteFile(right, []byte("right passphrase"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	f := encryptedStandby(t)
+	wrong := filepath.Join(t.TempDir(), "wrong")
 	if err := os.WriteFile(wrong, []byte("wrong passphrase"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	capPath := filepath.Join(dir, "captain.key")
+	args := append(f.signArgs(t), "--failover", "--reason", "captain silent",
+		"--captain-last-seen", "2026-12-04T10:11:12Z")
+	for i, a := range args {
+		if a == f.passPath {
+			args[i] = wrong
+		}
+	}
+
 	var stdout, stderr bytes.Buffer
-	if code := Run([]string{"roster", "keygen", "--out", capPath, "--passphrase-file", right}, &stdout, &stderr); code != ExitOK {
-		t.Fatalf("keygen: exit %d, stderr %q", code, stderr.String())
-	}
-	if err := os.WriteFile(filepath.Join(dir, "mate.key"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// A real mate key is not needed: the captain key is read first and fails.
-	out := filepath.Join(dir, "roster.json")
-	stdout.Reset()
-	stderr.Reset()
-	code := Run([]string{"roster", "sign", "--in", filepath.Join(dir, "doc.json"), "--out", out,
-		"--key", capPath, "--key-passphrase-file", wrong, "--mate-key", filepath.Join(dir, "mate.key"),
-		"--data-dir", dir}, &stdout, &stderr)
-	if code == ExitOK {
+	if code := Run(args, &stdout, &stderr); code == ExitOK {
 		t.Fatalf("a wrong passphrase signed a roster: stdout %q", stdout.String())
 	}
-	msg := stderr.String() + stdout.String()
-	if !strings.Contains(msg, "passphrase") {
+	if msg := stderr.String() + stdout.String(); !strings.Contains(msg, "passphrase") {
 		t.Errorf("the refusal does not mention the passphrase: %q", msg)
 	}
-	if _, err := os.Stat(out); err == nil {
+	if _, err := os.Stat(f.out); err == nil {
 		t.Fatal("a roster was written with a wrong passphrase")
 	}
 }
 
 func TestSignWithAnEncryptedKeyWithoutAPassphraseIsRefused(t *testing.T) {
-	dir := t.TempDir()
-	passPath := filepath.Join(dir, "pass")
-	if err := os.WriteFile(passPath, []byte("pass"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	capPath := filepath.Join(dir, "captain.key")
+	f := encryptedStandby(t)
+	args := []string{"roster", "sign", "--in", f.doc, "--out", f.out,
+		"--key", f.capPath, "--mate-key", f.matePath, "--data-dir", f.dd,
+		"--failover", "--reason", "captain silent", "--captain-last-seen", "2026-12-04T10:11:12Z"}
+
 	var stdout, stderr bytes.Buffer
-	if code := Run([]string{"roster", "keygen", "--out", capPath, "--passphrase-file", passPath}, &stdout, &stderr); code != ExitOK {
-		t.Fatalf("keygen: exit %d, stderr %q", code, stderr.String())
-	}
-	if err := os.WriteFile(filepath.Join(dir, "doc.json"), []byte(`{"nodes":[{"id":"a"},{"id":"b"}]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	out := filepath.Join(dir, "roster.json")
-	stdout.Reset()
-	stderr.Reset()
-	code := Run([]string{"roster", "sign", "--in", filepath.Join(dir, "doc.json"), "--out", out,
-		"--key", capPath, "--mate-key", filepath.Join(dir, "mate.key"), "--data-dir", dir}, &stdout, &stderr)
-	if code == ExitOK {
+	if code := Run(args, &stdout, &stderr); code == ExitOK {
 		t.Fatal("an encrypted key signed without a passphrase")
 	}
 	if msg := stderr.String() + stdout.String(); !strings.Contains(msg, "passphrase") {

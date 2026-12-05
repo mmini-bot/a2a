@@ -899,6 +899,26 @@ func runRoster(args []string, stdout, stderr io.Writer) error {
 				*prev = filepath.Join(*dd, "roster", "current.json")
 			}
 		}
+		// SPEC 1: the Mate's copy of the coordinator key is stored
+		// passphrase-encrypted and MUST be loaded only by `roster sign
+		// --failover`. An encrypted signer file, or a passphrase supplied for
+		// one, is that copy; a command that reads a private key and is not the
+		// failover sign refuses it here, before any key is read. --prepare and
+		// --combine read no key, so they are not affected.
+		if !*prepare && !*combine && !*failover {
+			enc, err := encryptedSignerFile(signerFiles{captain: *key, mate: *mate, offline: *offline})
+			if err != nil {
+				return err
+			}
+			switch {
+			case enc != "" && *partial:
+				return withCode(ExitRejected, fmt.Errorf("SPEC 1 loads the stand-by copy of the coordinator key only by `a2a roster sign --failover`, and --failover is a direct signing step that does not combine with --partial: %s is passphrase-encrypted, so it is not read here. Sign the failover directly, or name a plaintext key for the ceremony", enc))
+			case enc != "":
+				return withCode(ExitRejected, fmt.Errorf("SPEC 1 loads the stand-by copy of the coordinator key only by `a2a roster sign --failover`: %s is passphrase-encrypted, and this sign is not the failover (pass --failover with --reason, or name a plaintext key)", enc))
+			case *keyPass != "":
+				return withCode(ExitRejected, fmt.Errorf("SPEC 1 loads the stand-by copy of the coordinator key only by `a2a roster sign --failover`: --key-passphrase-file %s was given, and this sign is not the failover (pass --failover with --reason for the stand-by copy, or drop the passphrase to sign with a plaintext key)", *keyPass))
+			}
+		}
 		switch {
 		case *prepare:
 			return rosterPrepare(*in, *out, *prev, stdout)
@@ -981,9 +1001,17 @@ func runRoster(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
+		// The roster being superseded is read before the re-baseline: the
+		// baseline clears a failover note (the note records one signing event,
+		// and this is another), and that is worth one line, with the same SPEC 2
+		// reminder `roster sign` gives.
+		before, _ := rs.Current()
 		bl, err := rs.Rebaseline(signers, *why)
 		if err != nil && !errors.Is(err, roster.ErrNotDurable) {
 			return withCode(ExitRejected, err)
+		}
+		if before != nil && before.Failover != nil {
+			warnFailoverCleared(stderr, before.Failover, "this re-baseline")
 		}
 		cur, _ := rs.Current()
 		epoch := uint64(0)
@@ -1131,6 +1159,40 @@ func loadSigners(f signerFiles, passphrase []byte) ([]roster.Signer, error) {
 	return signers, nil
 }
 
+// warnFailoverCleared prints the one line a non-failover signing step owes an
+// operator whose predecessor carried a failover note: what is being dropped, and
+// the SPEC 2 rule the returning active host has to follow. It is one line and
+// never a refusal: signing a routine roster over a failover one is the correct
+// way back, once the active host holds that roster.
+func warnFailoverCleared(stderr io.Writer, fo *roster.Failover, what string) {
+	fmt.Fprintf(stderr, "WARN: the roster being superseded carries a failover note (signed_on %s, captain_last_seen %s); %s is not a failover and clears it. The active host installs the stand-by's latest roster before it signs again (SPEC 2)\n",
+		fo.SignedOn, fo.CaptainLastSeen, what)
+}
+
+// encryptedSignerFile names the first signer file that is in the
+// passphrase-encrypted format, or "" when every named file is plaintext. It
+// reads no key: SPEC 1 decides whether the stand-by copy of the coordinator key
+// may be loaded at all, and that decision is made before anything is decrypted.
+func encryptedSignerFile(f signerFiles) (string, error) {
+	for _, k := range []struct{ id, path string }{
+		{roster.KeyCaptain, f.captain},
+		{roster.KeyMate, f.mate},
+		{roster.KeyRecovery, f.offline},
+	} {
+		if k.path == "" {
+			continue
+		}
+		enc, err := identity.EncryptedKeyFile(k.path)
+		if err != nil {
+			return "", fmt.Errorf("%s signing key: %w", k.id, err)
+		}
+		if enc {
+			return k.path, nil
+		}
+	}
+	return "", nil
+}
+
 // failoverRequest is what the --failover flags of `roster sign` asked for.
 type failoverRequest struct {
 	enabled  bool
@@ -1261,6 +1323,9 @@ func failoverNote(dataDir string, prevRaw []byte, req failoverRequest, stderr io
 		return nil, withCode(ExitRejected, fmt.Errorf("this node (%s) is the active host; a failover roster is signed by the Mate, not by the host it replaces", self.NodeID))
 	}
 	rows, live := livePeerRows(dataDir)
+	// unverified records that this note does not rest on a measured silence.
+	// It decides both the warning and the marker written into the reason.
+	unverified := false
 	if live {
 		row, ok := rowFor(rows, active.ID)
 		if !ok {
@@ -1268,6 +1333,20 @@ func failoverNote(dataDir string, prevRaw []byte, req failoverRequest, stderr io
 		}
 		if row.Verdict == string(probe.Up) {
 			return nil, withCode(ExitRejected, fmt.Errorf("the active host %q is UP (mode %s, %s): signing failover while the Captain is reachable would create a second roster, not a failover", active.ID, row.Mode, row.Reason))
+		}
+		// Only a verdict that says the Captain is gone may sign. STALE means
+		// the peer was heard from 180-600 s ago: a quiet host, not an absent
+		// one, and signing against a live but quiet Captain produces the second
+		// source of truth failover exists to avoid. An empty or unknown verdict
+		// measured nothing at all. Both are unmeasured, so they need the
+		// operator's explicit acceptance, exactly like a daemon that did not
+		// answer.
+		if !verdictIsSilence(row.Verdict) {
+			if !req.unverified {
+				return nil, withCode(ExitRejected, fmt.Errorf("the active host %q is %s (mode %s, %s), which is not a measured silence: STALE means it was heard from 180-600 s ago, so it may still be serving; refusing to sign failover on it (pass --unverified-contact to sign from the stored contact time anyway)", active.ID, verdictName(row.Verdict), row.Mode, row.Reason))
+			}
+			unverified = true
+			fmt.Fprintf(stderr, "WARN: --unverified-contact: the daemon's verdict for %q is %s, not SILENT; the failover note rests on the store's contact time\n", active.ID, verdictName(row.Verdict))
 		}
 	} else {
 		// Fail closed: without a measured row there is nothing that says the
@@ -1277,6 +1356,7 @@ func failoverNote(dataDir string, prevRaw []byte, req failoverRequest, stderr io
 		if !req.unverified {
 			return nil, withCode(ExitRejected, fmt.Errorf("no running daemon answered, so there is no measured verdict for %q; refusing to sign failover on an unmeasured view (pass --unverified-contact to sign from the stored contact time anyway)", active.ID))
 		}
+		unverified = true
 		fmt.Fprintf(stderr, "WARN: --unverified-contact: no measured verdict for %q; the failover note rests on the store's contact time\n", active.ID)
 	}
 	seen := strings.TrimSpace(req.lastSeen)
@@ -1293,7 +1373,42 @@ func failoverNote(dataDir string, prevRaw []byte, req failoverRequest, stderr io
 		}
 		seen = t.UTC().Format(time.RFC3339)
 	}
-	return &roster.Failover{SignedOn: self.NodeID, CaptainLastSeen: seen, Reason: strings.TrimSpace(req.reason)}, nil
+	reason := strings.TrimSpace(req.reason)
+	if unverified {
+		// The fact that no verdict backs this note belongs inside the signed
+		// document, not only on stderr: in an audit "measured the active host
+		// as unreachable" and "asserted it from the store" must not look the
+		// same. A marker the operator already typed is not repeated.
+		for strings.HasSuffix(reason, unverifiedMarker) {
+			reason = strings.TrimSpace(strings.TrimSuffix(reason, unverifiedMarker))
+		}
+		reason = strings.TrimSpace(reason + unverifiedMarker)
+	}
+	return &roster.Failover{SignedOn: self.NodeID, CaptainLastSeen: seen, Reason: reason}, nil
+}
+
+// unverifiedMarker is appended to a failover reason when no measured silence
+// backs the note, so the signed document itself carries the fact.
+const unverifiedMarker = " [unverified: no daemon verdict]"
+
+// verdictIsSilence reports whether a pair-mode verdict says the peer is gone
+// rather than merely quiet. Only these two may sign a failover roster unaided;
+// UP is refused outright and everything else is treated as unmeasured.
+func verdictIsSilence(v string) bool {
+	switch probe.Verdict(v) {
+	case probe.Silent, probe.ExpectedAway:
+		return true
+	}
+	return false
+}
+
+// verdictName is a verdict for a message: an empty one is named rather than
+// left as empty quotes, because "measured nothing" is the point.
+func verdictName(v string) string {
+	if strings.TrimSpace(v) == "" {
+		return "unmeasured (the row carries no verdict)"
+	}
+	return v
 }
 
 // rosterSign signs a roster with the keys it was given. It signs what the
@@ -1318,6 +1433,20 @@ func rosterSign(dataDir string, files signerFiles, in, out, prevFile, downgrade 
 	// tool may not decide that a v2 document is a v1 one because only one key
 	// was named; that decision belongs to the operator, spelled as a flag.
 	declared := r.RosterV
+	// --failover writes the v2 failover field. A single key writes the v1
+	// envelope, which cannot carry it, and a note written there is invisible
+	// exactly where it matters: every node that holds a v2 roster refuses a
+	// document declaring an older version. Refuse the shape that would produce
+	// one, naming the version the document declares, rather than emit a
+	// failover roster nothing reads.
+	if fo.enabled {
+		if downgrade != "" {
+			return usageErr("--failover writes the v2 failover field; --downgrade-to v1 writes the one-signature envelope, which cannot carry it")
+		}
+		if len(signers) == 1 {
+			return withCode(ExitRejected, fmt.Errorf("--failover writes the failover note into a v2 roster, and one key writes the v1 envelope (the document declares roster_v %d): a v1 document cannot carry the note, and every node that holds a v2 roster refuses one, so this failover would be written where nothing reads it. Name two keys of the three-key set", declared))
+		}
+	}
 	switch {
 	case downgrade != "":
 		if downgrade != "1" && downgrade != "v1" {
@@ -1354,11 +1483,20 @@ func rosterSign(dataDir string, files signerFiles, in, out, prevFile, downgrade 
 			return err
 		}
 	}
-	// Refuse if any reachable node holds a higher seq (SPEC 2).
-	if c, err := client(dataDir); err == nil && prevRaw != nil {
+	// Refuse if any reachable node holds a higher seq (SPEC 2). The check needs
+	// the running daemon's measured view of its peers; when it does not answer,
+	// the check does not run, and a check that did not run is said out loud
+	// rather than passed off as one that found nothing. It stays a warning:
+	// making a stopped daemon a signing outage is a decision for later.
+	if prevRaw != nil {
 		var peers []localapi.PathInfo
-		if c.Do("GET", "/local/v1/peers", nil, &peers) == nil {
-			p, _ := roster.Parse(prevRaw)
+		checked := false
+		if c, cerr := client(dataDir); cerr == nil {
+			checked = c.Do("GET", "/local/v1/peers", nil, &peers) == nil
+		}
+		if !checked {
+			fmt.Fprintln(stderr, "WARN: the peer-seq check was skipped: no running daemon answered /local/v1/peers, so this node cannot see whether a peer already holds a higher seq")
+		} else if p, perr := roster.Parse(prevRaw); perr == nil {
 			for _, pi := range peers {
 				if pi.PeerRosterSeq > p.Seq {
 					return withCode(ExitRejected, fmt.Errorf("peer %s holds roster seq %d > %d; install it first", pi.Peer, pi.PeerRosterSeq, p.Seq))
@@ -1375,6 +1513,14 @@ func rosterSign(dataDir string, files signerFiles, in, out, prevFile, downgrade 
 		if prevRoster, err = roster.Parse(prevRaw); err != nil {
 			return err
 		}
+	}
+	// A note records one signing event, so a normal sign clears it (it already
+	// did: the note is only passed to setVersion by a failover sign). Say so,
+	// and say what SPEC 2 asks of the active host on its return: it installs
+	// the stand-by's latest roster before it signs again. The operator is
+	// signed in, not refused.
+	if prevRoster != nil && prevRoster.Failover != nil && !fo.enabled {
+		warnFailoverCleared(stderr, prevRoster.Failover, "this sign")
 	}
 	var raw []byte
 	if len(signers) == 1 {
