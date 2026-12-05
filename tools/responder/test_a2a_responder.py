@@ -354,6 +354,22 @@ class ResponderTests(unittest.TestCase):
         self.intake(kind="file")
         self.assertEqual(self.fake.completed["m"], "rejected")
 
+    def test_msg_text_kind_is_accepted(self):
+        self.intake(kind="msg.text")
+        self.drain()
+        self.assertEqual(self.row()["state"], "COMPLETED")
+        self.assertEqual(self.fake.completed["m"], "done")
+
+    def test_send_targets_peer_not_human_sender(self):
+        self.r.receive({"msg_id": "m", "from": "NODE_B", "from_agent": "HUMAN_A",
+                        "kind": "msg.text", "text": "question"}, self.r.members())
+        self.drain()
+        send = [call for call in self.fake.calls if call[0] == "send"]
+        self.assertEqual(len(send), 1)
+        args = send[0][1]
+        self.assertEqual(args[args.index("--to") + 1], "NODE_B")
+        self.assertNotIn("--thread", args)
+
     def test_truncate(self):
         self.fake.draft = "a" * 2001
         self.intake()
