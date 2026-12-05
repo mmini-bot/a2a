@@ -1,0 +1,19 @@
+[Unit]
+Description=Resident A2A responder
+After=network.target
+
+[Service]
+Type=simple
+User=USER_RESPONDER
+Group=GROUP_RESPONDER
+EnvironmentFile=ENV_PATH
+ExecStart=PYTHON_PATH RESPONDER_SCRIPT_PATH
+UMask=0077
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+KillMode=control-group
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
