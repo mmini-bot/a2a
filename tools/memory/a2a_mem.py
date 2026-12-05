@@ -59,10 +59,19 @@ def roster(path, age, now):
     def names(values):
         if not isinstance(values, list):
             raise ValueError("invalid roster names")
-        return {value.strip(ASCII_SPACE) for value in values if isinstance(value, str)}
+        result = set()
+        for value in values:
+            if isinstance(value, dict):
+                value = value.get("id")
+            if isinstance(value, str):
+                result.add(value.strip(ASCII_SPACE))
+        return result
 
     humans = names(data["humans"])
-    agents = set().union(*(names(node["agents"]) for node in data["nodes"].values()))
+    nodes = data["nodes"]
+    if isinstance(nodes, dict):
+        nodes = list(nodes.values())
+    agents = set().union(*(names(node.get("agents", [])) for node in nodes))
     return humans - agents - {"", "operator"}, agents
 
 

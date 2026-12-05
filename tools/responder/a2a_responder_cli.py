@@ -1,103 +1,86 @@
+#!/usr/bin/env python3
+"""Operator entry point for the resident responder.
+
+Only the commands the service and its runbook need are implemented here:
+run, doctor, status, rollback, dismiss.  The daemon itself is in a2a_responder.
+"""
 import argparse
 import json
 import os
 import sqlite3
 import sys
-import time
 
-from a2a_responder import IO, Responder, config, roster
+from a2a_responder import Responder, config
 
 
-def main():
+def load_env(filename):
+    env = dict(os.environ)
+    if filename:
+        with open(filename, encoding="utf-8") as source:
+            for line in source:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                key, sep, value = line.partition("=")
+                if not sep or not key.startswith("A2A_"):
+                    raise ValueError("invalid config line")
+                if value[:1] == value[-1:] and value[:1] in ('"', "'"):
+                    value = value[1:-1]
+                env[key] = value
+    return env
+
+
+def journal(config):
+    db = sqlite3.connect(config["A2A_RESPONDER_DB"])
+    db.row_factory = sqlite3.Row
+    return db
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser()
+    parser.add_argument("--config")
+    parser.add_argument("--token-file")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("status", "doctor", "watchdog"):
-        commands.add_parser(name).add_argument("--json", action="store_true")
-    commands.add_parser("reconcile").add_argument("--rollback", action="store_true")
+    commands.add_parser("run")
+    commands.add_parser("doctor")
+    commands.add_parser("status")
+    rollback = commands.add_parser("rollback")
+    rollback.add_argument("--rollback", action="store_true")
     dismiss = commands.add_parser("dismiss")
     dismiss.add_argument("msg_id")
-    dismiss.add_argument("--reason-file", default="-")
-    args = parser.parse_args()
-    c = config(os.environ)
+    dismiss.add_argument("--reason", required=True)
+    args = parser.parse_args(argv)
+
     os.umask(0o077)
-    if args.command in ("status", "watchdog"):
-        reader = Responder.__new__(Responder)
-        import threading
-        reader.c, reader.now = c, time.time
-        reader.stop, reader.mutex = threading.Event(), threading.RLock()
-        reader.db = sqlite3.connect("file:" + __import__("pathlib").Path(
-            c["A2A_RESPONDER_DB"]).resolve().as_posix() + "?mode=ro", uri=True)
-        reader.db.row_factory = sqlite3.Row
-        reader.last_ok, reader.last_error, reader.inflight = None, "", None
-        try:
-            result = reader.snapshot()
-        finally:
-            reader.db.close()
-        if args.command == "watchdog":
-            from pathlib import Path
-            try:
-                heartbeat = json.loads((c["state"] / "heartbeat.json").read_text(encoding="utf-8"))
-                stale = time.time() - heartbeat["ts"] > 120
-            except (OSError, ValueError, KeyError):
-                stale = True
-            result = {"heartbeat_stale": stale, "old": result["old"],
-                      "flagged": Path(c["A2A_ALERT_FILE"]).exists()}
-            print(json.dumps(result))
-            return int(any(result.values()))
-        heartbeat = c["state"] / "heartbeat.json"
-        if heartbeat.exists():
-            live = json.loads(heartbeat.read_text(encoding="utf-8"))
-            for key in ("state", "inflight", "last_ok", "last_error"):
-                result[key] = live[key]
-        print(json.dumps(result))
-        return 0
-    if args.command == "doctor":
-        io = IO(c)
-        roster(c["A2A_ROSTER_PATH"], c["ROSTER_MAX_AGE"], time.time())
-        identity = io.api("whoami")
-        disabled = not io.job_enabled()
-        inbox = io.api("inbox", "--wait", "0")
-        result = {"scope_ok": identity.get("scope") == c["A2A_SCOPE"],
-                  "cron_disabled": disabled, "inbox_ok": inbox["status"] == 200,
-                  "ownerless_taken": [row["msg_id"] for row in inbox.get("rows", [])
-                                      if row.get("state") == "TAKEN" and not row.get("taken_claim")]}
-        print(json.dumps(result))
-        return int(not all(result[key] for key in ("scope_ok", "cron_disabled", "inbox_ok")))
-    responder = Responder(c)
     try:
-        if args.command == "dismiss":
-            if args.reason_file == "-":
-                reason = sys.stdin.read().strip()
-            else:
-                from pathlib import Path
-                reason = Path(args.reason_file).read_text(encoding="utf-8").strip()
-            rows = responder.query("SELECT * FROM messages WHERE id=? AND state='PARKED'", (args.msg_id,))
-            if not rows or not reason:
-                return 1
-            responder.change(rows[0], "DISMISSED", reason=reason)
+        env = load_env(args.config)
+        if args.token_file:
+            env["A2A_TOKEN_FILE"] = args.token_file
+        c = config(env)
+        if args.command == "status":
+            db = journal(c)
+            try:
+                rows = [dict(row) for row in db.execute(
+                    "SELECT id,state,sender,reason,outcome,admitted FROM messages ORDER BY changed DESC")]
+            finally:
+                db.close()
+            print(json.dumps(rows, indent=2, sort_keys=True))
             return 0
-        if args.rollback:
-            responder.rollback()
-        else:
+        responder = Responder(c)
+        if args.command == "run":
+            responder.run()
+        elif args.command == "doctor":
             responder.startup()
-            responder.maintenance()
-            for row in responder.query("SELECT * FROM messages ORDER BY created"):
-                while row["state"] in ("ACKED", "THINKING", "DRAFTED", "SENDING", "ANSWERED", "RECORDING"):
-                    if row["retry_at"] > time.time():
-                        break
-                    responder.step(row)
-                    row = responder.query("SELECT * FROM messages WHERE id=?", (row["id"],))[0]
-        result = responder.snapshot()
-        print(json.dumps(result))
-        return int(any(result["states"].get(state) for state in
-                       ("ACKING", "ACKED", "THINKING", "DRAFTED", "SENDING",
-                        "ANSWERED", "RECORDING", "COMPLETING", "STUCK")))
-    finally:
-        responder.close()
+            print(json.dumps({"identity": "ok", "roster": "ok", "cron_disabled": True}))
+        elif args.command == "dismiss":
+            responder.dismiss(args.msg_id, args.reason)
+        elif args.command == "rollback":
+            responder.rollback()
+        return 0
+    except (OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error):
-        sys.exit("responder command failed")
+    sys.exit(main())

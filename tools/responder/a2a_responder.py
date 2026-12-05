@@ -83,17 +83,24 @@ class IO:
     def __init__(self, c):
         self.c = c
         self.env = {k: str(v) for k, v in c.items() if k.isupper() and k != "A2A_PROVIDER_ENV"}
+        self.env["PATH"] = c.get("A2A_PATH", "/usr/local/bin:/usr/bin:/bin")
+        self.env.setdefault("HOME", os.environ.get("HOME", "/var/empty"))
+        self.env.setdefault("LANG", "C.UTF-8")
 
     def api(self, command, *args, text=None):
         try:
-            rc, output = child(["a2a", command, "--json", "--token-file",
+            rc, output = child([self.c.get("A2A_BIN", "a2a"), command, "--json", "--token-file",
                                 self.c["A2A_TOKEN_FILE"], *args], self.env,
                                self.c["POLL_WAIT"] + 5 if command == "inbox" else 4, text)
             data = json.loads(output)
             if isinstance(data, dict) and isinstance(data.get("status"), int):
                 return data
             if rc == 0 and isinstance(data, dict):
+                if isinstance(data.get("messages"), list):
+                    return {"status": 200, "rows": data["messages"]}
                 return dict(data, status=200)
+            if rc == 0 and isinstance(data, list):
+                return {"status": 200, "rows": data}
         except (OSError, ValueError):
             pass
         return {"status": 0}
@@ -564,7 +571,8 @@ class Responder:
     def protected(self, target):
         try:
             target()
-        except (OSError, sqlite3.Error, RuntimeError, ValueError, TypeError, KeyError):
+        except (OSError, sqlite3.Error, RuntimeError, ValueError, TypeError, KeyError) as exc:
+            print("responder: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
             self.stop.set()
             self.alert(self.last_error or "journal unavailable")
 
