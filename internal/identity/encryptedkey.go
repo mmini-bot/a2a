@@ -55,6 +55,19 @@ func encryptedKeyBytes(b []byte) bool {
 	return bytes.HasPrefix(b, []byte(encryptedKeyPrefix+" "))
 }
 
+// EncryptedKeyFile reports whether the file at path is in the
+// passphrase-encrypted format. The command line asks before it loads anything:
+// SPEC 1 lets the stand-by copy of the coordinator key be loaded only by
+// `roster sign --failover`, so whether a signer file is encrypted decides
+// whether the command may read it at all.
+func EncryptedKeyFile(path string) (bool, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	return encryptedKeyBytes(b), nil
+}
+
 // GenerateCoordinatorKeyEncrypted writes a new Ed25519 coordinator key, PKCS8
 // encrypted under passphrase, and returns its public key string. The plaintext
 // PKCS8 bytes exist only in memory: they are sealed before anything is
@@ -172,11 +185,20 @@ func parseEncryptedKey(b []byte) (*encryptedKeyHeader, error) {
 	// Bounds, not a default: a file is read with the work it asks for, but a
 	// header cannot make this process derive for minutes (a denial of service
 	// written into a key file). The v1 writer always emits the SPEC values.
+	// The caps are per field and the work is the product: 128*n*r bytes at the
+	// field maxima is 4 GiB before the p rounds, so the product and the round
+	// count are bounded too, not just each field.
 	if n < 1<<10 || n > 1<<20 || n&(n-1) != 0 {
 		return nil, fmt.Errorf("encrypted key: scrypt n=%d is outside 1024..1048576 or not a power of two", n)
 	}
-	if r < 1 || r > 32 || p < 1 || p > 16 {
-		return nil, fmt.Errorf("encrypted key: scrypt r=%d p=%d is outside the supported bounds", r, p)
+	if r < 1 || r > 32 {
+		return nil, fmt.Errorf("encrypted key: scrypt r=%d is outside 1..32", r)
+	}
+	if p < 1 || p > 4 {
+		return nil, fmt.Errorf("encrypted key: scrypt p=%d is outside 1..4", p)
+	}
+	if nr := n * r; nr > 1<<30 {
+		return nil, fmt.Errorf("encrypted key: scrypt n*r = %d (%d x %d) exceeds the 1073741824 bound", nr, n, r)
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(vals["salt"])
 	if err != nil || len(salt) != saltSize {

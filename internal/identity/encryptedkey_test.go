@@ -3,8 +3,11 @@ package identity
 import (
 	"bytes"
 	"crypto/ed25519"
+	"encoding/base64"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -125,5 +128,50 @@ func TestEncryptedCoordinatorKeyHeaderIsAuthenticated(t *testing.T) {
 	}
 	if _, err := openEncryptedKey(tampered, pass); err == nil {
 		t.Fatal("a tampered header still decrypted")
+	}
+}
+
+// fakeEncryptedKey builds a file whose header parses: the parameter fields are
+// what the test controls, the salt, nonce and body are well formed.
+func fakeEncryptedKey(n, r, p int) []byte {
+	salt := bytes.Repeat([]byte{1}, saltSize)
+	nonce := bytes.Repeat([]byte{2}, nonceSize)
+	body := bytes.Repeat([]byte{3}, 32)
+	enc := base64.RawStdEncoding
+	header := fmt.Sprintf("a2a-encrypted-key v1 kdf=scrypt n=%d r=%d p=%d salt=%s aead=xchacha20poly1305 nonce=%s",
+		n, r, p, enc.EncodeToString(salt), enc.EncodeToString(nonce))
+	return []byte(header + "\n" + enc.EncodeToString(body) + "\n")
+}
+
+// The scrypt bounds have to bound the work, not each field on its own: at the
+// field maxima a header asks for 4 GiB of memory, and p is a multiplier on
+// top of it. The maxima are refused with the bound that was exceeded named, and
+// a header just inside every bound still parses.
+func TestEncryptedKeyBoundsTheScryptWork(t *testing.T) {
+	cases := []struct {
+		n, r, p int
+		wantErr string // the bound the error must name, "" for no error
+	}{
+		{1 << 20, 32, 16, "p=16 is outside 1..4"},
+		{1 << 20, 32, 5, "p=5 is outside 1..4"},
+		{1 << 20, 33, 4, "r=33 is outside 1..32"},
+		{1 << 20, 32, 4, ""}, // just inside every bound
+		{32768, 8, 1, ""},    // what the v1 writer emits
+	}
+	for _, c := range cases {
+		_, err := parseEncryptedKey(fakeEncryptedKey(c.n, c.r, c.p))
+		if c.wantErr == "" {
+			if err != nil {
+				t.Errorf("n=%d r=%d p=%d: %v, want it to parse", c.n, c.r, c.p, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("n=%d r=%d p=%d parsed, want a refusal naming %q", c.n, c.r, c.p, c.wantErr)
+			continue
+		}
+		if !strings.Contains(err.Error(), c.wantErr) {
+			t.Errorf("n=%d r=%d p=%d: error %q does not name %q", c.n, c.r, c.p, err, c.wantErr)
+		}
 	}
 }
