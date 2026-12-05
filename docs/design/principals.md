@@ -118,8 +118,9 @@ the thread root must be a person" — only the source of truth changes.
 ## Migration (this is the risky part)
 
 1. Sign seq N+1 with `humans: [mark]` and one agent per responder host
-   (`mmini2/responder`, `mmega/responder`). No node loses an identity it
-   currently has; `operator` is not removed yet.
+   (`mmini2/responder`, `mmega/responder-mmega`; agent names are unique across
+   the fleet because `from_agent` carries the bare name, not the node). No node
+   loses an identity it currently has; `operator` is not removed yet.
 2. Roll the roster out node by node (grayscale: cage-host first, then mmega,
    mmini2, Captain last), verifying `a2a doctor` and a real send/receive each
    time.
