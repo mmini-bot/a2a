@@ -668,3 +668,33 @@ Approve v4 for implementation with the transport prerequisites as separate commi
 approved, the first deliverable is the transport and guard diff with tests; the responder core
 follows only after those tests pass. Mate reviews the diff, then Warden/Claude Code/Codex
 review the implementation, then Grok reviews proposal and code together.
+
+## 14. Operations after rollout
+
+Service: `com.a2a.responder`, one launchd user agent per node, running as the node's normal
+account. Data directory is the node's existing `a2a-node` directory; responder state is under
+`a2a-responder/state/`.
+
+```sh
+# health
+launchctl print gui/501/com.a2a.responder | grep -E 'state =|pid'
+sudo -u <user> /usr/bin/python3 /Users/<user>/a2a-responder/tools/responder/a2a_responder_cli.py \
+  --config /Users/<user>/a2a-responder/etc/responder.env status
+
+# restart
+launchctl kickstart -k gui/501/com.a2a.responder
+
+# rollback to the old cron responder (per node)
+hermes -p mark cron resume <job-id>      # mmini2 a2e5a124dc2c / 8ab7f1b35f1f
+hermes -p mark cron resume <job-id>      # mmega 00f030df9270 / be23d7e02932
+launchctl bootout gui/501/com.a2a.responder
+```
+
+The cron jobs stay in the store and paused, never deleted. The responder and the cron task must
+not both be enabled: that would ack the same message twice. The watchdog job
+`7c935c4fee12` checks the launchd state, journal rows stuck in `ACKING`/`SENDING`/`COMPLETING`
+for 15 minutes, and the alert file; it is silent when healthy.
+
+`A2A_R6_CAP` is a test-time override only. The default is 20 sends per peer per 60 minutes. A
+smoke-test run can exhaust that budget; restore the default after the window rather than leaving
+the raised cap in production.
