@@ -92,19 +92,48 @@ func DecideRotation(rosterSeq uint64, rosterKeyID string, st KeyState, now time.
 }
 
 // OutOfScope returns one sentence per local bearer scope the roster does not
-// give this node. The operator identity is always granted; a token scoped to
-// any other agent must appear in the roster entry, or the node would be serving
-// an identity the signed document never granted.
-func OutOfScope(rosterSeq uint64, granted, local []string) []string {
-	allowed := map[string]bool{agenttok.OperatorAgent: true}
+// give this node.
+//
+// Three scope forms are legal (docs/design/principals.md):
+//   - the legacy operator bearer is always granted, exactly as before;
+//   - a human is granted when roster.humans names the id, from any node: a
+//     human's home is advisory, never authority;
+//   - an agent is granted when roster gives the agent to THIS node. An agent
+//     scope that names another node is refused even if that node hosts it,
+//     because an agent identity belongs to exactly one node.
+func OutOfScope(rosterSeq uint64, nodeID string, humans, granted []string, local []agenttok.Scope) []string {
+	humanSet := make(map[string]bool, len(humans))
+	for _, h := range humans {
+		humanSet[h] = true
+	}
+	agentSet := make(map[string]bool, len(granted))
 	for _, a := range granted {
-		allowed[a] = true
+		agentSet[a] = true
 	}
 	var out []string
-	for _, a := range local {
-		if !allowed[a] {
-			out = append(out, fmt.Sprintf("a bearer token is scoped to agent %q, which roster seq %d does not give this node "+
-				"(it gives %s)", a, rosterSeq, describeAgents(granted)))
+	for _, sc := range local {
+		switch sc.Kind {
+		case agenttok.KindLegacy:
+			// The operator bearer is the identity every node has before any
+			// other principal is named. It keeps passing exactly as it did.
+			continue
+		case agenttok.KindHuman:
+			if !humanSet[sc.ID] {
+				out = append(out, fmt.Sprintf("a bearer token is scoped to human %q, which roster seq %d does not name "+
+					"in roster.humans (it names %s)", sc.ID, rosterSeq, describeNames(humans, "no humans")))
+			}
+		case agenttok.KindAgent:
+			if sc.Node() != "" && sc.Node() != nodeID {
+				out = append(out, fmt.Sprintf("a bearer token is scoped to agent %q on node %q, but this node is %q: "+
+					"an agent principal belongs to exactly one node", sc.Name(), sc.Node(), nodeID))
+				continue
+			}
+			if !agentSet[sc.Name()] {
+				out = append(out, fmt.Sprintf("a bearer token is scoped to agent %q, which roster seq %d does not give this node "+
+					"(it gives %s)", sc.Name(), rosterSeq, describeAgents(granted)))
+			}
+		default:
+			out = append(out, fmt.Sprintf("a bearer token names an unknown principal kind %q", sc.Kind))
 		}
 	}
 	return out
@@ -115,10 +144,19 @@ func OutOfScope(rosterSeq uint64, granted, local []string) []string {
 // roster-listed agent with no local token grants nothing and withholds nothing,
 // and refusing to start over a token that has not been created yet would take
 // the node down for a provisioning step that grants no privilege.
-func UnspokenFor(granted, local []string) []string {
+//
+// Human scopes are not counted: a person may act from any node, so "this node
+// has no token for Mark" is not a gap in the roster's grant.
+func UnspokenFor(nodeID string, granted []string, local []agenttok.Scope) []string {
 	have := map[string]bool{}
-	for _, a := range local {
-		have[a] = true
+	for _, sc := range local {
+		if sc.Kind != agenttok.KindAgent {
+			continue
+		}
+		if sc.Node() != "" && sc.Node() != nodeID {
+			continue
+		}
+		have[sc.Name()] = true
 	}
 	var missing []string
 	for _, a := range granted {
@@ -142,6 +180,13 @@ func describeAgents(agents []string) string {
 		return "no agents (only the operator)"
 	}
 	return strings.Join(agents, ",")
+}
+
+func describeNames(names []string, empty string) string {
+	if len(names) == 0 {
+		return empty
+	}
+	return strings.Join(names, ",")
 }
 
 // roundDur renders a duration to the minute: an operator reads "25h3m", not

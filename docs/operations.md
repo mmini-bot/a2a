@@ -73,7 +73,7 @@ What lands in the data directory, and what must never be copied off the host:
 | `state/` | outbox, inbox, idempotency claims, nonce records | no (message metadata) |
 | `blobs/` | verified content and partial transfers | the content is plaintext at rest |
 | `log/` | `a2a.log`, `audit.log`, and the unit's `a2a.out.log` / `a2a.err.log` under launchd | treat as message metadata |
-| `run/` | the run record (`instance.json`: pid, process start time, data directory, binary, local API address, when it was written), the readiness signal (`ready.json`: the same identity plus the listener addresses), the restart marker (`keepalive`) and the record of a refused start (`config_refusal.json`), the local API address (`api.addr`, `data_dir` as plain mirrors), the operator token (`api.token`), one token per agent (`agents/<agent>.token`) and the lock | never (a token is the API password) |
+| `run/` | the run record (`instance.json`: pid, process start time, data directory, binary, local API address, when it was written), the readiness signal (`ready.json`: the same identity plus the listener addresses), the restart marker (`keepalive`) and the record of a refused start (`config_refusal.json`), the local API address (`api.addr`, `data_dir` as plain mirrors), the operator token (`api.token`), one token per agent (`agents/<agent>.token`), one per human (`humans/<id>.token`) and the lock | never (a token is the API password) |
 
 ## 4. Roster
 
@@ -699,6 +699,16 @@ a2a daemon --data-dir /var/lib/a2a
   one `privileged_read` line to `log/audit.log` naming the reader and the queue's owner.
   Do not copy an agent's token file to look at its queue: the audit trail would then say the
   agent read it, and that is the lie the exception exists to avoid.
+- A bearer names exactly one principal (docs/design/principals.md). Mint one with
+  `a2a agent token --scope human:<id>` (written to `run/humans/<id>.token`) or
+  `a2a agent token --scope agent:<node>/<name>` (written to
+  `run/agents/<name>.token`), both mode 0600. The command refuses a principal the
+  installed, verified roster does not name and prints the list `a2a roster agents
+  --json` does name; the secret is written to the file and never printed. A running
+  daemon loads its bearers at start-up, so restart the service after minting.
+  `a2a send` derives `from_agent` from the bearer; `--from-agent` must agree or the
+  send is refused with `AGENT_SCOPE`. `run/api.token` remains the legacy `operator`
+  bearer and is unchanged.
 - `a2a health` prints `rotation_pending` while a key rotation has not reached the signed
   roster: the key id the roster still names, when that key was retired (the rotation's start)
   and the deadline 24 hours later. Inside that window the node starts with a warning;

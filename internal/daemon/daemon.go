@@ -411,7 +411,7 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 		logger.Info("delegation ledger loaded", "grants", len(g))
 	}
 	logger.Info("identity check passed against the roster", "node", cfg.NodeID, "roster_seq", r.Seq,
-		"scopes", strings.Join(agents.Agents(), ","))
+		"scopes", strings.Join(scopeNames(agents.Scopes()), ","))
 	// A roster accepted before the endpoint rule existed may hold an address
 	// that is not an https origin. It still loads (so a corrected roster can be
 	// installed over it) but such an address is never dialled.
@@ -1347,4 +1347,15 @@ func trimNL(b []byte) []byte {
 		b = b[:len(b)-1]
 	}
 	return b
+}
+
+// scopeNames is the start-up log's view of the bearers this node loaded: the
+// canonical principal of each, so human:mark and agent:node/name are not
+// flattened into an agent name a reader could mistake for a person.
+func scopeNames(scopes []agenttok.Scope) []string {
+	out := make([]string, 0, len(scopes))
+	for _, s := range scopes {
+		out = append(out, s.Principal())
+	}
+	return out
 }
