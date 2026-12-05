@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/localapi"
 )
 
 // A ceremony that fails must still not delete the directory the caller named,

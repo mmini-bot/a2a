@@ -17,7 +17,7 @@ import (
 	"io"
 	"time"
 
-	"a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/localapi"
 )
 
 // daemonFirst asks the running daemon for one read-only answer.

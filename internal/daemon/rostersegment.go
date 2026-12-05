@@ -5,8 +5,8 @@ import (
 	"errors"
 	"strings"
 
-	"a2a/internal/exchange"
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/exchange"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 // Roster carriage over the sync exchange (review finding 5).

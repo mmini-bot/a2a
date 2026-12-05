@@ -13,8 +13,8 @@ import (
 	"io"
 	"text/tabwriter"
 
-	"a2a/internal/localapi"
-	"a2a/internal/opview"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/opview"
 )
 
 func runAgent(args []string, stdout, stderr io.Writer) error {

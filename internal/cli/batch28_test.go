@@ -23,8 +23,8 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/daemon"
-	"a2a/internal/service"
+	"github.com/mmini-bot/a2a/internal/daemon"
+	"github.com/mmini-bot/a2a/internal/service"
 )
 
 // lockedBuffer is a stderr sink a serving daemon can write to while the test

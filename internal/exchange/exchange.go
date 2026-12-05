@@ -8,8 +8,8 @@ import (
 	"math/rand"
 	"time"
 
-	"a2a/internal/envelope"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // Roster carriage limits (review finding 5). One exchange carries at most

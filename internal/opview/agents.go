@@ -15,10 +15,10 @@ import (
 	"fmt"
 	"sort"
 
-	"a2a/internal/agenttok"
-	"a2a/internal/config"
-	"a2a/internal/identity"
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 // AgentView is one agent of this host.

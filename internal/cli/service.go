@@ -14,7 +14,7 @@ import (
 	"runtime"
 	"strings"
 
-	"a2a/internal/service"
+	"github.com/mmini-bot/a2a/internal/service"
 )
 
 // serviceRunner is the supervisor the commands talk to. A test replaces it; a

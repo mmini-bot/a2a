@@ -16,7 +16,7 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 func mustSign(t *testing.T, r *roster.Roster, signers []roster.Signer, prev []byte) []byte {

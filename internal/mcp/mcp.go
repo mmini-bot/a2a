@@ -25,12 +25,12 @@ import (
 	"strings"
 	"time"
 
-	"a2a/internal/agenttok"
-	"a2a/internal/config"
-	"a2a/internal/localapi"
-	"a2a/internal/opview"
-	"a2a/internal/peerview"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/opview"
+	"github.com/mmini-bot/a2a/internal/peerview"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // ServerName and the protocol versions this server speaks. A client that asks

@@ -25,9 +25,9 @@ import (
 	"strings"
 	"time"
 
-	"a2a/internal/fsutil"
-	"a2a/internal/localapi"
-	"a2a/internal/probe"
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/probe"
 )
 
 // Contract values every unit must honour.

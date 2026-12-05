@@ -24,9 +24,9 @@ import (
 	"sort"
 	"strings"
 
-	"a2a/internal/config"
-	"a2a/internal/identity"
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 func checkAgentKeys(rep *Report, cfg *config.Config, dataDir string, rs *roster.Store) {

@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/daemon"
-	"a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/daemon"
+	"github.com/mmini-bot/a2a/internal/localapi"
 )
 
 // A ceremony is an experiment about a loopback-only boundary. Inheriting the

@@ -30,7 +30,7 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/scrypt"
 
-	"a2a/internal/secretfile"
+	"github.com/mmini-bot/a2a/internal/secretfile"
 )
 
 const (

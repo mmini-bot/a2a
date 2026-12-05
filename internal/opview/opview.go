@@ -20,14 +20,14 @@ import (
 	"strings"
 	"time"
 
-	"a2a/internal/config"
-	"a2a/internal/delegation"
-	"a2a/internal/enckeys"
-	"a2a/internal/envelope"
-	"a2a/internal/identity"
-	"a2a/internal/localapi"
-	"a2a/internal/roster"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/delegation"
+	"github.com/mmini-bot/a2a/internal/enckeys"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // ShortKeyLife is the warning line for queued ciphertext: a key this close to

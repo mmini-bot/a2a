@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/agenttok"
 )
 
 // RotationWindow is how long the signed roster may keep naming an encryption

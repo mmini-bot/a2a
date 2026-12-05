@@ -26,7 +26,7 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/fsutil"
 )
 
 // resignV2 signs a document exactly as it stands: seq, prev and epoch are the

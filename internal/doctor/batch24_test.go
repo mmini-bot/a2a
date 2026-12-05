@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/config"
-	"a2a/internal/envelope"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 func putInboxRow(t *testing.T, dir, id, from string, firstSeen time.Time, state envelope.ReceiverState) {

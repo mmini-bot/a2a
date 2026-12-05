@@ -19,7 +19,7 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/envelope"
 )
 
 // signUnchecked signs a roster with the coordinator key and no checks at all,

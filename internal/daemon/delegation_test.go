@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/delegation"
+	"github.com/mmini-bot/a2a/internal/delegation"
 )
 
 func TestDelegationRefusalIsAuditedByTheDaemon(t *testing.T) {

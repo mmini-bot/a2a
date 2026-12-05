@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"a2a/internal/envelope"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // A receipt recorded in an inbox row is promoted into the outbox exactly once,

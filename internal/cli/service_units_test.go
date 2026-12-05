@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/service"
+	"github.com/mmini-bot/a2a/internal/service"
 )
 
 // stagedPaths is where the command will look for each unit under a staged

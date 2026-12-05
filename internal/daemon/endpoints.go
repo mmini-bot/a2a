@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"a2a/internal/exchange"
+	"github.com/mmini-bot/a2a/internal/exchange"
 )
 
 // Per-endpoint reachability (review finding 13).

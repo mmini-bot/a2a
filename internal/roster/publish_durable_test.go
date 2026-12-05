@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/fsutil"
 )
 
 var errSimulated = errors.New("simulated failure from the operating system")

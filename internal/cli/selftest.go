@@ -9,9 +9,9 @@ import (
 	"fmt"
 	"io"
 
-	"a2a/internal/config"
-	"a2a/internal/roster"
-	"a2a/internal/selftest"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/selftest"
 )
 
 // nodeRosterHash is the identity of the roster the node whose data directory

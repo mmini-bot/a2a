@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/localapi"
 )
 
 // A status that only knows a PID cannot tell the node's daemon from some other

@@ -17,7 +17,7 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/identity"
 )
 
 func agentScopeRoster(t *testing.T, k map[string]string, agents ...string) *Roster {

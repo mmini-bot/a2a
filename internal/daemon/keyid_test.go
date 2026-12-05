@@ -21,11 +21,11 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/enckeys"
-	"a2a/internal/envelope"
-	"a2a/internal/ids"
-	"a2a/internal/roster"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/enckeys"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // queueText builds and queues one signed text envelope from a to b, as a2a

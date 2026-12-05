@@ -25,7 +25,7 @@ import (
 
 	"golang.org/x/crypto/chacha20poly1305"
 
-	"a2a/internal/blob"
+	"github.com/mmini-bot/a2a/internal/blob"
 )
 
 // blobRig is one incoming blob on a receiver.

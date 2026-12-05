@@ -15,8 +15,8 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/identity"
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 type chainFixture struct {

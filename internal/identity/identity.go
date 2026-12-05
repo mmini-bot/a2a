@@ -23,8 +23,8 @@ import (
 	"strings"
 	"time"
 
-	"a2a/internal/fsutil"
-	"a2a/internal/secretfile"
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/secretfile"
 )
 
 // Node is the public identity of this node, in roster string form.

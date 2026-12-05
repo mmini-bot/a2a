@@ -29,10 +29,10 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/agenttok"
-	"a2a/internal/delegation"
-	"a2a/internal/ids"
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/delegation"
+	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 // localDoor is one node's local API: where it listens, and the operator bearer.

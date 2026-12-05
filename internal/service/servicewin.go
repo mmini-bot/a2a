@@ -34,7 +34,7 @@ import (
 	"strings"
 	"time"
 
-	"a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/fsutil"
 )
 
 const (

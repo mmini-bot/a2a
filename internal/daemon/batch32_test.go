@@ -19,9 +19,9 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/agenttok"
-	"a2a/internal/localapi"
-	"a2a/internal/service"
+	"github.com/mmini-bot/a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/service"
 )
 
 // startDaemonForStop runs a real daemon and hands back its single exit result,

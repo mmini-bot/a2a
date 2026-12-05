@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/envelope"
 )
 
 func testInRow(id, key string, deadline time.Time) *InRecord {

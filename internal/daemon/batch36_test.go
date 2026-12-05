@@ -18,12 +18,12 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/envelope"
-	"a2a/internal/localapi"
-		"a2a/internal/pairmode"
-	"a2a/internal/peerview"
-	"a2a/internal/roster"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/pairmode"
+	"github.com/mmini-bot/a2a/internal/peerview"
+	"github.com/mmini-bot/a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // pullOnlyPair returns a and b with b's message for a queued in b's outbox.

@@ -19,11 +19,11 @@ import (
 	"strings"
 	"time"
 
-	"a2a/internal/identity"
-	"a2a/internal/ids"
-	"a2a/internal/localapi"
-	"a2a/internal/roster"
-	"a2a/internal/startcheck"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/startcheck"
 )
 
 // identityProblems returns everything about this node's loaded material that

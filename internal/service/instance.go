@@ -27,8 +27,8 @@ import (
 	"strings"
 	"time"
 
-	"a2a/internal/config"
-	"a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/fsutil"
 )
 
 // Sources, as Resolve reports them.

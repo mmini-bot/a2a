@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/config"
-	"a2a/internal/envelope"
-	"a2a/internal/identity"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // A queued ciphertext whose envelope will not parse, or which is sealed to a

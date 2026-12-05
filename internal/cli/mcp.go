@@ -12,8 +12,8 @@ import (
 	"io"
 	"os"
 
-	"a2a/internal/config"
-	"a2a/internal/mcp"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/mcp"
 )
 
 func runMcp(args []string, stdout, stderr io.Writer) error {

@@ -26,10 +26,10 @@ import (
 	"os"
 	"sync"
 
-	"a2a/internal/agenttok"
-	"a2a/internal/identity"
-	"a2a/internal/localapi"
-	"a2a/internal/opview"
+	"github.com/mmini-bot/a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/opview"
 )
 
 // agentKeys caches the agent keys loaded from the data directory, so a key

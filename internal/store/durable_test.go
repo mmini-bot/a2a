@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/envelope"
-	"a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/fsutil"
 )
 
 func testRow(id string) *OutRecord {

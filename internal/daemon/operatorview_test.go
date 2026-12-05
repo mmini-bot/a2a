@@ -13,7 +13,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/agenttok"
 )
 
 func TestOperatorViewsRefuseAnAgentBearer(t *testing.T) {

@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/envelope"
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 // syncExchanges counts the sync exchanges that reached the real node.

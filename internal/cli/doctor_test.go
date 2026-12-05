@@ -17,10 +17,10 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/daemon"
-	"a2a/internal/enckeys"
-	"a2a/internal/identity"
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/daemon"
+	"github.com/mmini-bot/a2a/internal/enckeys"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 // doctorFixture is a node that is healthy apart from the things a test breaks.

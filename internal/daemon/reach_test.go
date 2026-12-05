@@ -24,16 +24,16 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/auth"
-	"a2a/internal/config"
-	"a2a/internal/envelope"
-	"a2a/internal/exchange"
-	"a2a/internal/identity"
-	"a2a/internal/localapi"
-	"a2a/internal/pairmode"
-	"a2a/internal/probe"
-	"a2a/internal/roster"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/auth"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/exchange"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/pairmode"
+	"github.com/mmini-bot/a2a/internal/probe"
+	"github.com/mmini-bot/a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // recoveryBoundSec is how long a pair may take to return to DUPLEX after a

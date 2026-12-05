@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/envelope"
-	"a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/ids"
 )
 
 // The receiver stays unable to write for several attempts. After each one the

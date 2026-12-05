@@ -21,7 +21,7 @@ import (
 	"sync"
 	"testing"
 
-	"a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/fsutil"
 )
 
 func TestAKeyWithoutItsRecordMayNotSign(t *testing.T) {

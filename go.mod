@@ -1,4 +1,4 @@
-module a2a
+module github.com/mmini-bot/a2a
 
 go 1.22
 

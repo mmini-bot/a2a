@@ -18,12 +18,12 @@ import (
 	"strings"
 	"time"
 
-	"a2a/internal/auth"
-	"a2a/internal/exchange"
-	"a2a/internal/identity"
-	"a2a/internal/ids"
-	"a2a/internal/probe"
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/auth"
+	"github.com/mmini-bot/a2a/internal/exchange"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/probe"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 // startListener serves /v1/sync, /v1/probe and /v1/roster over TLS with the

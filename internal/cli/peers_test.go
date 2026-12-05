@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/localapi"
 )
 
 // The peers table stays one line per peer: a count when no endpoint of the

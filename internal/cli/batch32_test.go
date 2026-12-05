@@ -19,8 +19,8 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/daemon"
-	"a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/daemon"
+	"github.com/mmini-bot/a2a/internal/localapi"
 )
 
 // `a2a stop` against a real daemon: one line, the pid that answered, the

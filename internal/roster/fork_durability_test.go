@@ -21,7 +21,7 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/fsutil"
 )
 
 // failWritesTo makes every write to a path with the given suffix fail until the

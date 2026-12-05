@@ -34,14 +34,14 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/auth"
-	"a2a/internal/config"
-	"a2a/internal/envelope"
-	"a2a/internal/exchange"
-	"a2a/internal/identity"
-	"a2a/internal/jcs"
-	"a2a/internal/roster"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/auth"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/exchange"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/jcs"
+	"github.com/mmini-bot/a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // wireNode is one in-process daemon with a real peer listener.

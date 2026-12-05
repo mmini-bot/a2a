@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/localapi"
 )
 
 // --wait takes either spelling a person types, and refuses a wait that is not

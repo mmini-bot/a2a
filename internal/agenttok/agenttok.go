@@ -24,8 +24,8 @@ import (
 	"sort"
 	"strings"
 
-	"a2a/internal/ids"
-	"a2a/internal/secretfile"
+	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/secretfile"
 )
 
 // OperatorAgent is the agent name the host's own operator credential is scoped

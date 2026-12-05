@@ -15,17 +15,17 @@ import (
 	"strings"
 	"time"
 
-	"a2a/internal/agenttok"
-	"a2a/internal/blob"
-	"a2a/internal/doctor"
-	"a2a/internal/envelope"
-	"a2a/internal/ids"
-	"a2a/internal/localapi"
-	"a2a/internal/opview"
-	"a2a/internal/pairmode"
-	"a2a/internal/probe"
-	"a2a/internal/service"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/blob"
+	"github.com/mmini-bot/a2a/internal/doctor"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/opview"
+	"github.com/mmini-bot/a2a/internal/pairmode"
+	"github.com/mmini-bot/a2a/internal/probe"
+	"github.com/mmini-bot/a2a/internal/service"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // bindLocalAPI binds the local API on loopback only and builds its server,

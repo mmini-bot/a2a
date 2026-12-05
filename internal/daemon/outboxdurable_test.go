@@ -14,9 +14,9 @@ import (
 	"strings"
 	"testing"
 
-	"a2a/internal/fsutil"
-	"a2a/internal/localapi"
-	"a2a/internal/store"
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 func sendRequest(text string) *http.Request {

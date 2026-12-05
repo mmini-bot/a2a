@@ -16,7 +16,7 @@ import (
 	"errors"
 	"fmt"
 
-	"a2a/internal/jcs"
+	"github.com/mmini-bot/a2a/internal/jcs"
 )
 
 // Version is the envelope schema version (field "v").

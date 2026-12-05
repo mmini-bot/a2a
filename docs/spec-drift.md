@@ -27,7 +27,7 @@ SPEC gap by relaxing the code without saying so.
 | # | Requirement | Current state | Severity |
 |---|---|---|---|
 | B1 | `a2a roster sign --failover` exists and the Mate copy of the coordinator key is passphrase-encrypted; `GenerateCoordinatorKey` writes a protected file | **Done** in 2ea8792: `--failover --reason [--captain-last-seen]`; refuses `UP` and `STALE` (STALE is a quiet host, not an absent one) and refuses an unmeasured view unless the operator passes `--unverified-contact`, which stamps ` [unverified: no daemon verdict]` into the signed reason; `roster keygen --passphrase-file` writes scrypt + XChaCha20-Poly1305 with a bounded work factor, loaded only by `roster sign --failover` | Closed |
-| B2 | The module path identifies the project | `module a2a`; a consumer cannot import it | Medium, mechanical: one `sed` over imports, but it touches every file, so it needs a full test run. |
+| B2 | The module path identifies the project | **Done** on `b2-module-path`: `module github.com/mmini-bot/a2a`; every internal import and the `-X .../internal/cli.Commit` linker path rewritten, `go build`/`vet`/`test` green and `a2a version` still prints the commit | Closed |
 | B3 | `inbox` offers a cursor or long poll | **Done** in 51fd691: `a2a inbox --wait <duration>` blocks until a matching message commits or the wait elapses (60 s cap), woken after the store commit by a broadcast channel, filter re-evaluated on each wake; `timed_out` marks the timeout and the bare-array shape is unchanged without `--wait`. A cursor was deliberately not added | Closed |
 | B4 | `roster derive` | returns "not implemented" | Medium: either implement or remove the subcommand and say so in the SPEC. |
 

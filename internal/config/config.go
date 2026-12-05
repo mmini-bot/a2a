@@ -14,10 +14,10 @@ import (
 	"strings"
 	"time"
 
-	"a2a/internal/fsutil"
-	"a2a/internal/identity"
-	"a2a/internal/ids"
-	"a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 // ErrDataDirLost is returned when the data directory's volume or marker changed.

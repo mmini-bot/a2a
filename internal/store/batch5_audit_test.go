@@ -14,7 +14,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/fsutil"
 )
 
 func TestAuditReportsALineItCouldNotSync(t *testing.T) {

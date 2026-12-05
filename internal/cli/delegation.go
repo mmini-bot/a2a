@@ -20,8 +20,8 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"a2a/internal/delegation"
-	"a2a/internal/opview"
+	"github.com/mmini-bot/a2a/internal/delegation"
+	"github.com/mmini-bot/a2a/internal/opview"
 )
 
 func runDelegation(args []string, stdout, stderr io.Writer) error {

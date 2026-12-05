@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"a2a/internal/service"
-	"a2a/internal/service/servicetest"
+	"github.com/mmini-bot/a2a/internal/service"
+	"github.com/mmini-bot/a2a/internal/service/servicetest"
 )
 
 func serviceModeSCM(t *testing.T, dataDir string) *servicetest.Fake {

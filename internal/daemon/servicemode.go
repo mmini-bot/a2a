@@ -18,7 +18,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"a2a/internal/service"
+	"github.com/mmini-bot/a2a/internal/service"
 )
 
 // RunService is `a2a daemon --service` as the operator's binary runs it: it

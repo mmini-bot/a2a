@@ -4,7 +4,7 @@ package main
 import (
 	"os"
 
-	"a2a/internal/cli"
+	"github.com/mmini-bot/a2a/internal/cli"
 )
 
 func main() {
