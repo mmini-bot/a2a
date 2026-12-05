@@ -216,10 +216,11 @@ class _GuardBase:  # helper mixin: collected only through GuardTest
         self.assert_allow(*self.guard("reply"))
 
     def test_our_own_message_is_denied(self):
-        # R1: a message of ours that comes back is not a request.
+        # A message of ours that comes back is not a request; R5 judges the
+        # sender, and the sender of our own outbox row is us.
         self.inbox("root", from_agent="operator", created=iso(10))
         self.outbox("ours", parent="root", created=iso(5))
-        self.assert_deny("R1", *self.guard("ours"))
+        self.assert_deny("R5", *self.guard("ours"))
 
     def test_depth_alone_is_not_the_test(self):
         parent = None
@@ -242,11 +243,12 @@ class _GuardBase:  # helper mixin: collected only through GuardTest
             self.outbox("s%d" % i)
         self.assert_deny("R4", *self.guard("reply", "--cap", "1"))
 
-    def test_r5_precedes_r1(self):
-        self.inbox("root", from_agent="peerA")
-        self.inbox("reply", from_agent="operator", parent="root")
-        self.record_turn("root")
-        self.assert_deny("R5", *self.guard("reply"))
+    def test_r5_precedes_r4(self):
+        # An agent's message that we also happen to have a turn for is still
+        # refused on identity first: the reason matters to the reader.
+        self.inbox("ag", from_agent="peerA")
+        self.record_turn("ag")
+        self.assert_deny("R5", *self.guard("ag"))
 
     def test_the_round_cap_denies_a_long_agent_thread(self):
         parent = None
@@ -283,24 +285,28 @@ class _GuardBase:  # helper mixin: collected only through GuardTest
     # -- R7 ---------------------------------------------------------------
 
     def test_last_three_agent_messages_trip_the_wire(self):
-        self.inbox("root", from_agent="operator", created=iso(30))
-        self.outbox("ours", parent="root", created=iso(20))
-        self.inbox("a1", from_agent="peerA", parent="ours", created=iso(10))
-        self.inbox("a2", from_agent="peerA", parent="a1", created=iso(0))
-        self.assert_deny("R7", *self.guard("a2", "--max-turn", "10"))
+        # The inbound is from a person; the three turns before it are agents.
+        self.inbox("root", from_agent="operator", created=iso(50))
+        self.outbox("ours", parent="root", created=iso(40))
+        self.inbox("a1", from_agent="peerA", parent="ours", created=iso(30))
+        self.inbox("a2", from_agent="peerA", parent="a1", created=iso(20))
+        self.inbox("a3", from_agent="peerA", parent="a2", created=iso(10))
+        self.inbox("h4", from_agent="operator", parent="a3", created=iso(0))
+        self.assert_deny("R7", *self.guard("h4", "--max-turn", "10"))
 
     def test_two_agent_messages_do_not_trip_the_wire(self):
         self.inbox("root", from_agent="operator", created=iso(20))
         self.inbox("a1", from_agent="peerA", parent="root", created=iso(10))
-        self.assert_allow(*self.guard("a1"))
+        self.inbox("h2", from_agent="operator", parent="a1", created=iso(0))
+        self.assert_allow(*self.guard("h2", "--max-turn", "10"))
 
     def test_a_person_in_the_last_three_keeps_it_allowed(self):
         self.inbox("root", from_agent="operator", created=iso(40))
         self.inbox("a1", from_agent="peerA", parent="root", created=iso(30))
         self.outbox("ours", parent="a1", created=iso(20))
         self.inbox("h2", from_agent="operator", parent="ours", created=iso(10))
-        self.inbox("a2", from_agent="peerA", parent="h2", created=iso(0))
-        self.assert_allow(*self.guard("a2", "--max-turn", "10"))
+        self.inbox("h3", from_agent="operator", parent="h2", created=iso(0))
+        self.assert_allow(*self.guard("h3", "--max-turn", "10"))
 
     # -- R3 ---------------------------------------------------------------
 
@@ -347,7 +353,9 @@ class _GuardBase:  # helper mixin: collected only through GuardTest
         self.assertEqual(facts["thread_depth"], 1)
         self.assertEqual(facts["our_turns"], 0)
         self.assertEqual(facts["peer_sends_in_window"], 0)
-        self.assertEqual(facts["last_three_authors"], ["operator"])
+        # The message under evaluation is not one of the turns before it.
+        self.assertEqual(facts["last_three_authors"], [])
+        self.assertEqual(facts["sender"], "operator")
         self.assertNotIn("text_verdict", facts)
 
     def test_json_deny_carries_the_budget_facts(self):

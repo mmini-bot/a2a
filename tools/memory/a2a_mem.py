@@ -692,7 +692,7 @@ def _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text, max_turn)
     kind = _record_kind(record)
     facts["kind"] = kind
 
-    # Order: R2, R5, R4, R1, A5, R7, R6, A6, R3. The cheap checks that need only
+    # Order: R2, R5, R4, A5, R7, R6, A6, R3. The cheap checks that need only
     # this one record run first; R5/R7 then read the thread but not the
     # database; R4 and R1 open the memory database; A5 is a length check;
     # R6 is the most expensive because it reads every outbox record, so it
@@ -721,14 +721,20 @@ def _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text, max_turn)
     facts["root_author"] = root_author
     facts["root_from_agent"] = root_from_agent
 
-    # R5 — a root we sent is ours (an agent); any other root must look like a
-    # person. Two agents deriving authority from each other have none.
-    if root_where == "outbox" or not is_person(root_author, peer_ids):
-        return "deny", "R5", "thread root authored by an agent, not a person", facts
+    # R5 — the sender must be a person. Two agents deriving authority from each
+    # other have none. This judges the sender and NOT the thread root: threading
+    # is routinely incomplete (an adapter that answers without --reply-to breaks
+    # the chain), and a root-based test then denies a human's legitimate
+    # follow-up — measured on a real Mate thread, where the root of the chain
+    # became the responder's own unthreaded answer.
+    sender = _record_from_agent(message) or _record_author(message, where)
+    facts["sender"] = sender
+    if where == "outbox" or not is_person(sender, peer_ids):
+        return "deny", "R5", "sender is an agent, not a person", facts
 
-    # R1 — already answered. The memory database is this node's record of the
-    # turns it has taken; a recorded turn on any message in this chain means
-    # this thread has had our answer. Depth alone is deliberately not the test.
+    # R4 — the memory database is this node's record of the turns it took. The
+    # question is whether THIS message was answered, not whether the thread has
+    # any turn: a thread with turns is a conversation.
     conn = connect(db_path)
     try:
         rows = conn.execute(
@@ -747,10 +753,6 @@ def _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text, max_turn)
     # unanswerable after the first reply.
     if msg_id in our_turn_ids:
         return "deny", "R4", "this message was already answered", facts
-    # R1 - do not answer what we sent. Our own message coming back (relay,
-    # echo, a peer quoting it) is not a request.
-    if records.get(msg_id, (None, None))[1] == "outbox":
-        return "deny", "R1", "message was sent by us", facts
     # A5 - the round cap. A thread that has run this long between agents is a
     # loop even when every hop looked legitimate; past the cap the responder
     # acknowledges and says nothing else.
@@ -767,6 +769,10 @@ def _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text, max_turn)
     # directions, ordered by created_at. Our own outbox rows are agent turns.
     members = []
     for member_id, (member_record, member_where) in records.items():
+        # The message under evaluation is not one of the turns before it: a
+        # person's own message must never be counted as evidence against them.
+        if member_id == msg_id:
+            continue
         if _root_of(records, member_id) != thread_root:
             continue
         author = _record_author(member_record, member_where)

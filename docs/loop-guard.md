@@ -22,10 +22,11 @@ Three shapes have been observed:
 
 ## Rules
 
-**R1 — Do not answer what we sent.** A message of ours that comes back (a
-relay, an echo, a peer quoting it) is not a request. The test is the message's
-own direction, not the shape of the thread: a chain containing our answer is
-what a conversation looks like.
+**R1 — Do not answer what we sent** *(merged into R5)*. A message of ours that
+comes back (a relay, an echo, a peer quoting it) is not a request. This is now
+one case of R5's sender test — our own outbox row's sender is us — because
+keeping two rules for it meant the reason string differed for the same
+condition.
 
 The round cap is the backstop for the shape R1 cannot see: past `--max-turn`
 (default 4) hops the responder acknowledges and says nothing else, because a
@@ -53,10 +54,18 @@ thread we have already answered is a new message and MUST be answerable. A
 guard that denies on "the thread has turns" makes every second question
 unanswerable, which is the opposite failure to a loop and just as useless.
 
-**R5 — Root must be human.** A responder only answers threads whose root was
-started by a person (an operator message, a ticket comment, a scheduled report
-that names a human as author). Two agents that both derive their authority from
-each other have no authority.
+**R5 — The sender must be a person.** A responder only answers messages sent by
+a person (an operator message, a ticket comment, a scheduled report that names a
+human as author). Two agents that both derive their authority from each other
+have no authority.
+
+The test is the **sender**, not the thread root, and that distinction was
+learned the hard way: an adapter that answers without `--reply-to` breaks the
+chain, so the nearest ancestor of a human's follow-up becomes the responder's
+own unthreaded answer — and a root-based rule then denies a perfectly legitimate
+question. Measured on a real Mate thread. R7 keeps the thread-shape test that
+matters (three consecutive agent turns), and it excludes the message under
+evaluation: a person's own message must never count as evidence against them.
 
 **R6 — Budget and backoff.** Per peer, per hour: a hard cap on auto-sends
 (default 20). On reaching it, the responder stops answering and records why.
