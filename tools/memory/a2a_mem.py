@@ -25,6 +25,43 @@ DEFAULT_RETENTION_DAYS = 30
 BUSY_TIMEOUT_MS = 5000
 ELLIPSIS = "\u2026"
 
+# Loop guard defaults (docs/loop-guard.md, R6).
+DEFAULT_BUDGET_CAP = 20
+DEFAULT_WINDOW_MINUTES = 60
+GUARD_EXIT_ALLOW = 0
+GUARD_EXIT_DENY = 3
+GUARD_EXIT_UNEVALUABLE = 2
+
+# A node id or role name containing one of these is a responder, not a person.
+AGENT_MARKERS = ("agent", "bot", "responder")
+
+# R2/R3's whole-answer acknowledgements. Stored in normalised form (lowercase,
+# punctuation and whitespace removed) so "收到！" and "No action needed." match
+# without one regex per spelling. Only a body that is *nothing but* one of
+# these is denied; "ok, port 7443 is open" is a substantive answer.
+ACK_PHRASES = (
+    "收到",
+    "好的",
+    "好",
+    "明白",
+    "明白了",
+    "已确认",
+    "确认",
+    "ack",
+    "ok",
+    "okay",
+    "understood",
+    "noted",
+    "roger",
+    "no action needed",
+    "no further action",
+    "no action required",
+    "copy that",
+)
+ACK_NORMS = frozenset("".join(phrase.split()) for phrase in ACK_PHRASES)
+PUNCTUATION = set(" \t\r\n.,!?;:'\"()[]{}<>/\\|`~@#$%^&*+=_-")
+PUNCTUATION.update("。，、！？；：（）【】《》〈〉「」『』…—～·")
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS turns (
     msg_id      TEXT PRIMARY KEY,
@@ -442,6 +479,313 @@ def format_stats(result: dict) -> str:
 
 
 # --------------------------------------------------------------------------
+# loop guard
+#
+# docs/loop-guard.md states the rules; this is their executable form. A
+# responder runs one command per inbound message. Exit 2 means the guard could
+# not read what it needed to decide; that is "do not answer", never "allowed".
+
+
+class GuardUnevaluable(Exception):
+    """The guard's inputs could not be read, so no verdict exists."""
+
+
+def normalise_text(text) -> str:
+    """Lowercase text with whitespace and punctuation removed, for R2/R3."""
+    if not isinstance(text, str):
+        return ""
+    return "".join(
+        ch
+        for ch in text.strip().lower()
+        if not ch.isspace() and ch not in PUNCTUATION
+    )
+
+
+def is_acknowledgement(text) -> bool:
+    """True only when the whole body is filler: an ack and nothing else."""
+    return normalise_text(text) in ACK_NORMS
+
+
+def _record_kind(record: dict) -> str:
+    return str(record.get("kind") or _envelope(record).get("kind") or "")
+
+
+def _record_from_agent(record: dict) -> str:
+    env = _envelope(record)
+    return str(env.get("from_agent") or record.get("from_agent") or "")
+
+
+def _record_author(record: dict, where: str) -> str:
+    """The sender a human would name: from_agent when present, else from."""
+    agent = _record_from_agent(record)
+    if agent:
+        return agent
+    env = _envelope(record)
+    return str(env.get("from") or record.get("from") or "")
+
+
+_TEXT_FIELDS = ("text", "body", "message")
+
+
+def _record_text(record: dict) -> str:
+    """The message body, from wherever the store put it. Empty when absent."""
+    for source in (record, _envelope(record)):
+        for field in _TEXT_FIELDS:
+            value = source.get(field)
+            if isinstance(value, str) and value.strip():
+                return value
+    return ""
+
+
+def load_records(data_dir: Path) -> dict:
+    """Every record in the store, keyed by msg_id: {msg_id: (record, where)}.
+
+    A missing state directory is unevaluable, not an empty store: treating a
+    wrong --data-dir as "nothing was ever answered" would allow every answer.
+    """
+    state = data_dir / "state"
+    if not state.is_dir():
+        raise GuardUnevaluable("message store not found under %s" % state)
+    records = {}
+    for root, where in ((state / "inbox", "inbox"), (state / "outbox", "outbox")):
+        if not root.is_dir():
+            continue
+        try:
+            paths = sorted(root.rglob("*.json"))
+        except OSError as exc:
+            raise GuardUnevaluable("cannot list %s: %s" % (root, exc)) from exc
+        for path in paths:
+            record = _read_json(path)  # ReadDenied is wrapped by guard()
+            if record is None:
+                continue
+            msg_id = _record_msg_id(record)
+            if msg_id and msg_id not in records:
+                records[msg_id] = (record, where)
+    return records
+
+
+def _chain(records: dict, msg_id: str) -> list:
+    """The in_reply_to chain from msg_id to its root, target first.
+
+    Stops at the last id actually present, like walk_thread: a missing parent
+    does not invent a root that is not in the store.
+    """
+    chain = []
+    seen = set()
+    current = msg_id
+    while current and current not in seen and current in records:
+        seen.add(current)
+        chain.append(current)
+        current = _in_reply_to(records[current][0])
+    return chain or [msg_id]
+
+
+def _root_of(records: dict, msg_id: str) -> str:
+    chain = _chain(records, msg_id)
+    return chain[-1] if chain else msg_id
+
+
+def _peer_ids(data_dir: Path, records: dict) -> set:
+    """Node ids the store layout names: inbox peer dirs and outbox recipients.
+
+    An author equal to one of these is a responder node even when its name says
+    nothing ("mmini2"), which is the common case in this store.
+    """
+    ids = set()
+    inbox = data_dir / "state" / "inbox"
+    if inbox.is_dir():
+        try:
+            ids.update(p.name.lower() for p in inbox.iterdir() if p.is_dir())
+        except OSError:
+            pass
+    for record, where in records.values():
+        if where != "outbox":
+            continue
+        recipient = str(_envelope(record).get("to") or record.get("peer") or "")
+        if recipient:
+            ids.add(recipient.lower())
+    return ids
+
+
+def is_person(author: str, peer_ids: set) -> bool:
+    """R5's test: empty and "operator" are people; peer nodes and role names are not."""
+    value = (author or "").strip()
+    if not value:
+        return True
+    lowered = value.lower()
+    if lowered == "operator":
+        return True
+    if lowered in peer_ids:
+        return False
+    return not any(marker in lowered for marker in AGENT_MARKERS)
+
+
+def _sort_time(record: dict):
+    parsed = parse_timestamp(_record_created_at(record))
+    if parsed is not None:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return (0, parsed.timestamp())
+    # An unparseable timestamp sorts last: it is more likely new than not, and
+    # counting it toward the tripwire is the safe direction.
+    return (1, 0.0)
+
+
+def guard(
+    data_dir: Path,
+    msg_id: str,
+    db_path: Path | None = None,
+    cap: int = DEFAULT_BUDGET_CAP,
+    window_minutes: int = DEFAULT_WINDOW_MINUTES,
+    check_text: str | None = None,
+):
+    """Decide whether one inbound message may be answered unattended.
+
+    Returns (verdict, rule, reason, facts). Raises GuardUnevaluable when the
+    store or the memory database cannot be read; the caller must not turn that
+    into permission to answer.
+    """
+    try:
+        return _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text)
+    except GuardUnevaluable:
+        raise
+    except ReadDenied as exc:
+        raise GuardUnevaluable("cannot read the store: %s" % exc) from exc
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        raise GuardUnevaluable(str(exc)) from exc
+
+
+def _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text):
+    facts = {}
+
+    record, where = find_message(data_dir, msg_id)
+    if record is None:
+        raise GuardUnevaluable(
+            "message %r not found under %s" % (msg_id, data_dir / "state")
+        )
+    kind = _record_kind(record)
+    facts["kind"] = kind
+
+    # Order: R2, R5, R1, R7, R6, R3. The cheap checks that need only this one
+    # record run first; R5/R7 then read the thread but not the database; R1
+    # opens the memory database; R6 is the most expensive because it reads
+    # every outbox record, so it runs last among the store checks; R3 judges
+    # our own draft rather than the inbound message and so comes last.
+
+    # R2 — receipts are not mail. A receipt exists to acknowledge; answering
+    # it is the mutual-acknowledgement loop. The text arm catches a plain
+    # message whose body is an acknowledgement.
+    if kind.strip().lower().startswith("receipt"):
+        return "deny", "R2", "message kind %r is a receipt, not mail" % kind, facts
+    if is_acknowledgement(_record_text(record)):
+        return "deny", "R2", "message text is only an acknowledgement", facts
+
+    walked = walk_thread(data_dir, msg_id)
+    if walked is None:
+        raise GuardUnevaluable("message %r disappeared from the store" % msg_id)
+    thread_root, depth, peer, message = walked
+    facts["thread_depth"] = depth
+
+    records = load_records(data_dir)
+    peer_ids = _peer_ids(data_dir, records)
+    root_record, root_where = records.get(thread_root, (message, where))
+    root_from_agent = _record_from_agent(root_record)
+    root_author = root_from_agent or _record_author(root_record, root_where)
+    facts["root_author"] = root_author
+    facts["root_from_agent"] = root_from_agent
+
+    # R5 — a root we sent is ours (an agent); any other root must look like a
+    # person. Two agents deriving authority from each other have none.
+    if root_where == "outbox" or not is_person(root_author, peer_ids):
+        return "deny", "R5", "thread root authored by an agent, not a person", facts
+
+    # R1 — already answered. The memory database is this node's record of the
+    # turns it has taken; a recorded turn on any message in this chain means
+    # this thread has had our answer. Depth alone is deliberately not the test.
+    conn = connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT msg_id FROM turns WHERE peer = ? AND thread_root = ?",
+            (peer, thread_root),
+        ).fetchall()
+    finally:
+        conn.close()
+    our_turn_ids = {str(row["msg_id"]) for row in rows}
+    facts["our_turns"] = len(our_turn_ids)
+    chain = _chain(records, msg_id)
+    # The message itself is included: a recorded turn for it means we answered
+    # it already, which is the same flood R1 exists to stop.
+    if our_turn_ids.intersection(chain):
+        return "deny", "R1", "we have already answered this thread", facts
+
+    # R7 — tripwire. Every message whose chain roots at this thread, both
+    # directions, ordered by created_at. Our own outbox rows are agent turns.
+    members = []
+    for member_id, (member_record, member_where) in records.items():
+        if _root_of(records, member_id) != thread_root:
+            continue
+        author = _record_author(member_record, member_where)
+        person = member_where != "outbox" and is_person(author, peer_ids)
+        members.append((_sort_time(member_record), author, person))
+    members.sort(key=lambda item: item[0])
+    last_three = members[-3:]
+    facts["last_three_authors"] = [author for _, author, _ in last_three]
+    if len(last_three) == 3 and all(not person for _, _, person in last_three):
+        return (
+            "deny",
+            "R7",
+            "the last three messages on this thread are all from agents",
+            facts,
+        )
+
+    # R6 — per-peer budget from the outbox. This is the expensive read, hence
+    # last: it walks every outbox record, not just this thread.
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=max(window_minutes, 0))
+    sends = 0
+    for member_record, member_where in records.values():
+        if member_where != "outbox":
+            continue
+        recipient = str(
+            _envelope(member_record).get("to") or member_record.get("peer") or ""
+        )
+        if recipient != peer:
+            continue
+        created = parse_timestamp(_record_created_at(member_record))
+        if created is not None and created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        # An unparseable timestamp counts: under-counting a send is the unsafe
+        # direction for a budget.
+        if created is None or created >= cutoff:
+            sends += 1
+    facts["peer_sends_in_window"] = sends
+    if sends >= cap:
+        return (
+            "deny",
+            "R6",
+            "peer %s has %d send%s in the last %d minute%s (cap %d)"
+            % (
+                peer,
+                sends,
+                "" if sends == 1 else "s",
+                window_minutes,
+                "" if window_minutes == 1 else "s",
+                cap,
+            ),
+            facts,
+        )
+
+    # R3 — the draft check. It judges what we are about to send, not the
+    # message we were given, so it runs after every inbound-message rule.
+    if check_text is not None:
+        ack = is_acknowledgement(check_text)
+        facts["text_verdict"] = "acknowledgement" if ack else "substantive"
+        if ack:
+            return "deny", "R3", "draft text is only an acknowledgement", facts
+
+    return "allow", None, "", facts
+
+
+# --------------------------------------------------------------------------
 # CLI
 
 
@@ -472,6 +816,23 @@ def build_parser() -> argparse.ArgumentParser:
     stt = sub.add_parser("stats", help="show store statistics")
     stt.add_argument("--data-dir")
     stt.add_argument("--db")
+
+    grd = sub.add_parser(
+        "guard", help="decide whether an unattended responder may answer a message"
+    )
+    grd.add_argument("--msg-id", required=True)
+    grd.add_argument("--data-dir")
+    grd.add_argument("--db")
+    grd.add_argument("--cap", type=int, default=DEFAULT_BUDGET_CAP)
+    grd.add_argument(
+        "--window-minutes", type=int, default=DEFAULT_WINDOW_MINUTES
+    )
+    grd.add_argument(
+        "--check-text",
+        help="also deny when this draft is nothing but an acknowledgement",
+    )
+    # dest is as_json so it does not shadow the json module used below.
+    grd.add_argument("--json", action="store_true", dest="as_json")
 
     return parser
 
@@ -504,6 +865,39 @@ def main(argv=None) -> int:
         if args.command == "stats":
             print(format_stats(stats(data_dir, db_path)))
             return 0
+
+        if args.command == "guard":
+            verdict, rule, reason, facts = guard(
+                data_dir,
+                args.msg_id,
+                db_path,
+                args.cap,
+                args.window_minutes,
+                args.check_text,
+            )
+            if args.as_json:
+                print(
+                    json.dumps(
+                        {
+                            "verdict": verdict,
+                            "rule": rule,
+                            "reason": reason,
+                            "facts": facts,
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    )
+                )
+            elif verdict == "allow":
+                print("ALLOW")
+            else:
+                print("DENY %s: %s" % (rule, reason))
+            return GUARD_EXIT_ALLOW if verdict == "allow" else GUARD_EXIT_DENY
+    except GuardUnevaluable as exc:
+        # Distinct from "deny": there is no verdict, so the responder must not
+        # treat this as permission. The prompt checks for exit 2 explicitly.
+        print("guard could not be evaluated: %s" % exc, file=sys.stderr)
+        return GUARD_EXIT_UNEVALUABLE
     except ReadDenied as exc:
         print("a2a-mem: cannot read the store: %s" % exc, file=sys.stderr)
         print(
