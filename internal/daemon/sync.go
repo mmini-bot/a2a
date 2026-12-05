@@ -374,6 +374,20 @@ func (n *Node) validateInbound(peerID string, e *envelope.Envelope, raw []byte) 
 	return inboundVerdict{plain: plain}
 }
 
+// rosterHuman reports whether the signed roster names this id as a person.
+func (n *Node) rosterHuman(id string) bool {
+	r, _ := n.rs.Current()
+	if r == nil {
+		return false
+	}
+	for _, h := range r.Humans {
+		if h.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
 // checkEnvelopeSignature answers who is allowed to have signed this envelope:
 // the sender's host key, or - when the roster pins one for that agent - the
 // agent's own key. The second half is batch nineteen, part B: the host key is
@@ -385,6 +399,12 @@ func (n *Node) checkEnvelopeSignature(e *envelope.Envelope, raw []byte) (reason 
 		return "unknown_sender", false
 	}
 	if e.KeyID == identity.Fingerprint(host) {
+		if n.rosterHuman(e.FromAgent) {
+			if _, err := envelope.VerifyRaw(raw, host); err != nil {
+				return "bad_signature", false
+			}
+			return "", true
+		}
 		if !isHostIdentity(e.FromAgent) {
 			rn, found := n.rosterNode(e.From)
 			if !found {

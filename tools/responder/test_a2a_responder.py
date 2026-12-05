@@ -64,10 +64,10 @@ class Fake:
     def mem(self, command, *args, text=None):
         if command == "history":
             return 0, "[]"
-        if command == "has":
-            return int(args[3] not in self.turns), ""
+        if command == "guard":
+            return self.guard
         if command == "record":
-            self.turns.add(args[3])
+            self.turns.add(args[args.index("--msg-id") + 1])
         if command == "check-text":
             return self.guard
         return 0, ""
@@ -311,7 +311,7 @@ class ResponderTests(unittest.TestCase):
             timer.join()
 
     def test_guard_deny_and_error(self):
-        for rc, output, outcome in ((3, '{"code":"L3"}', "rejected"), (2, "", "failed")):
+        for rc, output, outcome in ((3, '{"rule":"L3"}', "rejected"), (2, "", "failed")):
             with self.subTest(rc=rc):
                 self.fake.guard = (rc, output)
                 msg = str(rc)
@@ -393,7 +393,9 @@ class ResponderTests(unittest.TestCase):
         from unittest.mock import patch
         from a2a_responder import IO
         with patch("a2a_responder.child", return_value=(2, "")) as run:
-            self.fake.guard = IO(self.c).mem("check-text", "--text-file", "-", text="question")
+            self.fake.guard = IO(self.c).mem("guard", "--msg-id", "m",
+                                            "--check-text-file", "-", "--json",
+                                            text="question")
             self.assertEqual(run.call_args.args[2], 10)
             self.assertNotIn("question", run.call_args.args[0])
         self.intake()

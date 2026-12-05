@@ -931,6 +931,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--check-text",
         help="also deny when this draft is nothing but an acknowledgement",
     )
+    grd.add_argument(
+        "--check-text-file",
+        help="read the draft from a file ('-' for stdin) instead of argv",
+    )
     # dest is as_json so it does not shadow the json module used below.
     grd.add_argument("--json", action="store_true", dest="as_json")
 
@@ -967,13 +971,20 @@ def main(argv=None) -> int:
             return 0
 
         if args.command == "guard":
+            check_text = args.check_text
+            if args.check_text_file:
+                if args.check_text_file == "-":
+                    check_text = sys.stdin.read()
+                else:
+                    with open(args.check_text_file, encoding="utf-8") as source:
+                        check_text = source.read()
             verdict, rule, reason, facts = guard(
                 data_dir,
                 args.msg_id,
                 db_path,
                 int(os.environ.get("A2A_R6_CAP", DEFAULT_BUDGET_CAP)) if args.cap is None else args.cap,
                 args.window_minutes,
-                args.check_text,
+                check_text,
                 args.max_turn,
             )
             if args.as_json:

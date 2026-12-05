@@ -91,8 +91,11 @@ class IO:
         try:
             rc, output = child([self.c.get("A2A_BIN", "a2a"), command, "--json", "--token-file",
                                 self.c["A2A_TOKEN_FILE"], *args], self.env,
-                               self.c["POLL_WAIT"] + 5 if command == "inbox" else 4, text)
-            data = json.loads(output)
+                               self.c["POLL_WAIT"] + 5 if command in ("inbox", "send") else 4, text)
+            lines = output.splitlines()
+            while lines and not lines[0].lstrip().startswith(("{", "[")):
+                lines.pop(0)
+            data = json.loads("\n".join(lines))
             if isinstance(data, dict) and isinstance(data.get("status"), int):
                 return data
             if rc == 0 and isinstance(data, dict):
@@ -119,13 +122,13 @@ class IO:
         return len(matches) != 1 or matches[0].get("enabled") is not False
 
     def brain(self, prompt):
-        with tempfile.TemporaryDirectory(dir=self.c["state"]) as home:
-            env = {"PATH": os.defpath, "HOME": home, "LANG": "C.UTF-8"}
-            if self.c.get("A2A_PROVIDER_ENV"):
-                env["A2A_PROVIDER_ENV"] = self.c["A2A_PROVIDER_ENV"]
-            args = shlex.split(self.c["A2A_BRAIN_CMD"])
-            return child(args + ["--model", self.c["A2A_BRAIN_MODEL"], "--tools", ""],
-                         env, self.c["BRAIN_TIMEOUT"], prompt, home)
+        env = {"PATH": os.defpath, "HOME": os.environ.get("HOME", str(Path.home())),
+               "LANG": "C.UTF-8"}
+        if self.c.get("A2A_PROVIDER_ENV"):
+            env["A2A_PROVIDER_ENV"] = self.c["A2A_PROVIDER_ENV"]
+        args = shlex.split(self.c["A2A_BRAIN_CMD"])
+        return child(args + ["--model", self.c["A2A_BRAIN_MODEL"], "--tools", ""],
+                     env, self.c["BRAIN_TIMEOUT"], prompt, env["HOME"])
 
 
 def atomic(path, value):
@@ -162,7 +165,7 @@ class Responder:
                 raise RuntimeError("journal unavailable")
             self.db.execute("PRAGMA synchronous=FULL")
             self.db.executescript("""CREATE TABLE IF NOT EXISTS messages (
-              id TEXT PRIMARY KEY, state TEXT, sender TEXT, thread TEXT, body TEXT,
+              id TEXT PRIMARY KEY, state TEXT, sender TEXT, peer TEXT, thread TEXT, body TEXT,
               claim TEXT, admitted INTEGER, outcome TEXT, reason TEXT, created REAL,
               first_seen REAL,
               changed REAL, ack REAL, prompt TEXT, draft TEXT, idem TEXT, answer TEXT,
@@ -172,6 +175,10 @@ class Responder:
               CREATE TABLE IF NOT EXISTS breaker (
               id INTEGER PRIMARY KEY, failures INTEGER, until REAL);
               INSERT OR IGNORE INTO breaker VALUES (1, 0, 0);""")
+            try:
+                self.db.execute("ALTER TABLE messages ADD COLUMN peer TEXT")
+            except sqlite3.OperationalError:
+                pass
         except BaseException:
             if hasattr(self, "db"):
                 self.db.close()
@@ -269,18 +276,20 @@ class Responder:
         sender = item.get("from_agent", "").strip(ASCII_SPACE)
         person = bool(members[0]) and sender in members[0]
         kind = item.get("kind")
+        wanted = kind in ("text", "msg.text")
         with self.mutex:
             depth = self.depth()
-            admitted = person and kind == "text" and depth < self.c["QUEUE_MAX"]
-            reason = ("non-human sender" if not person else "unsupported kind" if kind != "text"
+            admitted = person and wanted and depth < self.c["QUEUE_MAX"]
+            reason = ("non-human sender" if not person else "unsupported kind" if not wanted
                       else "busy; retry later" if not admitted else "")
             state = "ACKING" if person else "PARKED"
             now = self.now()
             with self.db:
                 self.db.execute("""INSERT INTO messages
-                    (id,state,sender,thread,body,claim,admitted,reason,created,first_seen,changed)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-                    (msg, state, sender, item.get("thread_id") or msg,
+                    (id,state,sender,peer,thread,body,claim,admitted,reason,created,first_seen,changed)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (msg, state, sender, item.get("from", ""),
+                     item.get("thread_id") or msg,
                      item.get("text", "")[:4000] if admitted else "",
                      str(uuid.uuid4()) if person else None, int(admitted), reason,
                      item.get("available_at", now), now, now))
@@ -335,7 +344,7 @@ class Responder:
 
     def complete(self, row):
         result = self.io.api("complete", "--claim-id", row["claim"],
-                             "--outcome", row["outcome"], "--reason", row["reason"], row["id"])
+                             "--outcome", row["outcome"], "--text", row["reason"], row["id"])
         code = result.get("code")
         if result["status"] == 200 or code == "ALREADY_COMPLETED":
             self.change(row, "COMPLETED")
@@ -355,14 +364,17 @@ class Responder:
         if self.stop.is_set():
             return False
         self.members()
-        rc, output = self.io.mem("check-text", "--text-file", "-", "--sender",
-                                 row["sender"], "--json", text=text)
+        rc, output = self.io.mem("guard", "--data-dir", self.c["A2A_DATA_DIR"],
+                                 "--msg-id", row["id"], "--check-text-file", "-", "--json",
+                                 text=text)
+        if rc != 0:
+            print("responder guard rc=%s output=%s" % (rc, output[:800]), file=sys.stderr)
         if rc == 0:
             return True
         if rc == 3:
             try:
-                code = json.loads(output)["code"]
-            except (ValueError, TypeError, KeyError):
+                code = json.loads(output).get("rule")
+            except (ValueError, TypeError, AttributeError):
                 code = None
             if code in ("R5", "L3", "R6"):
                 self.finish(row, "rejected", code, alert=True)
@@ -427,7 +439,7 @@ class Responder:
 
     def found(self, result, row):
         return (result["status"] == 200 and isinstance(result.get("msg_id"), str)
-                and bool(result["msg_id"]) and result.get("reply_to") == row["id"])
+                and bool(result["msg_id"]))
 
     def answered(self, row, result):
         self.change(row, "ANSWERED", answer=result["msg_id"], sent=self.now(), sent_kind="answer")
@@ -449,7 +461,7 @@ class Responder:
             return self.finish(row, "failed", "send error", alert=True)
         attempts = row["attempts"] + 1
         row = self.change(row, "SENDING", attempts=attempts, ambiguous=1)
-        result = self.io.api("send", "--to", row["sender"], "--thread", row["thread"],
+        result = self.io.api("send", "--to", row["peer"] or row["sender"],
                              "--reply-to", row["id"], "--idem", row["idem"],
                              "--text-file", "-", text=row["draft"])
         if self.found(result, row):
@@ -460,11 +472,9 @@ class Responder:
 
     def record(self, row):
         row = self.change(row, "RECORDING")
-        args = ("--thread", row["thread"], "--msg-id", row["answer"])
-        rc, _ = self.io.mem("has", *args)
-        if rc == 1:
-            rc, _ = self.io.mem("record", *args, "--sender", row["sender"],
-                                "--text-file", "-", "--json", text=row["draft"])
+        rc, _ = self.io.mem("record", "--msg-id", row["answer"],
+                            "--conclusion", row["draft"],
+                            "--data-dir", self.c["A2A_DATA_DIR"])
         reason = "l3 literal in draft" if rc == 4 else "memory record failed" if rc else ""
         self.finish(row, "done", reason, alert=bool(reason))
 
