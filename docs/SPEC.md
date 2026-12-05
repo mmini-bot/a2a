@@ -32,9 +32,13 @@ no relay exception, and no queue that waits for someone else to forward.
 - **Source of truth:** the cluster roster on the Captain host. Every A2A field
   (node id, role, keys, listen addresses, observers, Keeper, holders and
   datasets) MUST exist in the cluster roster. Nothing is authored only in A2A.
-- **Derivation:** `a2a roster derive --cluster <file>` turns the cluster
-  roster into an unsigned A2A roster. It is deterministic: the same input
-  gives the same bytes (RFC 8785).
+- **No derivation command:** there is no `a2a roster derive`. The cluster
+  roster's file format is not defined in this specification, and the local
+  store holds no peer public keys, TLS pins or listen addresses, so a roster
+  entry cannot be derived from traffic. Assemble the unsigned roster
+  (`{"nodes":[...]}`) from the entries `a2a init` prints, then sign it.
+  Signing is deterministic: the same unsigned document gives the same bytes
+  (RFC 8785).
 - **Signing on the Captain:** `a2a roster sign` sets `seq = highest seq known
   on the fleet + 1` and `prev = sha256` of that version. It MUST refuse to
   sign if any reachable node holds a higher `seq` than the Captain.
@@ -65,8 +69,9 @@ no relay exception, and no queue that waits for someone else to forward.
   receiver discards a larger one without reading it. A dropped segment is not
   an exchange failure: the envelopes in that exchange are unaffected, and the
   missing versions are fetched on a later exchange or with `/v1/roster/{seq}`.
-- **Admission:** add the node to the cluster roster, then derive, sign and
-  carry. A new host is installed with the coordinator public key fingerprint.
+- **Admission:** add the node's printed `a2a init` entry to the unsigned
+  roster, then sign and carry. A new host is installed with the coordinator
+  public key fingerprint.
 
 ## 3. The sync exchange
 
@@ -361,8 +366,8 @@ Each line: DESIGN-v2 (or CONVERGENCE) location, then what replaces it.
 3. v2 6.1: separate offline root key. Removed; the coordinator key is the only anchor (sections 1 and 2).
 4. v2 6.1, 7.2 rule 5, 15 D14: separate recovery key. Replaced by the offline backup copy of the coordinator key (D5).
 5. v2 6.1, 7.1: one key per coordinator. One shared coordinator key, active on the Captain, failover copy on the Mate (D2, D7).
-6. v2 7.1: `roster_signer` field and roster authored with `a2a roster add`. Roster derived from the cluster roster (section 2).
-7. v2 6.5: admission via the signer's `a2a roster add`. Admission via the cluster roster, then derive and sign.
+6. v2 7.1: `roster_signer` field and roster authored with `a2a roster add`. Roster assembled from each node's `a2a init` entry in the unsigned roster (section 2).
+7. v2 6.5: admission via the signer's `a2a roster add`. Admission by adding the node's printed entry to the unsigned roster, then signing.
 8. v2 7.2 rule 1: accept rosters signed by the roster signer or the root. Accept rosters signed by the coordinator key from either host.
 9. v2 7.2 rule 4: root-only roster fields. Removed.
 10. v2 7.3: per-coordinator signing rights and per-issuer announcement keys. One key; the issuing host is a field, not a key.
@@ -389,8 +394,7 @@ Each line: DESIGN-v2 (or CONVERGENCE) location, then what replaces it.
 
 ## Open items
 
-1. Cluster roster file format and field mapping for `roster derive`. A sample from the Captain is needed.
-2. Sealing of the Keeper's store key for unattended start-up on the Keeper's OS (Keychain, DPAPI or systemd-creds).
-3. Purpose: free text only, or a fixed list of purpose codes for policy matching.
-4. When the Mate may treat the Captain as unavailable (proposed: Captain SILENT for 30 min on the Mate's witness).
-5. Coordinator key rotation without a separate root (currently re-pin on every host, one at a time).
+1. Sealing of the Keeper's store key for unattended start-up on the Keeper's OS (Keychain, DPAPI or systemd-creds).
+2. Purpose: free text only, or a fixed list of purpose codes for policy matching.
+3. When the Mate may treat the Captain as unavailable (proposed: Captain SILENT for 30 min on the Mate's witness).
+4. Coordinator key rotation without a separate root (currently re-pin on every host, one at a time).

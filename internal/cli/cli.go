@@ -89,7 +89,7 @@ var Commands = []Command{
 	{"keys", "5", "retained: encryption keys still usable, and when they expire", runKeys},
 	{"agent", "3", "keygen --agent <id> | list: the per-agent signing keys on this host", runAgent},
 	{"delegation", "7", "show <message-id>: the chain a message's data moved under", runDelegation},
-	{"roster", "2", "keygen | sign | install | rebaseline | show | verify | derive", runRoster},
+	{"roster", "2", "keygen | sign | install | rebaseline | show | verify", runRoster},
 	{"audit", "5", "verify | trace | export", runAudit},
 	{"health", "3", "exit non-zero if no peer has observed this host recently", runHealth},
 	{"stop", "9", "ask the running daemon to perform its orderly stop", runStop},

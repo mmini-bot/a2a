@@ -70,8 +70,10 @@ made (`key_rotation_start`). A roster, not a config edit, performs the retiremen
 
 ## Roster
 
-Single source of truth: the cluster roster, derived into the unsigned A2A roster (RFC 8785
-canonical JSON). Envelope: `roster_v: 2`, carrying `epoch`, `recovery`, and `sigs` (a list of
+Single source of truth: the cluster roster; the unsigned A2A roster is assembled from each
+node's `a2a init` entry (RFC 8785 canonical JSON) and then signed. There is no derive step:
+the cluster roster's own format is undefined and the local store does not hold peers' keys
+or listen addresses. Envelope: `roster_v: 2`, carrying `epoch`, `recovery`, and `sigs` (a list of
 `{key_id, sig}`). A version's identity is the SHA-256 of the canonical document with both
 signature members removed, so `prev`, the tip hashes in a fork record, and the hash a
 resolution records are all the same value: two copies of one membership are one version, not

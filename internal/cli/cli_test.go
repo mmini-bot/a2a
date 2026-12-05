@@ -23,6 +23,26 @@ func TestNoPollSubcommand(t *testing.T) {
 	}
 }
 
+// `roster derive` was advertised and never implemented; SPEC 2 now says so and
+// the subcommand is gone. An unknown subcommand must fail as usage (exit 2),
+// not as the old exit 10, and must not linger in the help summary.
+func TestRosterDeriveRemoved(t *testing.T) {
+	var out, errb bytes.Buffer
+	if got := Run([]string{"roster", "derive", "--data-dir", t.TempDir()}, &out, &errb); got != ExitUsage {
+		t.Fatalf("Run(roster derive) = %d, want %d (stderr %q)", got, ExitUsage, errb.String())
+	}
+	if !strings.Contains(errb.String(), `unknown roster subcommand "derive"`) {
+		t.Fatalf("stderr = %q, want the unknown-subcommand refusal", errb.String())
+	}
+	c, ok := Lookup("roster")
+	if !ok {
+		t.Fatal("roster subcommand missing")
+	}
+	if strings.Contains(c.Summary, "derive") {
+		t.Fatalf("roster help still advertises derive: %q", c.Summary)
+	}
+}
+
 func TestExitCodes(t *testing.T) {
 	var out, errb bytes.Buffer
 	empty := t.TempDir()

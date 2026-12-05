@@ -26,7 +26,6 @@ import (
 	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/localapi"
-	"github.com/mmini-bot/a2a/internal/notimpl"
 	"github.com/mmini-bot/a2a/internal/opview"
 	"github.com/mmini-bot/a2a/internal/peerview"
 	"github.com/mmini-bot/a2a/internal/probe"
@@ -820,7 +819,7 @@ func processGone(addr string, pid int) bool {
 
 func runRoster(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return usageErr("usage: a2a roster keygen|sign|install|rebaseline|show|verify|derive ...")
+		return usageErr("usage: a2a roster keygen|sign|install|rebaseline|show|verify ...")
 	}
 	sub, args := args[0], args[1:]
 	fs, dd, js := newFlags("roster "+sub, stderr)
@@ -1115,8 +1114,6 @@ func runRoster(args []string, stdout, stderr io.Writer) error {
 			fmt.Fprintf(stdout, "DEPRECATED: this is a v1 roster (one signature); it is accepted only while the fleet moves to v2\n")
 		}
 		return nil
-	case "derive":
-		return fmt.Errorf("%w (cluster roster format is SPEC open item 1)", notimpl.ErrNotImplemented)
 	}
 	return usageErr("unknown roster subcommand %q", sub)
 }
