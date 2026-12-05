@@ -287,20 +287,25 @@ func checkBearerScope(rep *Report, cfg *config.Config, dataDir string, rs *roste
 		rep.add(name, Fail, "node %q is not in roster seq %d", cfg.NodeID, cur.Seq)
 		return
 	}
-	local, err := agenttok.List(dataDir)
+	local, err := agenttok.ListScopes(dataDir)
 	if err != nil {
 		rep.add(name, Fail, "the local bearer tokens cannot be listed: %v", err)
 		return
 	}
-	if probs := startcheck.OutOfScope(cur.Seq, node.Agents, local); len(probs) > 0 {
+	humans := make([]string, 0, len(cur.Humans))
+	for _, h := range cur.Humans {
+		humans = append(humans, h.ID)
+	}
+	if probs := startcheck.OutOfScope(cur.Seq, cfg.NodeID, humans, node.Agents, local); len(probs) > 0 {
 		rep.add(name, Fail, "%s", strings.Join(probs, "; "))
 		return
 	}
-	if missing := startcheck.UnspokenFor(node.Agents, local); len(missing) > 0 {
+	if missing := startcheck.UnspokenFor(cfg.NodeID, node.Agents, local); len(missing) > 0 {
 		rep.add(name, Warn, "%s", startcheck.UnspokenForSentence(missing))
 		return
 	}
-	rep.add(name, Pass, "every local bearer token is scoped to an agent roster seq %d gives node %s", cur.Seq, cfg.NodeID)
+	rep.add(name, Pass, "every local bearer token names a principal roster seq %d grants (operator, or a human, or an agent of node %s)",
+		cur.Seq, cfg.NodeID)
 }
 
 // secretFiles are the files on this node whose contents are credentials or
@@ -313,6 +318,7 @@ func secretFiles(dataDir string) []string {
 	files := []string{filepath.Join(dataDir, "run", "api.token")}
 	for _, pat := range []string{
 		filepath.Join(dataDir, "run", "agents", "*.token"),
+		filepath.Join(dataDir, "run", "humans", "*.token"),
 		filepath.Join(dataDir, "keys", "*.ed25519"),
 		filepath.Join(dataDir, "keys", "*.x25519"),
 		filepath.Join(dataDir, "keys", "tls.pem"),

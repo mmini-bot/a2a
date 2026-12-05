@@ -87,7 +87,7 @@ var Commands = []Command{
 	{"fleet", "3,4", "this node's row of the fleet matrix: modes, liveness, roster seqs", runFleet},
 	{"blob", "6", "put a file into, or get one from, the blob store", runBlob},
 	{"keys", "5", "retained: encryption keys still usable, and when they expire", runKeys},
-	{"agent", "3", "keygen --agent <id> | list: the per-agent signing keys on this host", runAgent},
+	{"agent", "3", "keygen --agent <id> | list: the per-agent signing keys on this host | token --scope <principal>: mint a bearer", runAgent},
 	{"delegation", "7", "show <message-id>: the chain a message's data moved under", runDelegation},
 	{"roster", "2", "keygen | sign | install | rebaseline | show | verify", runRoster},
 	{"audit", "5", "verify | trace | export", runAudit},

@@ -224,14 +224,14 @@ func (n *Node) apiStop(r *http.Request) (any, error) {
 	}, nil
 }
 
-// operatorOnly refuses a bearer scoped to one agent. These views are the
-// operator's: the node's key history, its roster document, its health. They are
-// not one agent's queue, and an agent token that could read them would be a
-// second operator by accident.
+// operatorOnly refuses a bearer scoped to a principal other than the legacy
+// operator. These views are the operator's: the node's key history, its roster
+// document, its health. They are not one agent's queue, and an agent token that
+// could read them would be a second operator by accident.
 func operatorOnly(r *http.Request, what string) error {
-	if a := agentOf(r); a != agenttok.OperatorAgent {
+	if p := principalOf(r); !p.IsOperator() {
 		return apiErr(localapi.CodeAgentScope,
-			"%s answers the operator: this bearer is scoped to agent %q (use run/api.token)", what, a)
+			"%s answers the operator: this bearer is scoped to %s (use run/api.token)", what, p.Describe())
 	}
 	return nil
 }
@@ -247,23 +247,28 @@ type accepted struct {
 	After func()
 }
 
-// agentKey carries the agent a request's bearer token is scoped to.
-type agentKey struct{}
+// principalKey carries the principal a request's bearer token is scoped to.
+type principalKey struct{}
 
-// agentOf returns the agent the request's token is scoped to. The local()
-// wrapper has already refused a request with no usable token, so this is never
-// empty inside a handler.
-func agentOf(r *http.Request) string {
-	if a, ok := r.Context().Value(agentKey{}).(string); ok {
-		return a
+// principalOf returns the principal the request's token is scoped to. The
+// local() wrapper has already refused a request with no usable token, so this
+// is never the zero scope inside a handler.
+func principalOf(r *http.Request) agenttok.Scope {
+	if p, ok := r.Context().Value(principalKey{}).(agenttok.Scope); ok {
+		return p
 	}
-	return ""
+	return agenttok.Scope{}
 }
 
+// agentOf returns the actor the bearer names: the agent name, the human id, or
+// "operator". Queue ownership and from_agent are both written in that short
+// form; the node part of an agent principal is already the envelope's from.
+func agentOf(r *http.Request) string { return principalOf(r).Actor() }
+
 // local wraps one local API handler. The bearer token must resolve to exactly
-// one agent (SPEC 3, review finding 19); the agent it names travels with the
-// request, and the handlers that can act for an agent refuse to act for a
-// different one.
+// one principal (SPEC 3, review finding 19); the principal it names travels
+// with the request, and the handlers that can act for an agent refuse to act
+// for a different one.
 func (n *Node) local(f apiFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Which process answered, on every response - a refusal included. A
@@ -275,16 +280,16 @@ func (n *Node) local(f apiFunc) http.HandlerFunc {
 			w.Header().Set(localapi.HeaderStarted, n.selfStarted)
 		}
 		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		var agent string
+		var p agenttok.Scope
 		var ok bool
 		if n.agents != nil {
-			agent, ok = n.agents.Agent(got)
+			p, ok = n.agents.Scope(got)
 		}
 		if !ok {
 			writeJSON(w, http.StatusUnauthorized, &localapi.Error{Code: "UNAUTHORIZED", Message: "bad or missing token"})
 			return
 		}
-		r = r.WithContext(context.WithValue(r.Context(), agentKey{}, agent))
+		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, p))
 		v, err := f(r)
 		if err != nil {
 			var e *localapi.Error
@@ -346,7 +351,7 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 	}
 	if req.FromAgent != "" && req.FromAgent != agentOf(r) {
 		return nil, apiErr(localapi.CodeAgentScope,
-			"this bearer is scoped to agent %q and cannot send as %q", agentOf(r), req.FromAgent)
+			"this bearer is scoped to %s and cannot send as %q", principalOf(r).Describe(), req.FromAgent)
 	}
 	req.FromAgent = agentOf(r)
 	to, toAgent, _ := strings.Cut(req.To, "/")
@@ -531,7 +536,7 @@ func (n *Node) apiInbox(r *http.Request) (any, error) {
 		// with the operator the one exception (and it is not silent there).
 		if agent != "" && agent != self && self != agenttok.OperatorAgent {
 			return nil, apiErr(localapi.CodeAgentScope,
-				"this bearer is scoped to agent %q and cannot read the queue of %q", self, agent)
+				"this bearer is scoped to %s and cannot read the queue of %q", principalOf(r).Describe(), agent)
 		}
 		if agent == "" {
 			agent = self
@@ -548,7 +553,7 @@ func (n *Node) apiInbox(r *http.Request) (any, error) {
 			// about who read what (Mark's ruling, batch 8; SPEC 9).
 			if self != agenttok.OperatorAgent {
 				return nil, apiErr(localapi.CodeAgentScope,
-					"this bearer is scoped to agent %q and cannot read the queue of %q", self, agent)
+					"this bearer is scoped to %s and cannot read the queue of %q", principalOf(r).Describe(), agent)
 			}
 			privileged = true
 		} else {
@@ -667,7 +672,7 @@ func (n *Node) findInbox(r *http.Request, id string) (*store.InRecord, error) {
 	}
 	if m.ToAgent != "" && m.ToAgent != agentOf(r) {
 		return nil, apiErr(localapi.CodeAgentScope,
-			"message %s is for agent %q; this bearer is scoped to agent %q", id, m.ToAgent, agentOf(r))
+			"message %s is for agent %q; this bearer is scoped to %s", id, m.ToAgent, principalOf(r).Describe())
 	}
 	return m, nil
 }
