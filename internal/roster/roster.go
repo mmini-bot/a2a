@@ -48,6 +48,19 @@ var (
 // it is just not proven durable.
 var ErrNotDurable = errors.New("roster installed, but not proven durable: a crash now may bring back the previous version")
 
+// Human is one person in the roster, at the top level because a person is not
+// a property of a machine (SPEC 2, principals). Home is advisory - the node a
+// person usually acts from - and never grants authority: it may be absent, and
+// a person acts from any node they can reach. SignKey is the person's own
+// Ed25519 public key; absent means the host key of the node they act from is
+// accepted while they are unenrolled, which is exactly today's behaviour.
+type Human struct {
+	ID      string `json:"id"`
+	Display string `json:"display,omitempty"`
+	Home    string `json:"home,omitempty"`
+	SignKey string `json:"sign_key,omitempty"`
+}
+
 // Node is one node entry, mapped from the cluster roster.
 type Node struct {
 	ID       string   `json:"id"`
@@ -128,13 +141,17 @@ type Sig struct {
 // epoch, and at least two signatures in Sigs, from distinct keys of the
 // three-key set (Keyring); the fields Sig and Sigs are never both meaningful.
 type Roster struct {
-	RosterV  int       `json:"roster_v,omitempty"`
-	Schema   int       `json:"schema"`
-	Seq      uint64    `json:"seq"`
-	Prev     string    `json:"prev"`
-	IssuedAt string    `json:"issued_at"`
-	Epoch    uint64    `json:"epoch,omitempty"`
-	Recovery bool      `json:"recovery,omitempty"`
+	RosterV  int    `json:"roster_v,omitempty"`
+	Schema   int    `json:"schema"`
+	Seq      uint64 `json:"seq"`
+	Prev     string `json:"prev"`
+	IssuedAt string `json:"issued_at"`
+	Epoch    uint64 `json:"epoch,omitempty"`
+	Recovery bool   `json:"recovery,omitempty"`
+	// Humans names the people the fleet recognises, top-level because a person
+	// is not a property of a machine. Signed with the rest of the document,
+	// like every other field; absent is legal and is the migration state.
+	Humans   []Human   `json:"humans,omitempty"`
 	Nodes    []Node    `json:"nodes"`
 	Limits   *Limits   `json:"limits,omitempty"`
 	Failover *Failover `json:"failover,omitempty"`
@@ -701,7 +718,11 @@ func setVersion(r *Roster, prevRaw []byte, failover *Failover) error {
 			r.Nodes[i].Listen = []string{}
 		}
 	}
-	return CheckEndpoints(r) // never sign what every verifier will refuse
+	// Never sign what every verifier will refuse.
+	if err := CheckEndpoints(r); err != nil {
+		return err
+	}
+	return CheckHumans(r)
 }
 
 // Parse decodes a roster without verifying it, through the canonicaliser's
@@ -835,7 +856,10 @@ func checkDocument(r *Roster) error {
 	if err := CheckLimits(r); err != nil {
 		return err
 	}
-	return CheckAgents(r)
+	if err := CheckAgents(r); err != nil {
+		return err
+	}
+	return CheckHumans(r)
 }
 
 // CheckLimits refuses a signed limits block that is not a usable budget.
@@ -915,6 +939,59 @@ func CheckAgents(r *Roster) error {
 			// which is the thing per-agent keys exist to stop.
 			if identity.SignKeyString(pub) == n.SignKey {
 				return fmt.Errorf("roster: node %q pins its own host key for agent %q; an agent's key must be its own", n.ID, a)
+			}
+		}
+	}
+	return nil
+}
+
+// humanIDRe is the shape a human principal id must have. Ids are lowercase
+// because they appear in bearer scopes (human:mark) and in the guard's flat
+// principal list, where a case-folded match would quietly make two ids one.
+var humanIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,31}$`)
+
+// ValidHumanID reports whether id can name a person in the roster.
+func ValidHumanID(id string) bool { return humanIDRe.MatchString(id) }
+
+// ParseHumanSignKey accepts a human principal's public key in either form the
+// design allows: the roster's own "ed25519:<hex>" and a bare standard-base64
+// Ed25519 key. It returns the key, so a caller can normalise what it stores.
+func ParseHumanSignKey(s string) (ed25519.PublicKey, error) {
+	if pub, err := identity.ParseSignKey(s); err == nil {
+		return pub, nil
+	}
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil || len(b) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("bad human sign_key %q: want ed25519:<hex> or base64 of 32 bytes", s)
+	}
+	return ed25519.PublicKey(b), nil
+}
+
+// CheckHumans refuses a humans section a bearer scope or the guard cannot use:
+// an id that is not a short lowercase id, the same id twice, a home the
+// document does not name as a node, or a sign_key that is not a key. An absent
+// or empty section is legal: it is the migration state, and a roster without
+// one verifies exactly as it did before this section existed.
+func CheckHumans(r *Roster) error {
+	nodes := make(map[string]bool, len(r.Nodes))
+	for _, n := range r.Nodes {
+		nodes[n.ID] = true
+	}
+	seen := make(map[string]bool, len(r.Humans))
+	for _, h := range r.Humans {
+		if !humanIDRe.MatchString(h.ID) {
+			return fmt.Errorf("roster: human id %q is not a short lowercase id (lowercase letters, digits, dash, underscore; 2-32 characters)", h.ID)
+		}
+		if seen[h.ID] {
+			return fmt.Errorf("roster: human %q is listed twice", h.ID)
+		}
+		seen[h.ID] = true
+		if h.Home != "" && !nodes[h.Home] {
+			return fmt.Errorf("roster: human %q names home %q, which is not a node of this roster", h.ID, h.Home)
+		}
+		if h.SignKey != "" {
+			if _, err := ParseHumanSignKey(h.SignKey); err != nil {
+				return fmt.Errorf("roster: human %q: %v", h.ID, err)
 			}
 		}
 	}

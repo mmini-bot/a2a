@@ -73,6 +73,34 @@ no relay exception, and no queue that waits for someone else to forward.
   roster, then sign and carry. A new host is installed with the coordinator
   public key fingerprint.
 
+### Principals: humans and agents
+
+- **Two kinds.** A principal is either a `human` (id `mark`) or an `agent`
+  (id `<node>/<name>`, bound to exactly one node). The kind is signed by the
+  coordinator and is the only fact an authorship check may trust: a node
+  cannot invent an agent or promote itself to a human.
+- **`humans` is top level** and is signed with the rest of the roster:
+  `"humans": [{"id": "...", "display": "...", "home": "...", "sign_key": "..."}]`.
+  `id` MUST match `[a-z0-9][a-z0-9_-]{1,31}` and MUST be unique in the
+  section. `home`, if present, MUST name a node of the roster; it is advisory
+  and grants no authority. `sign_key` is an Ed25519 public key, in
+  `ed25519:<hex>` or bare base64 form, and never a secret; absent means the
+  person signs with the host key of the node they act from while unenrolled.
+  An absent or empty section is legal, and a roster without it verifies
+  exactly as before this section existed.
+- **Agents stay per node.** `nodes[].agents` names the agent identities a node
+  hosts and `nodes[].agent_keys` pins one own key per agent; an agent listed on
+  no node, or on two, is refused.
+- **What "person" means.** The loop guard and every authorship check MUST
+  decide "is this a person?" from this section: a sender is a person if and
+  only if its principal resolves to a `human` here. The id `operator` is not
+  special.
+- **Enrolment edits a draft.** `a2a roster human keygen`, `roster human add`
+  and `roster agent add` edit the unsigned draft (`roster/draft.json`, or
+  `--in FILE`); they never sign or install. `a2a roster agents --json` prints
+  the installed roster's principals as one flat list of
+  `{"kind": "human"|"agent", "id", "node", "key"}` objects, humans first.
+
 ## 3. The sync exchange
 
 - **One endpoint:** `POST /v1/sync` on the listener of the side that can be
