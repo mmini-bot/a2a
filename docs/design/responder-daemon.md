@@ -25,7 +25,7 @@ A second confirmation pass found five more items. They are addressed here:
 
 | # | Finding | Resolution in v3 |
 |---|---|---|
-| N1 | R5 denies `operator`, but no human bearer exists on the node and every inbound row is `operator`/empty; a DENY completed as `done` hides every message | Add the human bearer to Stage 0, send test traffic as `mark`, and complete an R5 denial as `rejected` plus an alert; remove the blanket legacy-operator flag |
+| N1 | R5 denies `operator`, but no human bearer exists on the node and every inbound row is `operator`/empty; a DENY completed as `done` hides every message | Add the human bearer to Stage 0, send test traffic as `mark`, park a non-human sender as `PARKED` (no ack, watchdog alert at 15 minutes), and complete only a human's guard denial as `rejected` plus an alert; no blanket legacy-operator flag |
 | N2 | Rollback tells the cron prompt to complete foreign `TAKEN` rows, contradicting the claim rule | Rollback is reconcile-only; a foreign `TAKEN` is closed only by operator `--force` with a named reason, one message at a time |
 | N3 | The keeper's cron job is disabled for seven days with no stated consequence | State explicitly that the keeper has no auto-answer during Stage 1; messages remain `AVAILABLE` and a human can read them |
 | N4 | The deployed watchdog neither reads a heartbeat nor a flag and defaults to 20 minutes | Add the watchdog rewrite to Stage 0 and the work breakdown; one threshold, 15 minutes |
@@ -229,9 +229,10 @@ The `messages` table is an operational journal, not a second memory layer.
   `timed_out`; accept both that shape and the bare list returned by older builds.
 - Process only `state == AVAILABLE` and `kind == msg.text`.
 - Before ack, check `from_agent` against the roster: only a name in `humans` is a person. A
-  non-human sender is **not acked and not completed**; journal it as `SKIPPED`, leave it
-  `AVAILABLE`, and surface it in the backlog. This is what stops an agent-to-agent receipt
-  loop without silently marking the message done.
+  non-human sender is **not acked and not completed**; journal it as `PARKED`, leave it
+  `AVAILABLE`, and let the watchdog report `PARKED` messages older than 15 minutes. This is
+  what stops an agent-to-agent receipt loop without silently marking the message done, and it
+  gives the backlog an owner instead of re-processing the same row on every poll.
 - For a human non-text message (`msg.reply`, `file`, `knowledge`), ack and complete as
   `rejected` with a reason; do not read it, do not call the brain.
 - Sort by `created_at`, then `msg_id`, to make backlog drain deterministic.
@@ -401,8 +402,8 @@ No bearer, API key, private key or L3 content is placed in the prompt or the log
   failed_today, breaker state, last error.
 - Heartbeat file `$DATA_DIR/responder/heartbeat.json`, updated every poll.
 - The backlog watchdog is rewritten in Stage 0. It reads the heartbeat and `responder status`,
-  and alerts on a state change (heartbeat older than two minutes, `TAKEN` older than 15
-  minutes, or three consecutive failures). The deployed script currently has neither reader
+  and alerts on a state change (heartbeat older than two minutes, `TAKEN` or `PARKED` older than
+  15 minutes, or three consecutive failures). The deployed script currently has neither reader
   and defaults to twenty minutes; `docs/adapters.md` says twenty. Stage 0 changes the script
   and the doc to one threshold, 15 minutes.
 - Alert sink: the responder writes a `critical` JSONL line and a flag file; the rewritten
@@ -491,7 +492,7 @@ after the guard has been exercised in both directions.
 Stage 1 gate (all required):
 
 - seven days elapsed, not a calendar shortcut;
-- zero responder-attributable `TAKEN` older than 15 minutes;
+- zero responder-attributable `TAKEN` or `PARKED` older than 15 minutes;
 - zero unanswered human messages and zero duplicate answers;
 - at most one breaker trip;
 - heartbeat gaps under two minutes;
@@ -511,6 +512,9 @@ Unit tests (mock CLI, clock and brain):
 - token file precedence and fail-closed behavior;
 - timeout kills the process group;
 - roster-backed R5: `cage/scribe` denied, human accepted, agent denied;
+- non-human sender: journaled `PARKED`, no ack, no complete, watchdog sees it after 15 minutes;
+- record-side L3 literal: `record` with a conclusion containing the configured literal exits
+  non-zero and writes no turn;
 - exclusive claim: same claim idempotent, foreign claim 409, operator force.
 
 Integration tests on a two-node pair:
@@ -599,10 +603,10 @@ audit. Keep the brain tool-free and credential-free; schedule real separation as
 that moves the guard behind the daemon.
 
 Q3. Human principals only. Stage 0 mints a human bearer for `mark`, and the responder treats
-only names in `roster.humans` as people. A non-human sender is not acked and stays in the
-backlog; a human message that trips a thread or budget rule is `rejected` with an alert. There
-is no blanket legacy-operator flag; any exception is a per-sender allowlist with its own
-review.
+only names in `roster.humans` as people. A non-human sender is not acked and is journaled
+`PARKED`; it stays `AVAILABLE` and the watchdog reports it after 15 minutes. A human message
+that trips a thread or budget rule is `rejected` with an alert. There is no blanket
+legacy-operator flag; any exception is a per-sender allowlist with its own review.
 
 Q4. Keep the 7-day asymmetric soak, but make it gate-based as in 9.4. Do not shorten it on a
 calendar basis while peers still stamp `operator`.
