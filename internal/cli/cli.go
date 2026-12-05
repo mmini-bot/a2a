@@ -82,6 +82,7 @@ var Commands = []Command{
 	{"ack", "5", "mark a message taken; sends a processed receipt", runAck},
 	{"complete", "5", "record an outcome; sends an outcome receipt", runComplete},
 	{"status", "5", "delivery state of sent messages", runStatus},
+	{"whoami", "3", "the principal this bearer names", runWhoami},
 	{"peers", "4", "roster view with pair mode and liveness", runPeers},
 	{"reach", "4", "can I reach peer X now, and how old is the evidence", runReach},
 	{"fleet", "3,4", "this node's row of the fleet matrix: modes, liveness, roster seqs", runFleet},

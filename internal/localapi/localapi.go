@@ -275,7 +275,9 @@ type InboxWaitResponse struct {
 
 // AckRequest is POST /local/v1/ack.
 type AckRequest struct {
-	MsgID string `json:"msg_id"`
+	MsgID     string `json:"msg_id"`
+	ClaimID   string `json:"claim_id,omitempty"`
+	ClaimOnly bool   `json:"claim_only,omitempty"`
 }
 
 // CompleteRequest is POST /local/v1/complete.
@@ -283,6 +285,23 @@ type CompleteRequest struct {
 	MsgID   string `json:"msg_id"`
 	Outcome string `json:"outcome"` // done | failed | rejected
 	Text    string `json:"text,omitempty"`
+	ClaimID string `json:"claim_id,omitempty"`
+}
+
+// Whoami is GET /local/v1/whoami: the principal the bearer names.
+type Whoami struct {
+	Scope string `json:"scope"`
+	Kind  string `json:"kind"`
+	Node  string `json:"node"`
+	Agent string `json:"agent"`
+}
+
+// IdemStatus is GET /local/v1/status?idem=KEY. Status is 200 when the key has
+// an outbox row and 404 when no send can still commit under it.
+type IdemStatus struct {
+	Status  int    `json:"status"`
+	MsgID   string `json:"msg_id,omitempty"`
+	ReplyTo string `json:"reply_to,omitempty"`
 }
 
 // Status is one outbox row as reported by status.

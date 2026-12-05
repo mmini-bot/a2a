@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
@@ -484,19 +485,21 @@ func runInbox(args []string, stdout, stderr io.Writer) error {
 
 func runAck(args []string, stdout, stderr io.Writer) error {
 	fs, dd, js := newFlags("ack", stderr)
+	claim := fs.String("claim-id", "", "per-row claim id")
+	claimOnly := fs.Bool("claim-only", false, "check the claim without taking an AVAILABLE row")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return usageErr("usage: a2a ack <msg_id>")
+		return usageErr("usage: a2a ack <msg_id> [--claim-id <uuid>] [--claim-only]")
 	}
 	c, err := client(*dd)
 	if err != nil {
 		return err
 	}
 	var m localapi.Message
-	if err := c.Do("POST", "/local/v1/ack", &localapi.AckRequest{MsgID: pos[0]}, &m); err != nil {
+	if err := c.Do("POST", "/local/v1/ack", &localapi.AckRequest{MsgID: pos[0], ClaimID: *claim, ClaimOnly: *claimOnly}, &m); err != nil {
 		return err
 	}
 	if *js {
@@ -510,19 +513,20 @@ func runComplete(args []string, stdout, stderr io.Writer) error {
 	fs, dd, js := newFlags("complete", stderr)
 	outcome := fs.String("outcome", "done", "done | failed | rejected")
 	text := fs.String("text", "", "short outcome text")
+	claim := fs.String("claim-id", "", "per-row claim id")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return usageErr("usage: a2a complete <msg_id> --outcome done|failed|rejected [--text ...]")
+		return usageErr("usage: a2a complete <msg_id> --outcome done|failed|rejected [--text ...] [--claim-id <uuid>]")
 	}
 	c, err := client(*dd)
 	if err != nil {
 		return err
 	}
 	var m localapi.Message
-	if err := c.Do("POST", "/local/v1/complete", &localapi.CompleteRequest{MsgID: pos[0], Outcome: *outcome, Text: *text}, &m); err != nil {
+	if err := c.Do("POST", "/local/v1/complete", &localapi.CompleteRequest{MsgID: pos[0], Outcome: *outcome, Text: *text, ClaimID: *claim}, &m); err != nil {
 		return err
 	}
 	if *js {
@@ -532,10 +536,27 @@ func runComplete(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+func runWhoami(args []string, stdout, stderr io.Writer) error {
+	fs, dd, _ := newFlags("whoami", stderr)
+	if _, err := parse(fs, args); err != nil {
+		return err
+	}
+	c, err := client(*dd)
+	if err != nil {
+		return err
+	}
+	var who localapi.Whoami
+	if err := c.Do("GET", "/local/v1/whoami", nil, &who); err != nil {
+		return err
+	}
+	return printJSON(stdout, who)
+}
+
 func runStatus(args []string, stdout, stderr io.Writer) error {
 	fs, dd, js := newFlags("status", stderr)
 	corr := fs.String("corr", "", "only this correlation id")
 	all := fs.Bool("all", false, "include receipt envelopes")
+	idem := fs.String("idem", "", "look up one answer by its idempotency key")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -543,6 +564,21 @@ func runStatus(args []string, stdout, stderr io.Writer) error {
 	c, err := client(*dd)
 	if err != nil {
 		return err
+	}
+	if *idem != "" {
+		var one localapi.IdemStatus
+		if err := c.Do("GET", "/local/v1/status?idem="+url.QueryEscape(*idem), nil, &one); err != nil {
+			return err
+		}
+		if *js {
+			return printJSON(stdout, one)
+		}
+		if one.Status != http.StatusOK {
+			fmt.Fprintln(stdout, "NOT_FOUND")
+			return nil
+		}
+		fmt.Fprintln(stdout, one.MsgID, one.ReplyTo)
+		return nil
 	}
 	q := url.Values{}
 	if len(pos) > 0 {

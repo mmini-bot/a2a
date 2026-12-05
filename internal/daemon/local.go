@@ -54,6 +54,7 @@ func (n *Node) bindLocalAPI() (net.Listener, *http.Server, error) {
 	mux.HandleFunc("POST /local/v1/ack", n.local(n.apiAck))
 	mux.HandleFunc("POST /local/v1/complete", n.local(n.apiComplete))
 	mux.HandleFunc("GET /local/v1/status", n.local(n.apiStatus))
+	mux.HandleFunc("GET /local/v1/whoami", n.local(n.apiWhoami))
 	mux.HandleFunc("GET /local/v1/peers", n.local(n.apiPeers))
 	mux.HandleFunc("GET /local/v1/reach/{peer}", n.local(n.apiReach))
 	mux.HandleFunc("GET /local/v1/health", n.local(n.apiHealth))
@@ -686,11 +687,48 @@ func (n *Node) apiAck(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := n.take(m); err != nil {
+	if req.ClaimID != "" {
+		if err := n.takeClaim(m, agentOf(r), req.ClaimID, req.ClaimOnly); err != nil {
+			return nil, err
+		}
+	} else if err := n.take(m); err != nil {
 		return nil, err
 	}
 	m, _ = n.st.FindIn(req.MsgID)
 	return opview.InboxItem(m), nil
+}
+
+// takeClaim is the per-row claim form of ack. A claim-only call never takes an
+// AVAILABLE row: it answers NOT_TAKEN so the caller can ack with the claim.
+func (n *Node) takeClaim(m *store.InRecord, caller, claim string, claimOnly bool) error {
+	if m.State == envelope.RxTaken {
+		if m.TakenBy == caller && m.TakenClaim == claim {
+			return nil
+		}
+		return apiErr(localapi.CodeConflict, "message %s is TAKEN by %s", m.MsgID, m.TakenBy)
+	}
+	if m.State != envelope.RxAvailable {
+		return apiErr(localapi.CodeConflict, "message %s is %s, not AVAILABLE", m.MsgID, m.State)
+	}
+	if claimOnly {
+		return apiErr(localapi.CodeNotFound, "message %s is not TAKEN", m.MsgID)
+	}
+	if time.Now().After(m.Deadline) {
+		return apiErr(localapi.CodeConflict, "message %s is past its deadline", m.MsgID)
+	}
+	return n.commitReceipt(m.From, m.MsgID, envelope.StageProcessed, "", "", func(r *store.InRecord) error {
+		if r.State != envelope.RxAvailable {
+			return apiErr(localapi.CodeConflict, "message %s is %s", r.MsgID, r.State)
+		}
+		if time.Now().After(r.Deadline) {
+			return apiErr(localapi.CodeConflict, "message %s is past its deadline", r.MsgID)
+		}
+		r.TakenAt = ids.Now()
+		r.TakenBy = caller
+		r.TakenClaim = claim
+		r.SetState(envelope.RxTaken, "ack")
+		return nil
+	})
 }
 
 // take moves AVAILABLE -> TAKEN and records, in the same durable write, the
@@ -731,6 +769,9 @@ func (n *Node) apiComplete(r *http.Request) (any, error) {
 	m, err := n.findInbox(r, req.MsgID)
 	if err != nil {
 		return nil, err
+	}
+	if req.ClaimID != "" && (m.TakenClaim == "" || m.TakenClaim != req.ClaimID || m.TakenBy != agentOf(r)) {
+		return nil, apiErr(localapi.CodeConflict, "message %s is not held by claim %s", m.MsgID, req.ClaimID)
 	}
 	if m.State == envelope.RxAvailable {
 		if err := n.take(m); err != nil {
@@ -787,9 +828,29 @@ func (n *Node) statusOf(o *store.OutRecord) localapi.Status {
 	return s
 }
 
+func (n *Node) apiWhoami(r *http.Request) (any, error) {
+	p := principalOf(r)
+	kind := string(p.Kind)
+	if p.Kind == agenttok.KindLegacy {
+		kind = "operator"
+	}
+	return localapi.Whoami{Scope: p.Principal(), Kind: kind, Node: p.Node(), Agent: p.Actor()}, nil
+}
+
 func (n *Node) apiStatus(r *http.Request) (any, error) {
 	q := r.URL.Query()
 	id, corr, all := q.Get("msg_id"), q.Get("corr"), q.Get("all") != ""
+	if key := q.Get("idem"); key != "" {
+		o, ok := n.st.FindOutByIdem(key)
+		if !ok {
+			return localapi.IdemStatus{Status: http.StatusNotFound}, nil
+		}
+		var env struct {
+			InReplyTo string `json:"in_reply_to"`
+		}
+		_ = json.Unmarshal(o.Envelope, &env)
+		return localapi.IdemStatus{Status: http.StatusOK, MsgID: o.MsgID, ReplyTo: env.InReplyTo}, nil
+	}
 	if id != "" {
 		o, ok := n.st.GetOut(id)
 		if !ok {
