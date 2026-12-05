@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Tests for the loop-guard subcommand of a2a_mem.py."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import a2a_mem  # noqa: E402
+
+
+def iso(minutes_ago: int = 0) -> str:
+    moment = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+    return moment.isoformat(timespec="seconds")
+
+
+class GuardTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.data = self.root / "data"
+        self.db = self.root / "memory.db"
+        self.node = "peerA"
+
+    # -- fixtures ---------------------------------------------------------
+
+    def _write(self, record, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(record), encoding="utf-8")
+        return path
+
+    def inbox(
+        self,
+        msg_id,
+        node=None,
+        from_agent=None,
+        frm=None,
+        kind="msg.text",
+        text=None,
+        parent=None,
+        created=None,
+        peer_dir=None,
+    ):
+        """An inbound record. `node` is the receiving node id (the peer dir)."""
+        node = node or self.node
+        envelope = {
+            "msg_id": msg_id,
+            "from": frm if frm is not None else node,
+            "to": "responder-b",
+            "kind": kind,
+            "created_at": created or iso(),
+        }
+        if from_agent is not None:
+            envelope["from_agent"] = from_agent
+        if parent:
+            envelope["in_reply_to"] = parent
+        if text is not None:
+            envelope["text"] = text
+        record = {
+            "msg_id": msg_id,
+            "from": envelope["from"],
+            "kind": kind,
+            "created_at": envelope["created_at"],
+            "envelope": envelope,
+        }
+        if text is not None:
+            record["text"] = text
+        path = self.data / "state" / "inbox" / (peer_dir or node) / (msg_id + ".json")
+        return self._write(record, path)
+
+    def outbox(self, msg_id, to=None, parent=None, created=None):
+        to = to or self.node
+        envelope = {
+            "msg_id": msg_id,
+            "from": "responder-b",
+            "to": to,
+            "kind": "msg.text",
+            "created_at": created or iso(),
+        }
+        if parent:
+            envelope["in_reply_to"] = parent
+        record = {
+            "msg_id": msg_id,
+            "from": "responder-b",
+            "peer": to,
+            "kind": "msg.text",
+            "created_at": envelope["created_at"],
+            "envelope": envelope,
+        }
+        return self._write(record, self.data / "state" / "outbox" / (msg_id + ".json"))
+
+    # -- helpers ----------------------------------------------------------
+
+    def run_main(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = a2a_mem.main(list(args))
+        return code, out.getvalue(), err.getvalue()
+
+    def guard(self, msg_id, *extra):
+        return self.run_main(
+            "guard",
+            "--msg-id",
+            msg_id,
+            "--data-dir",
+            str(self.data),
+            "--db",
+            str(self.db),
+            *extra,
+        )
+
+    def record_turn(self, msg_id):
+        code, _out, err = self.run_main(
+            "record",
+            "--msg-id",
+            msg_id,
+            "--conclusion",
+            "answer",
+            "--data-dir",
+            str(self.data),
+            "--db",
+            str(self.db),
+        )
+        self.assertEqual(code, 0, err)
+
+    def assert_allow(self, code, out, err):
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "ALLOW\n")
+        self.assertEqual(err, "")
+
+    def assert_deny(self, rule, code, out, err):
+        self.assertEqual(code, 3, err)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 1, out)
+        self.assertTrue(lines[0].startswith("DENY %s: " % rule), out)
+
+    # -- R5 / allow -------------------------------------------------------
+
+    def test_human_root_is_allowed(self):
+        self.inbox("m1", from_agent="operator")
+        self.assert_allow(*self.guard("m1"))
+
+    def test_bare_from_operator_is_a_person(self):
+        # No from_agent: the from field itself says operator.
+        self.inbox("m1", frm="operator")
+        self.assert_allow(*self.guard("m1"))
+
+    def test_empty_root_author_is_treated_as_a_person(self):
+        self.inbox("m1", frm="")
+        self.assert_allow(*self.guard("m1"))
+
+    def test_root_matching_a_peer_node_is_an_agent(self):
+        self.inbox("m1", from_agent="peerA")
+        self.assert_deny("R5", *self.guard("m1"))
+
+    def test_root_from_a_peer_directory_without_from_agent_is_an_agent(self):
+        self.inbox("m1", frm="peerB", peer_dir="peerB")
+        self.assert_deny("R5", *self.guard("m1"))
+
+    def test_root_named_bot_is_an_agent(self):
+        self.inbox("m1", from_agent="ops-bot")
+        self.assert_deny("R5", *self.guard("m1"))
+
+    def test_root_named_responder_is_an_agent(self):
+        self.inbox("m1", from_agent="responder-two")
+        self.assert_deny("R5", *self.guard("m1"))
+
+    # -- R2 ---------------------------------------------------------------
+
+    def test_receipt_kind_is_denied(self):
+        self.inbox("r1", from_agent="operator", kind="receipt.delivered")
+        self.assert_deny("R2", *self.guard("r1"))
+
+    def test_bare_receipt_kind_is_denied(self):
+        self.inbox("r1", from_agent="operator", kind="receipt")
+        self.assert_deny("R2", *self.guard("r1"))
+
+    def test_body_that_is_only_an_ack_is_denied(self):
+        self.inbox("m1", from_agent="operator", text="收到！")
+        self.assert_deny("R2", *self.guard("m1"))
+
+    def test_receipt_precedes_budget(self):
+        # A receipt that is also over budget must report R2.
+        self.inbox("r1", from_agent="operator", kind="receipt.read")
+        for i in range(5):
+            self.outbox("s%d" % i)
+        self.assert_deny("R2", *self.guard("r1", "--cap", "1"))
+
+    # -- R1 ---------------------------------------------------------------
+
+    def test_thread_we_already_answered_is_denied(self):
+        self.inbox("root", from_agent="operator", created=iso(10))
+        self.inbox("reply", from_agent="operator", parent="root", created=iso(5))
+        self.record_turn("root")
+        self.assert_deny("R1", *self.guard("reply"))
+
+    def test_depth_alone_is_not_the_test(self):
+        parent = None
+        for i in range(5):
+            msg = "d%d" % i
+            self.inbox(msg, from_agent="operator", parent=parent, created=iso(10 - i))
+            parent = msg
+        code, out, _err = self.guard("d4", "--json")
+        self.assertEqual(code, 0)
+        doc = json.loads(out)
+        self.assertEqual(doc["verdict"], "allow")
+        self.assertEqual(doc["facts"]["thread_depth"], 5)
+        self.assertEqual(doc["facts"]["our_turns"], 0)
+
+    def test_r1_precedes_budget(self):
+        self.inbox("root", from_agent="operator", created=iso(20))
+        self.inbox("reply", from_agent="operator", parent="root", created=iso(10))
+        self.record_turn("root")
+        for i in range(5):
+            self.outbox("s%d" % i)
+        self.assert_deny("R1", *self.guard("reply", "--cap", "1"))
+
+    def test_r5_precedes_r1(self):
+        self.inbox("root", from_agent="peerA")
+        self.inbox("reply", from_agent="operator", parent="root")
+        self.record_turn("root")
+        self.assert_deny("R5", *self.guard("reply"))
+
+    # -- R6 ---------------------------------------------------------------
+
+    def test_budget_at_the_cap_is_denied(self):
+        self.inbox("root", from_agent="operator", created=iso(40))
+        self.outbox("o1", created=iso(30))
+        self.outbox("o2", created=iso(20))
+        code, out, _err = self.guard("root", "--cap", "2")
+        self.assertEqual(code, 3)
+        self.assertIn("DENY R6:", out)
+        self.assertIn("2 sends", out)
+        self.assertIn("cap 2", out)
+
+    def test_sends_outside_the_window_do_not_count(self):
+        self.inbox("root", from_agent="operator", created=iso(10))
+        for i in range(5):
+            self.outbox("old%d" % i, created=iso(240 + i))
+        self.assert_allow(*self.guard("root", "--cap", "2"))
+
+    def test_sends_to_another_peer_do_not_count(self):
+        self.inbox("root", from_agent="operator")
+        for i in range(5):
+            self.outbox("other%d" % i, to="peerC")
+        self.assert_allow(*self.guard("root", "--cap", "2"))
+
+    # -- R7 ---------------------------------------------------------------
+
+    def test_last_three_agent_messages_trip_the_wire(self):
+        self.inbox("root", from_agent="operator", created=iso(30))
+        self.outbox("ours", parent="root", created=iso(20))
+        self.inbox("a1", from_agent="peerA", parent="ours", created=iso(10))
+        self.inbox("a2", from_agent="peerA", parent="a1", created=iso(0))
+        self.assert_deny("R7", *self.guard("a2"))
+
+    def test_two_agent_messages_do_not_trip_the_wire(self):
+        self.inbox("root", from_agent="operator", created=iso(20))
+        self.inbox("a1", from_agent="peerA", parent="root", created=iso(10))
+        self.assert_allow(*self.guard("a1"))
+
+    def test_a_person_in_the_last_three_keeps_it_allowed(self):
+        self.inbox("root", from_agent="operator", created=iso(40))
+        self.inbox("a1", from_agent="peerA", parent="root", created=iso(30))
+        self.outbox("ours", parent="a1", created=iso(20))
+        self.inbox("h2", from_agent="operator", parent="ours", created=iso(10))
+        self.inbox("a2", from_agent="peerA", parent="h2", created=iso(0))
+        self.assert_allow(*self.guard("a2"))
+
+    # -- R3 ---------------------------------------------------------------
+
+    def test_check_text_denies_a_chinese_acknowledgement(self):
+        self.inbox("m1", from_agent="operator")
+        code, out, _err = self.guard("m1", "--check-text", "收到。")
+        self.assertEqual(code, 3)
+        self.assertIn("DENY R3:", out)
+
+    def test_check_text_denies_an_english_acknowledgement(self):
+        self.inbox("m1", from_agent="operator")
+        self.assert_deny("R3", *self.guard("m1", "--check-text", "No action needed."))
+
+    def test_check_text_allows_a_substantive_draft(self):
+        self.inbox("m1", from_agent="operator")
+        code, out, _err = self.guard(
+            "m1", "--json", "--check-text", "Port 7443 is open; I checked the listener."
+        )
+        self.assertEqual(code, 0, out)
+        doc = json.loads(out)
+        self.assertEqual(doc["verdict"], "allow")
+        self.assertEqual(doc["facts"]["text_verdict"], "substantive")
+
+    def test_check_text_does_not_override_r2(self):
+        self.inbox("r1", from_agent="operator", kind="receipt.read")
+        self.assert_deny(
+            "R2", *self.guard("r1", "--check-text", "Port 7443 is open.")
+        )
+
+    # -- --json -----------------------------------------------------------
+
+    def test_json_allow_has_the_full_fact_set(self):
+        self.inbox("j1", from_agent="operator")
+        code, out, err = self.guard("j1", "--json")
+        self.assertEqual(code, 0, err)
+        doc = json.loads(out)
+        self.assertEqual(doc["verdict"], "allow")
+        self.assertIsNone(doc["rule"])
+        self.assertEqual(doc["reason"], "")
+        facts = doc["facts"]
+        self.assertEqual(facts["kind"], "msg.text")
+        self.assertEqual(facts["root_author"], "operator")
+        self.assertEqual(facts["root_from_agent"], "operator")
+        self.assertEqual(facts["thread_depth"], 1)
+        self.assertEqual(facts["our_turns"], 0)
+        self.assertEqual(facts["peer_sends_in_window"], 0)
+        self.assertEqual(facts["last_three_authors"], ["operator"])
+        self.assertNotIn("text_verdict", facts)
+
+    def test_json_deny_carries_the_budget_facts(self):
+        self.inbox("root", from_agent="operator", created=iso(40))
+        self.outbox("o1", created=iso(30))
+        self.outbox("o2", created=iso(20))
+        code, out, err = self.guard("root", "--json", "--cap", "2")
+        self.assertEqual(code, 3, err)
+        doc = json.loads(out)
+        self.assertEqual(doc["verdict"], "deny")
+        self.assertEqual(doc["rule"], "R6")
+        self.assertIn("cap 2", doc["reason"])
+        self.assertEqual(doc["facts"]["peer_sends_in_window"], 2)
+
+    # -- unevaluable ------------------------------------------------------
+
+    def test_missing_store_exits_2_not_0(self):
+        # No data/state at all: this must never read as permission to answer.
+        code, out, err = self.guard("anything")
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("guard could not be evaluated", err)
+
+    def test_unknown_message_exits_2(self):
+        self.inbox("m1", from_agent="operator")
+        code, out, err = self.guard("nope")
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("guard could not be evaluated", err)
+
+    # -- acknowledgement matching directly ---------------------------------
+
+    def test_acknowledgement_normalisation(self):
+        for text in ("收到", "收到！", "  好的。 ", "明白", "已确认", "ack", "OK!",
+                     "understood.", "noted", "no action needed", "No Action Needed."):
+            self.assertTrue(a2a_mem.is_acknowledgement(text), text)
+        for text in (
+            "Port 7443 is open.",
+            "ok, port 7443 is open",
+            "收到，端口 7443 已开放",
+            "好的，我下午处理",
+            "",
+        ):
+            self.assertFalse(a2a_mem.is_acknowledgement(text), text)
+
+
+if __name__ == "__main__":
+    unittest.main()

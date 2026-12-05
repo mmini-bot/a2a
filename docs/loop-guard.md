@@ -57,6 +57,33 @@ agents and none from a human, the responder stops and reports. This is the
 backstop for a loop that R1 and R5 both missed because they read the wrong
 field.
 
+## Guard as code
+
+The rules above are implemented by `tools/memory/a2a_mem.py guard`, so a
+responder runs one command instead of interpreting prose:
+
+```
+a2a_mem.py guard --msg-id <id> [--data-dir DIR] [--db PATH] \
+    [--cap N] [--window-minutes M] [--check-text "<draft>"]
+```
+
+It prints exactly one line to stdout: exit 0 for `ALLOW`, exit 3 for
+`DENY <rule>: <reason>`, and exit 2 when the guard could not be evaluated (a
+missing message store, an unreadable record, a memory database it cannot
+open), in which case it prints `guard could not be evaluated: ...` to stderr.
+`--json` prints `{"verdict", "rule", "reason", "facts"}` for logs, and
+`--check-text` adds R3's check of the responder's own draft.
+
+Rules are evaluated in the order R2, R5, R1, R7, R6, R3: the checks that need
+only the one record run first, then the thread, then the memory database, then
+the outbox budget (the most expensive read), and the draft check last. The
+first denial is the one reported, so a receipt that is also over budget reports
+R2.
+
+**Exit 2 is not permission.** When the guard exits 2 the prompt must treat the
+message as unanswerable and leave it for an operator: "could not evaluate" never
+means "allowed".
+
 ## Where the guard lives
 
 In the adapter, because the transport cannot know who is a person. The transport
