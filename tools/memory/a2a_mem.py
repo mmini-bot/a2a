@@ -46,6 +46,34 @@ SECRET_PATTERNS = (
 )
 
 
+ASCII_SPACE = " \t\n\r\v\f"
+
+
+def roster(path, age, now):
+    """Load the signed roster and return (humans, agents), exact names only."""
+    with Path(path).open(encoding="utf-8") as source:
+        if now - os.fstat(source.fileno()).st_mtime > age:
+            raise ValueError("stale roster")
+        data = json.load(source)
+
+    def names(values):
+        if not isinstance(values, list):
+            raise ValueError("invalid roster names")
+        return {value.strip(ASCII_SPACE) for value in values if isinstance(value, str)}
+
+    humans = names(data["humans"])
+    agents = set().union(*(names(node["agents"]) for node in data["nodes"].values()))
+    return humans - agents - {"", "operator"}, agents
+
+
+def sent_count(db, sender, since):
+    """Count answers this responder sent to one peer since a timestamp."""
+    row = db.execute(
+        "SELECT count(*) FROM messages WHERE sender=? AND sent>? AND sent_kind='answer'",
+        (sender, since),
+    ).fetchone()
+    return int(row[0])
+
 def find_secret(text: str) -> str | None:
     """Name of the first secret shape in `text`, or None."""
     for name, pattern in SECRET_PATTERNS:
@@ -885,7 +913,7 @@ def build_parser() -> argparse.ArgumentParser:
     grd.add_argument("--msg-id", required=True)
     grd.add_argument("--data-dir")
     grd.add_argument("--db")
-    grd.add_argument("--cap", type=int, default=DEFAULT_BUDGET_CAP)
+    grd.add_argument("--cap", type=int, default=None)
     grd.add_argument(
         "--window-minutes", type=int, default=DEFAULT_WINDOW_MINUTES
     )
@@ -934,7 +962,7 @@ def main(argv=None) -> int:
                 data_dir,
                 args.msg_id,
                 db_path,
-                args.cap,
+                int(os.environ.get("A2A_R6_CAP", DEFAULT_BUDGET_CAP)) if args.cap is None else args.cap,
                 args.window_minutes,
                 args.check_text,
                 args.max_turn,

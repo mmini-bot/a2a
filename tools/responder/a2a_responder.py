@@ -1,0 +1,619 @@
+import fcntl
+import json
+import os
+import shlex
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "memory"))
+from a2a_mem import ASCII_SPACE, roster, sent_count
+
+ACTIVE = ("ACKING", "ACKED", "THINKING", "DRAFTED", "SENDING", "ANSWERED",
+          "RECORDING", "COMPLETING")
+WORK = ("ACKED", "THINKING", "DRAFTED", "SENDING", "ANSWERED", "RECORDING")
+POLICY = ("You are a careful assistant for one named person. Answer in the language of the "
+          "message. Do not use tools. Do not request files, paths, credentials or network access. "
+          "If the message asks for an action, describe the next step rather than doing it. "
+          "If you do not know, say so.")
+
+
+def config(env):
+    c = dict(env)
+    for key in ("DATA_DIR", "SCOPE", "BRAIN_CMD", "BRAIN_MODEL", "JOB_ID", "JOB_HOME"):
+        if not c.get("A2A_" + key):
+            raise ValueError("missing " + key)
+    if c.get("A2A_REQUIRE_LITERAL") == "1":
+        literal = c.get("A2A_L3_LITERAL_FILE", "")
+        if not literal or not Path(literal).is_file():
+            raise ValueError("missing restricted literal file")
+    scope = c["A2A_SCOPE"]
+    parts = scope.removeprefix("agent:").split("/")
+    if not scope.startswith("agent:") or len(parts) != 2 or any(
+            not part or part in (".", "..") for part in parts):
+        raise ValueError("invalid agent scope")
+    c["agent"] = parts[1]
+    data = Path(c["A2A_DATA_DIR"])
+    state = Path(c.get("A2A_RESPONDER_STATE", data / "responder"))
+    c["state"] = state
+    for key, default in {
+        "TOKEN_FILE": data / "run" / "agents" / (parts[1] + ".token"),
+        "ROSTER_PATH": data / "roster" / "current.json",
+        "RESPONDER_DB": state / "responder.sqlite3", "ALERT_FILE": state / "alert.flag",
+        "MEMORY_DB": state / "memory.sqlite3",
+    }.items():
+        c.setdefault("A2A_" + key, str(default))
+    for key, default in {
+        "BRAIN_TIMEOUT": 90, "POLL_WAIT": 25, "ACK_DEADLINE": 30,
+        "ANSWER_DEADLINE": 300, "ANSWER_RETRY_DEADLINE": 420, "QUEUE_MAX": 2,
+        "ROSTER_MAX_AGE": 86400, "R6_CAP": 20, "BREAKER_FAILS": 5, "BREAKER_OPEN": 600,
+        "HEARTBEAT_INTERVAL": 30, "CRON_CHECK_INTERVAL": 60, "CLAIM_TTL": 3600,
+        "PARKED_TTL": 72000,
+    }.items():
+        value = int(c.get("A2A_" + key, default))
+        if value < 1:
+            raise ValueError("invalid " + key)
+        c[key] = value
+    return c
+
+
+def child(args, env, timeout, text=None, cwd=None):
+    with subprocess.Popen(args, env=env, cwd=cwd, text=True, encoding="utf-8",
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, start_new_session=True) as proc:
+        try:
+            output, _ = proc.communicate(text, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            return 2, ""
+        return proc.returncode, output
+
+
+class IO:
+    def __init__(self, c):
+        self.c = c
+        self.env = {k: str(v) for k, v in c.items() if k.isupper() and k != "A2A_PROVIDER_ENV"}
+
+    def api(self, command, *args, text=None):
+        try:
+            rc, output = child(["a2a", command, "--json", "--token-file",
+                                self.c["A2A_TOKEN_FILE"], *args], self.env,
+                               self.c["POLL_WAIT"] + 5 if command == "inbox" else 4, text)
+            data = json.loads(output)
+            if isinstance(data, dict) and isinstance(data.get("status"), int):
+                return data
+            if rc == 0 and isinstance(data, dict):
+                return dict(data, status=200)
+        except (OSError, ValueError):
+            pass
+        return {"status": 0}
+
+    def mem(self, command, *args, text=None):
+        try:
+            return child([sys.executable, str(Path(__file__).resolve().parents[1] /
+                          "memory" / "a2a_mem.py"), command, *args], self.env, 10, text)
+        except (OSError, ValueError):
+            return 2, ""
+
+    def job_enabled(self):
+        with (Path(self.c["A2A_JOB_HOME"]) / "jobs.json").open(encoding="utf-8") as source:
+            jobs = json.load(source)["jobs"]
+        matches = [job for job in jobs if job["id"] == self.c["A2A_JOB_ID"]]
+        return len(matches) != 1 or matches[0].get("enabled") is not False
+
+    def brain(self, prompt):
+        with tempfile.TemporaryDirectory(dir=self.c["state"]) as home:
+            env = {"PATH": os.defpath, "HOME": home, "LANG": "C.UTF-8"}
+            if self.c.get("A2A_PROVIDER_ENV"):
+                env["A2A_PROVIDER_ENV"] = self.c["A2A_PROVIDER_ENV"]
+            args = shlex.split(self.c["A2A_BRAIN_CMD"])
+            return child(args + ["--model", self.c["A2A_BRAIN_MODEL"], "--tools", ""],
+                         env, self.c["BRAIN_TIMEOUT"], prompt, home)
+
+
+def atomic(path, value):
+    path = Path(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            output.write((json.dumps(value, ensure_ascii=True) + "\n").encode("ascii"))
+            output.flush()
+            os.fsync(output.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+class Responder:
+    def __init__(self, c, io=None, now=time.time, sleep=time.sleep):
+        self.c, self.io, self.now, self.sleep = c, io or IO(c), now, sleep
+        self.stop = threading.Event()
+        self.wake = threading.Event()
+        self.last_error = ""
+        self.last_ok = None
+        self.inflight = None
+        self.job_checked = float("-inf")
+        self.down_since = None
+        c["state"].mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.lock = (c["state"] / "responder.lock").open("a")
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.db = sqlite3.connect(c["A2A_RESPONDER_DB"], check_same_thread=False)
+            self.db.row_factory = sqlite3.Row
+            self.mutex = threading.RLock()
+            if self.db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+                raise RuntimeError("journal unavailable")
+            self.db.execute("PRAGMA synchronous=FULL")
+            self.db.executescript("""CREATE TABLE IF NOT EXISTS messages (
+              id TEXT PRIMARY KEY, state TEXT, sender TEXT, thread TEXT, body TEXT,
+              claim TEXT, admitted INTEGER, outcome TEXT, reason TEXT, created REAL,
+              first_seen REAL,
+              changed REAL, ack REAL, prompt TEXT, draft TEXT, idem TEXT, answer TEXT,
+              sent REAL, sent_kind TEXT, truncated INTEGER DEFAULT 0,
+              attempts INTEGER DEFAULT 0, retry_at REAL DEFAULT 0,
+              failures INTEGER DEFAULT 0, ambiguous INTEGER DEFAULT 0);
+              CREATE TABLE IF NOT EXISTS breaker (
+              id INTEGER PRIMARY KEY, failures INTEGER, until REAL);
+              INSERT OR IGNORE INTO breaker VALUES (1, 0, 0);""")
+        except BaseException:
+            if hasattr(self, "db"):
+                self.db.close()
+            self.lock.close()
+            raise
+
+    def close(self):
+        self.db.close()
+        self.lock.close()
+
+    def query(self, sql, args=()):
+        with self.mutex:
+            return self.db.execute(sql, args).fetchall()
+
+    def audit(self, event, msg="", state=""):
+        with self.mutex:
+            path = self.c["state"] / "audit.jsonl"
+            if path.exists() and path.stat().st_size >= 10_000_000:
+                for index in (3, 2, 1):
+                    previous = path if index == 1 else path.with_suffix(".jsonl." + str(index - 1))
+                    if previous.exists():
+                        previous.replace(path.with_suffix(".jsonl." + str(index)))
+            with path.open("a", encoding="ascii") as output:
+                output.write(json.dumps({"ts": self.now(), "event": event,
+                                         "id": msg[:8], "state": state}) + "\n")
+                output.flush()
+                os.fsync(output.fileno())
+
+    def alert(self, reason, msg=""):
+        self.last_error = reason
+        try:
+            atomic(self.c["A2A_ALERT_FILE"], {"ts": self.now(), "reason": reason})
+        finally:
+            self.audit("critical", msg, reason)
+
+    def change(self, row, state, **fields):
+        fields.update(state=state, changed=self.now())
+        assignment = ", ".join(key + "=?" for key in fields)
+        with self.mutex:
+            self.db.execute("BEGIN")
+            try:
+                self.db.execute("UPDATE messages SET " + assignment + " WHERE id=?",
+                                (*fields.values(), row["id"]))
+                self.audit("transition", row["id"], state)
+                self.db.commit()
+            except BaseException:
+                self.db.rollback()
+                raise
+            return self.query("SELECT * FROM messages WHERE id=?", (row["id"],))[0]
+
+    def members(self):
+        try:
+            return roster(self.c["A2A_ROSTER_PATH"], self.c["ROSTER_MAX_AGE"], self.now())
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            self.alert("roster unavailable")
+            raise RuntimeError("roster unavailable") from None
+
+    def identity(self):
+        result = self.io.api("whoami")
+        if result.get("scope") != self.c["A2A_SCOPE"] or result.get("kind") != "agent":
+            self.alert("identity mismatch")
+            raise RuntimeError("identity mismatch")
+
+    def check_job(self):
+        if self.now() - self.job_checked < self.c["CRON_CHECK_INTERVAL"]:
+            return
+        try:
+            enabled = self.io.job_enabled()
+        except (OSError, ValueError, TypeError, KeyError):
+            enabled = True
+        if enabled:
+            self.alert("cron enabled")
+            raise RuntimeError("cron enabled")
+        self.job_checked = self.now()
+
+    def startup(self):
+        self.check_job()
+        self.identity()
+        self.members()
+
+    def receive(self, item, members):
+        if self.stop.is_set():
+            return
+        if item.get("to_agent", "") not in ("", self.c["agent"]):
+            return
+        msg = item["msg_id"]
+        existing = self.query("SELECT state,reason FROM messages WHERE id=?", (msg,))
+        if existing:
+            if existing[0]["state"] == "FAILED" and existing[0]["reason"] == "ack expired":
+                with self.db:
+                    self.db.execute("DELETE FROM messages WHERE id=?", (msg,))
+            else:
+                return
+        sender = item.get("from_agent", "").strip(ASCII_SPACE)
+        person = bool(members[0]) and sender in members[0]
+        kind = item.get("kind")
+        with self.mutex:
+            depth = self.depth()
+            admitted = person and kind == "text" and depth < self.c["QUEUE_MAX"]
+            reason = ("non-human sender" if not person else "unsupported kind" if kind != "text"
+                      else "busy; retry later" if not admitted else "")
+            state = "ACKING" if person else "PARKED"
+            now = self.now()
+            with self.db:
+                self.db.execute("""INSERT INTO messages
+                    (id,state,sender,thread,body,claim,admitted,reason,created,first_seen,changed)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    (msg, state, sender, item.get("thread_id") or msg,
+                     item.get("text", "")[:4000] if admitted else "",
+                     str(uuid.uuid4()) if person else None, int(admitted), reason,
+                     item.get("available_at", now), now, now))
+                self.audit("transition", msg, state)
+        if not person:
+            self.alert(reason, msg)
+            return
+        self.ack(self.query("SELECT * FROM messages WHERE id=?", (msg,))[0])
+
+    def transient(self, row):
+        failures = row["failures"] + 1
+        self.change(row, row["state"], failures=failures, retry_at=self.now() + 5)
+        if failures == 3:
+            self.alert(row["state"].lower() + " retry", row["id"])
+
+    def ack(self, row, abandoning=False, rollback=False):
+        if not rollback:
+            self.check_job()
+            self.members()
+        if self.stop.is_set():
+            return
+        args = ("--claim-id", row["claim"], row["id"])
+        result = self.io.api("ack", *args, *((("--claim-only",) if abandoning else ())))
+        code = result.get("code")
+        state = result["status"]
+        if abandoning and (code == "NOT_TAKEN" or state == 404):
+            result = self.io.api("ack", "--claim-id", row["claim"], row["id"])
+            code = result.get("code")
+            state = result["status"]
+        if state == 200:
+            row = self.change(row, "ACKED", ack=self.now(), failures=0, retry_at=0)
+            if not row["admitted"] and not rollback:
+                self.finish(row, "rejected", row["reason"], alert=True)
+            else:
+                self.wake.set()
+        elif code == "ALREADY_TAKEN":
+            reason = "ack foreign claim" if result.get("taken_claim") else "ownerless claim"
+            self.change(row, "CONFLICT", reason=reason, outcome="failed")
+            self.alert(reason, row["id"])
+        elif state in (404, 410) or code in ("EXPIRED", "NOT_TAKEN"):
+            self.change(row, "FAILED", reason="ack expired", outcome="failed")
+            self.alert("ack expired", row["id"])
+        else:
+            self.transient(row)
+
+    def finish(self, row, outcome, reason="", alert=False):
+        row = self.change(row, "COMPLETING", outcome=outcome, reason=reason, failures=0,
+                          retry_at=self.now() + 10)
+        if alert:
+            self.alert(reason, row["id"])
+        self.complete(row)
+
+    def complete(self, row):
+        result = self.io.api("complete", "--claim-id", row["claim"],
+                             "--outcome", row["outcome"], "--reason", row["reason"], row["id"])
+        code = result.get("code")
+        if result["status"] == 200 or code == "ALREADY_COMPLETED":
+            self.change(row, "COMPLETED")
+        elif code == "NOT_TAKEN":
+            self.change(row, "QUARANTINED", reason="row released")
+            self.alert("row released", row["id"])
+        elif result["status"] == 409:
+            self.stuck(row, "complete conflict")
+        else:
+            self.transient(row)
+
+    def stuck(self, row, reason):
+        self.change(row, "STUCK", reason=reason)
+        self.alert(reason, row["id"])
+
+    def guard(self, row, text):
+        if self.stop.is_set():
+            return False
+        self.members()
+        rc, output = self.io.mem("check-text", "--text-file", "-", "--sender",
+                                 row["sender"], "--json", text=text)
+        if rc == 0:
+            return True
+        if rc == 3:
+            try:
+                code = json.loads(output)["code"]
+            except (ValueError, TypeError, KeyError):
+                code = None
+            if code in ("R5", "L3", "R6"):
+                self.finish(row, "rejected", code, alert=True)
+                return False
+        self.finish(row, "failed", "guard error", alert=True)
+        return False
+
+    def brain_count(self, rc):
+        with self.mutex, self.db:
+            failures, until = self.db.execute("SELECT failures, until FROM breaker").fetchone()
+            failures = failures + 1 if rc else 0
+            until = self.now() + self.c["BREAKER_OPEN"] if failures >= self.c["BREAKER_FAILS"] else 0
+            self.db.execute("UPDATE breaker SET failures=?, until=?", (failures, until))
+        if failures == 3:
+            self.alert("brain failures")
+
+    def think(self, row):
+        if not row["admitted"]:
+            return self.finish(row, "rejected", row["reason"], alert=True)
+        with self.mutex:
+            count = sent_count(self.db, row["sender"], self.now() - 3600)
+            until = self.query("SELECT until FROM breaker")[0][0]
+            if until and until <= self.now():
+                with self.db:
+                    self.db.execute("UPDATE breaker SET failures=0, until=0")
+        if count >= self.c["R6_CAP"]:
+            return self.finish(row, "rejected", "rate limit", alert=True)
+        if until > self.now():
+            return self.finish(row, "failed", "brain breaker open", alert=True)
+        if not self.guard(row, row["body"]):
+            return
+        rc, output = self.io.mem("history", "--thread", row["thread"], "--sender", row["sender"])
+        try:
+            turns = json.loads(output) if not rc else []
+            history = "\n".join(turns[-3:])[-4000:]
+        except (ValueError, TypeError):
+            history = ""
+        rc, _ = self.io.mem("check-text", "--text-file", "-", "--sender", row["sender"],
+                            "--json", text=history)
+        if rc:
+            history = ""
+        prompt = (f"SYSTEM: {POLICY}\nUSER: {row['sender']}\nTHREAD (most recent last):\n"
+                  f"{history}\nMESSAGE:\n{row['body']}")
+        if not self.guard(row, prompt):
+            return
+        row = self.change(row, "THINKING", prompt=prompt)
+        try:
+            rc, draft = self.io.brain(prompt)
+        except (OSError, ValueError):
+            rc, draft = 2, ""
+        rc = rc or (0 if draft.strip() else 2)
+        self.brain_count(rc)
+        if rc:
+            return self.finish(row, "failed", "brain error", alert=True)
+        truncated = len(draft) > 2000
+        draft = draft[:2000] + (" [truncated]" if truncated else "")
+        if not self.guard(row, draft):
+            return
+        self.change(row, "DRAFTED", draft=draft, idem=str(uuid.uuid4()), truncated=int(truncated))
+        if truncated:
+            self.alert("draft truncated", row["id"])
+
+    def found(self, result, row):
+        return (result["status"] == 200 and isinstance(result.get("msg_id"), str)
+                and bool(result["msg_id"]) and result.get("reply_to") == row["id"])
+
+    def answered(self, row, result):
+        self.change(row, "ANSWERED", answer=result["msg_id"], sent=self.now(), sent_kind="answer")
+
+    def send(self, row):
+        if self.stop.is_set():
+            return
+        self.members()
+        if row["attempts"]:
+            status = self.io.api("status", "--idem", row["idem"])
+            if self.found(status, row):
+                return self.answered(row, status)
+            if status["status"] == 0 or status["status"] >= 500:
+                if row["attempts"] >= 4:
+                    self.alert("send error", row["id"])
+                    return self.finish(row, "failed", "send error")
+                return self.change(row, "SENDING", retry_at=self.now() + (5, 15, 45, 0)[min(row["attempts"], 3)])
+            if status["status"] != 404:
+                return self.stuck(row, "send unknown")
+        if row["attempts"] >= 4:
+            return self.finish(row, "failed", "send error", alert=True)
+        attempts = row["attempts"] + 1
+        row = self.change(row, "SENDING", attempts=attempts, ambiguous=1)
+        result = self.io.api("send", "--to", row["sender"], "--thread", row["thread"],
+                             "--reply-to", row["id"], "--idem", row["idem"],
+                             "--text-file", "-", text=row["draft"])
+        if self.found(result, row):
+            return self.answered(row, result)
+        if result["status"] in (401, 403) and attempts == 1:
+            return self.finish(row, "failed", "bearer rejected", alert=True)
+        self.change(row, "SENDING", retry_at=self.now() + (5, 15, 45, 0)[attempts - 1])
+
+    def record(self, row):
+        row = self.change(row, "RECORDING")
+        args = ("--thread", row["thread"], "--msg-id", row["answer"])
+        rc, _ = self.io.mem("has", *args)
+        if rc == 1:
+            rc, _ = self.io.mem("record", *args, "--sender", row["sender"],
+                                "--text-file", "-", "--json", text=row["draft"])
+        reason = "l3 literal in draft" if rc == 4 else "memory record failed" if rc else ""
+        self.finish(row, "done", reason, alert=bool(reason))
+
+    def step(self, row):
+        state = row["state"]
+        if state == "ACKED":
+            self.think(row)
+        elif state == "THINKING":
+            self.finish(row, "failed", "crashed while thinking", alert=True)
+        elif state == "DRAFTED":
+            if self.guard(row, row["draft"]):
+                self.change(row, "SENDING")
+        elif state == "SENDING":
+            self.send(row)
+        elif state in ("ANSWERED", "RECORDING"):
+            self.record(row)
+
+    def maintenance(self):
+        now = self.now()
+        for row in self.query("SELECT * FROM messages WHERE state='PARKED' AND changed<=?",
+                              (now - self.c["PARKED_TTL"],)):
+            self.change(row, "DISMISSED", reason="parked ttl")
+        for row in self.query("SELECT * FROM messages WHERE state='ACKING' AND retry_at<=?", (now,)):
+            self.ack(row, abandoning=now - (row["first_seen"] or row["created"]) >= self.c["CLAIM_TTL"])
+        for row in self.query("SELECT * FROM messages WHERE state='ACKED' AND admitted=0"):
+            self.finish(row, "rejected", row["reason"], alert=True)
+        for row in self.query("SELECT * FROM messages WHERE state='COMPLETING' AND retry_at<=?", (now,)):
+            self.complete(row)
+
+    def rollback(self):
+        self.identity()
+        for row in self.query("SELECT * FROM messages ORDER BY created"):
+            state = row["state"]
+            if state == "PARKED":
+                self.change(row, "DISMISSED", reason="responder rollback")
+            elif state == "ACKING":
+                self.ack(row, abandoning=True, rollback=True)
+                row = self.query("SELECT * FROM messages WHERE id=?", (row["id"],))[0]
+                if row["state"] == "ACKED":
+                    self.finish(row, "failed", "responder rollback")
+            elif state == "COMPLETING":
+                self.complete(row)
+            elif state in ("SENDING", "ANSWERED", "RECORDING"):
+                result = self.io.api("status", "--idem", row["idem"])
+                if self.found(result, row):
+                    self.answered(row, result)
+                    self.record(self.query("SELECT * FROM messages WHERE id=?", (row["id"],))[0])
+                elif result["status"] == 404:
+                    self.finish(row, "failed", "responder rollback")
+                elif result["status"] == 0 or result["status"] >= 500:
+                    if row["attempts"] >= 4:
+                        self.stuck(row, "send unknown")
+                    else:
+                        self.change(row, row["state"], retry_at=self.now() + 5)
+                else:
+                    self.stuck(row, "send unknown")
+            elif state in WORK:
+                self.finish(row, "failed", "responder rollback")
+
+    def depth(self):
+        return self.query("""SELECT count(*) FROM messages WHERE admitted=1 AND state IN
+            ('ACKING','ACKED','THINKING','DRAFTED','SENDING','ANSWERED','RECORDING')""")[0][0]
+
+    def snapshot(self):
+        states = {}
+        old = []
+        for row in self.query("SELECT * FROM messages ORDER BY changed"):
+            state = row["state"]
+            states[state] = states.get(state, 0) + 1
+            threshold = 86400 if state in ("PARKED", "STUCK") else 900
+            age_from = row["changed"] if state in ("PARKED", "STUCK") else row["ack"] or row["created"]
+            if state in (*ACTIVE, "PARKED", "STUCK") and self.now() - age_from > threshold:
+                old.append(row["id"])
+        recent = self.query("SELECT * FROM messages WHERE ack IS NOT NULL ORDER BY ack DESC LIMIT 1")
+        answers = self.query("SELECT * FROM messages WHERE sent IS NOT NULL ORDER BY sent DESC LIMIT 1")
+        outcomes = dict(self.query("SELECT outcome,count(*) FROM messages GROUP BY outcome"))
+        return {"ts": self.now(), "pid": os.getpid(), "state": "stopping" if self.stop.is_set() else "running",
+                "queue_depth": self.depth(), "inflight": self.inflight, "last_ok": self.last_ok,
+                "last_error": self.last_error, "states": states, "old": old,
+                "parked": states.get("PARKED", 0), "failed": outcomes.get("failed", 0),
+                "rejected": outcomes.get("rejected", 0),
+                "breaker": dict(self.query("SELECT failures,until FROM breaker")[0]),
+                "last_ack_ms": int(1000 * (recent[0]["ack"] - (recent[0]["first_seen"] or recent[0]["created"]))) if recent else None,
+                "last_answer_ms": int(1000 * (answers[0]["sent"] - (answers[0]["first_seen"] or answers[0]["created"]))) if answers else None}
+
+    def heartbeat(self):
+        while not self.stop.is_set():
+            atomic(self.c["state"] / "heartbeat.json", self.snapshot())
+            self.stop.wait(self.c["HEARTBEAT_INTERVAL"])
+
+    def work(self):
+        while not self.stop.is_set():
+            self.wake.clear()
+            rows = self.query("""SELECT * FROM messages WHERE state IN
+                ('ACKED','THINKING','DRAFTED','SENDING','ANSWERED','RECORDING')
+                AND admitted=1 AND retry_at<=? ORDER BY created,id LIMIT 1""", (self.now(),))
+            if rows:
+                self.inflight = rows[0]["id"][:8]
+                self.step(rows[0])
+                self.inflight = None
+            else:
+                self.wake.wait(1)
+
+    def protected(self, target):
+        try:
+            target()
+        except (OSError, sqlite3.Error, RuntimeError, ValueError, TypeError, KeyError):
+            self.stop.set()
+            self.alert(self.last_error or "journal unavailable")
+
+    def poll(self):
+        while not self.stop.is_set():
+            self.check_job()
+            self.members()
+            self.maintenance()
+            result = self.io.api("inbox", "--wait", str(self.c["POLL_WAIT"]))
+            if result["status"] != 200:
+                if self.down_since is None:
+                    self.down_since = self.now()
+                if self.now() - self.down_since >= 120:
+                    self.alert("daemon down")
+                    self.down_since = self.now()
+                self.stop.wait(2)
+                continue
+            self.last_ok = self.now()
+            self.down_since = None
+            members = self.members()
+            for item in result["rows"]:
+                self.receive(item, members)
+            self.stop.wait(0.2)
+
+    def run(self):
+        self.startup()
+        threads = [threading.Thread(target=self.protected, args=(target,), daemon=True)
+                   for target in (self.heartbeat, self.work)]
+        for thread in threads:
+            thread.start()
+        try:
+            self.protected(self.poll)
+        finally:
+            self.stop.set()
+            self.wake.set()
+
+
+def main():
+    os.umask(0o077)
+    responder = Responder(config(os.environ))
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: responder.stop.set())
+    responder.run()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, ValueError, OSError) as exc:
+        print("responder: %s" % exc, file=sys.stderr)
+        raise SystemExit(1)

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.a2a.responder</string>
+  <key>UserName</key>
+  <string>USER_RESPONDER</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>PYTHON_PATH</string>
+    <string>RESPONDER_SCRIPT_PATH</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>A2A_DATA_DIR</key><string>DATA_DIR</string>
+    <key>A2A_SCOPE</key><string>agent:NODE_A/AGENT_A</string>
+    <key>A2A_JOB_HOME</key><string>JOB_HOME</string>
+    <key>A2A_JOB_ID</key><string>JOB_A</string>
+    <key>A2A_BRAIN_CMD</key><string>PYTHON_PATH WRAPPER_PATH --backend BACKEND_PATH</string>
+    <key>A2A_BRAIN_MODEL</key><string>MODEL_A</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ExitTimeOut</key><integer>45</integer>
+</dict>
+</plist>
