@@ -25,9 +25,10 @@ DEFAULT_RETENTION_DAYS = 30
 BUSY_TIMEOUT_MS = 5000
 ELLIPSIS = "\u2026"
 
-# Loop guard defaults (docs/loop-guard.md, R6).
+# Loop guard defaults (docs/loop-guard.md, R6 and A5).
 DEFAULT_BUDGET_CAP = 20
 DEFAULT_WINDOW_MINUTES = 60
+DEFAULT_MAX_TURN = 4
 GUARD_EXIT_ALLOW = 0
 GUARD_EXIT_DENY = 3
 GUARD_EXIT_UNEVALUABLE = 2
@@ -638,6 +639,7 @@ def guard(
     cap: int = DEFAULT_BUDGET_CAP,
     window_minutes: int = DEFAULT_WINDOW_MINUTES,
     check_text: str | None = None,
+    max_turn: int = DEFAULT_MAX_TURN,
 ):
     """Decide whether one inbound message may be answered unattended.
 
@@ -646,7 +648,7 @@ def guard(
     into permission to answer.
     """
     try:
-        return _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text)
+        return _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text, max_turn)
     except GuardUnevaluable:
         raise
     except ReadDenied as exc:
@@ -655,7 +657,7 @@ def guard(
         raise GuardUnevaluable(str(exc)) from exc
 
 
-def _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text):
+def _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text, max_turn):
     facts = {}
 
     record, where = find_message(data_dir, msg_id)
@@ -666,11 +668,12 @@ def _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text):
     kind = _record_kind(record)
     facts["kind"] = kind
 
-    # Order: R2, R5, R1, R7, R6, R3. The cheap checks that need only this one
-    # record run first; R5/R7 then read the thread but not the database; R1
-    # opens the memory database; R6 is the most expensive because it reads
-    # every outbox record, so it runs last among the store checks; R3 judges
-    # our own draft rather than the inbound message and so comes last.
+    # Order: R2, R5, R4, R1, A5, R7, R6, R3. The cheap checks that need only
+    # this one record run first; R5/R7 then read the thread but not the
+    # database; R4 and R1 open the memory database; A5 is a length check;
+    # R6 is the most expensive because it reads every outbox record, so it
+    # runs last among the store checks; R3 judges our own draft rather than
+    # the inbound message and so comes last.
 
     # R2 — receipts are not mail. A receipt exists to acknowledge; answering
     # it is the mutual-acknowledgement loop. The text arm catches a plain
@@ -713,10 +716,28 @@ def _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text):
     our_turn_ids = {str(row["msg_id"]) for row in rows}
     facts["our_turns"] = len(our_turn_ids)
     chain = _chain(records, msg_id)
-    # The message itself is included: a recorded turn for it means we answered
-    # it already, which is the same flood R1 exists to stop.
-    if our_turn_ids.intersection(chain):
-        return "deny", "R1", "we have already answered this thread", facts
+    facts["thread_depth"] = len(chain)
+    # R4 - answer once per message. A recorded turn for this exact message
+    # means we answered it already. Turns elsewhere in the thread are normal:
+    # that is a conversation, and denying it would make every follow-up
+    # unanswerable after the first reply.
+    if msg_id in our_turn_ids:
+        return "deny", "R4", "this message was already answered", facts
+    # R1 - do not answer what we sent. Our own message coming back (relay,
+    # echo, a peer quoting it) is not a request.
+    if records.get(msg_id, (None, None))[1] == "outbox":
+        return "deny", "R1", "message was sent by us", facts
+    # A5 - the round cap. A thread that has run this long between agents is a
+    # loop even when every hop looked legitimate; past the cap the responder
+    # acknowledges and says nothing else.
+    if max_turn and len(chain) >= max_turn:
+        return (
+            "deny",
+            "A5",
+            "thread depth %d has reached the round cap (%d): acknowledge only"
+            % (len(chain), max_turn),
+            facts,
+        )
 
     # R7 — tripwire. Every message whose chain roots at this thread, both
     # directions, ordered by created_at. Our own outbox rows are agent turns.
@@ -827,6 +848,7 @@ def build_parser() -> argparse.ArgumentParser:
     grd.add_argument(
         "--window-minutes", type=int, default=DEFAULT_WINDOW_MINUTES
     )
+    grd.add_argument("--max-turn", type=int, default=DEFAULT_MAX_TURN)
     grd.add_argument(
         "--check-text",
         help="also deny when this draft is nothing but an acknowledgement",
@@ -874,6 +896,7 @@ def main(argv=None) -> int:
                 args.cap,
                 args.window_minutes,
                 args.check_text,
+                args.max_turn,
             )
             if args.as_json:
                 print(

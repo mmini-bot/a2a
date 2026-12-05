@@ -199,11 +199,27 @@ class GuardTest(unittest.TestCase):
 
     # -- R1 ---------------------------------------------------------------
 
-    def test_thread_we_already_answered_is_denied(self):
+    def test_the_same_message_answered_twice_is_denied(self):
+        # R4: one answer per message. The rest of the thread carrying turns is
+        # normal, so the test is the message id, not the thread.
+        self.inbox("root", from_agent="operator", created=iso(10))
+        self.inbox("reply", from_agent="operator", parent="root", created=iso(5))
+        self.record_turn("reply")
+        self.assert_deny("R4", *self.guard("reply"))
+
+    def test_a_follow_up_in_an_answered_thread_is_allowed(self):
+        # The conversation has turns on both sides; that is what a thread is.
+        # Denying here would make every second question unanswerable.
         self.inbox("root", from_agent="operator", created=iso(10))
         self.inbox("reply", from_agent="operator", parent="root", created=iso(5))
         self.record_turn("root")
-        self.assert_deny("R1", *self.guard("reply"))
+        self.assert_allow(*self.guard("reply"))
+
+    def test_our_own_message_is_denied(self):
+        # R1: a message of ours that comes back is not a request.
+        self.inbox("root", from_agent="operator", created=iso(10))
+        self.outbox("ours", parent="root", created=iso(5))
+        self.assert_deny("R1", *self.guard("ours"))
 
     def test_depth_alone_is_not_the_test(self):
         parent = None
@@ -211,26 +227,34 @@ class GuardTest(unittest.TestCase):
             msg = "d%d" % i
             self.inbox(msg, from_agent="operator", parent=parent, created=iso(10 - i))
             parent = msg
-        code, out, _err = self.guard("d4", "--json")
+        code, out, _err = self.guard("d4", "--json", "--max-turn", "10")
         self.assertEqual(code, 0)
         doc = json.loads(out)
         self.assertEqual(doc["verdict"], "allow")
         self.assertEqual(doc["facts"]["thread_depth"], 5)
         self.assertEqual(doc["facts"]["our_turns"], 0)
 
-    def test_r1_precedes_budget(self):
+    def test_r4_precedes_budget(self):
         self.inbox("root", from_agent="operator", created=iso(20))
         self.inbox("reply", from_agent="operator", parent="root", created=iso(10))
-        self.record_turn("root")
+        self.record_turn("reply")
         for i in range(5):
             self.outbox("s%d" % i)
-        self.assert_deny("R1", *self.guard("reply", "--cap", "1"))
+        self.assert_deny("R4", *self.guard("reply", "--cap", "1"))
 
     def test_r5_precedes_r1(self):
         self.inbox("root", from_agent="peerA")
         self.inbox("reply", from_agent="operator", parent="root")
         self.record_turn("root")
         self.assert_deny("R5", *self.guard("reply"))
+
+    def test_the_round_cap_denies_a_long_agent_thread(self):
+        parent = None
+        for i in range(4):
+            msg = "d%d" % i
+            self.inbox(msg, from_agent="operator", parent=parent, created=iso(10 - i))
+            parent = msg
+        self.assert_deny("A5", *self.guard("d3"))
 
     # -- R6 ---------------------------------------------------------------
 
@@ -263,7 +287,7 @@ class GuardTest(unittest.TestCase):
         self.outbox("ours", parent="root", created=iso(20))
         self.inbox("a1", from_agent="peerA", parent="ours", created=iso(10))
         self.inbox("a2", from_agent="peerA", parent="a1", created=iso(0))
-        self.assert_deny("R7", *self.guard("a2"))
+        self.assert_deny("R7", *self.guard("a2", "--max-turn", "10"))
 
     def test_two_agent_messages_do_not_trip_the_wire(self):
         self.inbox("root", from_agent="operator", created=iso(20))
@@ -276,7 +300,7 @@ class GuardTest(unittest.TestCase):
         self.outbox("ours", parent="a1", created=iso(20))
         self.inbox("h2", from_agent="operator", parent="ours", created=iso(10))
         self.inbox("a2", from_agent="peerA", parent="h2", created=iso(0))
-        self.assert_allow(*self.guard("a2"))
+        self.assert_allow(*self.guard("a2", "--max-turn", "10"))
 
     # -- R3 ---------------------------------------------------------------
 

@@ -22,11 +22,15 @@ Three shapes have been observed:
 
 ## Rules
 
-**R1 — Reply to the root, not to the envelope.** A message carries
-`in_reply_to`. A responder MUST NOT auto-answer a message whose `in_reply_to`
-chain already contains a message it sent. Depth is not the test: a conversation
-with a human at the root can be deep and healthy, and one between two agents is
-a loop at depth one.
+**R1 — Do not answer what we sent.** A message of ours that comes back (a
+relay, an echo, a peer quoting it) is not a request. The test is the message's
+own direction, not the shape of the thread: a chain containing our answer is
+what a conversation looks like.
+
+The round cap is the backstop for the shape R1 cannot see: past `--max-turn`
+(default 4) hops the responder acknowledges and says nothing else, because a
+thread that long between agents is a loop even when every hop looked
+legitimate.
 
 **R2 — Receipts are not mail.** `kind` values that exist to acknowledge
 (`receipt.*`) MUST NOT wake a responder. If the implementation cannot tell,
@@ -41,7 +45,13 @@ tempted to break, because quiet looks like failure.
 **R4 — Answer once, per message.** The response to a message is bound to its
 `msg_id`. A responder MUST be idempotent on that id: seeing the same message
 again (after a restart, after a failed complete) produces no second send.
-`send --idem <msg_id>` exists for this.
+`send --idem <msg_id>` exists for this, and the memory store's turn row is the
+record of "this message was answered".
+
+This is the rule that keeps a normal conversation alive: a follow-up in a
+thread we have already answered is a new message and MUST be answerable. A
+guard that denies on "the thread has turns" makes every second question
+unanswerable, which is the opposite failure to a loop and just as useless.
 
 **R5 — Root must be human.** A responder only answers threads whose root was
 started by a person (an operator message, a ticket comment, a scheduled report
