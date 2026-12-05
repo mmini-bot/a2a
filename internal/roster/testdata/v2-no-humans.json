@@ -1,0 +1,36 @@
+{
+  "roster_v": 2,
+  "schema": 1,
+  "seq": 1,
+  "prev": "",
+  "issued_at": "2026-12-05T11:49:01.894Z",
+  "nodes": [
+    {
+      "id": "a",
+      "sign_key": "ed25519:d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48",
+      "enc_key": "x25519:4444444444444444444444444444444444444444444444444444444444444444",
+      "tls_spki": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+      "listen": [
+        "https://a.example:8443"
+      ]
+    },
+    {
+      "id": "b",
+      "sign_key": "ed25519:c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242",
+      "enc_key": "x25519:5555555555555555555555555555555555555555555555555555555555555555",
+      "tls_spki": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+      "listen": []
+    }
+  ],
+  "sig": "",
+  "sigs": [
+    {
+      "key_id": "captain",
+      "sig": "gMA3qNP9Uz1FCpZpP6VmmLIH4NFe4cZg4o2EUrd9dbfbCELAmCihGzq2ouElcaSgd4rdb0kG9BCakIOaNnLQBw=="
+    },
+    {
+      "key_id": "mate",
+      "sig": "8by80EzbxlDiZCE/iNV535B9pOZ/JKQMcgIZdBLzebHHeTFuEcPvxTc5mD3HW9XJOpw1HPxBnyTfrcgkHmftCg=="
+    }
+  ]
+}

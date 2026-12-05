@@ -819,7 +819,7 @@ func processGone(addr string, pid int) bool {
 
 func runRoster(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return usageErr("usage: a2a roster keygen|sign|install|rebaseline|show|verify ...")
+		return usageErr("usage: a2a roster keygen|sign|install|rebaseline|show|verify|human|agent|agents ...")
 	}
 	sub, args := args[0], args[1:]
 	fs, dd, js := newFlags("roster "+sub, stderr)
@@ -1053,6 +1053,18 @@ func runRoster(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stderr, "verified: seq %d epoch %d signers=%s hash=%s\n", doc.Seq, doc.Epoch, strings.Join(doc.Signers, ","), doc.Hash)
 		_, err = stdout.Write(doc.Document)
 		return err
+	case "human":
+		return rosterHuman(args, stdout, stderr)
+	case "agent":
+		return rosterAgent(args, stdout, stderr)
+	case "agents":
+		// The flat principal list a guard reads. It comes from the installed,
+		// verified roster, not from a draft: an unsigned list is not an answer
+		// to "is this sender a person?".
+		if _, err := parse(fs, args); err != nil {
+			return err
+		}
+		return rosterAgents(*dd, *js, stdout)
 	case "verify":
 		ck := fs.String("coordinator-key", "", "captain public key ed25519:<hex> (default: pinned key of --data-dir)")
 		mk := fs.String("mate-key", "", "mate public key ed25519:<hex> (default: pinned key of --data-dir)")
