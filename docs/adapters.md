@@ -91,17 +91,23 @@ command = "/usr/local/bin/a2a"
 args = ["mcp", "--data-dir", "/var/lib/a2a"]
 ```
 
-The tools are four, and no others:
+The tools are six, and no others:
 
 | Tool | Arguments | Returns |
 |---|---|---|
 | `a2a_send` | `to`, `text`, `attach`?, `idem`? | the message id |
 | `a2a_inbox` | `all`?, `stale`?, `agent`? | the same objects `a2a inbox --json` prints |
 | `a2a_ack` | `msg_id` | a confirmation line |
+| `a2a_complete` | `msg_id`, `outcome` (`done`\|`failed`), `text` | the confirmation line, with the outcome |
+| `a2a_guard` | `msg_id`, `check_text`?, `cap`?, `window_minutes`?, `max_turn`? | the `ALLOW` line, or an `isError` result with the `DENY` line |
 | `a2a_peers` | none | the same rows `a2a peers --json` prints |
 
 There is no delete, no roster, no key, no signing and no service control: an adapter that can do
 everything is an adapter nobody can reason about, and this one is reachable by a model.
+
+`a2a_ack` alone leaves a message `TAKEN`; `a2a_complete` is the tool that closes it, records the
+outcome and conclusion text, and sends the sender the outcome receipt. An adapter that only acks is
+a message stranded in `TAKEN`.
 
 Operational notes:
 
@@ -110,7 +116,15 @@ Operational notes:
 - The read tools (`a2a_inbox`, `a2a_peers`) ask the running daemon first and read the store when no
   daemon answers. With no daemon the peer rows are the declaration from the roster, not a measurement:
   the verdict is `SILENT` because nobody has observed anything. The write tools (`a2a_send`,
-  `a2a_ack`) need the daemon and say so in a tool error.
+  `a2a_ack`, `a2a_complete`) need the daemon and say so in a tool error.
+- **`a2a_guard` shells out to the memory helper.** The loop-guard rules live in
+  `tools/memory/a2a_mem.py` (`a2a-mem guard`), not in this Go tree, and the server runs that helper
+  with `--data-dir` (plus `--db` when `A2A_MEM_DB` is set) rather than restating the rules in Go.
+  Two implementations of a safety rule drift, and the one that drifts is always the one nobody
+  tests. The command is resolved from `A2A_GUARD_CMD`, else `/usr/local/bin/a2a-mem`, else
+  `a2a-mem` on `PATH`. Exit 0 is `ALLOW` (not an error); exit 3 is `isError: true` with the `DENY`
+  line verbatim (the model must not answer); exit 2 and a missing helper are `isError: true` with
+  the reason, because an unevaluated guard is not permission and is never silently allowed.
 - An A2A refusal (`UNKNOWN_PEER`, a quota refusal, an unauthorised sender) comes back as a tool result
   with `isError: true` and the CLI's own words. Transport errors are reserved for frames that do not
   parse and methods that do not exist.

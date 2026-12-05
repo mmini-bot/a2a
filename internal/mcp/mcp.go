@@ -8,20 +8,27 @@
 // the daemon and say so. Nothing here needs privileges the caller does not
 // already have.
 //
-// Four tools, no others: send, inbox, ack, peers. There is no delete, no
-// roster, no key and no service control. An adapter that can do everything is
-// an adapter nobody can reason about, and this one is reachable by a model.
+// Six tools, no others: send, inbox, ack, complete, guard, peers. There is no
+// delete, no roster, no key and no service control. An adapter that can do
+// everything is an adapter nobody can reason about, and this one is reachable
+// by a model. Complete is what closes a message: ack alone leaves it TAKEN.
+// Guard is a wrapper around the memory helper's rules, not a second copy of
+// them - a safety rule with two implementations has one that is wrong.
 package mcp
 
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/url"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -183,7 +190,7 @@ func (s *server) initialize(raw json.RawMessage) map[string]any {
 		"protocolVersion": version,
 		"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
 		"serverInfo":      map[string]any{"name": ServerName, "version": s.version},
-		"instructions":    "A2A moves messages between nodes. Send to a peer, read this node's inbox, acknowledge what is taken, list peers.",
+		"instructions":    "A2A moves messages between nodes. Send to a peer, read this node's inbox, acknowledge what is taken, complete it with an outcome when the work ends, ask the loop guard before answering unattended, list peers.",
 	}
 }
 
@@ -225,6 +232,10 @@ func (s *server) callTool(raw json.RawMessage) toolResult {
 		return s.toolInbox(p.Arguments)
 	case "a2a_ack":
 		return s.toolAck(p.Arguments)
+	case "a2a_complete":
+		return s.toolComplete(p.Arguments)
+	case "a2a_guard":
+		return s.toolGuard(p.Arguments)
 	case "a2a_peers":
 		return s.toolPeers(p.Arguments)
 	case "":
@@ -319,6 +330,168 @@ func (s *server) toolAck(raw json.RawMessage) toolResult {
 		return s.failed(tool, err)
 	}
 	return toolText(fmt.Sprintf("acked %s (%s)", m.MsgID, m.State))
+}
+
+// toolComplete closes a message. It is not a second ack: the conclusion text
+// and the outcome travel with it, and the sender's receipt records both. The
+// daemon remains the writer, so a completion without a daemon is refused
+// rather than written behind its back.
+func (s *server) toolComplete(raw json.RawMessage) toolResult {
+	const tool = "a2a_complete"
+	var a struct {
+		MsgID   string `json:"msg_id"`
+		Outcome string `json:"outcome"`
+		Text    string `json:"text"`
+	}
+	if err := decodeArguments(raw, &a); err != nil {
+		return toolFailure(tool + ": " + err.Error())
+	}
+	if strings.TrimSpace(a.MsgID) == "" {
+		return toolFailure(tool + `: "msg_id" is required`)
+	}
+	if a.Outcome != "done" && a.Outcome != "failed" {
+		return toolFailure(tool + `: "outcome" must be "done" or "failed"`)
+	}
+	if strings.TrimSpace(a.Text) == "" {
+		return toolFailure(tool + `: "text" is required: a completion carries the conclusion, not just a state`)
+	}
+	c, err := localapi.NewClient(s.dir)
+	if err != nil {
+		return toolFailure(fmt.Sprintf("%s: no daemon is serving %s (%v): start the service and try again", tool, s.dir, err))
+	}
+	var m localapi.Message
+	err = c.Do("POST", "/local/v1/complete", &localapi.CompleteRequest{MsgID: a.MsgID, Outcome: a.Outcome, Text: a.Text}, &m)
+	if err != nil {
+		var le *localapi.Error
+		if errors.As(err, &le) && le.Code == localapi.CodeConflict && strings.Contains(le.Message, "COMPLETED") {
+			// The daemon says "message <id> is COMPLETED"; a model reads a
+			// bare conflict as "retry later", so spell out what it means.
+			return toolFailure(fmt.Sprintf("%s: message %s is already completed", tool, a.MsgID))
+		}
+		return s.failed(tool, err)
+	}
+	return toolText(fmt.Sprintf("%s %s (outcome %s)", m.MsgID, m.State, a.Outcome))
+}
+
+// guardTimeout bounds one helper run: a helper that hangs must not take the
+// frame loop with it, and a timed-out guard has no verdict.
+const guardTimeout = 60 * time.Second
+
+// toolGuard asks the loop guard whether an unattended responder may answer.
+// The rules live in tools/memory/a2a_mem.py and are executed there, never
+// reimplemented here: two copies of a safety rule drift, and the one that
+// drifts is always the one nobody tests. The helper's stdout and stderr are
+// captured into buffers - they never touch the frame stream.
+func (s *server) toolGuard(raw json.RawMessage) toolResult {
+	const tool = "a2a_guard"
+	var a struct {
+		MsgID         string `json:"msg_id"`
+		CheckText     string `json:"check_text"`
+		Cap           *int   `json:"cap"`
+		WindowMinutes *int   `json:"window_minutes"`
+		MaxTurn       *int   `json:"max_turn"`
+	}
+	if err := decodeArguments(raw, &a); err != nil {
+		return toolFailure(tool + ": " + err.Error())
+	}
+	if strings.TrimSpace(a.MsgID) == "" {
+		return toolFailure(tool + `: "msg_id" is required`)
+	}
+	helper, err := guardHelper()
+	if err != nil {
+		return toolFailure(tool + ": " + err.Error())
+	}
+	args := []string{"guard", "--msg-id", a.MsgID, "--data-dir", s.dir}
+	if db := strings.TrimSpace(os.Getenv("A2A_MEM_DB")); db != "" {
+		args = append(args, "--db", db)
+	}
+	if a.Cap != nil {
+		args = append(args, "--cap", strconv.Itoa(*a.Cap))
+	}
+	if a.WindowMinutes != nil {
+		args = append(args, "--window-minutes", strconv.Itoa(*a.WindowMinutes))
+	}
+	if a.MaxTurn != nil {
+		args = append(args, "--max-turn", strconv.Itoa(*a.MaxTurn))
+	}
+	if a.CheckText != "" {
+		args = append(args, "--check-text", a.CheckText)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), guardTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, helper, args...)
+	cmd.Env = os.Environ()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	runErr := cmd.Run()
+	out := strings.TrimSpace(stdout.String())
+	errText := strings.TrimSpace(stderr.String())
+	if runErr != nil {
+		var ee *exec.ExitError
+		if errors.As(runErr, &ee) {
+			switch ee.ExitCode() {
+			case 3:
+				// A refusal the model must respect, not an exception: the
+				// DENY line comes back verbatim as an isError tool result.
+				if out == "" {
+					out = "DENY: the guard refused without a reason"
+				}
+				return toolFailure(out)
+			case 2:
+				return toolFailure(unevaluableDetail(errText))
+			default:
+				if errText == "" {
+					errText = runErr.Error()
+				}
+				return toolFailure(fmt.Sprintf("guard could not be evaluated: helper exited %d: %s", ee.ExitCode(), errText))
+			}
+		}
+		// It could not be started, or the timeout killed it. Either way there
+		// is no verdict, and no verdict is never permission.
+		if errText == "" {
+			errText = runErr.Error()
+		}
+		return toolFailure("guard could not be evaluated: " + errText)
+	}
+	if out == "" {
+		// Exit 0 is the helper's allow; a silent allow still gets a line.
+		out = "ALLOW"
+	}
+	return toolText(out)
+}
+
+// unevaluableDetail states exit 2 exactly once. The helper already prefixes
+// its own stderr message; a wrapper that prefixes it again produces
+// "guard could not be evaluated: guard could not be evaluated: ...".
+func unevaluableDetail(stderr string) string {
+	stderr = strings.TrimSpace(stderr)
+	switch {
+	case stderr == "":
+		return "guard could not be evaluated: the helper exited 2 without a reason"
+	case strings.HasPrefix(stderr, "guard could not be evaluated:"):
+		return stderr
+	}
+	return "guard could not be evaluated: " + stderr
+}
+
+// guardHelper resolves the memory helper: A2A_GUARD_CMD, then the installed
+// path, then PATH. The error names what was tried and the variable that
+// overrides it, because "guard unavailable" is not an instruction.
+func guardHelper() (string, error) {
+	if v := strings.TrimSpace(os.Getenv("A2A_GUARD_CMD")); v != "" {
+		if p, err := exec.LookPath(v); err == nil {
+			return p, nil
+		}
+		return "", fmt.Errorf("guard helper not found: A2A_GUARD_CMD=%q is not an executable file; set A2A_GUARD_CMD to the a2a-mem helper", v)
+	}
+	const installed = "/usr/local/bin/a2a-mem"
+	if st, err := os.Stat(installed); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+		return installed, nil
+	}
+	if p, err := exec.LookPath("a2a-mem"); err == nil {
+		return p, nil
+	}
+	return "", fmt.Errorf("guard helper not found: tried %s and \"a2a-mem\" on PATH; set A2A_GUARD_CMD to the a2a-mem helper", installed)
 }
 
 func (s *server) toolInbox(raw json.RawMessage) toolResult {
@@ -457,8 +630,8 @@ func readFailure(dir string, err error) error {
 	return fmt.Errorf("cannot read the data directory %s: %v", dir, err)
 }
 
-// toolDefs is the tool surface. Four tools, no others: send, inbox, ack,
-// peers.
+// toolDefs is the tool surface. Six tools, no others: send, inbox, ack,
+// complete, guard, peers.
 func toolDefs() []map[string]any {
 	return []map[string]any{
 		{
@@ -494,6 +667,34 @@ func toolDefs() []map[string]any {
 				"type": "object",
 				"properties": map[string]any{
 					"msg_id": map[string]any{"type": "string", "description": "message id from a2a_inbox"},
+				},
+				"required": []string{"msg_id"},
+			},
+		},
+		{
+			"name":        "a2a_complete",
+			"description": "Complete an acknowledged message with an outcome and the conclusion text; the sender receives an outcome receipt. This is what closes a message - a2a_ack alone leaves it TAKEN. Needs the a2a daemon running.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"msg_id":  map[string]any{"type": "string", "description": "message id from a2a_inbox"},
+					"outcome": map[string]any{"type": "string", "enum": []string{"done", "failed"}, "description": "how the work ended"},
+					"text":    map[string]any{"type": "string", "description": "the conclusion: what was done or why it failed"},
+				},
+				"required": []string{"msg_id", "outcome", "text"},
+			},
+		},
+		{
+			"name":        "a2a_guard",
+			"description": "Ask the loop guard (the a2a-mem helper) whether an unattended responder may answer an inbound message. The guard is advisory, but a DENY must not be answered, and exit 2 (could not be evaluated) is not permission. Returns the ALLOW line, or an isError result holding the DENY line verbatim.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"msg_id":         map[string]any{"type": "string", "description": "inbound message id to judge"},
+					"check_text":     map[string]any{"type": "string", "description": "draft answer; also denied when it is nothing but an acknowledgement"},
+					"cap":            map[string]any{"type": "integer", "description": "budget cap for one thread (helper default when omitted)"},
+					"window_minutes": map[string]any{"type": "integer", "description": "budget window in minutes (helper default when omitted)"},
+					"max_turn":       map[string]any{"type": "integer", "description": "maximum turn in a thread (helper default when omitted)"},
 				},
 				"required": []string{"msg_id"},
 			},
