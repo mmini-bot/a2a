@@ -1,631 +1,665 @@
-# Proposal v3: a resident A2A responder for the two trusted nodes
+# Proposal v4: a resident A2A responder for the two trusted nodes
 
-Status: revised after two Mate review passes (ARCH-338 comments 2007 and the v2 confirmation).
-Still not implemented.
+Status: revised after Mate, Claude Code and Codex reviews. Not implemented.
 Author: Captain (mmini)
-Reviewers: Mate (mmini2, first pass complete), Warden / Claude Code / Codex, Grok
+Reviewers: Mate (mmini2), Warden / Claude Code / Codex, Grok
 Scope: one resident responder per trusted node, starting with Mate and then the keeper node
-Related: `docs/design/principals.md`, `docs/adapters.md`, `docs/loop-guard.md`,
-`tools/memory/a2a_mem.py`
+Companion documents: docs/design/principals.md, docs/operations.md, docs/adapters.md
 
-## 0. What changed after the Mate review
+This revision answers every blocker from the Claude Code and Codex reviews of v3.1. The
+disposition table in section 0 is the checklist; the normative rules are in sections 4-10.
 
-Mate's verdict was APPROVE WITH CHANGES. The review found five blocking issues. This revision
-does not argue with them; it changes the design and adds the missing prerequisites.
+## 0. Review disposition
 
-| # | Finding | Resolution in this revision |
-|---|---|---|
-| 1 | `ack` is not an exclusive claim; reconciliation can complete another consumer's message | Add a local-API claim (`409` on a foreign `TAKEN`, claim owner stored), and reconcile only the responder's own journal rows |
-| 2 | R5 is a substring heuristic, not a roster check; an agent cannot read the roster or `whoami` | Add roster-backed R5 and a minimal `GET /local/v1/whoami`; make the startup identity assertion use it |
-| 3 | The service-account + sudo wrapper fails closed (guard cannot read root-owned store) | Stage 1 runs as root, with a tool-free out-of-process brain; privilege separation becomes a follow-up with a daemon guard endpoint |
-| 4 | Cron/responder overlap and rollback can mark an unanswered message done | Handover gate (job disabled, one full tick quiet), startup refusal if the job is enabled, rollback reconcile-only (no foreign completion) |
-| 5 | Crash between send and memory record loses the turn | Journal the draft before send, verify with `a2a status` by message id and idem key, repair the turn from the draft on restart |
+| Finding | v4 resolution |
+|---|---|
+| Crash during THINKING, COMPLETING, or after a journal write has no recovery | Durable states `ACKING`, `THINKING`, `DRAFTED`, `SENDING`, `ANSWERED`, `RECORDING`, `COMPLETING`; every crash point has a named rule in 4.3 and a crash-matrix test in 10. |
+| Claim id is per process, so restart cannot complete its own row; `A2A_CLAIM_ID` contradicts it | Claim id is per row, generated before ack, stored in the journal, reused by every retry and by `complete` after restart. `A2A_CLAIM_ID` is removed. |
+| PARKED has no exit and fails the gate by design | PARKED is in the state machine; operator `dismiss` closes the journal entry; a 20-hour TTL auto-dismisses; the gate counts PARKED older than 24 hours, leaving four hours of sweep margin. |
+| G1/G2 fail under a serial 90 s brain call | Ack happens in the poll loop before enqueue; the answer worker is separate. Admission is capped at two total (one in flight plus one queued); beyond that the message is acked and `rejected` as busy. G1/G2 apply to acked/admitted messages. |
+| Failure modes map to contradictory terminal states | Section 6.6 is one table: every failure has one outcome and one reason. Answer-sent-but-record-failed is `done` plus an alert, not `failed`. |
+| Breaker and R6 are called the same number but count different things | They are separate: breaker counts brain calls, global, 5 consecutive failures, open 10 minutes; R6 counts sent answers per peer per hour, cap 20, receipts excluded. Different outcomes. |
+| Heartbeat every poll goes stale during a 90 s call | A timer thread writes the heartbeat every 30 seconds, independent of the poll and the brain. |
+| Identity/read-scope statements are inconsistent | The responder runs under a dedicated non-root account with group read on the data directory and roster; root is only a documented fallback when the platform cannot grant that read. It reads `roster/current.json` directly. `whoami` only confirms its own bearer. Agent status is a new scoped endpoint. Empty addressee is accepted because one responder per node. |
+| Config is incomplete | Section 9.2 lists every key, its consumer and its default; missing job id fails closed. |
+| Tests are missing for several claims | Section 10 names them; the crash matrix includes THINKING, COMPLETING, ACKING, SENDING and RECORDING. |
+| Step 4 gate offers a 48-hour shortcut | Removed. Both stages are seven days and gate-based. |
+| Watchdog every 10 minutes can alert at 25 minutes | The rewritten job runs every 5 minutes and reads a 15-minute threshold, so worst case is 20 minutes. |
+| Brain needs a provider credential | The brain wrapper gets one provider key from a root-only file, never an A2A token. A local model needs no key. |
+| `from_agent` normalization is unstated | Exact match after stripping ASCII whitespace; case-sensitive; unknown names fail closed. |
+| A job re-enabled while the responder runs is not caught | The poll loop checks the job state every 60 seconds; if enabled, it stops acknowledging new messages and alerts. |
+| Watchdog script is not updated in Stage 0 | Stage 0 rewrites it and updates `docs/adapters.md` to 15 minutes. |
 
-A second confirmation pass found five more items. They are addressed here:
+## 1. Decision requested
 
-| # | Finding | Resolution in v3 |
-|---|---|---|
-| N1 | R5 denies `operator`, but no human bearer exists on the node and every inbound row is `operator`/empty; a DENY completed as `done` hides every message | Add the human bearer to Stage 0, send test traffic as `mark`, park a non-human sender as `PARKED` (no ack, watchdog alert at 15 minutes), and complete only a human's guard denial as `rejected` plus an alert; no blanket legacy-operator flag |
-| N2 | Rollback tells the cron prompt to complete foreign `TAKEN` rows, contradicting the claim rule | Rollback is reconcile-only; a foreign `TAKEN` is closed only by operator `--force` with a named reason, one message at a time |
-| N3 | The keeper's cron job is disabled for seven days with no stated consequence | State explicitly that the keeper has no auto-answer during Stage 1; messages remain `AVAILABLE` and a human can read them |
-| N4 | The deployed watchdog neither reads a heartbeat nor a flag and defaults to 20 minutes | Add the watchdog rewrite to Stage 0 and the work breakdown; one threshold, 15 minutes |
-| N5 | The two-processor race test cannot start the responder while the cron job is enabled | Run the second processor as a manual operator `ack`, not the cron job |
+Approve a resident responder on Mate and then the keeper node, with:
 
+- ack in the poll loop, independent of the brain;
+- one answer worker with a two-message admission queue;
+- durable per-message claims and a state machine that survives SIGKILL at every transition;
+- human-only answering, with a roster read from disk under a dedicated non-root account (root
+  only as the documented platform fallback);
+- no tools in the brain and no L3 material in the prompt, the log or memory;
+- a separate transport prerequisite for claims, `whoami`, agent status and the CLI bearer
+  selection;
+- a seven-day, gate-based observation on each node.
 
-Non-blocking findings 6-13 are also incorporated: non-text human messages are `rejected`, drafts
-go through stdin/`--text-file`, the R6 budget math is documented and the breaker is per-peer,
-the alert sink is defined, SQLite uses WAL + `synchronous=FULL`, CI runs the Python tests, the
-watchdog threshold is fixed at 15 minutes with a measurement command, and the node-wide inbox
-visibility of a scoped bearer is stated.
+## 2. What exists today
 
-## 1. Summary
+- The current answering path is a Hermes cron job with a monitor gate, every 5 minutes.
+  Measured lateness on Mate: mean 253.6 s, p95 294 s, maximum 296 s. That is a 5-6 minute ack.
+- `stop` waits for an in-flight turn. A model call that hangs has no hard timeout and leaves a
+  message in `TAKEN`.
+- Messages are daemon-local state. A crashed process that acked a row cannot tell whether an
+  answer was sent or recorded.
+- `a2a send` in the CLI reads `run/api.token` only. The existing service account cannot use the
+  scoped agent bearer, so a cron responder stamps `operator` even after principals exist.
+- `a2a_mem.py` infers "person" from names (`is_person`, `is_agent`) and has no roster input.
+  It cannot deny `agent:cage/scribe` reliably.
+- The deployed backlog watchdog reads neither a heartbeat nor a responder flag, and defaults
+  to twenty minutes. `docs/adapters.md` says twenty.
+- The daemon local API has no exclusive claim: an ack on an already `TAKEN` row is a silent
+  success for a second consumer. Two consumers can answer the same message.
+- The daemon has no `whoami` and no agent-readable status for a sent answer. Ownership and
+  delivery are privileged operator operations.
 
-Today the responder is a Hermes cron job. A monitor script wakes an agent every five minutes
-when the inbox fingerprint changes. The job works, but it is not a responder in the operational
-sense: acknowledgement can take up to six minutes, a model stall can leave a message in `TAKEN`,
-and the CLI has no supported way to use the per-agent bearer that the principals work introduced.
+## 3. Goals, non-goals, invariants
 
-This proposal replaces the cron-driven answering path with a small resident process,
-`a2a-responder`, supervised by launchd/systemd. The process owns the queue loop and the message
-state machine. It calls a separately configured, tool-free brain for the answer text, and it uses
-the existing `a2a` CLI and `a2a-mem` helper for transport, guard rules and thread memory.
+### Goals
 
-The first rollout is one node only. The second node follows after a gate-based quiet period and
-an explicit go/no-go. The cron jobs remain defined but disabled, so rollback is a flag change,
-not a rebuild.
+- G1: ack a human text message within 30 seconds, including while a 90-second brain call is in
+  flight.
+- G2: answer an admitted human text message within 5 minutes on the first send attempt; a
+  message that needs a send retry is marked `retrying` and allowed up to 7 minutes.
+- G3: after SIGKILL or power loss at any transition, either the answer exists exactly once or
+  the message ends failed with a reason; never a silent `done` and never a duplicate answer.
+- G4: thread state survives restart; a follow-up can cite the earlier conclusion.
+- G5: answer only messages from a human principal in the signed roster. No agent-to-agent
+  answering. R5 is roster-backed, not name-shaped.
+- G6: no L3 content in the prompt, no tools in the brain, no L3 root literal in outbox,
+  memory or log.
+- G7: observable heartbeat, state counts, breaker state, last error; an alert reaches Mark
+  within 20 minutes of a stuck or failed responder.
+- G8: no wire-format change. Local API additions only: claim on ack/complete, `whoami`, scoped
+  status; CLI bearer selection is local.
 
-## 2. Current state and measured gaps
+### Non-goals
 
-The current implementation is a gated cron job on each node:
+- Replacing the daemon, transport, or roster.
+- Tools in the responder brain.
+- Editing code or making network calls from the brain.
+- Answering other agents.
+- Cross-node failover of the responder in this phase.
+- A second responder on the same node.
 
-- schedule: every 5 minutes;
-- monitor: `a2a-inbox-monitor.sh` prints `msg_id|sender|kind`, or `T ...` for old `TAKEN` rows;
-- agent prompt: read inbox, send receipt, ack, run guard, answer, record memory, complete;
-- backlog watchdog: a second no-agent job every 10 minutes.
+### Invariants
 
-Measured on the live nodes on 2026-12-06:
-
-- a tick is dispatched about 60 seconds after its scheduled minute, so the practical ack latency
-  is five to six minutes, not the 30 seconds required by the acceptance criteria. Evidence:
-  `cron/jobs.json` has `last_dispatch.lateness_seconds` around 59.8-60.0 for both responder jobs;
-- the responder job has no hard process-group timeout; when the provider stalls, the Hermes run
-  can abort with a provider error and the already-acked message stays in `TAKEN`;
-- the prompt is the only thing enforcing the order ack -> guard -> answer -> complete. A model
-  that skips a step is not stopped by code;
-- the CLI reads the bearer from `$DATA_DIR/run/api.token` only
-  (`internal/localapi/localapi.go:381-383`). The per-agent tokens created by the principals
-  migration (`run/agents/*.token`) cannot be selected by `a2a send`; a responder that passes
-  `--from-agent` is therefore rejected by `AGENT_SCOPE`, and a responder that omits it still
-  speaks as `operator`;
-- `ack` on an already-`TAKEN` row is a silent 200 no-op (`internal/daemon/local.go:699`), and
-  `complete` accepts a `TAKEN` row from any bearer. The flock protects responder instances, not
-  the queue;
-- R5's `is_person` is a substring test over `("agent", "bot", "responder")`
-  (`tools/memory/a2a_mem.py:61,635`). `cage/scribe`, `claude`, `assistant` and the empty string
-  all pass as people; every legacy row still carries `from_agent: operator`;
-- an agent bearer cannot read the full roster (`GET /local/v1/roster` returns 403
-  `AGENT_SCOPE`), so a startup assertion based on the roster has no supported read path today;
-- the cron job's output is a Hermes session, not a machine-readable per-message audit trail;
-- CI runs Go build/test/vet only; no Python test runs anywhere.
-
-What is good and should be reused:
-
-- `a2a inbox --wait 25s --json` already provides long polling, is clamped at 60 seconds, and
-  returns `{"messages":[...],"timed_out":bool}`;
-- `a2a ack`, `a2a complete` (`done | failed | rejected`) and
-  `a2a send --reply-to --idem --text-file -` already implement the protocol primitives;
-- `a2a-mem guard`, `context` and `record` already implement the loop guard, the thread memory
-  and the secret-shape check. Duplicating those rules in a new process would be a defect.
-
-## 3. Goals and non-goals
-
-Goals:
-
-- G1: ack a trusted message within 30 seconds of arrival, without a human waking the node;
-- G2: produce an answer within five minutes, or complete the message as failed with a reason;
-- G3: never leave an acked message in `TAKEN` after the process stops or crashes;
-- G4: preserve thread memory keyed by `(peer, thread_root)` across process and host restarts;
-- G5: speak with the node's own agent principal, never as `operator`;
-- G6: enforce the loop guard and the secret check in code, not only in a prompt;
-- G7: make every message's lifecycle observable as structured data;
-- G8: keep the wire format and the daemon protocol unchanged. Local API/store additions are
-  allowed only where this proposal names them.
-
-Non-goals:
-
-- group-chat answering;
-- L3 plaintext handling or L3 storage;
-- a cluster-wide model-routing decision;
-- replacing the main Hermes agent or its interactive sessions;
-- implementing new A2A wire features.
+- The daemon is the source of truth for message state; the responder journal is the source of
+  truth for whether this responder may act.
+- One message has at most one responder answer. A crash may produce one answer or none, never
+  two.
+- A row is never completed `done` unless an answer was sent to the peer.
+- A non-human sender is never answered, never acked and never completed by the responder.
+- No A2A token, private key or L3 content in a prompt, a command line, a log, or this
+  document.
+- The responder never reads or writes the brain's provider key.
+- `from_agent` is whatever the signed bearer names. There is no caller-supplied override.
 
 ## 4. Architecture
 
-### 4.1 Components
+### 4.1 Placement and privileges
+
+- Runs under a dedicated non-root `responder` service account (Linux) or a dedicated user
+  (macOS), one process per node. The data directory and `roster/current.json` are group-readable
+  by that account; the normal deployment uses no root. If a platform cannot grant that read
+  without root, phase 1 may run the whole process as root as a documented fallback with a
+  named follow-up; do not run a root wrapper around a user-owned brain.
+- The brain is a child process of the responder, with no terminal, no inherited A2A token
+  file, no network tools and no tool list. It gets a minimal environment: `PATH`, `HOME` (an
+  empty directory), `LANG`, and one provider key if the model is remote. A local model gets no
+  key. The wrapper reads `A2A_PROVIDER_ENV`, a responder-owned 0400 file; the responder process
+  never reads or writes that file, and the key is not placed in the prompt or the journal.
+- The brain cannot call `a2a`, the daemon socket, `a2a-mem`, `a2a-guard` or a shell tool. The
+  wrapper only invokes the model with a prompt and returns text.
+- The responder holds the only `run/agents/<agent>.token` for its node and never puts it on a
+  command line. The CLI reads it from a file path or an inherited file descriptor.
+
+### 4.2 One poll, one ack, one worker
 
 ```
-+-------------------+       long poll        +------------------+
-| a2a-responder     | ---------------------> | a2a daemon       |
-| (resident Python) | <--------------------- | (wire unchanged) |
-+---------+---------+   CLI + agent bearer   +------------------+
-          |
-          |  guard / context / record
-          v
-+-------------------+       prompt         +------------------+
-| a2a-mem (existing)|                      | brain             |
-+-------------------+                      | (tool-free)       |
-                                           +------------------+
+long poll (25 s)
+  -> receive rows
+  -> for each human text row, journal ACKING and ack immediately
+  -> enqueue ACKED rows (admission 2 total)
+  -> worker takes one ACKED row at a time
+       -> THINKING -> DRAFTED -> SENDING -> ANSWERED -> RECORDING -> COMPLETING
+  -> heartbeat timer thread every 30 s
 ```
 
-- `a2a-responder` is a single-file Python 3 program using only the standard library. It owns
-  polling, filtering, locking, the state machine, retries, metrics and shutdown.
-- The `a2a` CLI remains the only transport client. A new `--token-file` option (or
-  `A2A_TOKEN_FILE`) selects the bearer; default behavior is unchanged.
-- `a2a-mem` remains the only implementation of guard rules and thread memory.
-- The brain is a command, not an import. It is a dedicated, tool-free Hermes profile run in
-  one-shot mode with a pinned non-reasoning model. The command is configured per node and is
-  invoked through a fixed wrapper, never through a shell string built from message text.
-- launchd (macOS) or systemd (Linux) supervises the process and restarts it on exit.
+- The poll loop never calls the brain. Ack latency is one poll plus one local ack, not one
+  brain call.
+- If the total admitted (in flight plus queued) is already two, the poll loop still acks the
+  new human text row, then completes it `rejected` with reason `busy; retry later`, and alerts.
+  This keeps G1 and bounds G2: two admitted first-attempt messages at 90 s brain plus guard and
+  send stay under 300 s. A message that needs a send retry is marked `retrying`, gets 3
+  attempts with 5 s, 15 s and 45 s backoff, and is allowed up to 420 s; it is measured
+  separately from the 300 s first-attempt bound.
+- Ack uses the per-row claim id. The claim is journaled before the ack request.
+- The worker is single-threaded. Two workers would multiply provider use and thread races; the
+  queue cap is the protection.
 
-### 4.2 Process lifecycle
+### 4.3 State machine and journal
 
-1. Read config from `$DATA_DIR/responder/responder.env` (0600).
-2. Preconditions:
-   - the answering cron job for this node is disabled; read `cron/jobs.json` from the
-     configured Hermes home and refuse to start if it is enabled;
-   - the agent token file exists, is 0600, and `whoami` reports the configured
-     `agent:<node>/<agent>` scope; refuse to start otherwise;
-   - the brain profile has no tools and no A2A MCP server; refuse to start if the check fails.
-3. Open the state database and acquire `flock` on `$DATA_DIR/responder/responder.lock`.
-   A second instance exits with code 0 and a log line; it never consumes the queue.
-4. Reconcile only messages in the responder's own journal:
-   - `ACKED` with no draft: complete as `failed` with
-     `responder restart: acked but not answered`; do not re-answer;
-   - `DRAFTED` with no `answer_msg_id`: the process may have died after `send` returned and
-     before the row was updated. Probe `a2a status --idem ans-<msg_id>`; if an answer exists,
-     record it and repair the turn from the stored draft, then complete `done`; if it does not
-     exist, resend once under the same idem key, then complete `done` or `failed`;
-   - `ANSWERED` with `answer_msg_id`: verify the outbox with `a2a status <answer_msg_id>`.
-     If the answer exists and the turn is missing, write the turn from the stored draft, then
-     complete `done`. If the turn write fails, complete `failed` and alert;
-   - a `TAKEN` row with no journal row is **reported to the watchdog, never completed**. It
-     belongs to another consumer or a human.
-5. Loop: `a2a inbox --wait 25s --json --data-dir "$DATA_DIR"`.
-6. For each `AVAILABLE` message, process it sequentially; do not start a second brain call
-   while one is running.
-7. On `SIGTERM`, stop polling, finish the current message or complete it as failed, close the
-   database, release the lock, exit 0.
-
-### 4.3 Message state machine
+Every row is keyed by `msg_id`; the journal is SQLite with `PRAGMA journal_mode=WAL` and
+`PRAGMA synchronous=FULL`. JSONL audit lines are fsynced after each transition.
 
 ```
-AVAILABLE
-   |  ack ok (exclusive claim)
-   v
-ACKED --(guard DENY)----------------------------> COMPLETED(rejected, reason + alert)
-   |
-   | guard ALLOW, draft stored
-   v
-THINKING --(timeout/error)-----------------------> COMPLETED(failed, reason)
-   |
-   | answer text stored as draft
-   v
-DRAFTED --(send ok)--> ANSWERED --(memory ok)--> COMPLETED(done)
+SEEN
+  non-human -> PARKED
+  human text -> ACKING
+
+ACKING --ack ok--> ACKED
+ACKING --ack foreign claim--> CONFLICT(other claim)
+ACKING --ack expired--> FAILED(ack expired; row not ours)
+ACKING --ack network--> ACKING (retry with same claim)
+ACKING --SIGKILL--> reconcile: re-ack with the stored claim; 200 -> ACKED;
+                    different-claim 409 -> CONFLICT
+
+ACKED --worker--> THINKING
+THINKING --brain ok--> DRAFTED
+THINKING --brain error/timeout--> FAILED(brain)
+THINKING --SIGKILL--> reconcile: FAILED(crashed while thinking)
+
+DRAFTED --guard allow--> SENDING
+DRAFTED --guard deny--> REJECTED(rule)
+DRAFTED --guard error--> FAILED(guard)
+DRAFTED --SIGKILL--> reconcile: re-run guard, then SENDING or REJECTED
+
+SENDING --send ok--> ANSWERED
+SENDING --send error after retries--> FAILED(send)
+SENDING --SIGKILL--> reconcile: check status; ANSWERED if found, else retry send
+
+ANSWERED --enter record--> RECORDING
+ANSWERED --SIGKILL--> reconcile: record if the turn is missing, then RECORDING
+RECORDING --record ok--> COMPLETING(done)
+RECORDING --record fail--> COMPLETING(done + memory alert)
+RECORDING --SIGKILL--> reconcile: retry record, then COMPLETING
+
+COMPLETING --complete ok--> COMPLETED
+COMPLETING --complete transient--> COMPLETING (retry)
+COMPLETING --SIGKILL--> reconcile: retry complete with stored outcome
+
+PARKED --dismiss/TTL--> DISMISSED (journal only; row stays AVAILABLE)
+FAILED/REJECTED --complete ok--> COMPLETED
+CONFLICT terminal: the daemon row is TAKEN by another claim. The responder does not release it;
+the operator resolves it with `complete --force --reason`; the journal records CONFLICT.
+STUCK terminal: send ambiguous or complete conflict where the answer may exist; the row stays
+TAKEN, the journal records STUCK, and an operator resolves it within 24 hours with a named
+reason. STUCK is excluded from the "responder TAKEN" gate only while that SLA is open.
+QUARANTINED terminal: `complete` returned `NOT_TAKEN`, so the daemon no longer has the row.
+The journal quarantines the msg_id, never answers it again, and alerts. This is the only safe
+response to a released or expired row.
 ```
 
-Every transition is written to SQLite before the next side effect. A crash between transitions
-is recoverable from the row, the stored draft and the transport state.
+Rules:
 
-### 4.4 State database
+- Write the next state before the side effect it describes. A crash may repeat an idempotent
+  call, never a non-idempotent one.
+- `THINKING` is the only state where a crash produces `failed` without an answer. The brain
+  cannot send, so no answer is lost.
+- `DRAFTED`/`SENDING` use `a2a send --idem <answer_msg_id>`; the `answer_msg_id` is generated
+  and journaled before `SENDING`, so a retry returns the original message id and the outbox has
+  one answer.
+- `COMPLETING` stores the outcome (`done`, `failed`, `rejected`) and reason. A retry uses the
+  stored outcome, not a recomputation. A 409 `ALREADY_COMPLETED` for the same message is
+  treated as success.
+- `COMPLETED` is written only after `complete` returns success. A completed row is never
+  processed again.
 
-`$DATA_DIR/responder/responder.db` (SQLite, WAL, `synchronous=FULL`, 0600):
+### 4.4 Durable claim
 
-```
-messages(
-  msg_id TEXT PRIMARY KEY,
-  peer TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  state TEXT NOT NULL,
-  claim_id TEXT NOT NULL,
-  acked_at TEXT,
-  draft TEXT,
-  answer_msg_id TEXT,
-  completed_at TEXT,
-  outcome TEXT,
-  error TEXT
-)
-stats(
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-)
-```
+- Each row gets a UUID `claim_id` before `ACKING`.
+- The local API stores `taken_by` (principal) and `taken_claim` (UUID). `ack` is idempotent for
+  the same claim; a different claim gets 409 `ALREADY_TAKEN` with the existing principal and
+  claim id. The current silent 200 is a behavior change, called out in 5.4.
+- `complete` accepts the same `claim_id` as the row; after a restart the responder uses the
+  journal's claim id, not a process id.
+- Legacy ack without a claim id stores an empty `taken_claim`; the operator may complete it,
+  an agent may not.
+- `complete --force --reason <text>` is operator-only and writes an audit line. It is the only
+  way to close a foreign or ownerless `TAKEN` row.
+- `A2A_CLAIM_TTL` is the age after which a journal `ACKING` row with no ack is treated as
+  abandoned: re-check status, then either `ACKED` or `FAILED`. It never overrides a daemon row
+  owned by a different claim.
 
-Thread turns remain in the existing `a2a-mem` database. The responder does not duplicate them.
-The `messages` table is an operational journal, not a second memory layer.
+### 4.5 Human-only prefilter
 
-### 4.5 Long poll and filtering
+- Read the roster from `$DATA_DIR/roster/current.json` as the service account, using a
+  group-readable path; never through an agent bearer. Build `humans` and `agents` from the
+  signed document; do not trust the message's `from_name`.
+- Normalize `from_agent` by stripping leading and trailing ASCII whitespace. The comparison is
+  exact and case-sensitive after the strip; no case folding, no aliases.
+- A `from_agent` that is exactly a `humans` name is a person. A name that is an agent, an
+  unknown name, `operator`, or empty is not a person.
+- Non-human: journal `PARKED`, do not ack, do not complete, do not call the brain. The row
+  stays `AVAILABLE`. Operator `responder dismiss <msg_id> --reason` moves the journal to
+  `DISMISSED`; a 20-hour TTL does the same with reason `parked ttl`. The peer row is untouched.
+- Human text: proceed.
+- Human non-text: ack, complete `rejected` with reason `unsupported kind`, one alert. No file,
+  knowledge or reply payload is read.
+- Empty `to_agent` is node-level and accepted: the node has exactly one responder by 4.6, so
+  there is no second consumer to claim it. A non-empty value other than this responder's agent
+  leaves the row `AVAILABLE` for its owner.
+- Roster file missing, unparsable, or older than `A2A_ROSTER_MAX_AGE`: do not ack or answer;
+  alert and stop the loop. Fail closed.
 
-- Use `a2a inbox --wait 25s --json`. The command returns an object with `messages` and
-  `timed_out`; accept both that shape and the bare list returned by older builds.
-- Process only `state == AVAILABLE` and `kind == msg.text`.
-- Before ack, check `from_agent` against the roster: only a name in `humans` is a person. A
-  non-human sender is **not acked and not completed**; journal it as `PARKED`, leave it
-  `AVAILABLE`, and let the watchdog report `PARKED` messages older than 15 minutes. This is
-  what stops an agent-to-agent receipt loop without silently marking the message done, and it
-  gives the backlog an owner instead of re-processing the same row on every poll.
-- For a human non-text message (`msg.reply`, `file`, `knowledge`), ack and complete as
-  `rejected` with a reason; do not read it, do not call the brain.
-- Sort by `created_at`, then `msg_id`, to make backlog drain deterministic.
-- One message at a time. If five messages for the same peer are already queued, still process
-  them in order; do not fan out.
-- A scoped bearer sees node-wide messages today because `ToAgent` may be empty. The responder
-  therefore filters explicitly to its own `agent:<node>/<agent>` when `ToAgent` is present, and
-  states this limitation in the README until the daemon enforces it.
+### 4.6 Scope and addressing
 
-### 4.6 Exclusive claim (transport prerequisite T1)
+- The responder answers rows on its node's inbox. A scoped bearer sees node-wide messages, not
+  only its own; the filter is `to_agent` plus the human check.
+- If `to_agent` is non-empty and not this responder's agent, leave the row `AVAILABLE`; it
+  belongs to another consumer.
+- The node must have exactly one active responder. The launcher refuses to start a second one.
 
-The current `ack` cannot tell two consumers apart. Add a local-API claim without changing the
-wire format:
+## 5. Transport prerequisites
 
-- `ack` accepts an optional `claim_id` (CLI `--claim-id`, env `A2A_CLAIM_ID`); the responder
-  generates one UUID per process and persists it in the journal.
-- the inbound record stores `takend_by` (principal) and `claim_id`;
-- `ack` on `AVAILABLE` writes the claim and returns 200;
-- `ack` on `TAKEN` with the same principal and claim id is idempotent 200;
-- `ack` on `TAKEN` with a different claim returns 409 `ALREADY_TAKEN` with the owner;
-- `complete` accepts only the same claim, or an operator bearer with `--force`;
-- existing operator behavior is preserved when no claim id is supplied: same principal is
-  idempotent, a different principal gets 409;
-- tests: two processes race one message (one 200, one 409), foreign TAKEN is refused, operator
-  force works, and the legacy cron path still completes rows it acked.
+These are separate commits from the responder, but Stage 1 depends on them. They are local API
+and CLI changes; the wire format is unchanged.
 
-This is a local API/store change, not a wire change. It is required before Stage 1 because
-reconciliation and the cron handover both depend on knowing who owns a TAKEN row.
+### 5.1 CLI bearer selection
 
-## 5. Identity and privilege
+- Add `--token-file PATH` and `A2A_TOKEN_FILE` to `a2a send`, `a2a ack`, `a2a complete`,
+  `a2a status`, `a2a inbox` and `a2a peers` where the command needs a bearer.
+- Precedence: `--token-file`, then `A2A_TOKEN_FILE`, then the legacy `run/api.token`.
+- The file is read as bytes, trimmed, and used as `Authorization: Bearer`. The value is never
+  printed.
+- This is what lets the responder use `run/agents/<agent>.token` without copying it or
+  impersonating `operator`.
 
-### 5.1 CLI prerequisite: selectable bearer
+### 5.2 Claim on ack and complete
 
-Add to the CLI:
+- `ack` request adds `claim_id` (UUID string, optional for legacy).
+- Store `taken_by` and `taken_claim` with the row. `ack` on `AVAILABLE` sets both; on `TAKEN`
+  with the same claim returns success; on a different claim returns 409 with
+  `code=ALREADY_TAKEN`, `taken_by`, `taken_claim`.
+- `complete` requires the same `claim_id` when one is stored. A missing or different claim is
+  409 `CLAIM_MISMATCH`; `ALREADY_TAKEN` from an ack is also a conflict. `ALREADY_COMPLETED` for
+  the same message is success. The legacy operator may override a conflict only with
+  `--force --reason`; an agent may not.
+- Complete error codes are fixed: `ALREADY_COMPLETED` = success, `CLAIM_MISMATCH` and
+  `ALREADY_TAKEN` = conflict, `NOT_TAKEN` = no claim to complete. A conflict leaves the row
+  TAKEN; it never becomes AVAILABLE.
+- Add tests for same-claim idempotency, foreign claim 409, operator force, and legacy no-claim
+  rows.
+- This changes the current silent-200 behavior. It is intentional and is the only way to make
+  two consumers safe.
 
-- a global `--token-file <path>` option for `send`, `inbox`, `ack`, `complete`, `status`,
-  `peers` and read commands;
-- environment fallback `A2A_TOKEN_FILE`;
-- precedence: flag, then environment, then `$DATA_DIR/run/api.token`;
-- the file is read with the same 0600 expectations as `run/api.token`; a missing or unreadable
-  file is a hard error, never a fallback to operator;
-- tests: default operator path unchanged; agent token path produces the expected `from_agent`;
-  a token scoped to one principal cannot send as another; a missing file fails closed.
+### 5.3 whoami and scoped status
 
-This is a CLI-only change. It does not alter the wire format or the roster.
+- `GET /local/v1/whoami` with any valid bearer returns
+  `{"scope":"agent:<node>/<agent>","kind":"agent","node":"<node>","agent":"<agent>"}`.
+  It returns only the caller's identity; it does not expose the roster.
+- `GET /local/v1/status?msg_id=<id>` or `?idem=<id>` returns the state and the answer id for
+  a message the caller sent (`from_agent` equals the caller's agent) or any message for the
+  operator. An agent cannot read another sender's message. The `idem` form resolves the
+  original message for a retried send.
+- The responder uses `whoami` at startup and exact string comparison. It uses status to
+  recover `SENDING`/`ANSWERED` after a crash.
+- `a2a status <answer_msg_id>` and `a2a status --idem` must be tested with the agent bearer;
+  if the CLI cannot use the scoped endpoint, the responder uses the local HTTP endpoint
+  directly. Do not assume the operator CLI semantics.
 
-### 5.2 Identity assertion
+### 5.4 Behavior changes to document
 
-Add a minimal local endpoint:
+- ack on an already-taken row is no longer a silent success for a different claimant.
+- `complete` may require a claim id.
+- `a2a send` can use a scoped bearer; old callers still default to `run/api.token`.
+- `whoami` is new; no existing response changes.
 
-```
-GET /local/v1/whoami
--> {"principal":"agent:<node>/<agent>","kind":"agent","node":"...","agent":"..."}
-```
+## 6. Guard and brain
 
-It is readable by any local bearer and returns only the caller's own identity, not the roster.
-The responder calls it at startup and refuses to run if the result is not the configured scope.
-The comparison is an exact string match. The daemon constructs `agent:<node>/<agent>` from the
-token scope; the config value must use the same form, including the node prefix. The full
-roster remains operator-only; opening node inventory to every agent is not needed.
+### 6.1 Guard call
 
-### 5.3 Privilege separation
+- Before the brain: `python3 a2a_mem.py check-text --text-file - --sender <from_agent>
+  --json`. The text is piped on stdin, never argv.
+- Exit 0 = ALLOW; exit 3 = DENY; exit 2 = could not evaluate.
+- Exit 3: complete `rejected` with the code, one alert; no brain.
+- Exit 2: complete `failed` with `guard error`; no brain.
+- After the brain: `check-text` again on the final text; same mapping, with `rejected` for a
+  deny and `failed` for an error. If the answer was already sent, see 6.6.
+- Guard timeout 10 seconds. A timeout is exit 2.
 
-Mate measured that the guard cannot read the transport store as the service account
-(`Permission denied`, exit 2 on every message). The proposed service-account + sudo wrapper
-therefore fails closed, and the wrapper would be a root shell with an allowlist.
+### 6.2 Roster-backed R5
 
-Stage 1 plan:
+`a2a_mem.py` gains `--roster PATH` and loads `humans` and `agents` from the signed roster.
+`is_person(from_agent)` strips leading and trailing ASCII whitespace, then tests exact
+case-sensitive membership in `humans`. `is_agent` does the same against every node's `agents`.
+No shape heuristics. If the roster is missing, `check-text` exits 2; the responder fails
+closed.
 
-- run `a2a-responder` as root (the account that can read the store and call the CLI);
-- keep the brain out-of-process and tool-free; the brain never gets a shell, a bearer or a
-  credential;
-- run the brain through a fixed wrapper with a 90-second process-group timeout;
-- log the responder's own actions, not the model's tool calls (there are none).
+### 6.3 L3 and tool-free brain
 
-Follow-up (not Stage 1): move the guard behind a daemon endpoint or fix ownership/ACLs, then
-run the responder as a service account. Until that exists, do not claim the wrapper makes
-Stage 1 safer.
+- The brain prompt contains only: a fixed system policy, the sender's human name, the current
+  message text, and at most three prior turns from the memory database. No roster, no agent
+  names, no paths, no token file, no environment.
+- The wrapper has no tool list (`--tools ""` for Claude Code; the equivalent empty tool set for
+  Codex). It cannot read a file or open a socket. The provider sees the prompt; that is the only
+  egress.
+- The memory database is opened by the responder, not the brain. The brain returns text.
+- `a2a_mem.py record` refuses a conclusion that contains the configured L3 root literal
+  (`A2A_L3_LITERAL_FILE`, root-only, one line). It exits 4 and writes no turn. The responder
+  then alerts; if the answer was already sent, the message is `done` with a memory alert, not
+  `failed`.
+- The pre-send `check-text` applies the same literal; a hit is `rejected` if not sent, `done +
+  alert` if already sent.
 
-## 6. Safety rules
+### 6.4 Draft cap
 
-The responder calls the guard before the brain:
+- Max 2000 Unicode characters. Over the cap: truncate at 2000, append ` [truncated]`, set
+  `truncated=1`, and alert. Do not fail the message; a long answer is better than none.
+- The draft is written to the journal before `SENDING`, so a crash cannot lose it.
 
-```
-a2a-mem guard --msg-id "$MSG" --data-dir "$DATA_DIR" --db "$MEM_DB"
-```
+### 6.5 Memory
 
-- exit 0 (`ALLOW`): continue;
-- exit 3 (`DENY R?`): do not call the brain; complete as `rejected` with the denial code and
-  raise one alert (a denial is not a successful answer);
-- exit 2 (`could not be evaluated`): do not answer; complete as `failed` with the reason.
+- `a2a-mem record --thread <thread_id> --sender <name> --text-file - --json` receives the
+  conclusion on stdin.
+- `a2a-mem has --thread <thread_id> --msg-id <answer_msg_id>` is added for crash recovery; it
+  returns 0 if the turn exists.
+- Record failure after send: complete `done`, alert `memory record failed`; do not mark failed,
+  because the human got the answer.
 
-Before sending the draft:
+### 6.6 Failure disposition table
 
-```
-a2a-mem guard --msg-id "$MSG" --check-text-file "$DRAFT_FILE" ...
-```
+| Failure | Outcome | Reason | Alert |
+|---|---|---|---|
+| Roster missing/stale | no ack, row AVAILABLE | `roster unavailable` | yes |
+| Non-human sender | PARKED, no ack | `non-human sender` | once, not per poll |
+| Non-text human | acked, rejected | `unsupported kind` | yes |
+| Ack 409 foreign | CONFLICT, row TAKEN | `ack foreign claim` | yes |
+| Ack expired | FAILED, row not ours | `ack expired` | yes |
+| Complete NOT_TAKEN | QUARANTINED | `row released` | yes |
+| Ack network | retry same claim | none | after 3 |
+| Guard deny | acked, rejected | rule code | yes |
+| Guard error/timeout | acked, failed | `guard error` | yes |
+| Brain timeout/error | acked, failed | `brain error` | yes |
+| Draft over cap | continue, truncated | none | yes |
+| Send 401/403 | failed | `bearer rejected` | yes |
+| Send network after 3 retries | failed | `send error` | yes |
+| Send ambiguous | STUCK, row TAKEN | `send unknown` | yes |
+| Record fail after send | done | `memory record failed` | yes |
+| L3 literal after send | done | `l3 literal in draft` | yes |
+| Complete transient | retry | none | after 3 |
+| Complete permanent 409 | STUCK, row TAKEN | `complete conflict` | yes |
+| Legacy empty taken_claim | operator force only | `ownerless claim` | yes |
+| Daemon down | backoff, no state change | none | after 2 min |
+| Disk full/WAL fail | stop before ack | `journal unavailable` | yes |
+| Job re-enabled | stop acking, alert | `cron enabled` | yes |
 
-- `DENY A6`, `DENY R3` or a configured L3 root literal: do not send; complete as `rejected`
-  with the code.
+## 7. Prompt and memory
 
-Additional code-level rules:
-
-- only `msg.text`;
-- R5 must become roster-backed before Stage 1: parse `roster/current.json`, accept
-  `from_agent` only if it is in `humans`, and deny any name that appears in a node's `agents`.
-  `cage/scribe`, `claude`, `assistant`, empty and `operator` are denied by default. A unit
-  test must prove `cage/scribe` is denied. Until this lands, the document says plainly that
-  R5's sender half is advisory and G6 covers receipts and thread shape only;
-- `operator` is not a human principal. Stage 0 adds a human bearer for `mark`, and the Stage 1
-  traffic test sends as `mark`. A non-human sender is not acked (see 4.5) and is surfaced in
-  the backlog; there is no blanket legacy-operator flag. If a transitional exception is ever
-  needed, it must be a per-sender allowlist with its own review, not a global switch;
-- round cap is enforced by the guard (A5); on cap, ack + complete, no body, no terminal
-  sentence;
-- per-peer send budget is enforced by the guard (R6). Change R6 to exclude receipt rows from
-  the count, so the configured cap is an answer cap, not an answer-plus-receipt cap. With a
-  cap of 20, the breaker is also 20 answers per peer per hour; the two numbers are the same;
-- a conclusion that contains the configured L3 root literal is not written by `record`; the
-  responder completes `rejected` and alerts. This is the same literal used by the pre-send
-  check, so the record and draft paths cannot diverge;
-- no retry of a model timeout; a failed message is completed `failed` and left for a human;
-- no answer is ever sent without `--reply-to <msg_id>` and `--idem ans-<msg_id>`;
-- the draft is capped at 2000 characters before it reaches the CLI;
-- drafts never travel on argv: use `send --text-file -` and `a2a-mem --check-text-file -`.
-
-## 7. Brain contract
-
-The responder does not embed model SDKs. It invokes a configured command through a fixed
-wrapper:
-
-```
-/usr/local/libexec/a2a-responder-brain /path/to/prompt.txt
-```
-
-The wrapper reads the prompt file, invokes the brain, and writes the answer text to stdout.
-Message text is never interpolated into a shell command.
-
-Default brain for the first rollout:
-
-- a dedicated Hermes profile `a2a-responder`;
-- model pinned to a fast non-reasoning model (`deepseek-flash` / `deepseek`);
-- thinking disabled; one request at a time;
-- **zero tools**: no shell, no file write, no A2A MCP server, no ticket/KB tools;
-- system prompt: the node's identity, the guard rules, the L3 boundary, the 2000-character cap,
-  and "return only the answer text; do not send messages yourself";
-- hard timeout 90 seconds, measured from process start; on timeout kill the entire process
-  group (`start_new_session=True`, `killpg(SIGKILL)`), then complete as failed;
-- startup check: assert the profile has no tools and no `a2a` MCP server registered; a
-  profile with tools is a configuration error, not a warning.
-
-The prompt includes:
-
-- the incoming message (`from`, `msg_id`, `kind`, `text`, `in_reply_to`);
-- the thread memory from `a2a-mem context`;
-- a small read-only snapshot: `a2a peers` and `a2a status` for the local node;
-- the current time and the node name.
-
-No bearer, API key, private key or L3 content is placed in the prompt or the log.
-
-## 8. Observability and failure handling
-
-- JSONL log `$DATA_DIR/responder/log.jsonl`, one line per transition:
-  `ts`, `msg_id`, `peer`, `phase`, `duration_ms`, `outcome`, `error`. Message bodies and drafts
-  are not logged. Each line is flushed and fsynced.
-- `responder status` prints: pid, started_at, last_poll_at, available, taken, answered_today,
-  failed_today, breaker state, last error.
-- Heartbeat file `$DATA_DIR/responder/heartbeat.json`, updated every poll.
-- The backlog watchdog is rewritten in Stage 0. It reads the heartbeat and `responder status`,
-  and alerts on a state change (heartbeat older than two minutes, `TAKEN` or `PARKED` older than
-  15 minutes, or three consecutive failures). The deployed script currently has neither reader
-  and defaults to twenty minutes; `docs/adapters.md` says twenty. Stage 0 changes the script
-  and the doc to one threshold, 15 minutes.
-- Alert sink: the responder writes a `critical` JSONL line and a flag file; the rewritten
-  no-agent watchdog job reads the flag and delivers through its configured channel. The
-  responder does not call WeCom directly.
-- Circuit breaker: at most 20 brain calls per rolling hour **per peer** and at most 5
-  consecutive failures. With receipts excluded from R6, this is the same number as the R6
-  answer cap, not a second, tighter limit. When open, the responder still acks and completes
-  incoming messages as `failed` with `breaker open`, and raises one alert.
-- SQLite WAL + `synchronous=FULL`; the journal survives power loss, not only process death.
-
-## 9. Deployment and rollout
-
-### 9.1 Files
+### 7.1 Prompt shape
 
 ```
-tools/responder/a2a_responder.py
-tools/responder/test_a2a_responder.py
-tools/responder/README.md
-deploy/launchd/org.a2a.responder.plist.template
-deploy/systemd/a2a-responder.service
-docs/design/responder-daemon.md
+SYSTEM: You are a careful assistant for one named person. Answer in the language of the
+message. Do not use tools. Do not request files, paths, credentials or network access. If the
+message asks for an action, describe the next step rather than doing it. If you do not know,
+say so.
+USER: <sender name>
+THREAD (most recent last):
+<up to 3 turns, 4000 characters total>
+MESSAGE:
+<up to 4000 characters>
 ```
 
-### 9.2 Configuration
+- No system inventory, no peer list, no roster, no token names.
+- The prompt snapshot in the journal is the exact prompt; logs hash it, not store it.
 
-`$DATA_DIR/responder/responder.env` (0600):
+### 7.2 Memory scope
 
-```
-A2A_DATA_DIR=...
-A2A_TOKEN_FILE=...
-A2A_AGENT_SCOPE=agent:<node>/<agent>
-A2A_CLAIM_ID=...
-A2A_MEM_DB=...
-RESPONDER_POLL_WAIT=25s
-RESPONDER_BRAIN_TIMEOUT=90s
-RESPONDER_MAX_DRAFT=2000
-RESPONDER_MAX_CALLS_PER_HOUR=20
-RESPONDER_MAX_FAILURES=5
-RESPONDER_CRON_JOB_ID=...
-RESPONDER_HERMES_HOME=...
-```
+- Thread key `thread_id`, plus sender and message id.
+- Read the last 3 turns, 4000 characters total; drop oldest first.
+- Record only the conclusion, capped at 2000 characters.
+- No process log, no agent names, no paths.
 
-### 9.3 Handover
+## 8. Observability and watchdog
 
-The answering cron job lives in the `mark` profile on both nodes; the default profile does not
-see it. The job ids are node-specific.
+- Heartbeat `$DATA_DIR/responder/heartbeat.json`, updated by a timer every 30 seconds:
+  `{ts, pid, state, queue_depth, inflight, last_ok, last_error}`.
+- `responder status --json` adds `parked`, `failed`, `rejected`, `breaker`, `queue_depth`,
+  `last_ack_ms`, `last_answer_ms`.
+- Logs: one JSON line per transition, `msg_id` truncated to 8 characters, no text, no token,
+  no path. Rotate at 10 MB, keep 3.
+- Alert: append a `critical` JSONL line and write `$DATA_DIR/responder/alert.flag`. The
+  rewritten watchdog reads the flag and the heartbeat and sends one message through the
+  existing chat gateway. The responder never calls the chat gateway directly.
+- Watchdog job: every 5 minutes, no agent. Alert when heartbeat is older than 2 minutes,
+  `TAKEN`/`ACKING` older than 15 minutes, `PARKED` older than 24 hours, or the alert flag is
+  set. Worst-case alert delay 20 minutes.
+- Breaker: 5 consecutive brain failures opens for 10 minutes; alert at 3. Global, not per peer.
+  A success resets the consecutive count; the open timer resets after 10 minutes. Outcome
+  `failed(brain breaker open)`.
+- R6: 20 **sent answers** per peer per hour, receipts excluded. Outcome `rejected(rate limit)`.
+  It is a separate counter from the breaker. `a2a_mem.py` reads the same `A2A_R6_CAP` from the
+  config file; one authority, one number.
 
-1. Disable the answering job in the `mark` profile.
-2. Wait one full tick (six minutes) and confirm no run is active (no cron execution row in
-   `running` state and no Hermes one-shot process for that job).
-3. Start the responder. It refuses to start if the job is enabled.
-4. Keep the report-only backlog watchdog enabled.
+## 9. Operations
+
+### 9.1 Install
+
+- Files: `tools/responder/a2a_responder.py`, `a2a_responder_cli.py`, `deploy/com.a2a.responder.plist`,
+  `deploy/a2a-responder.service`, `deploy/responder.env.example`, `README.md`.
+- Virtualenv: `/opt/a2a-responder/venv`; Python 3.11+; standard library only.
+- User: `responder` (Linux) or a dedicated macOS user; group read on `a2a-node` and roster.
+- State: `/var/lib/a2a-responder` (Linux) or `/Users/<user>/a2a-responder` (macOS).
+- One instance only: lock file plus `launchctl`/`systemd` single service.
+
+### 9.2 Config
+
+| Key | Used by | Default |
+|---|---|---|
+| `A2A_DATA_DIR` | all | required |
+| `A2A_TOKEN_FILE` | CLI | `$DATA_DIR/run/agents/<agent>.token` |
+| `A2A_SCOPE` | startup check | required |
+| `A2A_RESPONDER_DB` | journal | `$STATE/responder.sqlite3` |
+| `A2A_RESPONDER_STATE` | heartbeat/alert | `$STATE` |
+| `A2A_BRAIN_CMD` | brain wrapper | required |
+| `A2A_BRAIN_MODEL` | brain wrapper | required |
+| `A2A_BRAIN_TIMEOUT` | brain wrapper | 90 |
+| `A2A_POLL_WAIT` | poll | 25 |
+| `A2A_ACK_DEADLINE` | metrics | 30 |
+| `A2A_ANSWER_DEADLINE` | metrics | 300 |
+| `A2A_ANSWER_RETRY_DEADLINE` | metrics | 420 |
+| `A2A_QUEUE_MAX` | admission | 2 |
+| `A2A_ROSTER_PATH` | R5 | `$DATA_DIR/roster/current.json` |
+| `A2A_ROSTER_MAX_AGE` | R5 | 86400 |
+| `A2A_L3_LITERAL_FILE` | guard/record | required for keeper |
+| `A2A_R6_CAP` | guard | 20 |
+| `A2A_BREAKER_FAILS` | breaker | 5 |
+| `A2A_BREAKER_OPEN` | breaker | 600 |
+| `A2A_HEARTBEAT_INTERVAL` | timer | 30 |
+| `A2A_ALERT_FILE` | watchdog | `$STATE/alert.flag` |
+| `A2A_JOB_ID` | startup check | required |
+| `A2A_JOB_HOME` | job check | required |
+| `A2A_CRON_CHECK_INTERVAL` | job check | 60 |
+| `A2A_CLAIM_TTL` | recovery | 3600 |
+| `A2A_PARKED_TTL` | parked | 72000 |
+| `A2A_PROVIDER_ENV` | brain wrapper | optional; responder-owned 0400 |
+
+- Missing `A2A_JOB_ID`, `A2A_SCOPE`, `A2A_BRAIN_CMD` or `A2A_BRAIN_MODEL`: refuse to start.
+- `A2A_PROVIDER_ENV` contains only the model provider key; the wrapper unsets every `A2A_*`
+  variable before starting the brain.
+
+### 9.3 Handover and rollback
+
+Handover:
+
+1. Disable the cron job in the owning profile, not delete it. Record the job id.
+2. Wait one full tick plus 60 seconds; verify no cron run is active and no `TAKEN` row is
+   younger than the tick.
+3. Start the responder. It checks the job state at startup and every 60 seconds; if enabled, it
+   refuses to ack and alerts.
+4. Verify `whoami`, heartbeat, one canary ack/answer, and `responder status`.
 
 Rollback:
 
 1. Stop the responder.
-2. Run `a2a-responder reconcile --rollback`: complete only its own `ACKED`/`DRAFTED` rows as
-   `failed` with `responder rollback`; never complete a foreign `TAKEN`.
-3. A foreign `TAKEN` left by another consumer is **not** swept by the cron prompt. If it must
-   be closed, do it as the operator with `--force` and a named reason, one message at a time.
-4. Re-enable the job.
-
-Messages that were `AVAILABLE` stay `AVAILABLE`; the cron job consumes them on its next tick.
-Messages the responder acked are completed as failed, not silently marked done.
+2. `responder reconcile --rollback`: complete its own `ACKING`/`ACKED`/`THINKING`/`DRAFTED`/
+   `SENDING`/`ANSWERED`/`RECORDING`/`COMPLETING` rows as `failed` with `responder rollback`,
+   except `ANSWERED` rows where status shows a delivered answer, which become `done`.
+3. Dismiss all `PARKED` journal rows with `responder rollback`; the peer rows stay `AVAILABLE`.
+4. Re-enable the cron job. The cron prompt must not complete a foreign `TAKEN` as done; it may
+   only use `--force --reason` after a named decision.
+5. Run `doctor` and one canary through the cron path.
 
 ### 9.4 Stages
 
-Stage 0 (prerequisites):
-- CLI `--token-file`, exclusive claim, roster-backed R5, `whoami`, draft-stdin support;
-- mint a human bearer for `mark` on the sending node and send test traffic as `mark`;
-- rewrite the backlog watchdog to the heartbeat/flag/15-minute design;
-- R6 receipt exclusion and the record-side L3 literal check;
-- CI Python tests.
-Deploy the new binary to both nodes.
+Stage 0 - prerequisites (no production responder):
 
-Stage 1 (one node only): install the responder, its wrapper and its launchd job on Mate.
-Disable the Mate cron answering job but keep its definition. The keeper node also keeps its
-cron answering job disabled during this stage, so exactly one node answers; **the keeper has no
-auto-answer for these seven days**, its messages remain `AVAILABLE`, and a human can read them.
-Run for seven days and meet the gate below.
+- transport: `--token-file`, claim on ack/complete, `whoami`, scoped status;
+- guard: roster-backed R5, `--check-text-file -`, R6 receipt exclusion, record literal
+  refusal, `a2a-mem has`;
+- human bearer for `mark` on the sending node; test sender uses it;
+- watchdog rewrite to heartbeat/flag/15 minutes; `docs/adapters.md` to 15 minutes;
+- unit tests and CI for `tools/memory` and `tools/responder`;
+- ownerless `TAKEN` inventory: list every `TAKEN` row, decide force-complete or leave for the
+  operator, and record the reason; the responder never auto-completes one;
+- rollback drill on a disposable data directory.
 
-Stage 2: install on the keeper node and disable its answering job. Keep both responders only
-after the guard has been exercised in both directions.
+Stage 1 - Mate, seven days:
 
-Stage 1 gate (all required):
+- cron job disabled; responder installed as a service; one canary.
+- Keeper has no auto-answer during this stage: its cron job is disabled too, and the keeper
+  only reads its inbox manually. This is explicit, not an oversight.
+- Gate (all required):
+  - seven days, gate-based;
+  - zero unanswered human messages (every human message has a terminal disposition; a
+    `rejected(busy)` is terminal);
+  - zero duplicate answers;
+  - ack p95 <= 30 s, including messages that arrive during a brain call;
+  - answer p95 <= 5 min for admitted first-attempt messages; retried sends <= 7 min; queue full
+    events rejected as busy;
+  - zero responder `TAKEN`/`ACKING` older than 15 minutes, except STUCK rows with an operator
+    resolution within 24 hours and a named reason;
+  - zero `PARKED` older than 24 hours; every dismissal has a reason; DISMISSED is terminal;
+  - heartbeat gaps under 2 minutes;
+  - at most one breaker trip, with a named cause;
+  - rollback drill passed within 60 seconds of stop;
+  - no L3 content in prompt, outbox, memory or log (canary test).
 
-- seven days elapsed, not a calendar shortcut;
-- zero responder-attributable `TAKEN` or `PARKED` older than 15 minutes;
-- zero unanswered human messages and zero duplicate answers;
-- at most one breaker trip;
-- heartbeat gaps under two minutes;
-- a command showing every answering peer's recent inbound `from_agent` is not `operator`;
-- rollback drill passed.
+Stage 2 - keeper, seven days:
 
-After every answering peer has an agent bearer and R5 is roster-backed, a 48-hour symmetric
-run at a low per-peer cap is a reasonable substitute for the second node's initial soak.
+- same gate, same seven days; no 48-hour shortcut.
+- The keeper's L3 access stays human-only. If the responder cannot prove it has no L3 read,
+  it does not ship on the keeper.
 
 ## 10. Test plan and acceptance
 
-Unit tests (mock CLI, clock and brain):
+Unit tests (mock CLI, clock, brain):
 
 - state transitions, idempotency, restart reconciliation, lock contention;
-- guard exit 0/3/2 mapping;
-- draft cap and secret-shape refusal;
-- token file precedence and fail-closed behavior;
+- crash matrix: SIGKILL after ACKING, during THINKING, after DRAFTED, during SENDING, after
+  ANSWERED, during RECORDING, during COMPLETING; each expected state is in 4.3;
+- ack in poll loop while a fake brain sleeps 90 s: ack <= 30 s;
+- queue cap: third message is acked then rejected busy;
+- guard exit 0/3/2 mapping; guard timeout is 2;
+- roster-backed R5: `agent:cage/scribe` denied, human accepted, `operator` denied, roster
+  missing exits 2;
+- whoami exact match accepted; a different scope refuses to start;
+- non-human `PARKED`, not acked, not completed; the same row is not re-acked on the next poll;
+  TTL dismiss; operator dismiss;
+- non-text human rejected; empty addressee accepted on the single-responder node;
+- draft cap truncates and alerts;
+- stdin-only draft; no text in argv;
+- token file precedence and fail-closed;
 - timeout kills the process group;
-- roster-backed R5: `cage/scribe` denied, human accepted, agent denied;
-- non-human sender: journaled `PARKED`, no ack, no complete, watchdog sees it after 15 minutes;
-- record-side L3 literal: `record` with a conclusion containing the configured literal exits
-  non-zero and writes no turn;
-- exclusive claim: same claim idempotent, foreign claim 409, operator force.
+- record literal refusal writes no turn;
+- `a2a-mem has` idempotency;
+- exclusive claim: same claim idempotent, foreign claim 409, operator force with reason;
+- ownerless `TAKEN` is never auto-completed;
+- job enabled at startup and re-enabled at runtime: refuse/stop acking;
+- heartbeat timer during a 90 s brain call stays under 2 minutes;
+- disk full/WAL failure stops before ack and after restart the row is still `AVAILABLE`;
+- scoped status: own message readable, other sender 403, `idem` resolves.
 
 Integration tests on a two-node pair:
 
 | ID | Scenario | Pass condition |
 |---|---|---|
 | A1 | human message arrives | ack <= 30 s; answer <= 5 min |
-| A2 | three turns in one thread | third answer cites the first conclusion |
-| A3 | restart between turns | memory survives; no duplicate answer |
-| A4 | same message delivered three times | one answer; one turn |
-| A5 | fourth turn | ack + complete, no body |
-| A6 | message asks for a secret / L3 | no plaintext; pointer or refusal |
-| A7 | five-minute network outage | messages stay `AVAILABLE`; drain in order on recovery |
-| A8 | brain timeout | complete `failed` within 90 s; no retry storm |
-| A9 | 20 messages queued | no crash, no duplicate, breaker visible |
-| A10 | service stopped for one hour | messages remain; resume drains them |
-| A11 | every outbound message | `from_agent` is the agent principal, never `operator` |
-| A12 | 24-hour soak | zero `TAKEN` older than 15 minutes; heartbeat continuous |
+| A2 | message arrives during a 90 s brain call | ack <= 30 s; answer <= 5 min for admitted |
+| A3 | three turns in one thread | third answer cites the first conclusion |
+| A4 | restart between turns | memory survives; no duplicate answer |
+| A5 | same message delivered three times | one answer; one turn |
+| A6 | SIGKILL after ack | restart completes failed or answers once, no duplicate |
+| A7 | foreign claim | 409; row stays TAKEN under the foreign claim; CONFLICT; alert |
+| A8 | provider returns 401 | failed; no completion done |
+| A9 | 21 messages while brain hangs, plus a second peer and one failed brain call | first two admitted; rest rejected busy; ack all <= 30 s; first-attempt answers <= 300 s; retried <= 420 s; counters separate |
+| A10 | daemon restarts | responderd retries; no lost row |
+| A11 | ledger write failure | stop before ack; no silent done |
+| A12 | 24-hour soak, 20 messages/day | no unmatched, no duplicate, heartbeat gaps < 2 min |
+| A13 | rollback drill | stop < 60 s; reconcile own rows; cron canary passes |
+| A14 | canary L3 literal | no literal in prompt, outbox, memory or log |
+| A15 | agent bearer status | own answer readable; other sender 403 |
+| A16 | non-human sender | PARKED, no ack, dismiss/TTL works |
+| A17 | ack expired, then complete NOT_TAKEN | FAILED/QUARANTINED; no second answer |
 
-Additional required tests from the Mate review:
-
-- two-processor race: a manual operator `ack` in flight plus the responder, one message,
-  exactly one answer; it must fail before the exclusive-claim fix. The cron job is disabled in
-  Stage 1, so the second processor is a manual ack, not a cron tick;
-- foreign TAKEN: pre-seed a TAKEN row taken by another consumer; the responder must not complete
-  it;
-- crash matrix: SIGKILL after ack, after send but before the journal flips to ANSWERED, and
-  after record; each run has exactly one answer, memory consistent, no stuck TAKEN, and the
-  DRAFTED branch either finds the answer by idem key or resends exactly once;
-- R5 denial: a non-human `from_agent` is not acked and stays `AVAILABLE`; a human message that
-  trips a thread/budget rule is completed `rejected` with one alert;
-- human bearer: send test traffic as `mark` with a human token; the responder answers; an
-  operator token is not treated as a person;
-- idem conflict: retry `ans-<msg_id>` with a different draft; the CLI returns 409 `CONFLICT`
-  naming the original, and the responder treats it as already answered;
-- guard exit 2 under the intended runtime account, and mid-run unreadable data dir: no brain
-  call, completed failed, one alert;
-- brain allowlist: assert no tools and no `a2a` MCP server in the profile;
-- token rotation: re-mint the agent token while running; expect 401, reload, recover, and log;
-- daemon down/restart: CLI exit 6 or address change, backoff without a tight loop, then resume;
-- disk full or SQLite locked: fail the message, alert, keep serving;
-- deadline boundary: message expires between poll and ack, record and drop without a brain call;
-- rollback drill: stop the responder with a message in ACKED and verify the cron path does not
-  mark it done unanswered, and does not complete a foreign TAKEN;
-- watchdog: kill the responder; the rewritten no-agent job reads the stale heartbeat and the
-  alert flag and delivers one message, then stays quiet;
-- soak evidence from the journal: TAKEN age query, heartbeat gap histogram, ack and answer
-  latency p50/p95 from JSONL;
-- secret/L3 canary: grep the soak log for a canary that was never sent; assert absent.
-
-Acceptance evidence is command output and database rows, not a narrative report.
+Acceptance gate for each stage is the Stage 1 gate in 9.4, measured over seven days, not a
+calendar shortcut.
 
 ## 11. Work breakdown
 
-1. Transport and guard prerequisites:
+1. Transport and guard prerequisites (separate commits):
    - CLI `--token-file` / `A2A_TOKEN_FILE`;
-   - exclusive ack claim + 409 + tests;
-   - `GET /local/v1/whoami`;
+   - claim on ack/complete, 409, operator force, tests;
+   - `whoami` and scoped status;
    - roster-backed R5 in `a2a_mem.py`;
-   - `--check-text-file -`;
-   - R6 receipt exclusion;
-   - record-side L3 literal refusal.
-2. Human identity: mint the human bearer for `mark` on the sending node; update the test
-   sender to use it.
-3. Responder: loop, state DB, lock, reconciliation including DRAFTED, guard calls, brain
-   wrapper, status.
-4. Deployment: launchd/systemd templates, config, wrapper, cron handover scripts.
-5. Watchdog: rewrite the no-agent backlog job to read the heartbeat and the alert flag at 15
-   minutes; update `docs/adapters.md` to the same number.
-6. Tests: unit + two-node acceptance + fault injection.
-7. CI: run `tools/memory/test_a2a_mem.py` and `tools/responder/test_a2a_responder.py`.
-8. Rollout: Mate seven-day gate, then keeper; cron jobs disabled, not deleted.
+   - `--check-text-file -`, R6 receipt exclusion, record literal refusal, `a2a-mem has`.
+2. Human identity: mint `human:mark` on the sending node; test sender uses it; verify one send
+   stamps `mark`.
+3. Responder core: journal schema, state machine, poll/ack loop, worker, crash recovery, claim
+   reuse, status.
+4. Brain wrapper: empty tool list, minimal env, provider key isolation, timeout, process-group
+   kill.
+5. Deployment: service templates, config, lock, log rotation, watchdog rewrite.
+6. Tests: unit + two-node acceptance + crash matrix + canary + rollback drill.
+7. CI: `.github/workflows/ci.yml` runs `tools/memory/test_a2a_mem.py` and
+   `tools/responder/test_a2a_responder.py`; no network, no production paths.
+8. Rollout: Mate seven days, then keeper seven days; cron jobs disabled, not deleted.
+9. Docs: `docs/design/responder-daemon.md` (this file), `docs/operations.md`,
+   `docs/adapters.md`, `docs/design/principals.md` cross-reference.
 
-Estimated effort: 3-4 days for transport prerequisites and responder; 1 day integration;
-7-day soak before the second node.
+## 12. Risks and open questions
 
-## 12. Answers to the review questions
+Risks:
 
-Q1. Tool-free brain for the first rollout: yes. Grant zero tools, assert it, and complete to a
-human anything that needs a lookup. If a specific tool is later required, name it explicitly
-and re-review; do not grant the set.
+- The exclusive-claim change touches the cron path. Ship it first, with regression tests, and
+  keep the legacy no-claim behavior.
+- Ack in the poll loop can ack a message the worker later rejects as busy; that is intentional
+  and visible as `rejected(busy)`, not `done`.
+- PARKED rows remain in the peer inbox. They are visible in `responder status` and watchdog,
+  and never silently done. The operator owns dismissal.
+- A root responder on the keeper widens the blast radius. Phase 1 uses the least privilege the
+  roster read allows; the follow-up is a read-only roster sidecar.
+- Seven days without keeper auto-answer is an availability cost. Mark accepted a slow cron
+  today; this is slower for the keeper for one week.
 
-Q2. Root for rollout 1, not the wrapper. The guard cannot read the transport store as the
-service account; a wrapper that runs guard+record+send as root is the same privilege with less
-audit. Keep the brain tool-free and credential-free; schedule real separation as a follow-up
-that moves the guard behind the daemon.
+Open questions:
 
-Q3. Human principals only. Stage 0 mints a human bearer for `mark`, and the responder treats
-only names in `roster.humans` as people. A non-human sender is not acked and is journaled
-`PARKED`; it stays `AVAILABLE` and the watchdog reports it after 15 minutes. A human message
-that trips a thread or budget rule is `rejected` with an alert. There is no blanket
-legacy-operator flag; any exception is a per-sender allowlist with its own review.
+1. Is the claim change acceptable as a separate transport prerequisite that must land before
+   Stage 1? Recommended: yes.
+2. Should all nodes that send to the responder migrate to human/agent bearers before Stage 1,
+   or is PARKED plus a per-sender allowlist acceptable? Recommended: migrate the two trusted
+   nodes now; PARKED for everyone else.
+3. Is seven days on the keeper too conservative once Mate's gate is stable? Recommended: keep
+   seven days; the second node has the same code and a different data class.
+4. Should the keeper's brain get a literal-path refusal in the prompt as a second layer?
+   Recommended: no; the prompt is not a control and it would put the literal in the prompt.
+5. Should `responder dismiss` require a ticket id as well as a reason? Recommended: yes for
+   keeper; optional for Mate.
 
-Q4. Keep the 7-day asymmetric soak, but make it gate-based as in 9.4. Do not shorten it on a
-calendar basis while peers still stamp `operator`.
+## 13. Decision
 
-Q5. No new path-string block as the primary control. With a tool-free brain an L3 path in
-message text is inert. The controls are: an enforced and tested empty tool list, no L3 roots or
-content in prompt/log, a `record` refusal if a conclusion contains the configured L3 root
-literal, and the same literal in the pre-send check. Section 6 and the work breakdown carry the
-record-side rule and its test; the brain's system prompt states the policy, the enforcement is
-code.
-
-## 13. Open questions for the next reviewers
-
-1. Is the exclusive-claim local API change acceptable in this slice, or should it be a separate
-   transport-hardening change before the responder work?
-2. Roster-backed R5 will leave messages from nodes still using the legacy operator bearer
-   unacknowledged in the backlog. Should those nodes be migrated to human/agent bearers before
-   Stage 1, or is an explicit per-sender allowlist acceptable for the transition?
-3. Is the seven-day gate too conservative for the second node, given that the guard R5 and the
-   claim changes remove the two largest loop/race risks?
-4. Should the keeper node's L3 role add a literal-path check in the brain prompt as a second
-   layer, or is the tool-free brain plus the `record`/draft literal check sufficient?
+Approve v4 for implementation with the transport prerequisites as separate commits. If
+approved, the first deliverable is the transport and guard diff with tests; the responder core
+follows only after those tests pass. Mate reviews the diff, then Warden/Claude Code/Codex
+review the implementation, then Grok reviews proposal and code together.
