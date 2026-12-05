@@ -24,7 +24,7 @@ def iso(minutes_ago: int = 0) -> str:
     return moment.isoformat(timespec="seconds")
 
 
-class GuardTest(unittest.TestCase):
+class _GuardBase:  # helper mixin: collected only through GuardTest
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -392,6 +392,59 @@ class GuardTest(unittest.TestCase):
             "",
         ):
             self.assertFalse(a2a_mem.is_acknowledgement(text), text)
+
+
+class GuardTest(_GuardBase, unittest.TestCase):
+    """Every guard rule, on real store fixtures."""
+
+    # -- A6: a key inside an answer is a leak, and a leak is never allowed --
+
+    def test_token_plan_key_in_draft_is_denied(self):
+        self.inbox("s1", from_agent="operator")
+        code, out, _ = self.guard(
+            "s1", "--check-text", "用这个就行 tp-cyc31d8oanswbj59nt0zz4nxdq0d2rxcgelh66u17slbk5hu"
+        )
+        self.assertEqual(code, 3, out)
+        self.assertIn("DENY A6:", out)
+        self.assertIn("mimo_token_plan", out)
+
+    def test_common_key_shapes_are_denied(self):
+        self.inbox("s2", from_agent="operator")
+        for draft in (
+            "export OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz012345",
+            "https://ghp_" + "a" * 36 + "@github.com/x/y",
+            "AKIAIOSFODNN7EXAMPLE",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+        ):
+            with self.subTest(draft=draft):
+                code, out, _ = self.guard("s2", "--check-text", draft)
+                self.assertEqual(code, 3, out)
+                self.assertIn("DENY A6:", out)
+
+    def test_a_commit_id_is_not_a_secret(self):
+        self.inbox("s3", from_agent="operator")
+        code, out, _ = self.guard(
+            "s3", "--json", "--check-text",
+            "已部署到 1978fb5b73b6ef2a2e1a1f7f7e98002a8b774398ca27f1c16ff449fc10241b99",
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["facts"]["secret_verdict"], "clean")
+
+    def test_a_leak_is_reported_ahead_of_the_acknowledgement_rule(self):
+        self.inbox("s4", from_agent="operator")
+        code, out, _ = self.guard(
+            "s4", "--check-text", "收到 tp-cyc31d8oanswbj59nt0zz4nxdq0d2rxcgelh66u17slbk5hu"
+        )
+        self.assertEqual(code, 3, out)
+        self.assertIn("DENY A6:", out)
+
+    def test_allow_carries_a_clean_secret_verdict(self):
+        self.inbox("s5", from_agent="operator")
+        code, out, _ = self.guard(
+            "s5", "--json", "--check-text", "端口 7443 已开放，配置见 docs/operations.md"
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["facts"]["secret_verdict"], "clean")
 
 
 if __name__ == "__main__":

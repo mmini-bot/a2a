@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
@@ -29,6 +30,29 @@ ELLIPSIS = "\u2026"
 DEFAULT_BUDGET_CAP = 20
 DEFAULT_WINDOW_MINUTES = 60
 DEFAULT_MAX_TURN = 4
+
+# A6: secret shapes that must never leave the machine inside an answer. These
+# are token-prefixed or structural rather than "some long random string": a bare
+# 32-char hex could be a commit id, and a guard that cries wolf gets switched
+# off, which is worse than the leak it was meant to stop.
+SECRET_PATTERNS = (
+    ("mimo_token_plan", r"tp-[a-z0-9]{30,}"),
+    ("openai_key", r"sk-(?:proj-)?[A-Za-z0-9_-]{20,}"),
+    ("anthropic_key", r"sk-ant-[A-Za-z0-9_-]{20,}"),
+    ("github_token", r"gh[pousr]_[A-Za-z0-9]{30,}"),
+    ("aws_key", r"AKIA[0-9A-Z]{16}"),
+    ("private_key_block", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    ("age_secret", r"AGE-SECRET-KEY-1[0-9A-Z]{50,}"),
+)
+
+
+def find_secret(text: str) -> str | None:
+    """Name of the first secret shape in `text`, or None."""
+    for name, pattern in SECRET_PATTERNS:
+        if re.search(pattern, text or ""):
+            return name
+    return None
+
 GUARD_EXIT_ALLOW = 0
 GUARD_EXIT_DENY = 3
 GUARD_EXIT_UNEVALUABLE = 2
@@ -668,7 +692,7 @@ def _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text, max_turn)
     kind = _record_kind(record)
     facts["kind"] = kind
 
-    # Order: R2, R5, R4, R1, A5, R7, R6, R3. The cheap checks that need only
+    # Order: R2, R5, R4, R1, A5, R7, R6, A6, R3. The cheap checks that need only
     # this one record run first; R5/R7 then read the thread but not the
     # database; R4 and R1 open the memory database; A5 is a length check;
     # R6 is the most expensive because it reads every outbox record, so it
@@ -798,6 +822,10 @@ def _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text, max_turn)
     # R3 — the draft check. It judges what we are about to send, not the
     # message we were given, so it runs after every inbound-message rule.
     if check_text is not None:
+        leaked = find_secret(check_text)
+        facts["secret_verdict"] = leaked or "clean"
+        if leaked:
+            return "deny", "A6", "draft text contains a %s" % leaked, facts
         ack = is_acknowledgement(check_text)
         facts["text_verdict"] = "acknowledgement" if ack else "substantive"
         if ack:

@@ -107,3 +107,15 @@ supplies what the guard needs: `in_reply_to`, `kind`, `from`, and the
    outbox within minutes, not hours.
 3. Symmetric only after the asymmetric run is quiet, and only with R6 at a low
    cap for the first day.
+
+### A6 in the same check
+
+`--check-text` also scans the draft for secret shapes before it judges whether
+the draft is an acknowledgement: a Token Plan key, an `sk-`/`sk-ant-` key, a
+GitHub token, an AWS key id, a private-key header, an age secret. A hit denies
+with `DENY A6: draft text contains a <shape>` and `facts.secret_verdict` names
+the shape.
+
+Why shapes and not entropy: a 40-character commit id is not a secret, and a
+guard that denies commit ids gets switched off within a week — which is a worse
+outcome than the leak it was meant to prevent.

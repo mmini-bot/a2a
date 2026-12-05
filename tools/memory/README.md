@@ -18,3 +18,5 @@ Exit 0 is ALLOW, 3 is DENY (do not send), and 2 means the guard could not be eva
 
 The store is `$A2A_MEM_DB` (default `~/.a2a/memory.db`, mode 0600), retaining
 30 days or 200 turns per thread. `prune` and `stats` are for operators.
+
+`--check-text` also denies a draft that contains a credential shape (`tp-`, `sk-`, `ghp_`, `AKIA`, private-key header): a key must never travel inside an answer.
