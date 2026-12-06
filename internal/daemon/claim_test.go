@@ -1,0 +1,136 @@
+package daemon
+
+// ARCH-341 gap 3: the pre-change TAKEN row.
+//
+// Rows taken before claims existed are TAKEN with no owner and no claim. They
+// must still be completable by the agent that now holds them, or every one of
+// them is stranded forever; and the owner and claim checks must still refuse a
+// caller that is not entitled to finish the row. The migration branch is what
+// makes the first half true, so it is pinned here rather than left to a
+// refactor that "tightens" the owner check.
+
+import (
+	"crypto/ed25519"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mmini-bot/a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/store"
+)
+
+func claimGapNode(t *testing.T) (a, b *reachNode, tok string) {
+	t.Helper()
+	a, b = batch5Cluster(t)
+	tokensFor(t, b.dataDir, "responder")
+	st, err := agenttok.Open(b.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.agents = st
+	return a, b, readTokenFile(t, b.dataDir+"/run/agents/responder.token")
+}
+
+func putTakenRow(t *testing.T, b *reachNode, id, takenBy, takenClaim string) {
+	t.Helper()
+	if err := b.st.WithInbox(func(tx *store.InboxTx) error {
+		return tx.Put(&store.InRecord{From: "a", MsgID: id, Kind: envelope.KindText,
+			ToAgent: "responder", State: envelope.RxTaken, TakenAt: "2026-01-01T00:00:00Z",
+			TakenBy: takenBy, TakenClaim: takenClaim, Deadline: time.Now().Add(time.Hour)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func receiptRowsFor(n *reachNode, msgID string) int {
+	count := 0
+	for range n.st.ListOut(func(o *store.OutRecord) bool {
+		return o.IsReceipt && o.ReceiptFor == msgID
+	}) {
+		count++
+	}
+	return count
+}
+
+func TestCompletePreClaimTakenRow(t *testing.T) {
+	a, b, tok := claimGapNode(t)
+	const id = "m-preclaim-taken"
+	const claim = "00000000-0000-4000-a000-000000000301"
+	putTakenRow(t, b, id, "", "")
+
+	rec := claimTestPost(t, b, tok, "/local/v1/complete",
+		`{"msg_id":"`+id+`","outcome":"done","text":"answered","claim_id":"`+claim+`"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pre-claim TAKEN row: HTTP %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	row, _ := b.st.FindIn(id)
+	if row == nil || row.State != envelope.RxCompleted || row.Outcome != "done" {
+		t.Fatalf("pre-claim TAKEN row after complete: %+v", row)
+	}
+	if got := receiptRowsFor(b, id); got != 1 {
+		t.Fatalf("outcome receipts = %d, want 1", got)
+	}
+	var raw string
+	for _, o := range b.st.ListOut(func(o *store.OutRecord) bool {
+		return o.IsReceipt && o.ReceiptFor == id
+	}) {
+		raw = string(o.Envelope)
+	}
+	_, rc, err := envelope.VerifyReceipt([]byte(raw),
+		b.keys.Sign.Public().(ed25519.PublicKey), b.cfg.NodeID, a.cfg.NodeID, a.keys.Enc)
+	if err != nil {
+		t.Fatalf("outcome receipt does not verify: %v", err)
+	}
+	if rc.Stage != envelope.StageOutcome || rc.Outcome != "done" || rc.For != id {
+		t.Fatalf("receipt = stage %q outcome %q for %q, want outcome done for %q",
+			rc.Stage, rc.Outcome, rc.For, id)
+	}
+
+	t.Run("foreign-owner-is-refused", func(t *testing.T) {
+		putTakenRow(t, b, "m-preclaim-foreign", "other-agent", "")
+		rec := claimTestPost(t, b, tok, "/local/v1/complete",
+			`{"msg_id":"m-preclaim-foreign","outcome":"done","claim_id":"`+claim+`"}`)
+		if rec.Code != http.StatusConflict || claimTestCode(t, rec) != "CONFLICT" {
+			t.Fatalf("foreign TAKEN row: HTTP %d code %q (%s), want 409 CONFLICT",
+				rec.Code, claimTestCode(t, rec), rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "other-agent") {
+			t.Errorf("refusal does not name the owner: %s", rec.Body.String())
+		}
+		if got := receiptRowsFor(b, "m-preclaim-foreign"); got != 0 {
+			t.Fatalf("foreign TAKEN row queued %d receipts, want 0", got)
+		}
+	})
+
+	t.Run("wrong-claim-is-refused", func(t *testing.T) {
+		putTakenRow(t, b, "m-preclaim-wrong-claim", "responder", "claim-held")
+		rec := claimTestPost(t, b, tok, "/local/v1/complete",
+			`{"msg_id":"m-preclaim-wrong-claim","outcome":"done","claim_id":"claim-presented"}`)
+		if rec.Code != http.StatusConflict || claimTestCode(t, rec) != "CONFLICT" {
+			t.Fatalf("wrong claim: HTTP %d code %q (%s), want 409 CONFLICT",
+				rec.Code, claimTestCode(t, rec), rec.Body.String())
+		}
+		if got := receiptRowsFor(b, "m-preclaim-wrong-claim"); got != 0 {
+			t.Fatalf("wrong claim queued %d receipts, want 0", got)
+		}
+	})
+
+	t.Run("second-complete-is-idempotent", func(t *testing.T) {
+		before := receiptRowsFor(b, id)
+		rec := claimTestPost(t, b, tok, "/local/v1/complete",
+			`{"msg_id":"`+id+`","outcome":"done","text":"answered","claim_id":"`+claim+`"}`)
+		if rec.Code != http.StatusConflict || claimTestCode(t, rec) != "ALREADY_COMPLETED" {
+			t.Fatalf("second complete: HTTP %d code %q (%s), want 409 ALREADY_COMPLETED",
+				rec.Code, claimTestCode(t, rec), rec.Body.String())
+		}
+		if got := receiptRowsFor(b, id); got != before {
+			t.Fatalf("second complete queued another receipt (%d -> %d)", before, got)
+		}
+		row, _ := b.st.FindIn(id)
+		if row == nil || row.State != envelope.RxCompleted {
+			t.Fatalf("second complete changed the row: %+v", row)
+		}
+	})
+}
