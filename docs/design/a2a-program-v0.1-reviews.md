@@ -396,3 +396,35 @@ only** - stale cross-references, no design defect, as both said explicitly.
 
 Round 6 verdicts: _both CHANGES_REQUIRED; revision 7 written 2026-12-06T09:16Z._
 
+## 8. Round 7
+
+Dispatched 2026-12-06T09:17Z; completed 2026-12-06T09:19Z. Reviewers: Claude Code
+(`bd6f5234a0f7`), Codex (`9c62924ec54a`).
+**Claude: APPROVE** (four notes). **Codex: CHANGES_REQUIRED** (one blocker).
+
+1. [B] Codex: an L3 `rejected` completion was still required to match an authorised
+   outcome code, which does not exist when a receiver rejects before any outcome.
+   **Accepted** - §2.6 scopes the code check to non-`rejected`; §4.3 makes
+   `rejected` a separate branch allowed before or after authorisation; §4.5 completes
+   the inbound-secret rejection with empty text. Revision 8.
+2. Claude notes: §9 omitted round 6; preamble did not narrate 6/7; test 36 listed
+   out of order. **Accepted** except the ordering (left as-is, explicit number).
+
+## 9. Round 8
+
+Dispatched 2026-12-06T09:20Z; completed 2026-12-06T09:22Z. Reviewers: Claude Code
+(`ab65b923b862`), Codex (`6f317c0204c7`).
+**Codex: APPROVE** (no blockers). **Claude: CHANGES_REQUIRED** (one blocker, one
+stale-record note).
+
+1. [B] No test exercised the new rejection rule; test 35 covered only the non-L3
+   case. **Accepted** - test 37 (L3 `rejected` before and after an ALLOW, other text
+   refused), test 9 asserts empty wire text, gate range 1–37. Revision 9.
+2. Claude: the review record ended at round 6, so round 7 could not be checked.
+   **Accepted** - this section.
+3. Notes: §4.3 step 3 wording; A6/A9 evidence labels. **Accepted** - "(non-rejected)"
+   and an explicit "evidence label, not wire text".
+
+Round 8 verdicts: _Codex APPROVE; Claude one test gap; revision 9 written
+2026-12-06T09:34Z._
+

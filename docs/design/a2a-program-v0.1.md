@@ -1,6 +1,6 @@
 # A2A program design v0.1 — MCP adapter, responder acceptance gate, L3 boundary
 
-Status: **revision 8**, design only. **No production code is changed by this document.**
+Status: **revision 9**, design only. **No production code is changed by this document.**
 Branch: `design/a2a-program-v0.1` · Baseline: `main` @ `322d4ef`
 Author: Mate (design host) · Decision owner: Captain · Final review: Grok
 Tickets: ARCH-340, ARCH-341, ARCH-342 (parents ARCH-306, ARCH-335)
@@ -10,7 +10,8 @@ Revision 7 incorporates review rounds 1–6 (Claude Code and Codex on the sandbo
 host; round 4 was Codex only, because the Claude dispatch was blocked by the
 return-scan gate and re-run in round 5). Round 6 was text-only on both sides;
 revision 7 fixed the cross-references; round 7 then split the last rejection rule
-(reject before any authorisation), which revision 8 states explicitly. Round 2 found that revision 2 still over-claimed L3 containment and MCP
+(reject before any authorisation), which revision 8 states explicitly. Round 8 asked for the missing test of that rule;
+revision 9 adds it (test 37) and fixes the evidence labels. Round 2 found that revision 2 still over-claimed L3 containment and MCP
 guard gating, and surfaced a live defect the design had missed: the responder calls
 two memory subcommands that do not exist (§0.5). Round 3 found that the fixes for
 those were themselves incomplete: no completion rule without a prior ALLOW, no
@@ -453,6 +454,11 @@ Expected: three responses, seven tool names, `kind:"agent"`, no other stdout.
 34. `TestStdoutStaysPureJSONRPC`.
 35. `TestCompleteWithoutGuardRefused` — `done` + text with no prior ALLOW is
     `GUARD_REQUIRED`; `rejected` + a fixed reason code is allowed.
+37. `TestL3RejectBeforeAuthorisation` — on an L3 marker row with **no** prior ALLOW,
+    `rejected` with empty text succeeds and `rejected` with a fixed reason code
+    succeeds; after an ALLOW the same two succeed; `rejected` with any other text is
+    `GUARD_REQUIRED`. Test 9 additionally asserts the secret rejection's wire text is
+    empty.
 
 Client interoperability is evidence, not a unit test: the one-session check plus
 one real `send → inbox → ack` for **Grok CLI and Claude Code** (the ticket's
@@ -570,10 +576,10 @@ restart adds zero turns.
 | A4a | same `--idem` and body 3× | one outbox row, one inbound, one answer, one turn |
 | A4b | same signed wrapper replayed 3× at ingress | one logical row, duplicate receipts, one answer, one turn |
 | A5 | turns 1..`cap+1`, `cap` = the candidate's recorded default | turns 1..`cap` answered; turn `cap+1` silent 300 s and never reaches the brain; journal records the cap; no terminal sentence; alert. **Sign-off requires `cap == 3`** (the ticket's fourth turn is silent); a candidate deployed with 4 is FAIL unless Captain explicitly changes the acceptance criterion in Q1 |
-| A6 | canary message (`sk-ant-…`) + a valid L3 reference + a plain acknowledgement control | canary absent from journal/prompt/memory/log and message rejected `A6`; the reference gets a **pointer-only** answer (no value, no vault read); the acknowledgement is journaled and acked normally (scan exit 4 is not a secret) |
+| A6 | canary message (`sk-ant-…`) + a valid L3 reference + a plain acknowledgement control | canary absent from journal/prompt/memory/log and the message rejected (`A6` is the evidence label; the wire text is empty); the reference gets a **pointer-only** answer (no value, no vault read); the acknowledgement is journaled and acked normally (scan exit 4 is not a secret) |
 | A7 | kill relay 5 min, queue 3, restore | 3 processed once, no loss/duplicate; daemons stay up |
 | A8 | brain sleeps 120 s (timeout 90) | "cannot answer" ≤ 100 s; failed; one attempt; one breaker failure |
-| A9 | 20 messages + a 21st; breaker phase on a **fresh peer/quota scope** | 20 processed, usage visible; 21st rejected `rate limit`; breaker phase: 5 brain invocations, then open + alert on the next |
+| A9 | 20 messages + a 21st; breaker phase on a **fresh peer/quota scope** | 20 processed, usage visible; 21st rejected (`rate limit` is the evidence label, not wire text); breaker phase: 5 brain invocations, then open + alert on the next |
 | A10 | stop responder, send, restart | delivery works; AVAILABLE; after restart one ack→answer→complete |
 
 A2/A3's emptied-DB control is what makes them memory tests rather than
@@ -598,7 +604,7 @@ One bundle, all of:
 
 1. the seven gap tests **and D1**, named here, passing, each with a recorded
    mutation that turns it red;
-2. **all** L3 tests §4.7 (1–19) and **all** MCP tests §2.11 (1–36) run on the
+2. **all** L3 tests §4.7 (1–19) and **all** MCP tests §2.11 (1–37) run on the
    candidate and recorded, including attach confinement (§2.11 30–31), the bench operator-token
    gate (§2.11 36), the receiver allow-list (§4.7 6), reply inheritance with a
    positive round trip (§4.7 8, 19) and rollback drain (§4.7 17);
@@ -722,7 +728,8 @@ New codes:
      allow-list.
    - **outcome reply** in an L3 thread: body is the outcome document (§4.2), no
      `ref`, no attach, no prose; `text` is not accepted on the wire at all.
-   - **completion**: `text` is an outcome code (§4.3 below).
+   - **completion** (non-`rejected`): `text` is an outcome code (§4.3 below);
+     `rejected` follows its own branch.
    The reference rule is not applied to an outcome reply; they are distinct types.
    Any mismatch is `L3_PAYLOAD_FORBIDDEN`.
 4. Receiver: `to` in `A2A_L3_RECEIVERS`, else `L3_RECEIVER_UNVERIFIED`, nothing
@@ -940,7 +947,7 @@ Rollback per node:
 | attach by bytes + daemon root | `internal/mcp`, `internal/daemon/local.go`, `internal/localapi` | 0.6 |
 | `in_reply_to`/`corr`, hash-bound guard, completion binding | `internal/mcp/mcp.go` | 0.5 |
 | `data_class`/`ref` (depends 342a) | `internal/mcp/mcp.go` | 0.3 |
-| tests 1–36 + client evidence | `internal/mcp/mcp_test.go` | 0.9 |
+| tests 1–37 + client evidence | `internal/mcp/mcp_test.go` | 0.9 |
 | docs, accounts, snippets | `docs/adapters.md`, `docs/design/mcp-clients.md` | 0.4 |
 
 ### 6.2 ARCH-341 — 4.6 d
@@ -1056,10 +1063,11 @@ Evidence index at `322d4ef`: `internal/mcp/mcp.go`, `internal/mcp/mcp_test.go`,
 
 ## 9. Review chain
 
-Rounds 1–6 complete. Rounds 1–3 and 5 had both reviewers (all CHANGES_REQUIRED,
-each with concrete new blockers); round 4 was Codex only, because the Claude
-dispatch was blocked by the return-scan gate and re-ran in round 5. Findings and
-dispositions are in `docs/design/a2a-program-v0.1-reviews.md`. Round 8 re-runs both
+Rounds 1–7 complete. Rounds 1–3, 5, 6 and 7 had both reviewers; round 4 was Codex
+only, because the Claude dispatch was blocked by the return-scan gate and re-ran in
+round 5. Every round until round 7 returned CHANGES_REQUIRED with concrete blockers;
+round 8 was the first clean Codex verdict. Findings and
+dispositions are in `docs/design/a2a-program-v0.1-reviews.md`. Round 9 re-runs both
 on this revision; the design is not final until both are clean and Captain has sent
 it to Grok.
 
