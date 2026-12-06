@@ -6,6 +6,8 @@ package cli
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -74,5 +76,21 @@ func TestMCPCommandRequiresIdentity(t *testing.T) {
 				t.Fatalf("%d non-note stderr lines, want exactly one (all: %q)", n, stderr.String())
 			}
 		})
+	}
+}
+
+// TestOneLineKeepsTheCause: folding a message must not break errors.Is, or
+// the CLI would choose an exit code from text instead of from the error.
+func TestOneLineKeepsTheCause(t *testing.T) {
+	sentinel := errors.New("the cause")
+	err := oneLine(fmt.Errorf("token file /tmp/a\nb: %w", sentinel))
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("oneLine lost the cause: %v", err)
+	}
+	if strings.Contains(err.Error(), "\n") {
+		t.Fatalf("oneLine left a newline in %q", err.Error())
+	}
+	if err := oneLine(nil); err != nil {
+		t.Fatalf("oneLine(nil) = %v", err)
 	}
 }

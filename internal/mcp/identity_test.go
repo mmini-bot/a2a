@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,20 +48,21 @@ func startError(t *testing.T, opts Options) (string, error) {
 	if err == nil {
 		t.Fatalf("the server started; want a start-up refusal")
 	}
-	if in.n != 0 {
-		t.Fatalf("the refused start-up read %d time(s) from stdin; identity is checked before the first frame", in.n)
+	if n := in.n.Load(); n != 0 {
+		t.Fatalf("the refused start-up read %d time(s) from stdin; identity is checked before the first frame", n)
 	}
 	return out.String(), err
 }
 
-// countingReader records how often the server touched its input.
+// countingReader records how often the server touched its input. Atomic so
+// -race stays quiet if the server ever reads on another goroutine.
 type countingReader struct {
 	r io.Reader
-	n int
+	n atomic.Int32
 }
 
 func (c *countingReader) Read(p []byte) (int, error) {
-	c.n++
+	c.n.Add(1)
 	return c.r.Read(p)
 }
 
@@ -254,19 +256,6 @@ func TestStartupFailsWhenOperatorTokenReadable(t *testing.T) {
 func TestTokenFilePermissionsRefused(t *testing.T) {
 	_, opts := newFakeNode(t)
 
-	// A FIFO at the bearer path must be refused, not opened: a blocking open
-	// of a fifo with no writer is how a start-up hangs instead of failing.
-	fifo := filepath.Join(t.TempDir(), "fifo.token")
-	if err := unixMkfifo(fifo, 0o600); err != nil {
-		t.Skipf("fifos are not available here: %v", err)
-	}
-	if err := os.Chmod(fifo, 0o600); err != nil {
-		t.Fatalf("chmod fifo: %v", err)
-	}
-	if _, err := readTokenFile(fifo); err == nil || !strings.Contains(err.Error(), "not a regular file") {
-		t.Fatalf("a fifo bearer produced %v, want a refusal naming the file type", err)
-	}
-
 	// 0400 is the other accepted mode, and it is accepted: a check that
 	// refused everything but 0600 would pass a test written only against
 	// 0644 and still be wrong.
@@ -275,6 +264,25 @@ func TestTokenFilePermissionsRefused(t *testing.T) {
 	}
 	if _, err := readTokenFile(opts.TokenFile); err != nil {
 		t.Fatalf("mode 0400 was refused: %v", err)
+	}
+
+	// Mode 000 is not "private", it is unopenable: the refusal still has to
+	// name the mode, which is why the EACCES path stats for the message.
+	if err := os.Chmod(opts.TokenFile, 0o000); err != nil {
+		t.Fatalf("chmod token 0000: %v", err)
+	}
+	if _, err := readTokenFile(opts.TokenFile); err == nil || !strings.Contains(err.Error(), "0000") {
+		t.Fatalf("an unopenable bearer produced %v, want a refusal naming mode 0000", err)
+	}
+
+	// A file larger than a bearer is refused, not truncated into a different
+	// token: the limit is a contract, and the read is limit+1 to prove it.
+	big := filepath.Join(t.TempDir(), "big.token")
+	if err := os.WriteFile(big, bytes.Repeat([]byte("k"), (8<<10)+1), 0o600); err != nil {
+		t.Fatalf("write oversize bearer: %v", err)
+	}
+	if _, err := readTokenFile(big); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("an oversize bearer produced %v, want a refusal naming the size", err)
 	}
 
 	// 0644, 0640 and 0700 are all broader than the bearer's contract; each
@@ -291,6 +299,36 @@ func TestTokenFilePermissionsRefused(t *testing.T) {
 		if stdout != "" {
 			t.Fatalf("mode %04o: a refused start-up wrote to stdout: %q", mode, stdout)
 		}
+	}
+}
+
+// TestTokenFileFIFORefused is its own test because a regression here is a
+// hang, not a wrong answer: the call is bounded so the failure is a test
+// failure within seconds.
+func TestTokenFileFIFORefused(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "fifo.token")
+	if err := unixMkfifo(fifo, 0o600); err != nil {
+		requireOrSkip(t, "fifos are not available here: "+err.Error())
+	}
+	if err := os.Chmod(fifo, 0o600); err != nil {
+		t.Fatalf("chmod fifo: %v", err)
+	}
+	type outcome struct {
+		token string
+		err   error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		tok, err := readTokenFile(fifo)
+		done <- outcome{tok, err}
+	}()
+	select {
+	case got := <-done:
+		if got.err == nil || !strings.Contains(got.err.Error(), "not a regular file") {
+			t.Fatalf("a fifo bearer produced (%q, %v), want a refusal naming the file type", got.token, got.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("readTokenFile blocked on a fifo: the bearer open is not non-blocking")
 	}
 }
 
@@ -570,7 +608,7 @@ func TestForeignMsgIDRefusedForAckCompleteGuard(t *testing.T) {
 		if isErr, text := toolOutcome(t, frame); !isErr || !strings.Contains(text, "AGENT_SCOPE") {
 			t.Fatalf("guard on another agent's row without a daemon = (isError=%v, %q), want AGENT_SCOPE", isErr, text)
 		}
-		// An id nobody has, and a store that cannot be read at all.
+		// An id nobody has.
 		frame = resultFrame(t, s.toolGuard(json.RawMessage(`{"msg_id":"m-absent"}`)))
 		if isErr, text := toolOutcome(t, frame); !isErr || !strings.Contains(text, "AGENT_SCOPE") {
 			t.Fatalf("guard on an absent id = (isError=%v, %q), want AGENT_SCOPE", isErr, text)
@@ -649,8 +687,13 @@ func startSession(t *testing.T, opts Options) *session {
 	}()
 	t.Cleanup(func() {
 		pw.Close()
+		outR.Close()
 		pr.Close()
-		<-s.done
+		select {
+		case <-s.done:
+		case <-time.After(5 * time.Second):
+			t.Error("Serve did not stop after its pipes were closed")
+		}
 	})
 	s.call(0, "", nil)
 	return s
@@ -666,8 +709,20 @@ func (s *session) call(id int, name string, args map[string]any) (isErr bool, te
 	} else {
 		frame = toolCallFrame(s.t, id, name, args)
 	}
-	if _, err := io.WriteString(s.in, frame+"\n"); err != nil {
-		s.t.Fatalf("write frame: %v", err)
+	werr := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(s.in, frame+"\n")
+		werr <- err
+	}()
+	select {
+	case err := <-werr:
+		if err != nil {
+			s.t.Fatalf("write frame: %v", err)
+		}
+	case <-s.done:
+		s.t.Fatal("the server exited before the frame could be written")
+	case <-time.After(5 * time.Second):
+		s.t.Fatal("the write to the server blocked: it is not reading stdin")
 	}
 	select {
 	case f, ok := <-s.frames:

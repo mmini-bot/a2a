@@ -139,10 +139,16 @@ func readTokenFile(path string) (string, error) {
 	} else if mode != 0o400 && mode != 0o600 {
 		return "", fmt.Errorf("token file %s has mode %04o: a bearer must be mode 0400 or 0600, so group and other cannot read it", path, mode)
 	}
-	// A bearer is one short line; anything larger is not a bearer file.
-	b, err := io.ReadAll(io.LimitReader(f, 8<<10))
+	// A bearer is one short line. Read one byte past the limit so a file
+	// that is too large is refused rather than silently truncated into a
+	// different token.
+	const maxBearer = 8 << 10
+	b, err := io.ReadAll(io.LimitReader(f, maxBearer+1))
 	if err != nil {
 		return "", fmt.Errorf("token file %s cannot be read: %v", path, err)
+	}
+	if len(b) > maxBearer {
+		return "", fmt.Errorf("token file %s is larger than %d bytes: a bearer is one short line", path, maxBearer)
 	}
 	token := strings.TrimSpace(string(b))
 	if token == "" {

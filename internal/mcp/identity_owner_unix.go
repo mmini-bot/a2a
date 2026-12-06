@@ -23,4 +23,4 @@ func ownedByCurrentUser(path string, info os.FileInfo) error {
 }
 
 // openNonBlock keeps a FIFO or device at the bearer path from blocking start-up.
-const openNonBlock = syscall.O_NONBLOCK
+const openNonBlock = syscall.O_NONBLOCK | syscall.O_NOCTTY
