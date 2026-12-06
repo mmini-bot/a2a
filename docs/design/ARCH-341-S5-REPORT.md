@@ -1,0 +1,205 @@
+# ARCH-341 S5 report — acceptance tests for gaps 1–6
+
+Status: tests written, reviewed twice, and committed. **Three production
+defects exposed and left red**; no production file changed; no merge, no
+deployment.
+Branch `impl/a2a-v0.2-s5`, base `c266e43` (`impl/a2a-v0.2-s4`).
+Go 1.27.4, Python 3.13, `CGO_ENABLED=0`.
+
+## 1. What this slice adds
+
+| Gap | Test | File |
+|---|---|---|
+| G1 | `TestHumanPrincipalSignatureMatrix` | `internal/daemon/principal_test.go` |
+| G2 | `TestAmbiguousPrincipalIsAudited` | `internal/daemon/principal_test.go` |
+| G3 | `TestCompletePreClaimTakenRow` | `internal/daemon/claim_test.go` |
+| G4a | `TestStatusIdemIsScopedToTheBearer` | `internal/daemon/gap4_test.go` |
+| G4b | `TestMalformedEnvelopeCorpus` | `internal/daemon/gap4_test.go` |
+| G5 | `FoundMatrixTests.test_found_matrix` | `tools/responder/test_a2a_responder.py` |
+| G6 | `DoctorCLITests.test_doctor_cli` | `tools/responder/test_doctor.py` |
+
+No production file is touched by this branch. The one named test not
+implemented here is `TestCrashAfterSendUsesStatusPath`, which the design places
+on the acceptance bench (§3.2 G5); the bench harness is S7 work (§6.2). The seam
+it protects is covered from both sides meanwhile: the G5 matrix, and G4a's
+assertions that `/local/v1/status` returns `msg_id` and `reply_to`, which
+`found()` depends on.
+
+### How the tests reach production
+
+- G1/G2: two real TLS listeners, a seq-2 roster signed with the routine key pair
+  and installed through `roster.Sign`/`Install` (the operator path), one signed
+  envelope through `POST /v1/sync`, answers read from the receiver's committed
+  result. Accepted rows are acknowledged through the local API and the processed
+  receipt is decrypted and checked (stage, `for`). Refusals are checked against
+  the operator's inbox projection, the whole receipt queue, the stored
+  non-rejected row count and the peer `msgs_rx`.
+- G3: the local API handler on a real node and token store.
+- G4a: `localapi.ResponderStatus` with the real bearer store and a lookup that
+  applies the daemon's own rule (`apiStatus`: a non-operator sees only rows it
+  sent; hidden as 404, not 403), plus the same keys through
+  `/local/v1/status`. Foreign and unknown keys are compared byte for byte on
+  both surfaces, and the hand-supplied-foreign-row path pins the handler's own
+  403.
+- G4b: the daemon's ingress commit path (`acceptInbound`), with a positive
+  control, an at-limit control and a structurally-valid oversized fixture.
+- G5: the responder's `found()` against the existing fake IO, which already
+  refuses subcommands `a2a_mem.build_parser()` does not define.
+- G6: the deployed CLI entry point as a subprocess, with a stub `a2a` on PATH
+  that answers `whoami`/`inbox` in the shapes the daemon emits.
+
+## 2. Results
+
+```
+# focused
+go test ./internal/daemon -count=1 -timeout 300s \
+  -run 'TestHumanPrincipalSignatureMatrix|TestAmbiguousPrincipalIsAudited|TestCompletePreClaimTakenRow|TestStatusIdemIsScopedToTheBearer|TestMalformedEnvelopeCorpus'
+  --- FAIL: TestCompletePreClaimTakenRow/second-complete-is-idempotent   (G3, D2)
+  --- FAIL: TestMalformedEnvelopeCorpus/oversized-body                     (G4b, D3)
+  --- FAIL: TestAmbiguousPrincipalIsAudited                               (G2, D1)
+  G1 six/six rows PASS; G4a sixteen subtests PASS
+
+# full package set
+go test ./internal/... -count=1 -timeout 900s
+  every package ok except internal/daemon, where only the three subtests above fail
+
+# responder
+cd tools/responder && python3 -m unittest test_a2a_responder test_doctor
+  Ran 51 tests — OK
+```
+
+### 2.1 Acceptance package (pre-existing bench, not S5 evidence)
+
+```
+go test ./test/acceptance -count=1 -timeout 900s
+```
+
+- `TestT5NoThirdParty` fails because `A2A_PCAP` is unset: the scenario runs, the
+  capture needs root. Same as S4.
+- `TestCeremonyWithoutARosterSaysItSawNone` failed in the first full run: the
+  ceremony's own cleanup asked a daemon to stop and it was still running 5 s
+  later (`batch27_test.go:191`), which kept the workspace. Rerun alone:
+  `go test ./test/acceptance -run TestCeremonyWithoutARosterSaysItSawNone
+  -count=1` → `ok 28.856s`. The first failure was resource contention from the
+  concurrent unit run, not a code difference; it is recorded rather than hidden.
+
+## 3. Production defects exposed (not fixed, not weakened)
+
+### D1 — G2: the refusal audit omits the key id
+Test: `TestAmbiguousPrincipalIsAudited` (`principal_test.go:304`).
+Expected (design §3.2 G2): audit record with peer, key id, reason.
+Actual: `{"side":"receiver","event":"rejected","msg_id":…,"peer":"a","reason":"ambiguous_principal"}`.
+`sync.go:586-590` adds `key_id` only for the undeliverable case (`v.keyID`),
+although `e.KeyID` is known there.
+Impact: the operator cannot tell which credential claimed the human's identity
+without the envelope, which the audit deliberately does not store.
+Suggested fix: carry `e.KeyID` into the rejection event, or return it in the
+verdict for signature refusals. Not applied.
+
+### D2 — G3: a second complete answers CONFLICT, not ALREADY_COMPLETED
+Test: `TestCompletePreClaimTakenRow/second-complete-is-idempotent`
+(`claim_test.go:124`).
+Expected (design §3.2 G3): 409 `ALREADY_COMPLETED`, no second receipt.
+Actual: 409 `CONFLICT` `"message … is COMPLETED, not TAKEN"` (`local.go:912-915`).
+Impact: `a2a_responder.py:350-356` completes on `ALREADY_COMPLETED` and parks any
+other 409 in `stuck`. A responder that finished a row and lost the response
+therefore lands in STUCK on every retry; the dead branch is the evidence that
+this was meant to be idempotent.
+Suggested fix: answer `ALREADY_COMPLETED` when the row is already COMPLETED and
+the presented claim matches (or the row is the caller's). Not applied.
+
+### D3 — G4b: the receive path accepts an oversized inline payload
+Test: `TestMalformedEnvelopeCorpus/oversized-body` (`gap4_test.go:362`).
+Expected (design §3.2 G4b): `malformed_envelope` or a size refusal.
+Actual: `accepted`. `MaxInlinePayload` (256 KiB, SPEC §5) is enforced on send
+(`local.go:403`) and the sync body limit is 32 MiB, but `validateInbound` never
+checks the decrypted size. The at-limit control (exactly 256 KiB) is accepted,
+so the boundary — not a broken fixture or the body cap — is what the +1 row
+tests.
+Impact: a contract break and an unbounded decrypt/parse surface per envelope.
+Suggested fix: refuse `len(plain) > envelope.MaxInlinePayload` in
+`validateInbound` before the commit, as `payload_too_large`. Not applied.
+
+## 4. Design gaps found while writing the tests
+
+### O1 — the responder status handler is not routed
+`localapi.ResponderStatus` (`responder_identity.go:47`) has no non-test caller.
+The responder's live status call goes to `/local/v1/status` (`apiStatus`), whose
+rules differ: a human bearer reading its own row gets 200, and both/neither
+selectors let `idem` win instead of 400. So three of the design's G4a rows
+(human 403, both 400, neither 400) exist only in an unrouted handler; they are
+tested at the handler boundary with production auth and the daemon's lookup, and
+the overlapping rows are cross-checked on the live door. Decision needed: wire
+`ResponderStatus`, or restate the G4a rows for `apiStatus`.
+
+### O2 — "no row" means no readable row
+A refused envelope persists a `Rejected` row (the dedupe/answer record; deleting
+it would change redelivery semantics). The tests assert what a consumer sees:
+zero rows in `opview.InboxFilter`, and every stored row for the id is `Rejected`.
+If the design means "nothing on disk", that is a different requirement.
+
+### O3 — the G6 operator-kind row is not producible
+The design's row is whoami `kind=operator` with a matching scope. The daemon
+reports the operator's scope as the literal `operator`, and `config()`
+(`a2a_responder.py:36-41`) refuses any `A2A_SCOPE` that is not
+`agent:<node>/<name>`. An operator credential is therefore refused twice before
+doctor can report a field: at config load (`invalid agent scope`, exit 1) and,
+for a copied operator token, as a scope mismatch. Both are pinned. The missing
+`kind` check in doctor's predicate is real but unreachable with today's whoami;
+adding it is defence in depth, and the design should say so or drop the row.
+
+## 5. Mutation record (gate §3.5)
+
+Each mutation was applied locally, the named test run, and the file restored;
+`git status` afterwards showed tests only.
+
+| Test | Mutation | Result |
+|---|---|---|
+| G1 | drop the enrolled-human branch in `checkEnvelopeSignature` | `host-key-enrolled` fails |
+| G3 main | force the owner check so the empty-owner branch is skipped | pre-claim row answers 409 |
+| G4a daemon | drop the non-operator scope in the `apiStatus` idem lookup | `daemon-agent-foreign` answers 200 with B's row |
+| G4a human | drop the operator/agent kind gate in `ResponderStatus` | `human-bearer` answers 404, not 403 |
+| G4a handler | drop the row-sender check in `ResponderStatus` | `handler-scope-check-403` answers 200 |
+| G4b | parse with `encoding/json` instead of `jcs.Unmarshal` | duplicate/unknown member read as `bad_signature` |
+| G5 | make `found()` accept any status row | `direct-mismatch`, `status-mismatch` fail |
+| G6 scope | make the identity field always `ok` | `scope-mismatch` fails |
+| G6 job | swallow the job read error as `cron_disabled=True` | `job-unreadable`, `job-invalid-json` fail |
+
+D1–D3 are already red, so no mutation is needed to prove those assertions.
+
+## 6. Review
+
+Both reviewers saw the diff and the design rows only (no repo, no production
+code), so their points about production were checked against the source before
+being acted on.
+
+### Round 1
+
+- **Codex — REJECT**, seven blockers. Adopted: a separate subtest pins the
+  handler's 403; G4b gained a positive control, a parsing oversized fixture and
+  a whole-queue receipt count; G5's non-200 rows carry a matching `reply_to` so
+  only the status code can veto them; G6's unreadable-job row starts from a
+  disabled job and then fails the read. Codex confirmed the four red
+  expectations then held. Answered rather than changed: "no row" vs a persisted
+  rejected row (O2), and the demand to drive the whole G4a matrix through the
+  production route (O1 — the route does not exist).
+- **Claude — REJECT**, twelve blockers. Adopted: the circular foreign row left
+  the handler table; byte-identical answers for foreign vs unknown keys on both
+  surfaces (added); the stage column is carried by the reason set plus the
+  positive and at-limit controls, since the answer has no stage field; the
+  stored-row check no longer depends on the answer naming an id; the oversized
+  fixture is proven to parse and an at-limit control proves the boundary; the
+  wrong-claim fixture uses well-formed ids; the extra owner-prose assertion is
+  gone; G2 checks the stored row like G1. Answered: the operator-kind row is not
+  producible (O3), so the reachable operator refusals are pinned instead.
+
+### Round 2
+
+(see §6.1)
+
+## 7. Limits of this slice
+
+- No S6 (gap 7), no D2 work, no bench harness, no A1–A11, no merge, no deploy.
+- The bench-only `TestCrashAfterSendUsesStatusPath` stays with S7 by design.
+- O1 needs a decision before G4a can be called fully acceptance-tested against a
+  live surface; O3 needs a design edit or a defensive `kind` check.
