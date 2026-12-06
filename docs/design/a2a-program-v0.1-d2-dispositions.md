@@ -50,11 +50,17 @@ held for the row's lifetime.
 - The reversal is a state change on the holder, so it cannot lose a race: CAS wins → close;
   CAS loses → alert naming the row and state; unreadable → `RECONCILING`. No undefined branch.
 - `reconcile --park` frees nothing. The one release is human:
-  `reconcile --release-parent <parent> --reason --evidence`, only on a `PARKED` holder,
-  refused on a `COMPLETED` one, audited, `slot_released=1`.
-- Retention may not prune an autoclose row before `reserved_at + 24 h`. After that the slot
-  dies with the row, and `verify-receipts` catches a second close from the **events**
-  (`duplicate_parent` groups logical events by `parent_msg_id`), not from pruned rows.
+  `reconcile --release-parent <parent> --reason --evidence`, only on a `PARKED` holder, only
+  with a fresh inbox read recorded as the evidence, refused on a `COMPLETED` one, and final:
+  `slot_released=1` disappears the index entry atomically and the late-ack reversal is
+  refused afterwards, with its own audit event. Revision 20 added the fresh-read gate and the
+  finality because Claude Code showed that a release landing before a margin re-read lets the
+  former holder complete as well.
+- Retention never opens an unresolved slot: an autoclose row with `slot_released=0` and any
+  state but `COMPLETED` is never pruned. Only a completed or released holder may be pruned,
+  after `reserved_at + 24 h`, and `verify-receipts` catches a second close from the **events**
+  (`duplicate_parent` groups logical events by `parent_msg_id`), with orphan redefined as "no
+  row and younger than the horizon".
 - `receipt parent held`: a held slot older than 60 minutes alerts and re-fires every 6 h, so
   the dead-end is never silent (Warden's point).
 
@@ -122,10 +128,16 @@ and it also mattered: a rule added by a restart is exactly the narrowing §3.6.7
 **Fix.** Recovery re-runs the ladder: S7 scan over the canonical carrier bytes, body shape,
 identity, pair, literal grant, the parent's state and class, and the guard. Outcomes: pass →
 close; mode `off` → `receipt_autoclose_off`; carrier/pair/grant/roster → `_policy`; parent no
-longer qualifies → `receipt_link_unverified`; guard → its own reason; **a read that fails →
-`RECONCILING`, not a park**, because with a permanent slot a park would dead-end the parent
-(Claude's point). Case 19 gains five fixtures including grant revocation and a scan rule
-change.
+longer qualifies or is not found → `receipt_link_unverified`; guard `ALLOW` →
+`receipt_guard_allow`, guard rule → `receipt_guard_rule`.
+
+**Round-18 correction, adopted.** Applying that rule to the parent read alone was not enough,
+and both lanes said so from different sides: a guard helper restart or an unavailable scanner
+would still park a row that holds a slot. Revision 20 states the rule once and applies it to
+every input — **unavailable evidence waits (`RECONCILING`), definite negative evidence parks**
+— and redefines `RECONCILING` so a pre-ack row can enter it, because a row whose parent read
+timed out has not been acked. The age gate is still checked on every retry, so finding the row
+`AVAILABLE` is permission to re-run the ladder, not permission to ack.
 
 ## B5 — the person branch runs first
 
@@ -208,4 +220,21 @@ independently found the same five holes in the first draft; Warden added two ope
 ones (aging, roster-derived person) and one protocol-level one (Q10). No lane rejected a
 disposition outright.
 
-**Round 18** re-reviewed revision 19 with the same three questions and is recorded below.
+**Round 18** (`727d897bbb56` Claude Code, `b5a2fb71210b` Codex). Both **CHANGES_REQUIRED**;
+both **closed B2, B3 and B5**. On B1 they converged again: Claude Code found three ways the
+slot still opens (the 24 h prune of a non-completed holder, the release racing the reversal,
+and the predicate not naming `slot_released`), and Codex found the first and second from the
+release side ("if release does remove the index entry, the late-ack reversal can still complete
+the former holder"). On B4 they converged too: the wait rule was applied to the parent read and
+not to the guard or the scanner, and `RECONCILING` was defined in terms of attempts while B4
+put never-acked rows into it. Claude Code also found case 17's expected cell wrong ("after
+release-refusal" is a completed holder, and a released holder writes no event, so
+`duplicate_parent` cannot follow a release) and case 19's guard row inconsistent; Codex found a
+pruned completed row's event would be classified as an orphan. All adopted in revision 20. Both
+lanes also agreed the remaining `close_meaning` write point and the case 12 grant fixture were
+one-line fixes, and both are made.
+
+**Where it stopped.** Two rounds is the brief's limit, so revision 20 was not re-reviewed.
+`docs/design/a2a-program-v0.1-d2-decision.md` records the open decision for Captain: accept
+revision 20's four invariants as the design of record (recommended), authorise a third round,
+or revert. No lane approved; no approval is claimed.

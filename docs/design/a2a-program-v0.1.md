@@ -1,6 +1,6 @@
 # A2A program design v0.1 — MCP adapter, responder acceptance gate, L3 boundary
 
-Status: **revision 19**, design only. **No production code is changed by this document.**
+Status: **revision 20**, design only. **No production code is changed by this document.**
 Branch: `design/a2a-program-v0.1` · Baseline: `main` @ `322d4ef`
 Author: Mate (design host) · Decision owner: Captain · Final review: Grok
 Tickets: ARCH-340, ARCH-341, ARCH-342 (parents ARCH-306, ARCH-335)
@@ -76,6 +76,20 @@ re-runs the **whole ladder** from the stored carrier instead of re-checking thre
 and a **person branch** runs before the ladder, so a human marker never reaches step 3.
 Q6 is verified against `3073c5b` and unchanged; a fourth completion code is opened as
 **Q10** for Captain. No decision changes, no protocol change, no implementation.
+
+Revision 20 is the round-18 response and the last revision this discussion will take. Both
+lanes closed B2, B3 and B5 and left B1 and B4 open on two remaining holes, which they
+described the same way: a prune could still open a slot while the ambiguity was live, the
+release verb could race the late-ack reversal, and "unreadable input waits" was applied to the
+parent read but not to the guard or the scanner. Revision 20 answers each: an unresolved
+autoclose row is never pruned; `--release-parent` requires a fresh read and makes the holder
+final, so the reversal is refused afterwards, with its own audit event; the index predicate
+names `slot_released`; the wait/park rule is stated once and applies to every input, with
+parent-not-found classified as definite negative evidence; `RECONCILING` is redefined so a
+pre-ack row can enter it; the age gate is checked on every retry; case 17 and case 19 are
+rewritten per fixture because their expected cells had become wrong. A short decision paper
+(`docs/design/a2a-program-v0.1-d2-decision.md`) records what stands open. `Q10` is the only
+question this round added.
 ---
 
 ## 0. What the baseline actually contains (evidence, not assumption)
@@ -941,16 +955,16 @@ not retried (only the recovery path retries, §3.6.3). The residual is named in 
 reaches us. It parks (§3.6.10).
 
 **Step 6 — one close per parent, held by a slot that a park does not release.** A partial
-unique index on `parent_msg_id` where **`autoclose=1`** and nothing else. There is no state
-condition, because the state cannot carry the proof: every park written *after* the
-decision insert (a rollback, a narrowed policy, a foreign claim, a classify error) belongs
-to a row whose ack may already have left the process, so "PARKED" is evidence of ambiguity,
-not evidence of a free parent. The slot is taken by the same statement that writes the
-`ACKING` decision; the duplicate check and the insert are one statement, so two carriers
-with one parent cannot both pass, concurrently or later:
+unique index on `parent_msg_id` where **`autoclose=1 AND slot_released=0`** — no state
+condition, because the state cannot carry the proof: every park written *after* the decision
+insert (a rollback, a narrowed policy, a foreign claim, a classify error) belongs to a row
+whose ack may already have left the process, so "PARKED" is evidence of ambiguity, not
+evidence of a free parent. The slot is taken by the same statement that writes the `ACKING`
+decision; the duplicate check and the insert are one statement, so two carriers with one
+parent cannot both pass, concurrently or later:
 
 - **Which rows carry the flag.** Only a row admitted into the close path is written with
-  `autoclose=1`. A row parked *instead of* the insert — steps 1–5, 7, 8, the scanner, a
+  `autoclose=1`. A row parked *instead of* the insert — steps 1–5 and 3b, 7, 8, the scanner, a
   duplicate, a budget refusal — is written `autoclose=0` (the column default, §3.6.9) and
   therefore owns no slot. A park written in a **later** cycle on a row that already has the
   flag keeps it, because that is the ambiguous population the slot exists to protect.
@@ -963,18 +977,29 @@ with one parent cannot both pass, concurrently or later:
   close a parent whose first close is unproven — it parks and alerts, which is the
   fail-closed answer; two closes for one parent are structurally impossible while the
   holder exists.
-- **The one release is human.** `responder reconcile --release-parent <parent_msg_id>
-  --reason <fixed reason> --evidence <the last read>` works only on a holder that is
-  `PARKED`, requires an operator, writes an audit event carrying the evidence, keeps the
-  holder's park reason and marks `slot_released=1`. It exists because a permanent slot
-  trades liveness for safety, and that trade needs a valve a human opens, not one the
-  machine opens under pressure. Releasing a `COMPLETED` holder is refused: a close
-  happened, and a second close is not a repair.
-- **Retention.** An `autoclose=1` row must not be pruned before `reserved_at + 24 h` (the
-  same horizon as the overdue alert). After that the slot dies with the row, and a later
-  carrier for the same parent may insert. `verify-receipts` catches that case from the
-  **events**, not the rows: the `receipt_autoclose` event carries `parent_msg_id`, and two
-  logical events for one parent is a mismatch (§3.6.6).
+- **The one release is human, and it is final.** `responder reconcile --release-parent
+  <parent_msg_id> --reason <fixed reason> --evidence <the fresh read>` works only on a holder
+  that is `PARKED`, and only with a **fresh inbox read** recorded as the evidence: the
+  operator is asserting that the ack did not land, and that assertion is only as good as the
+  read behind it. It sets `slot_released=1` in the same statement that writes the audit
+  event, so the index entry disappears atomically, and it makes the holder terminal: the row
+  is **released**, and the late-ack reversal is refused from then on (§3.6.3), because a
+  human decision supersedes a margin re-read. Releasing a `COMPLETED` holder is refused: a
+  close happened, and a second close is not a repair. The verb targets the parent's unique
+  holder, names it in the audit, and errors when there are zero or two holders rather than
+  guessing.
+- **Retention never opens an unresolved slot.** An `autoclose=1` row with `slot_released=0`
+  and any state other than `COMPLETED` is **never pruned**: its slot is the only record that
+  a close may exist, and the events check cannot see a close that never happened. Only a
+  `COMPLETED` holder (an event exists) or a released holder (a human decided) may be pruned,
+  and only after `reserved_at + 24 h`. That is what makes "held until a human acts" true:
+  without it the slot would die at the same instant as the overdue alert, which is the moment
+  the ambiguity is least resolved.
+- **After a prune, the events carry the evidence, and the verifier knows the difference.** A
+  later carrier for a pruned parent may insert. `verify-receipts` reports two logical events
+  for one `parent_msg_id` as `duplicate_parent`, and it does not call an event whose row was
+  pruned after the horizon an orphan: orphan means "no row and the event is younger than the
+  retention horizon" (§3.6.6).
 
 **Step 7 — the guard.** §3.6.4.
 
@@ -1032,9 +1057,10 @@ without that value is a defect `verify-receipts` reports, not a close.
   half the readers see is worse than none: the journal row and the event carry
   `close_meaning`; `responder status --json` reports the counter as
   `autoclosed_acknowledged` rather than `autoclosed`; `verify-receipts` fails a close with
-  a missing or different value; §3.6.6's watch reads `close_meaning`; and the peer's
-  receipt carries the fixed detail `receipt_auto_closed`, which is the qualifier on the far
-  side. The inbox projection keeps `state=COMPLETED` and gains no field — it is a row
+  a missing or different value; §3.6.6's watch reads `close_meaning`; the `receipt autoclose`
+  alert repeats it in its text, so a reader of the alert is not left with `done`; and the
+  peer's receipt carries the fixed detail `receipt_auto_closed`, which is the qualifier on the
+  far side. The inbox projection keeps `state=COMPLETED` and gains no field — it is a row
   state, not a completion claim.
 - **What remains open is the protocol, not the design.** A fourth completion code
   (`acknowledged`) would put the distinction in the message instead of the journal, and it
@@ -1049,14 +1075,23 @@ unrecognised mode, a parse error, a contradictory helper response: park.
 #### 3.6.3 What the responder does, how it survives a crash, and when it waits
 
 Local states: `ACKING` (decision made, not yet acked) → `ACKED` → `COMPLETING` →
-`COMPLETED`; plus `RECONCILING`, entered only when the daemon's answer is unavailable
-after an ack or complete was attempted.
+`COMPLETED`; plus `RECONCILING`, entered in exactly two cases: the daemon's answer is
+unavailable after an ack or complete was attempted, **or a recovery re-run cannot read an
+input it has to read** (§3.6.7). The second case is why the state is defined in terms of
+evidence rather than in terms of attempts: a row whose parent read times out has not been
+acked, and parking it would dead-end the parent behind a permanent slot. `RECONCILING` is a
+wait with an owner and an alert; it is never a park, and it never completes on unreadable
+input.
 
-1. **One transaction**: insert `ACKING`, `autoclose=1`, `audited=0`,
-   `reason='receipt_auto_closed'`, `thread=<in_reply_to>`, `carrier`, `parent_msg_id`,
-   `guard_rule`, `claim`, `reserved_at`, the budget reservation and an `audit_intent`
-   row. `admitted=0`, so the answerer never picks the row (`work()` selects
-   `admitted=1`, `a2a_responder.py:583-593`).
+1. **One transaction**: insert `ACKING`, `autoclose=1`, `carrier`, `carrier_value`,
+   `close_meaning='acknowledged'`, `audited=0`, `reason='receipt_auto_closed'`,
+   `thread=<in_reply_to>`, `parent_msg_id`, `guard_rule`, `claim`, `reserved_at`,
+   `last_attempt_at=NULL`, the budget reservation and an `audit_intent` row. `admitted=0`, so
+   the answerer never picks the row (`work()` selects `admitted=1`,
+   `a2a_responder.py:583-593`). `close_meaning` is written **here**, with the decision, and
+   carried by the intent: every later completion path (the normal one, `TAKEN`+`OK`,
+   `ALREADY_COMPLETED`, the reversal) preserves the row's value rather than re-deriving it,
+   so a legitimate close cannot end up with `close_meaning_missing`.
 2. `ack` with the stored claim. `ack()` branches on `autoclose` **before** today's
    `not admitted -> rejected` rule, so the row becomes `ACKED` and `wake` is not set.
 3. `complete` with outcome `done` and `--text receipt_auto_closed`.
@@ -1117,13 +1152,21 @@ own mapping, so a stranded row cannot hide between the two paths:
 
 **Two guards against the race.** Every transition is a compare-and-swap, so a late result
 cannot overwrite a decision already made; and recovery touches a row only after an **age
-gate** of twice the ack timeout plus 30 s, measured on a monotonic clock, so it does not
-start while the original call can still be running. The gate bounds the client's view; it
+gate** of twice the ack timeout plus 30 s, measured on a monotonic clock from the row's
+`last_attempt_at` (or from `reserved_at` when no ack or complete was ever attempted), so it
+does not start while the original call can still be running. The gate is checked on **every**
+pass that would ack or complete, including a `RECONCILING` row re-probed several cycles
+later: finding the row `AVAILABLE` is not by itself permission to ack, it is permission to
+re-run the ladder once the gate has elapsed. The gate bounds the client's view; it
 cannot bound the daemon's handler, so a **park** gets one more read after a further margin:
 if that read shows `TAKEN` with our claim, the row moves `PARKED → ACKED` by CAS and
 completes, with an audit event recording the reversal. A park is therefore never the last
 word on a row whose ack landed late — which is what case 14(h) asserts, as an end state and
-not as an alert.
+not as an alert. **Unless a human has released the parent**: the reversal runs only while
+`slot_released=0`, because a release is a decision taken with a fresh read in hand, and a
+margin re-read is not a stronger fact. A reversal that is refused because the slot was
+released writes its own audit event naming the refusal, so the late ack is recorded rather
+than silently dropped.
 
 **The reversal's outcome is defined in every case, because the slot is the row's own.** The
 reversal is a state change on the holder, not a second insert, so it cannot lose a race for
@@ -1170,17 +1213,20 @@ Crash and ambiguity windows:
 #### 3.6.4 Ordering relative to the guard
 
 Order inside `receive()`: dedupe → **the person branch** → for a non-human row S7 `scan` →
-steps 1–5 → guard (step 7) → one transaction that enforces step 6 (the parent slot) then
+steps 1–5 (including 3b) → guard (step 7) → one transaction that enforces step 6 (the slot) then
 step 8 (the budget) → step 9.
 
 The person branch runs after dedupe and before the ladder, and it is decided on the
 resolver's answer for the sending node and agent — the same reading of the roster the
-responder already makes (`a2a_mem.py:52-75`), never on a field of the message, so a peer
-cannot declare itself human. A person takes today's path unchanged, including S7's human
-routing (§4.5) and the brain call for a marker; a person never enters the ladder, so a human
-marker cannot park with a `receipt_*` reason and case 9 holds by construction rather than by
-a veto list. D2 is an addendum for non-human senders; the branch is what makes that sentence
-true in the code and not only in the title.
+responder already makes (`a2a_mem.py:52-75`) — never on a field of the message. One honest
+qualification: the name it resolves is `from_agent`, which §3.6.1 shows is inside the signed
+envelope but not authenticated, so a peer with a valid key can assert a human name and reach
+the human path exactly as it can today. D2 neither widens nor narrows that. What the branch
+does is make the human path the *only* alternative to the ladder, so a human marker cannot be
+classified as a non-human receipt and parked: a person takes today's path unchanged, including
+S7's human routing (§4.5) and the brain call for a marker, and never enters the ladder. Case 9
+therefore holds by construction rather than by a veto list. D2 is an addendum for non-human
+senders; the branch is what makes that sentence true in the code and not only in the title.
 
 Step 6 is checked **after** the guard, not before it, because it is enforced by the same
 insert as the budget; a duplicate whose guard fails therefore reports the guard reason. The
@@ -1240,7 +1286,7 @@ First refusal wins, in ladder order:
 - a scanner refusal or L3 shape error on a non-human row → `scan_refused`; an unavailable
   scanner → `scan_unevaluable`; both with an empty body;
 - another claim holding the row → `receipt_claim_conflict`;
-- an exception inside steps 1–5 → `receipt_classify_error`;
+- an exception inside steps 1–5 or 3b → `receipt_classify_error`;
 - an in-flight decision parked by a rollback restart → `receipt_autoclose_off`; by a
   narrowed policy → `receipt_autoclose_policy`;
 - rows already PARKED — **no retroactive sweep** — and a node with the mode `off` behaves
@@ -1272,8 +1318,11 @@ grants nothing, and completes nothing (§3.6.2, meaning paragraph).
   close_meaning_missing: [...], reconcile: [...], pair_evidence: "unverified", since_inside_retention: bool}`.
   `duplicate_parent` is computed over **logical events** (`parent_msg_id`), not rows, so a
   purged first close is still caught as long as the event export is retained;
-  `close_meaning_missing` lists any `COMPLETED` autoclose row or event without
-  `acknowledged`; `since_inside_retention` is true when `--since` falls inside the 24 h
+  `close_meaning_missing` lists any `COMPLETED` autoclose row or event whose value is absent
+  **or is not `acknowledged`** — a wrong value is the same defect as a missing one;
+  `orphan_event` means an event with no row that is **younger than the retention horizon**,
+  because an event whose row was pruned after 24 h is an expected consequence of retention
+  and not a mismatch; `since_inside_retention` is true when `--since` falls inside the 24 h
   pruning horizon, and in that mode the duplicate check reports "partial" rather than a
   clean pass — the gate runs the full form with no `--since`.
 
@@ -1295,9 +1344,9 @@ the older parent (two carriers could share a parent if the slot were ever releas
 parent is not a key); the pair lives on the peer, so this node can prove the journal↔event
 set locally and can only report pair evidence as `unverified` without a peer read; and
 **`outcome=done` is not the meaning** — the close says the peer acknowledged the message, so
-the watch reads `close_meaning` and nothing else to decide whether a row is legitimate. The
-row also never moves its parent: the parent's own state is the peer's receipts and stays
-untouched (§3.6.2).
+the watch reads `close_meaning` for that question, and the state and audit rows for their own
+questions; no single row of the table is sufficient on its own. The row also never moves its
+parent: the parent's own state is the peer's receipts and stays untouched (§3.6.2).
 
 `verify-receipts` does the local half — set equality of closed `msg_id`s (older than five
 minutes) and logical event `msg_id`s, the `duplicate_parent` and `close_meaning_missing`
@@ -1311,7 +1360,7 @@ Alerts, each a fixed name with a fixed trigger:
 |---|---|---|
 | `receipt autoclose` | a close completed | per close |
 | `receipt guard unevaluable` | critical: an unusable guard verdict | per row, de-duplicated per hour |
-| `receipt autoclose mismatch` | `verify-receipts` finds a missing, orphan or duplicate-parent event, or a close without `close_meaning` | per run |
+| `receipt autoclose mismatch` | `verify-receipts` finds a missing, orphan or duplicate-parent event, or a close whose `close_meaning` is missing **or wrong** | per run |
 | `receipt reconcile` | a row entered `RECONCILING` | per row |
 | `receipt reconcile overdue` | a `RECONCILING` row older than 24 h | **re-fires every 6 h** until it resolves or a human parks it |
 | `receipt parent held` | a `PARKED` or waiting holder has occupied its parent slot for more than 60 min | **re-fires every 6 h** until the row settles or a human releases the parent (§3.6.2 step 6) |
@@ -1355,11 +1404,23 @@ watchdog built from a count would have missed three of these.
   Outcomes: every check passes and the mode is on → ack + complete (reusing the reservation
   and the slot); mode `off` → park `receipt_autoclose_off`; a policy input fails (carrier,
   pair, grant, roster) → park `receipt_autoclose_policy`; the parent no longer qualifies →
-  park `receipt_link_unverified`; the guard refuses → its own reason. A **read that fails** —
-  the parent's status call errors, times out or answers something that is not one object —
-  is not a policy failure and not a park: it goes to `RECONCILING` (§3.6.3), because
-  unreadable evidence is not evidence and, with a permanent slot, a park would dead-end the
-  parent for good;
+  park `receipt_link_unverified`; the guard refuses → its own reason.
+- **The rule that decides between waiting and parking, stated once because it applies to
+  every input: unavailable evidence waits, definite negative evidence parks.** A row that
+  already holds a slot must not be parked because a helper was down, so:
+  - parent status call errors, times out, answers more than one row, or answers something
+    that is not one object → **`RECONCILING`**;
+  - the guard helper is missing, exits 2, times out, or answers with a parse error →
+    **`RECONCILING`** (it is the same unavailability that would give
+    `receipt_guard_unevaluable` on the decision path, where no slot is held yet);
+  - the scanner is missing, exits 2, or times out → **`RECONCILING`**;
+  - and the definite answers park: guard exit 3 with a non-licensing rule → `receipt_guard_rule`,
+    guard exit 0 → `receipt_guard_allow`, scanner refusal → `scan_refused`, parent state
+    off the allow-list → `receipt_link_unverified`, **parent not found → `receipt_link_unverified`**
+    (the status call answered; the row it names does not exist, which is a fact and not a
+    read failure), body shape → `receipt_shape_invalid`.
+  The distinction is the one the whole design rests on: a park is a statement about the
+  message, and "the helper was restarting" is not a statement about the message.
 
 - inbox `TAKEN` and a claim-only probe returns `OK` → a processed receipt is already out:
   complete regardless of the flag. Ownership is proof; re-validating after the fact would
@@ -1376,7 +1437,7 @@ watchdog built from a count would have missed three of these.
 - **Data:** additive columns, one new table for the intent, a partial unique index for
   step 6, and two nullable outbox fields (§3.6.9). The journal gains `autoclose` (default
   `0`), `carrier`, `carrier_value`, `close_meaning`, `parent_msg_id`, `guard_rule`,
-  `reserved_at`, `audited` and `slot_released` (default `0`). Older binaries read the
+  `reserved_at`, `last_attempt_at`, `audited` and `slot_released` (default `0`). Older binaries read the
   database; the migration is additive and the responder degrades to "unknown class" if the
   columns are absent — verified at implementation time, since the outbox is read by the
   daemon too.
@@ -1407,24 +1468,24 @@ ack, and effects that happened before a fault are recorded, not asserted away.
 | 4 | `ACK`, `RECEIPT`; `ack`, `ACK `, `ACK.`, `ACK please`, `received`, a sentence; marker type + body `ACK` | `marker+literal` | first two CLOSE (carrier `literal`) with a granted pair; the rest `non-human sender`; marker+`ACK` → `receipt_shape_invalid` |
 | 5 | link: no `in_reply_to`, bad grammar, unknown id, receipt-kind parent, other-peer parent, `QUEUED`/`WAITING_PATH`/`IN_FLIGHT`/`UNPROCESSED`/`FAILED_UNDELIVERED`/**`FAILED_OUTCOME`/`REJECTED`/`BLOB_WAITING`**, unknown state, status error/timeout/malformed, multi-row answer, **missing** `content_type`/`content_type_known`, wrong-typed `content_type`, wrong-typed `content_type_known` (string `"true"`) | `marker` | `receipt_link_unverified` for every row |
 | 5b | parent `content_type_known=false` | `marker` | `receipt_l3_parent` |
-| 6 | each of the **six** states a parent can be seeded into that the ladder names, through the daemon (not by writing the journal): `ACCEPTED`, `PROCESSED`, `DONE` close; `FAILED_OUTCOME`, `REJECTED`, `BLOB_WAITING` do not | `marker` | three closes and three parks (`receipt_link_unverified`); the list is fixed here, and re-adding a state is a design change (§3.6.2 step 5), not a test adjustment |
-| 7 | undeclared pair; declared `operator` pair; roster overlap with a declared pair; empty map; map with an empty name; a `literal` grant for a name absent from `agents`; an unknown key in the entry | `marker` / `marker+literal` | first `receipt_sender_unverified`; `operator` and the overlap CLOSE; empty map, empty name, bad grant and unknown key park `receipt_sender_unverified` with the map refused at load |
+| 6 | each of the **six** states a parent can be seeded into that the ladder names: `ACCEPTED`, `PROCESSED`, `DONE` through the daemon; `FAILED_OUTCOME`, `REJECTED`, `BLOB_WAITING` **by store seed** if the daemon cannot produce them on a `msg.text` outbox row (a fixture that cannot be produced is seeded, never dropped) | `marker` | three closes and three parks (`receipt_link_unverified`); the list is fixed here, and re-adding a state is a design change (§3.6.2 step 5), not a test adjustment |
+| 7 | undeclared pair; declared `operator` pair (**marker**); roster overlap with a declared pair (**marker**); empty map (valid, grants nothing); map with an empty name; a `literal` grant for a name absent from `agents`; an unknown key in the entry | `marker` / `marker+literal` | first `receipt_sender_unverified`; `operator` and the overlap CLOSE with the marker carrier; the empty map parks `receipt_sender_unverified` and is **not** refused at load (an empty map is the shipped state); empty name, bad grant and unknown key are refused at load with `receipt agent nodes`, and every row then parks `receipt_sender_unverified` |
 | 8 | roster file unreadable | `marker` | no poll, no decision, no park; alert; row stays AVAILABLE |
 | 9 | human question; human marker; human pure acknowledgement (scanner exit 4) | `marker` | the person branch takes all three: unchanged path, brain called for the question and the marker, **zero** brain calls for the exit-4 acknowledgement, which is acked and DONE as §4.5 says; no `autoclose` row at all, so no `receipt_*` reason can appear on a human row |
 | 10 | non-human candidate: scan exit 2, missing, timeout, exit 1, exit 3, L3 shape error, **exit 4 with the mode on and an ordinary body** | `marker` | `scan_unevaluable` ×4, `scan_refused` ×2; all PARKED, empty body, zero ack, zero complete, audit and alert preserved; the exit-4 row is not a refusal and not a carrier, so it parks `non-human sender` with zero ack — the human exit-4 path is case 9 and the two must not be conflated |
 | 11 | guard: exit 2, missing, timeout, malformed, duplicate keys, missing `rule`, `rule` numeric, **an unknown key**, trailing garbage, exit 0, exit 0+DENY, exit 3+ALLOW, exit 3 with `R4`/`A5`/`R7`/`R6`/`R3` | `marker` | `receipt_guard_unevaluable` for unusable/contradictory/unknown-key, `receipt_guard_allow` for exit 0, `receipt_guard_rule` for loop rules; zero ack, zero complete |
-| 12 | **real** `a2a-mem` guard, pinned expectations: agent + marker document → exit 3, rule `R5`, **close expected**; agent + literal `ACK` → exit 3, rule `R2` **or** `R5`, **close expected**; `operator` + marker → **close expected**. The marker fixtures' parent is an informational message | `marker` / `marker+literal` | a park in any of the three is a **FAIL** and a design finding, recorded as such — a park is never counted as a pass |
-| 12b | **same literal reply, different parent**: the parent asks the peer for an authorization and the reply is a literal `ACK` from a granted pair | `marker+literal` | CLOSED with `close_meaning=acknowledged`; **zero approval records**, zero brain calls, the parent outbox row byte-identical, and the audit event carrying no verdict or approval language; a close that records approval, or a parent state change, is a **FAIL** |
+| 12 | **real** `a2a-mem` guard, pinned expectations: agent + marker document → exit 3, rule `R5`, **close expected**; agent + literal `ACK` from a **granted** pair → exit 3, rule `R2` **or** `R5`, **close expected**; `operator` + marker → **close expected**. The marker fixtures' parent is an informational message | `marker` / `marker+literal` | a park in any of the three is a **FAIL** and a design finding, recorded as such — a park is never counted as a pass. Without the grant the literal fixture parks `receipt_carrier_not_granted` by rule, which is case 1f, not this case |
+| 12b | **same reply, different parent**: the parent asks the peer for an authorization, and the reply is an exact acknowledgement — once as a literal `ACK` from a granted pair, once as the marker document from a declared pair | `marker+literal` / `marker` | both CLOSE with `close_meaning=acknowledged`; **zero approval records**, zero brain calls, the parent outbox row byte-identical, and the audit event carrying no verdict or approval language; a close that records approval, or a parent state change, is a **FAIL**. The marker arm needs no grant, so it is the arm that most needs this fixture |
 | 13 | crash windows: six transitions + lost append after the flag | `marker` | one COMPLETED, one pair, one logical event, brain 0; the lost append is re-exported by `maintenance()` |
 | 14 | recovery: (a) ack landed, local `ACKED` lost; (b) `ALREADY_COMPLETED` with `done`/`receipt_auto_closed`; (c) `ALREADY_COMPLETED` with `rejected`; (d) claim-only `CONFLICT`; (e) row expired; (f) row hidden as `rejected`; (g) the operator verb; (h) a late ack landing after a pre-ack park | `marker` | (a) COMPLETED; (b) COMPLETED; (c) RECONCILING + alert; (d) `receipt_claim_conflict` + alert; (e,f) RECONCILING + alert, no new ack/complete; (g) PARKED with the audit event and the fixed reason, and the parent slot **still held**; (h) **end state COMPLETED**, not PARKED: the post-park read sees our `TAKEN`, the reversal is audited, and a second carrier issued during the margin is refused by the slot, so the reversal cannot lose a race |
 | 15 | overdue: a `RECONCILING` row with the clock advanced 25 h | `marker` | `receipt reconcile overdue` fires, re-fires on the documented cadence, `responder status` shows the row, `verify-receipts` exits non-zero with the row in `reconcile` |
 | 16 | replay: same `msg_id` ×3; signed wrapper ×3 | `marker` | one close, one event, one pair, brain 0 |
-| 17 | parent slot: a second carrier with a fresh `msg_id` issued **concurrently**, **sequentially after the first close**, **after the first row parked**, and **after `reconcile --release-parent`**; a parent whose holder was pruned after the retention horizon | `marker` | concurrent and post-close: one close, the second parks `receipt_duplicate_parent`; post-park and post-release-refusal: `receipt_parent_held` (no close is proven); after a human release: the second closes, and `verify-receipts` reports `duplicate_parent` from the events — the index cannot see it, the events can |
+| 17 | parent slot, one expectation per fixture: (i) a second carrier **concurrent** with an `ACKING` holder; (ii) **after the first closed**; (iii) **after the holder parked**; (iv) **after `reconcile --release-parent`** (which requires a fresh read and makes the holder terminal); (v) a **pruned `COMPLETED` holder** and a later second close | `marker` | (i) `receipt_parent_held` — the holder has not closed yet, so no close is proven; (ii) `receipt_duplicate_parent`; (iii) `receipt_parent_held`; (iv) the second **closes**, and `verify-receipts` stays clean because the released holder never wrote an event — a `duplicate_parent` here would be a defect; (v) the second closes and `verify-receipts` reports `duplicate_parent` from the two events, which is the only fixture where two closes for one parent can exist |
 | 18 | mode `off`: an unrecognised mode value; a receipt-shaped row; a non-human row at scan exit 3; exit 2; exit 4 | `off` | today's behaviour for receipt-shaped rows; one start-up alert for the unknown value, once; the exit-3 and exit-2 non-human rows **park** (`scan_refused`, `scan_unevaluable`, empty body) because the scan routing is mode-independent; the exit-4 non-human row gets **no ack** and parks `non-human sender`, because the ladder does not run with the mode off |
-| 19 | rollback, every re-checked input: `ACKING`+`AVAILABLE` with `off`; `ACKING`+our `TAKEN` with `off`; mode narrowed `marker+literal`→`marker`; pair removed; **literal grant revoked**; **parent state now `REJECTED`**; **parent state read fails**; **guard now `unevaluable`**; **guard now `ALLOW`**; **a scan rule added by the restart would now refuse the carrier** | both | `receipt_autoclose_off`; COMPLETED; `receipt_autoclose_policy`; `receipt_autoclose_policy`; `receipt_autoclose_policy`; `receipt_link_unverified`; **RECONCILING**, not a park (unreadable evidence); `receipt_guard_unevaluable`; `receipt_guard_allow`; `scan_refused` |
+| 19 | rollback, one expectation per input: `ACKING`+`AVAILABLE` with `off`; `ACKING`+our `TAKEN` with `off`; mode narrowed `marker+literal`→`marker`; pair removed; **literal grant revoked**; **parent state now `REJECTED`**; **parent not found**; **parent read fails**; **guard exit 2 / missing / timeout**; **guard `ALLOW`**; **scanner unavailable**; **a scan rule added by the restart now refuses the carrier**; then a waiting row retried after the gate | both | `off` → `receipt_autoclose_off`; `TAKEN` → COMPLETED; narrowed mode → `_policy`; pair removed → `_policy`; grant revoked → `_policy`; parent `REJECTED` → `receipt_link_unverified`; parent not found → `receipt_link_unverified`; parent read fails → **`RECONCILING`**; guard exit 2 / missing / timeout → **`RECONCILING`** each; guard `ALLOW` → `receipt_guard_allow`; scanner unavailable → **`RECONCILING`**; scan rule refuses → `scan_refused`; and a retried `RECONCILING` row does **not** ack before the age gate, then completes once the input answers |
 | 20 | budget: 21 reserved closes to peer P (distinct parents), completions delayed, restart mid-run; a second peer Q closing concurrently; a P row in `RECONCILING` **that completes after 70 minutes**; a budget refusal | `marker` | P: 20 counted (an open `RECONCILING` row included; a row that completes after 70 min still counted inside its own hour, so the cap cannot be exceeded after the fact), 21st `receipt_budget` with `autoclose=0` and **no parent slot taken**; Q unaffected by P's count; the reconciling row still occupies its slot |
 | 21 | vetoes: marker + `payload_refs` → `blobs`; marker + `kind=file`; a **well-formed** L3-typed row injected; a marker reply whose parent is L3; parent row written before the migration | `marker` | first two `non-human sender`; L3 row `non-human sender`; L3 parent `receipt_l3_parent`; pre-migration parent `receipt_l3_parent` |
-| 22 | watch fixtures: one event deleted; one close with no `close_meaning`; a JSON event with a different `close_meaning`; two logical events with one `parent_msg_id` (the second created after the first row was pruned); one pair missing; `--since` inside the 24 h retention horizon | `marker` | `verify-receipts` exits non-zero naming the `msg_id` with no event and listing `close_meaning_missing`, `duplicate_parent` and `since_inside_retention=true` with the duplicate check reported as partial; `pair_evidence=unverified`; the missing pair is asserted by the peer recorder |
+| 22 | watch fixtures: one event deleted; one close with no `close_meaning`; a JSON event with a different `close_meaning`; two logical events with one `parent_msg_id` (the second created after the first row was pruned at the horizon); **a legitimate single event whose row was pruned after the horizon**; an event with no row younger than the horizon; one pair missing; `--since` inside the 24 h retention horizon | `marker` | `verify-receipts` exits non-zero naming the `msg_id` with no event and listing `close_meaning_missing` (absent **and** wrong value), `duplicate_parent`, `orphan_event` (only the young one) and `since_inside_retention=true` with the duplicate check reported as partial; the pruned-after-horizon event is **not** an orphan and the legitimate pruned close does not fail the run; `pair_evidence=unverified`; the missing pair is asserted by the peer recorder |
 | 23 | Go: receipt ingest; status projection for a sent row; a pre-migration row; an S1-promoted reply; the inbox projection | — | no inbox row, outbox advances, no receipt emitted; both class fields always present; pre-migration `known=false`; **stored class equals the wire class for the promoted reply**; **no claim value appears anywhere in the projection** |
 
 A11's PASS is every bench case 1–22 including their sub-cases — **every variant named in a
@@ -1487,10 +1548,16 @@ a failure looks like.
   the protocol has three completion codes, so a consumer that reads only the outcome sees a
   close it could mistake for completion. `close_meaning` and the enumerated read sites
   (§3.6.6) are the qualification, and a fourth code is **Q10**.
-- **The slot is permanent until a human acts.** A parent whose holder parked can be
-  dead-ended; the answer is a human release verb, a 60-minute aging alert and a fresh
-  message from the sender, not an automatic release. An automatic release is the failure mode
-  the slot exists to prevent, so its absence is deliberate.
+- **The slot is permanent until a human acts.** A parent whose holder parked stays held: the
+  row is never pruned while it is unresolved, the aging alert fires at 60 minutes, and only
+  `reconcile --release-parent` (with a fresh read) frees it. An automatic release is the
+  failure mode the slot exists to prevent, so its absence is deliberate — and the price is
+  that a parked holder also keeps its budget occupancy until it settles, which is visible on
+  `responder status` and bounded by the same human verb.
+- **A released holder is final.** Once the operator has released a parent, a late
+  acknowledgement that would have reversed the park is refused and audited rather than
+  completing. The human's fresh read is treated as the strongest evidence available; if it was
+  wrong, the audit names it, and the cost is a close that did not happen rather than two.
 - **The literal grant is a standing statement about a peer.** One grant covers every future
   parent that peer confirms, including one where a one-word ACK answers an authorization
   question. Nothing at runtime re-derives whether that reply was an answer; the protection is
@@ -1513,10 +1580,11 @@ a failure looks like.
   would dead-end the parent behind a permanent slot. This is deliberate: the ladder is a
   decision path, and a decision path that retries on an unreadable input is a decision path
   that waits on a hostile sender's timing.
-- **A purged holder.** After the 24 h retention horizon a close's row can be pruned, and a
-  later carrier for the same parent may insert. The two-cases-one-parent condition is then
-  visible only in the event export, which is why `verify-receipts` checks events and why the
-  gate runs the full form.
+- **A purged holder.** Only a `COMPLETED` or released holder can be pruned, and only after
+  24 h. A later carrier for the same parent may then insert, so the two-events-one-parent
+  condition is possible in that one case; it is visible only in the event export, which is why
+  `verify-receipts` checks events and why the gate runs the full form. An unresolved holder is
+  never pruned, so the case cannot arise while the ambiguity is live.
 - **A scanner rule added later** is not applied retroactively to rows already decided; the
   recovery path re-scans its own row, but a completed close is not reopened.
 - **Outage.** A daemon outage delays reconciliation and export; the row waits in
@@ -2244,3 +2312,22 @@ a peer exceed the cap. **Q10** (a fourth completion code, raised by Warden) is o
 Captain. Per-finding dispositions and the verbatim gist of every comment are in
 `docs/design/a2a-program-v0.1-d2-dispositions.md`. **No approval is claimed**: round 18 is the
 closure pass on revision 19.
+
+**Revision 20 / D2 round 18 (the last round).** Round 18 re-reviewed revision 19
+(`727d897bbb56` Claude Code, `b5a2fb71210b` Codex, Warden not re-asked). Both lanes returned
+CHANGES_REQUIRED and **both closed B2, B3 and B5**; both left B1 and B4 open on the same two
+holes, described the same way from different angles: a prune could still open a slot while the
+ambiguity was live, the release verb could race the late-ack reversal, and "unreadable input
+waits" was applied to the parent read but not to the guard or the scanner. Claude Code also
+found the expected cells of case 17 and case 19 internally wrong, and Codex found that a
+`COMPLETED` row whose event had been pruned would be classified as an orphan. Revision 20
+answers all of it: unresolved autoclose rows are never pruned; `--release-parent` needs a fresh
+read, makes the holder final, and the reversal is refused afterwards with its own audit event;
+the index predicate names `slot_released`; the wait/park rule is one stated rule applied to
+every input, with parent-not-found as definite negative evidence; `RECONCILING` was redefined
+to admit a pre-ack row; the age gate is checked on every retry; `close_meaning` is written with
+the decision and preserved by every completion path; case 6 allows store-seeded fixtures for
+states the daemon cannot produce on a `msg.text` row. **The hard stop was honoured: no round
+19 was run.** Two rounds of review after the brief is what the brief allowed, and the lanes
+did not approve revision 20 in this round, so what stands open is recorded as a decision for
+Captain in `docs/design/a2a-program-v0.1-d2-decision.md` rather than revised again.
