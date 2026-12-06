@@ -35,6 +35,8 @@ func runMcp(args []string, stdout, stderr io.Writer) error {
 	dd := fs.String("data-dir", def, "data directory")
 	tokenFile := fs.String("token-file", os.Getenv("A2A_MCP_TOKEN_FILE"), "bearer token file naming the agent this server speaks for (required)")
 	principal := fs.String("principal", "", "the principal the bearer must name: agent:<node>/<name> (required)")
+	var attachRoots stringList
+	fs.Var(&attachRoots, "attach-root", "directory an attachment may be read from (repeatable; omit to disable attach)")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
@@ -45,11 +47,12 @@ func runMcp(args []string, stdout, stderr io.Writer) error {
 		return errors.New("--principal is required: the bearer must name agent:<node>/<name>, and the server refuses to start when it does not")
 	}
 	err := mcp.Serve(os.Stdin, stdout, mcp.Options{
-		DataDir:   *dd,
-		TokenFile: strings.TrimSpace(*tokenFile),
-		Principal: strings.TrimSpace(*principal),
-		Version:   Version,
-		Stderr:    stderr,
+		DataDir:     *dd,
+		TokenFile:   strings.TrimSpace(*tokenFile),
+		Principal:   strings.TrimSpace(*principal),
+		AttachRoots: attachRoots,
+		Version:     Version,
+		Stderr:      stderr,
 	})
 	// The refusal is one line even when a path in it is not: a newline in a
 	// file name would otherwise turn one sentence into a second stderr line
@@ -73,3 +76,14 @@ type oneLineError struct {
 
 func (e oneLineError) Error() string { return e.msg }
 func (e oneLineError) Unwrap() error { return e.err }
+
+// stringList is a repeatable string flag. Go's flag package calls Set once per
+// occurrence, so --attach-root a --attach-root b accumulates both.
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}

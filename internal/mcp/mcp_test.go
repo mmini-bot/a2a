@@ -38,6 +38,12 @@ type fakeNode struct {
 	inboxStatus int
 	foreign     map[string]bool
 	ackCalls    int
+	sendCalls   int
+	// sendStatus/sendCode/sendMsg make the fake refuse a send the way the
+	// daemon would, so a refusal's passthrough can be asserted.
+	sendStatus int
+	sendCode   string
+	sendMsg    string
 	// token is the only bearer this daemon accepts. Every route checks it,
 	// so a passing tool test is evidence that the tool sent the agent
 	// bearer and not something else.
@@ -176,7 +182,13 @@ func (f *fakeNode) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	f.lastSend = &req
+	f.sendCalls++
+	status, code, msg := f.sendStatus, f.sendCode, f.sendMsg
 	f.mu.Unlock()
+	if status != 0 {
+		writeErr(w, status, code, msg)
+		return
+	}
 	writeJSON(w, http.StatusOK, localapi.SendResponse{MsgID: "m-sent"})
 }
 
@@ -288,14 +300,27 @@ func toolOutcome(t *testing.T, frame map[string]any) (isError bool, text string)
 func TestCompleteSuccess(t *testing.T) {
 	f, opts := newFakeNode(t)
 	f.messages["m-1"] = &localapi.Message{MsgID: "m-1", State: "TAKEN"}
+	f.inbox = []localapi.Message{{MsgID: "m-1", State: "AVAILABLE"}}
+	script := fakeHelper(t, "echo ALLOW")
+	t.Setenv("A2A_GUARD_CMD", script)
 
-	frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_complete", map[string]any{
-		"msg_id": "m-1", "outcome": "done", "text": "all tests pass",
-	}))
-	if len(frames) != 1 {
-		t.Fatalf("got %d frames, want 1", len(frames))
+	frames, _ := runFrames(t, opts,
+		toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-1", "check_text": "all tests pass"}),
+		toolCallFrame(t, 2, "a2a_send", map[string]any{"to": "b", "in_reply_to": "m-1", "text": "all tests pass"}),
+		toolCallFrame(t, 3, "a2a_complete", map[string]any{
+			"msg_id": "m-1", "outcome": "done", "text": "all tests pass",
+		}),
+	)
+	if len(frames) != 3 {
+		t.Fatalf("got %d frames, want 3", len(frames))
 	}
-	isErr, text := toolOutcome(t, frames[0])
+	if isErr, text := toolOutcome(t, frames[0]); isErr {
+		t.Fatalf("guard failed: %s", text)
+	}
+	if isErr, text := toolOutcome(t, frames[1]); isErr {
+		t.Fatalf("guarded reply failed: %s", text)
+	}
+	isErr, text := toolOutcome(t, frames[2])
 	if isErr {
 		t.Fatalf("completion was reported as a tool error: %s", text)
 	}
@@ -314,7 +339,8 @@ func TestCompleteSuccess(t *testing.T) {
 	// Empty text is refused before the daemon is asked: a completion without
 	// a conclusion is a second ack, which is the bug this tool exists to end.
 	f.messages["m-2"] = &localapi.Message{MsgID: "m-2", State: "TAKEN"}
-	frames, _ = runFrames(t, opts, toolCallFrame(t, 2, "a2a_complete", map[string]any{
+	f.inbox = append(f.inbox, localapi.Message{MsgID: "m-2", State: "AVAILABLE"})
+	frames, _ = runFrames(t, opts, toolCallFrame(t, 4, "a2a_complete", map[string]any{
 		"msg_id": "m-2", "outcome": "done", "text": "   ",
 	}))
 	isErr, text = toolOutcome(t, frames[0])
@@ -327,9 +353,13 @@ func TestCompleteSuccess(t *testing.T) {
 }
 
 func TestCompleteUnknownID(t *testing.T) {
-	_, opts := newFakeNode(t)
+	f, opts := newFakeNode(t)
+	// The row is in the bearer's inbox (so the ownership check passes) but
+	// the fake daemon has no such message to complete. A rejected completion
+	// with empty text needs no ALLOW, so the daemon's 404 is what is tested.
+	f.inbox = []localapi.Message{{MsgID: "ghost-42", State: "AVAILABLE"}}
 	frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_complete", map[string]any{
-		"msg_id": "ghost-42", "outcome": "failed", "text": "nothing to close",
+		"msg_id": "ghost-42", "outcome": "rejected", "text": "",
 	}))
 	isErr, text := toolOutcome(t, frames[0])
 	if !isErr {
@@ -343,17 +373,25 @@ func TestCompleteUnknownID(t *testing.T) {
 func TestCompleteTwice(t *testing.T) {
 	f, opts := newFakeNode(t)
 	f.messages["m-1"] = &localapi.Message{MsgID: "m-1", State: "TAKEN"}
-	call := toolCallFrame(t, 1, "a2a_complete", map[string]any{
+	f.inbox = []localapi.Message{{MsgID: "m-1", State: "AVAILABLE"}}
+	script := fakeHelper(t, "echo ALLOW")
+	t.Setenv("A2A_GUARD_CMD", script)
+	call := toolCallFrame(t, 3, "a2a_complete", map[string]any{
 		"msg_id": "m-1", "outcome": "done", "text": "finished",
 	})
-	frames, _ := runFrames(t, opts, call, strings.Replace(call, `"id":1`, `"id":2`, 1))
-	if len(frames) != 2 {
-		t.Fatalf("got %d frames, want 2", len(frames))
+	frames, _ := runFrames(t, opts,
+		toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-1", "check_text": "finished"}),
+		toolCallFrame(t, 2, "a2a_send", map[string]any{"to": "b", "in_reply_to": "m-1", "text": "finished"}),
+		call,
+		strings.Replace(call, `"id":3`, `"id":4`, 1),
+	)
+	if len(frames) != 4 {
+		t.Fatalf("got %d frames, want 4", len(frames))
 	}
-	if isErr, text := toolOutcome(t, frames[0]); isErr {
+	if isErr, text := toolOutcome(t, frames[2]); isErr {
 		t.Fatalf("first completion failed: %s", text)
 	}
-	isErr, text := toolOutcome(t, frames[1])
+	isErr, text := toolOutcome(t, frames[3])
 	if !isErr {
 		t.Fatalf("second completion was reported as success: %q", text)
 	}
@@ -384,15 +422,18 @@ func TestGuardVerdicts(t *testing.T) {
 		f.inbox = []localapi.Message{{MsgID: "m-9", State: "AVAILABLE"}}
 		dir := opts.DataDir
 		argsFile := filepath.Join(t.TempDir(), "args")
+		stdinFile := filepath.Join(t.TempDir(), "stdin")
 		script := fakeHelper(t, `printf '%s\n' "$@" > "$ARGS_FILE"
+cat > "$STDIN_FILE"
 echo ALLOW`)
 		t.Setenv("A2A_GUARD_CMD", script)
 		t.Setenv("ARGS_FILE", argsFile)
+		t.Setenv("STDIN_FILE", stdinFile)
 		t.Setenv("A2A_MEM_DB", "/tmp/guard-memory.db")
 
+		const draft = "here is the answer"
 		frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_guard", map[string]any{
-			"msg_id": "m-9", "check_text": "here is the answer",
-			"cap": 5, "window_minutes": 30, "max_turn": 2,
+			"msg_id": "m-9", "check_text": draft,
 		}))
 		isErr, text := toolOutcome(t, frames[0])
 		if isErr {
@@ -401,17 +442,31 @@ echo ALLOW`)
 		if text != "ALLOW" {
 			t.Fatalf("allow text = %q, want ALLOW", text)
 		}
-		got, err := os.ReadFile(argsFile)
+		raw, err := os.ReadFile(argsFile)
 		if err != nil {
 			t.Fatalf("helper did not record its arguments: %v", err)
 		}
-		joined := string(got)
+		joined := string(raw)
 		for _, want := range []string{"guard", "--msg-id", "m-9", "--data-dir", dir,
-			"--db", "/tmp/guard-memory.db", "--cap", "5", "--window-minutes", "30",
-			"--max-turn", "2", "--check-text", "here is the answer"} {
+			"--db", "/tmp/guard-memory.db", "--check-text-file", "-"} {
 			if !strings.Contains(joined, want) {
 				t.Fatalf("helper args %q do not contain %q", joined, want)
 			}
+		}
+		for _, line := range strings.Split(joined, "\n") {
+			if line == "--check-text" {
+				t.Fatalf("the draft was passed on argv: %q", joined)
+			}
+		}
+		if strings.Contains(joined, draft) {
+			t.Fatalf("the draft appears in the helper argv: %q", joined)
+		}
+		gotStdin, err := os.ReadFile(stdinFile)
+		if err != nil {
+			t.Fatalf("helper did not record stdin: %v", err)
+		}
+		if string(gotStdin) != draft {
+			t.Fatalf("helper stdin = %q, want the exact draft %q", gotStdin, draft)
 		}
 	})
 
@@ -421,7 +476,7 @@ echo ALLOW`)
 		script := fakeHelper(t, `echo 'DENY R6: budget spent for thread t-3'
 exit 3`)
 		t.Setenv("A2A_GUARD_CMD", script)
-		frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-9"}))
+		frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-9", "check_text": "a draft"}))
 		isErr, text := toolOutcome(t, frames[0])
 		if !isErr {
 			t.Fatalf("DENY came back as a success: %q", text)
@@ -437,12 +492,12 @@ exit 3`)
 		script := fakeHelper(t, `echo 'message store not found under /nope' >&2
 exit 2`)
 		t.Setenv("A2A_GUARD_CMD", script)
-		frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-9"}))
+		frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-9", "check_text": "a draft"}))
 		isErr, text := toolOutcome(t, frames[0])
 		if !isErr {
 			t.Fatalf("exit 2 came back as permission: %q", text)
 		}
-		if !strings.HasPrefix(text, "guard could not be evaluated: ") || !strings.Contains(text, "message store not found") {
+		if !strings.Contains(text, "GUARD_UNEVALUABLE") || !strings.Contains(text, "message store not found") {
 			t.Fatalf("unevaluable text = %q", text)
 		}
 	})
@@ -452,7 +507,7 @@ exit 2`)
 		f.inbox = []localapi.Message{{MsgID: "m-9", State: "AVAILABLE"}}
 		missing := filepath.Join(t.TempDir(), "no-such-a2a-mem")
 		t.Setenv("A2A_GUARD_CMD", missing)
-		frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-9"}))
+		frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-9", "check_text": "a draft"}))
 		isErr, text := toolOutcome(t, frames[0])
 		if !isErr {
 			t.Fatalf("missing helper came back as permission: %q", text)
@@ -470,7 +525,7 @@ func TestGuardDenyIsToolErrorNotTransportError(t *testing.T) {
 exit 3`)
 	t.Setenv("A2A_GUARD_CMD", script)
 	frames, _ := runFrames(t, opts,
-		toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-9"}),
+		toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-9", "check_text": "a draft"}),
 		`{"jsonrpc":"2.0","id":2,"method":"no/such/method"}`,
 	)
 	if len(frames) != 2 {
@@ -506,7 +561,7 @@ echo ALLOW`)
 	frames, stderr := runFrames(t, opts,
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
-		toolCallFrame(t, 3, "a2a_guard", map[string]any{"msg_id": "m-9"}),
+		toolCallFrame(t, 3, "a2a_guard", map[string]any{"msg_id": "m-9", "check_text": "a draft"}),
 	)
 	if len(frames) != 3 {
 		t.Fatalf("got %d frames, want 3 (one per request): %v", len(frames), frames)

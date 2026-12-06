@@ -38,6 +38,10 @@ const (
 	// exit 8 POLICY_REFUSED; nothing is queued for either.
 	CodeL3PayloadForbidden   = "L3_PAYLOAD_FORBIDDEN"
 	CodeL3ReceiverUnverified = "L3_RECEIVER_UNVERIFIED"
+	// CodeAttachDenied: an attachment path is outside every configured attach
+	// root, has a symlink or '..' component, is not a regular single-linked
+	// file, or attachments are disabled. HTTP 403.
+	CodeAttachDenied = "ATTACH_DENIED"
 )
 
 // Error is the JSON error body.
@@ -67,8 +71,18 @@ type SendRequest struct {
 	DeadlineS   int64  `json:"deadline_s,omitempty"`
 	RequirePath bool   `json:"require_path,omitempty"`
 	// Attach is a local file path; the daemon stores it as a blob and the
-	// envelope references it (SPEC 6).
+	// envelope references it (SPEC 6). The daemon confines it to
+	// A2A_ATTACH_ROOT and opens it once, without following a symlink.
 	Attach string `json:"attach,omitempty"`
+	// AttachData is the attachment's bytes, base64, for a client that has
+	// already opened the file under its own confinement (the MCP server).
+	// The daemon writes a temp file, fsyncs, hashes and stores it; it never
+	// opens a path. At most attach.MaxBytes decoded. Mutually exclusive with
+	// Attach.
+	AttachData string `json:"attach_data,omitempty"`
+	// AttachName is the leaf name for AttachData. It is a display name only;
+	// the store is content-addressed.
+	AttachName string `json:"attach_name,omitempty"`
 	// DataClass is the sender's declared class of the payload (ARCH-342):
 	// empty (unclassified), L0, L1, L2 or L3. Anything else is BAD_REQUEST.
 	// L3 selects the reference-only branch; declared L0-L2 do not switch it
@@ -249,6 +263,10 @@ type Message struct {
 	// message became readable and how long it has waited (batch twenty-four).
 	ReadableAt string `json:"readable_at,omitempty"`
 	AgeS       int64  `json:"age_s,omitempty"`
+	// Redacted is set by the MCP server, never by the daemon, when a row
+	// carries an L3 marker whose body does not match that marker's shape.
+	// Text is then empty: a malformed L3 body is not shown to a model.
+	Redacted string `json:"redacted,omitempty"`
 }
 
 // MaxInboxWaitS is the longest GET /local/v1/inbox?wait= may block. A longer

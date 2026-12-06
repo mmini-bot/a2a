@@ -117,6 +117,7 @@ func newReachNodeWith(t *testing.T, id, coordPub string, listening bool) *reachN
 		fatal:       make(chan error, 4), peers: map[string]*peer{}, conns: newConnTracker(),
 		blobs: newBlobState(), xlog: newExchangeLog(),
 	}
+	n.attach = nodeAttachPolicy(n.log)
 	ctx, cancel := context.WithCancel(context.Background())
 	n.ctx = ctx
 	var srv *http.Server

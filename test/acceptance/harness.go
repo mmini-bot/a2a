@@ -213,6 +213,10 @@ type Bench struct {
 type PairOptions struct {
 	ListenA, ListenB bool
 	EnvA, EnvB       []string
+	// AttachRoot is the daemon's A2A_ATTACH_ROOT. Empty means the bench
+	// directory, which is where most tests write their file sources; a test
+	// that writes its source elsewhere states that directory here.
+	AttachRoot string
 	// SealA makes inbound to A really unreachable (T2): A's roster entry
 	// advertises a loopback port with no listener, and A's own listener binds
 	// an ephemeral port (127.0.0.1:0) that is never recorded anywhere, so no
@@ -304,8 +308,12 @@ func NewLocalBench(t *testing.T, o PairOptions) *Bench {
 		keyArgs = append(keyArgs, "--mate-key", strings.TrimSpace(string(mo)), "--recovery-key", strings.TrimSpace(string(oo)))
 		signArgs = append(signArgs, "--mate-key", mateFile)
 	}
+	root := o.AttachRoot
+	if root == "" {
+		root = dir
+	}
 	mk := func(name string, listen bool, env []string) *Host {
-		h := &Host{t: t, Name: name, Dir: filepath.Join(dir, name), API: freePort(t), Env: env}
+		h := &Host{t: t, Name: name, Dir: filepath.Join(dir, name), API: freePort(t), Env: withAttachRoot(env, root)}
 		args := append([]string{"init", "--data-dir", h.Dir, "--node", name, "--api", h.API}, keyArgs...)
 		if name == "a" && o.DetourA {
 			h.Listen, h.Advertised = freePort(t), freePort(t)
@@ -526,4 +534,18 @@ func copyDir(src, dst string) error {
 		_, err = io.Copy(out, in)
 		return err
 	})
+}
+
+// withAttachRoot gives the bench daemon one attachment root: the bench
+// directory. Path attachments are disabled by default (design section 2.8),
+// and every file test writes its source inside the bench; an explicit
+// A2A_ATTACH_ROOT in the caller's environment wins so a test can still
+// exercise a different root or none.
+func withAttachRoot(env []string, dir string) []string {
+	for _, e := range env {
+		if strings.HasPrefix(e, "A2A_ATTACH_ROOT=") {
+			return env
+		}
+	}
+	return append(env, "A2A_ATTACH_ROOT="+dir)
 }

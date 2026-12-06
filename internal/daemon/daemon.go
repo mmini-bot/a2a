@@ -143,6 +143,9 @@ type Node struct {
 	// l3 is this node's L3 allow-lists (ARCH-342). Both default empty, which
 	// refuses every L3 send: the operator opts in.
 	l3 l3Policy
+	// attach holds the resolved A2A_ATTACH_ROOT roots for operator path
+	// attachments. Empty means path attachments are disabled.
+	attach attachPolicy
 
 	ctx   context.Context
 	wg    sync.WaitGroup
@@ -350,7 +353,8 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 		outSem: make(chan struct{}, exchange.MaxOutboundSessions), inSem: make(chan struct{}, exchange.MaxInboundSessions),
 		fatal: make(chan error, 4), peers: map[string]*peer{}, conns: newConnTracker(),
 		blobs: newBlobState(), xlog: newExchangeLog(), probes: &probeWatch{first: map[string]bool{}},
-		l3: nodeL3Policy(logger),
+		l3:     nodeL3Policy(logger),
+		attach: nodeAttachPolicy(logger),
 	}
 	n.conns.log = logger
 	if n.blobs.faultChunk >= 0 {

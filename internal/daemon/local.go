@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/attach"
 	"github.com/mmini-bot/a2a/internal/blob"
 	"github.com/mmini-bot/a2a/internal/doctor"
 	"github.com/mmini-bot/a2a/internal/envelope"
@@ -344,12 +346,21 @@ func statusForCode(code string) int {
 		return http.StatusInternalServerError
 	case localapi.CodeL3PayloadForbidden, localapi.CodeL3ReceiverUnverified:
 		return http.StatusUnprocessableEntity
+	case localapi.CodeAttachDenied:
+		return http.StatusForbidden
 	}
 	return http.StatusBadRequest
 }
 
 func decode(r *http.Request, v any) error {
-	if err := json.NewDecoder(io.LimitReader(r.Body, 2*envelope.MaxInlinePayload)).Decode(v); err != nil {
+	return decodeLimit(r, v, 2*envelope.MaxInlinePayload)
+}
+
+// decodeLimit is decode with an explicit body bound. The send endpoint needs a
+// larger one because attach_data carries up to 8 MiB base64-encoded; every
+// other endpoint keeps the inline limit.
+func decodeLimit(r *http.Request, v any, limit int64) error {
+	if err := json.NewDecoder(io.LimitReader(r.Body, limit)).Decode(v); err != nil {
 		// A syntax error names the byte offset, never the byte: the body may
 		// hold anything, including a value this node must not repeat.
 		var se *json.SyntaxError
@@ -363,7 +374,10 @@ func decode(r *http.Request, v any) error {
 
 func (n *Node) apiSend(r *http.Request) (any, error) {
 	var req localapi.SendRequest
-	if err := decode(r, &req); err != nil {
+	// attach_data is up to 8 MiB of bytes, which is roughly 10.7 MiB once
+	// base64-encoded. The body bound must cover that before JSON decoding
+	// reads it; every other endpoint keeps the inline limit.
+	if err := decodeLimit(r, &req, int64(attach.MaxBytes)*4/3+(64<<10)); err != nil {
 		return nil, err
 	}
 	if req.FromAgent != "" && req.FromAgent != agentOf(r) {
@@ -379,8 +393,12 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 	switch {
 	case !envelope.ValidKind(kind) || kind == envelope.KindReceipt:
 		return nil, apiErr(localapi.CodeBadRequest, "kind %q cannot be sent in slice 1", kind)
-	case kind == envelope.KindFile && req.Attach == "":
-		return nil, apiErr(localapi.CodeBadRequest, "kind file needs --attach <path>")
+	case req.AttachData != "" && req.Attach != "":
+		return nil, apiErr(localapi.CodeBadRequest, "attach and attach_data are mutually exclusive: send one attachment")
+	case req.AttachData != "" && kind != envelope.KindFile:
+		return nil, apiErr(localapi.CodeBadRequest, "attach_data is an attachment: kind must be file")
+	case kind == envelope.KindFile && req.Attach == "" && req.AttachData == "":
+		return nil, apiErr(localapi.CodeBadRequest, "kind file needs --attach <path> or attach_data")
 	case len(req.Text) > envelope.MaxInlinePayload:
 		return nil, apiErr(localapi.CodeTooLarge, "payload %d bytes exceeds the 256 KiB inline limit", len(req.Text))
 	}
@@ -456,14 +474,50 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 	// of it: a retry computes "now + duration" again and must still be the
 	// same message. The hash is taken before the blob is stored so a conflict
 	// does not write a new outbox row or replace the original body.
+	// The attachment is resolved once, here, before anything is written. L3
+	// traffic was refused above (an L3 message may not carry bytes), so this
+	// point is reachable only for non-L3 messages. attach_data is already in
+	// memory; a path is opened under A2A_ATTACH_ROOT with the no-symlink walk
+	// and the same descriptor is hashed and stored - no second open.
+	var attachBytes []byte
+	var attachFile *os.File
+	attachName := ""
+	switch {
+	case req.AttachData != "":
+		b, derr := base64.StdEncoding.DecodeString(req.AttachData)
+		if derr != nil {
+			return nil, apiErr(localapi.CodeBadRequest, "attach_data is not valid base64")
+		}
+		if len(b) == 0 {
+			return nil, apiErr(localapi.CodeBadRequest, "attach_data is empty")
+		}
+		if len(b) > attach.MaxBytes {
+			return nil, apiErr(localapi.CodeTooLarge, "attachment is %d bytes; the limit is %d", len(b), attach.MaxBytes)
+		}
+		attachBytes = b
+		attachName = safeAttachName(req.AttachName)
+	case req.Attach != "":
+		f, oerr := attach.OpenMax(n.attach.roots, req.Attach, blob.MaxSize)
+		if oerr != nil {
+			return nil, apiErr(localapi.CodeAttachDenied, "%s", attachRefusal(oerr))
+		}
+		attachFile = f
+		defer f.Close()
+		attachName = safeAttachName(f.Name())
+	}
 	payloadHash := envelope.PayloadHash([]byte(req.Text))
 	var hashes []string
-	if req.Attach != "" {
-		hash, _, err := blob.HashFile(req.Attach)
-		if err != nil {
-			return nil, apiErr(localapi.CodeBadRequest, "attach: %v", err)
+	if attachFile != nil {
+		h, _, herr := blob.HashReader(attachFile)
+		if herr != nil {
+			return nil, apiErr(localapi.CodeBadRequest, "attach: the file could not be read")
 		}
-		hashes = []string{hash}
+		if _, serr := attachFile.Seek(0, io.SeekStart); serr != nil {
+			return nil, apiErr(localapi.CodeBadRequest, "attach: the file could not be rewound")
+		}
+		hashes = []string{h}
+	} else if attachBytes != nil {
+		hashes = []string{blob.HashBytes(attachBytes)}
 	}
 	if req.IdempotencyKey != "" {
 		if existing, ok := n.st.FindOutByIdem(req.IdempotencyKey); ok {
@@ -471,14 +525,22 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 		}
 	}
 	var refs []envelope.BlobRef
-	if req.Attach != "" {
-		hash, size, err := blob.Put(n.dataDir, req.Attach)
-		if err != nil {
-			return nil, apiErr(localapi.CodeBadRequest, "attach: %v", err)
+	if attachFile != nil {
+		hash, size, perr := blob.PutReader(n.dataDir, attachFile)
+		if perr != nil {
+			return nil, apiErr(localapi.CodeBadRequest, "attach: the attachment could not be stored")
 		}
-		refs = []envelope.BlobRef{{Hash: hash, Size: size, ContentType: "application/octet-stream", Name: filepath.Base(req.Attach)}}
+		refs = []envelope.BlobRef{{Hash: hash, Size: size, ContentType: "application/octet-stream", Name: attachName}}
 		hashes = []string{hash}
-		n.log.Info("blob stored for send", "hash", hash, "size", size, "name", filepath.Base(req.Attach))
+		n.log.Info("blob stored for send", "hash", hash, "size", size, "name", attachName)
+	} else if attachBytes != nil {
+		hash, size, perr := blob.PutBytes(n.dataDir, attachBytes)
+		if perr != nil {
+			return nil, apiErr(localapi.CodeBadRequest, "attach: the attachment could not be stored")
+		}
+		refs = []envelope.BlobRef{{Hash: hash, Size: size, ContentType: "application/octet-stream", Name: attachName}}
+		hashes = []string{hash}
+		n.log.Info("blob stored for send", "hash", hash, "size", size, "name", attachName)
 	}
 	dl := time.Now().Add(time.Duration(dls) * time.Second)
 	e, raw, err := n.makeEnvelope(to, kind, []byte(req.Text), ct, envOpts{FromAgent: req.FromAgent, ToAgent: toAgent,
@@ -1079,4 +1141,36 @@ func (n *Node) apiHealth(r *http.Request) (any, error) {
 		// encryption key this node retains but no longer holds as current
 		// (SPEC 9): enc_key, since (the rotation's start) and deadline.
 		"rotation_pending": n.RotationPending()}, nil
+}
+
+// safeAttachName trims a caller-supplied display name to a leaf. The store is
+// content-addressed, so the name is presentation only; a traversal-looking
+// name is reduced to its base rather than trusted or echoed back.
+func safeAttachName(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "blob"
+	}
+	s = filepath.Base(filepath.ToSlash(s))
+	if s == "" || s == "." || s == "/" {
+		return "blob"
+	}
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	return s
+}
+
+// attachRefusal turns a confinement error into a fixed sentence. The path is
+// caller input and is never repeated: the operator knows which root they set.
+func attachRefusal(err error) string {
+	switch {
+	case errors.Is(err, attach.ErrUnsupported):
+		return "attachments are not supported on this platform"
+	case errors.Is(err, attach.ErrDenied):
+		return "the attachment is outside A2A_ATTACH_ROOT, or is not a regular single-linked file reached without a symlink or '..' component"
+	case os.IsNotExist(err):
+		return "the attachment is outside A2A_ATTACH_ROOT, or is not a regular single-linked file reached without a symlink or '..' component"
+	}
+	return "the attachment could not be opened under A2A_ATTACH_ROOT"
 }

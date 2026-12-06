@@ -770,6 +770,10 @@ func TestLoadL3Policy(t *testing.T) {
 // Non-L3 traffic is unchanged: a plain message with no class still queues, and
 // a plain reply to a message this node holds still works.
 func TestSendNonL3Unchanged(t *testing.T) {
+	// Path attachments are confined to A2A_ATTACH_ROOT; the node reads it at
+	// construction, so it must be set before the cluster exists.
+	attachRoot := t.TempDir()
+	t.Setenv("A2A_ATTACH_ROOT", attachRoot)
 	a, _ := l3Cluster(t)
 	parent, err := sendL3(t, a, localapi.SendRequest{To: "b", Text: "ordinary question"})
 	if err != nil {
@@ -792,7 +796,7 @@ func TestSendNonL3Unchanged(t *testing.T) {
 	wantRefusal(t, err, localapi.CodeBadRequest)
 	// A file thread stays non-L3: a reply to a sent file is not forced into
 	// the outcome vocabulary.
-	filePath := filepath.Join(t.TempDir(), "f.txt")
+	filePath := filepath.Join(attachRoot, "f.txt")
 	if err := os.WriteFile(filePath, []byte("ordinary file"), 0o600); err != nil {
 		t.Fatal(err)
 	}

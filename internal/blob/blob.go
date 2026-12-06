@@ -16,6 +16,7 @@
 package blob
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -67,12 +68,23 @@ func HashFile(path string) (string, int64, error) {
 		return "", 0, err
 	}
 	defer f.Close()
+	return HashReader(f)
+}
+
+// HashReader streams r through SHA-256. The caller keeps ownership of r.
+func HashReader(r io.Reader) (string, int64, error) {
 	h := sha256.New()
-	n, err := io.Copy(h, f)
+	n, err := io.Copy(h, r)
 	if err != nil {
 		return "", 0, err
 	}
 	return "sha256:" + hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+// HashBytes returns the store hash of data.
+func HashBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 // Put copies a local file into the store, hashing as it streams, and returns
@@ -83,6 +95,20 @@ func Put(dataDir, src string) (string, int64, error) {
 		return "", 0, err
 	}
 	defer in.Close()
+	return PutReader(dataDir, in)
+}
+
+// PutBytes stores data. The daemon uses this for attach_data, which it holds
+// in memory already: no path is opened, so there is no name to swap between a
+// check and a read.
+func PutBytes(dataDir string, data []byte) (string, int64, error) {
+	return PutReader(dataDir, bytes.NewReader(data))
+}
+
+// PutReader streams r into the store. It writes a temp file in the store's own
+// directory, fsyncs it, hashes as it goes and renames it into place; the
+// caller's reader is never re-opened.
+func PutReader(dataDir string, r io.Reader) (string, int64, error) {
 	tmpDir := filepath.Join(dataDir, "blobs", "tmp")
 	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
 		return "", 0, err
@@ -93,7 +119,7 @@ func Put(dataDir, src string) (string, int64, error) {
 	}
 	defer os.Remove(tmp.Name())
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmp, h), in)
+	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(r, MaxSize+1))
 	if err == nil {
 		err = tmp.Sync()
 	}

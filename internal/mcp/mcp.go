@@ -21,6 +21,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,13 +31,14 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/attach"
 	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/jcs"
+	"github.com/mmini-bot/a2a/internal/l3scan"
 	"github.com/mmini-bot/a2a/internal/localapi"
 	"github.com/mmini-bot/a2a/internal/opview"
 	"github.com/mmini-bot/a2a/internal/peerview"
@@ -70,6 +74,10 @@ type Options struct {
 	Principal string
 	// Version is the a2a build version reported in initialize and whoami.
 	Version string
+	// AttachRoots are the directories an attachment may be read from.
+	// Repeatable; empty disables attach entirely. Each is resolved once,
+	// with EvalSymlinks, before the first frame is read.
+	AttachRoots []string
 	// Stderr receives human-readable notes. Never stdout.
 	Stderr io.Writer
 }
@@ -93,7 +101,11 @@ func Serve(in io.Reader, out io.Writer, opts Options) error {
 	if err != nil {
 		return err
 	}
-	s := &server{dir: opts.DataDir, token: token, scope: scope, version: opts.Version, log: opts.Stderr}
+	roots, err := attach.ResolveRoots(opts.AttachRoots)
+	if err != nil {
+		return fmt.Errorf("--attach-root: %v", err)
+	}
+	s := &server{dir: opts.DataDir, token: token, scope: scope, version: opts.Version, log: opts.Stderr, attachRoots: roots}
 	if s.log == nil {
 		s.log = io.Discard
 	}
@@ -136,6 +148,98 @@ type server struct {
 	scope   agenttok.Scope
 	version string
 	log     io.Writer
+	// attachRoots is the resolved --attach-root list. Empty disables attach.
+	attachRoots []attach.Root
+	// verdicts holds one ALLOW per message, bound to the exact draft bytes
+	// and usable once. lastAllowed keeps the hash (or L3 outcome code) of the
+	// body that was actually sent, so a later complete still verifies after
+	// the verdict was consumed. Both maps are per process: two MCP clients do
+	// not share authorisations.
+	verdicts    map[string]verdict
+	lastAllowed map[string]allowed
+	// now is overridable in tests; nil means time.Now.
+	now func() time.Time
+}
+
+// guardTTL is how long an ALLOW waits to be used. It does not widen what the
+// ALLOW authorises: the hash still has to match byte for byte, once.
+const guardTTL = 10 * time.Minute
+
+type verdict struct {
+	hash string
+	at   time.Time
+}
+
+// allowed is the body a verdict actually authorised when it was spent. value
+// is sha256 hex for prose, or the outcome code for an L3 document; l3 says
+// which comparison applies at completion.
+type allowed struct {
+	value string
+	l3    bool
+}
+
+func (s *server) nowTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func (s *server) storeVerdict(msgID, hash string) {
+	if s.verdicts == nil {
+		s.verdicts = map[string]verdict{}
+	}
+	s.verdicts[msgID] = verdict{hash: hash, at: s.nowTime()}
+}
+
+// peekVerdict returns an unexpired verdict without consuming it. A mismatched
+// draft is refused but does not burn the authorisation.
+func (s *server) peekVerdict(msgID string) (verdict, bool) {
+	v, ok := s.verdicts[msgID]
+	if !ok {
+		return verdict{}, false
+	}
+	if s.nowTime().Sub(v.at) > guardTTL {
+		delete(s.verdicts, msgID)
+		return verdict{}, false
+	}
+	return v, true
+}
+
+func (s *server) consumeVerdict(msgID string) { delete(s.verdicts, msgID) }
+
+func (s *server) markAllowed(msgID string, a allowed) {
+	if s.lastAllowed == nil {
+		s.lastAllowed = map[string]allowed{}
+	}
+	s.lastAllowed[msgID] = a
+}
+
+func (s *server) allowedFor(msgID string) (allowed, bool) {
+	a, ok := s.lastAllowed[msgID]
+	return a, ok
+}
+
+// draftBytes is the exact byte string the guard saw and the hash binds. An L3
+// outcome document is canonicalised first: the bytes that would be signed are
+// the contract, not the client's spelling of them. Prose is hashed verbatim;
+// no JSON parse is attempted on it.
+func draftBytes(check string) ([]byte, bool) {
+	raw := []byte(check)
+	var probe struct {
+		Schema string `json:"schema"`
+	}
+	if json.Unmarshal(raw, &probe) == nil && probe.Schema == l3scan.SchemaOutcome {
+		if canon, err := jcs.Transform(raw); err == nil {
+			return canon, true
+		}
+	}
+	return raw, false
+}
+
+func bodyHash(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 // client talks to the daemon as the verified bearer. Every tool uses this
@@ -302,10 +406,14 @@ func decodeArguments(raw json.RawMessage, v any) error {
 func (s *server) toolSend(raw json.RawMessage) toolResult {
 	const tool = "a2a_send"
 	var a struct {
-		To     string `json:"to"`
-		Text   string `json:"text"`
-		Attach string `json:"attach"`
-		Idem   string `json:"idem"`
+		To        string          `json:"to"`
+		Text      string          `json:"text"`
+		Attach    string          `json:"attach"`
+		Idem      string          `json:"idem"`
+		InReplyTo string          `json:"in_reply_to"`
+		Corr      string          `json:"corr"`
+		DataClass string          `json:"data_class"`
+		Ref       json.RawMessage `json:"ref"`
 		// FromAgent is not an argument. It is read only to refuse it: the
 		// sender is the bearer's agent, and a caller that can type a name
 		// must not be able to type someone else's.
@@ -320,20 +428,98 @@ func (s *server) toolSend(raw json.RawMessage) toolResult {
 	if strings.TrimSpace(a.To) == "" {
 		return toolFailure(tool + `: "to" is required`)
 	}
-	if strings.TrimSpace(a.Text) == "" && strings.TrimSpace(a.Attach) == "" {
-		return toolFailure(tool + `: a request needs "text" or "attach"`)
+	switch a.DataClass {
+	case "", "L0", "L1", "L2", "L3":
+	default:
+		return toolFailure(tool + ": BAD_ARGS: data_class must be empty, L0, L1, L2 or L3")
+	}
+	l3 := a.DataClass == "L3"
+	text := a.Text
+	if l3 {
+		// L3 is a reference document, not prose, and never bytes. The attach
+		// path is refused here, before it is opened: an L3 send must not
+		// read a vault path just to have the daemon refuse it later.
+		if strings.TrimSpace(a.Attach) != "" {
+			return toolFailure(tool + ": L3_PAYLOAD_FORBIDDEN: an L3 message may not carry an attachment; nothing was read or sent")
+		}
+		if strings.TrimSpace(text) != "" {
+			return toolFailure(tool + ": L3_PAYLOAD_FORBIDDEN: an L3 message carries a reference document in ref, not text")
+		}
+		ref := bytes.TrimSpace(a.Ref)
+		if len(ref) == 0 {
+			return toolFailure(tool + `: "ref" is required with data_class L3`)
+		}
+		if ref[0] != '{' {
+			return toolFailure(tool + `: BAD_ARGS: "ref" must be a JSON object (the reference or outcome document)`)
+		}
+		canon, err := jcs.Transform(ref)
+		if err != nil {
+			return toolFailure(tool + `: BAD_ARGS: "ref" is not a canonicalisable JSON document`)
+		}
+		text = string(canon)
+	} else {
+		if len(bytes.TrimSpace(a.Ref)) > 0 {
+			return toolFailure(tool + `: BAD_ARGS: "ref" is only meaningful with data_class "L3"`)
+		}
+		if strings.TrimSpace(text) == "" && strings.TrimSpace(a.Attach) == "" {
+			return toolFailure(tool + `: a request needs "text" or "attach"`)
+		}
 	}
 	req := localapi.SendRequest{
-		To: a.To, Text: a.Text, Kind: "msg.text",
-		IdempotencyKey: a.Idem, DeadlineS: int64((24 * time.Hour) / time.Second),
+		To: a.To, Text: text, Kind: "msg.text",
+		IdempotencyKey: a.Idem, InReplyTo: a.InReplyTo, CorrelationID: a.Corr,
+		DataClass: a.DataClass, DeadlineS: int64((24 * time.Hour) / time.Second),
 	}
-	if a.Attach != "" {
-		abs, err := filepath.Abs(a.Attach)
+	if strings.TrimSpace(a.Attach) != "" {
+		// The server opens the file itself, under its own root, and sends
+		// the bytes: a path the daemon would open later is a different
+		// object by then.
+		data, name, err := attach.ReadAll(s.attachRoots, a.Attach)
 		if err != nil {
-			return toolFailure(tool + ": attach: " + err.Error())
+			return toolFailure(tool + ": ATTACH_DENIED: " + s.attachSentence(err))
 		}
-		req.Attach = abs
+		req.AttachData = base64.StdEncoding.EncodeToString(data)
+		req.AttachName = name
 		req.Kind = "file"
+	}
+	if a.InReplyTo != "" {
+		// A reply is authorised by an ALLOW bound to these exact bytes. No
+		// verdict, no send; a different draft is not the one that was
+		// checked. The verdict is spent on this one body.
+		if req.AttachData != "" {
+			return toolFailure(tool + ": BAD_ARGS: a guarded reply carries text; an attachment cannot be authorised by the guard")
+		}
+		v, ok := s.peekVerdict(a.InReplyTo)
+		if !ok {
+			return toolFailure(tool + ": GUARD_REQUIRED: call a2a_guard for the draft before sending a reply")
+		}
+		if v.hash != bodyHash([]byte(req.Text)) {
+			return toolFailure(tool + ": GUARD_DENIED: the ALLOW was for a different draft; send exactly the text that was checked")
+		}
+		var auth allowed
+		if l3 {
+			o, _, err := l3scan.ValidateOutcome([]byte(req.Text))
+			if err != nil {
+				return toolFailure(tool + ": L3_PAYLOAD_FORBIDDEN: a reply in an L3 thread carries an outcome document")
+			}
+			auth = allowed{value: o.Outcome, l3: true}
+		} else {
+			auth = allowed{value: bodyHash([]byte(req.Text))}
+		}
+		s.consumeVerdict(a.InReplyTo)
+		c, err := s.client()
+		if err != nil {
+			return toolFailure(fmt.Sprintf("%s: no daemon is serving %s (%v): start the service and try again", tool, s.dir, err))
+		}
+		c.HTTP.Timeout = 10 * time.Minute
+		var resp localapi.SendResponse
+		if err := c.Do("POST", "/local/v1/send", &req, &resp); err != nil {
+			return s.failed(tool, err)
+		}
+		// Retained after the verdict is spent: complete-after-send compares
+		// against the body that was actually sent, and nothing else.
+		s.markAllowed(a.InReplyTo, auth)
+		return toolText(resp.MsgID)
 	}
 	c, err := s.client()
 	if err != nil {
@@ -341,7 +527,7 @@ func (s *server) toolSend(raw json.RawMessage) toolResult {
 		// and a second writer is not an answer.
 		return toolFailure(fmt.Sprintf("%s: no daemon is serving %s (%v): start the service and try again", tool, s.dir, err))
 	}
-	if req.Attach != "" {
+	if req.AttachData != "" {
 		c.HTTP.Timeout = 10 * time.Minute
 	}
 	var resp localapi.SendResponse
@@ -349,6 +535,21 @@ func (s *server) toolSend(raw json.RawMessage) toolResult {
 		return s.failed(tool, err)
 	}
 	return toolText(resp.MsgID)
+}
+
+// attachSentence is the fixed refusal for an attachment. The caller's path is
+// never repeated: it is input, and the operator already knows which root they
+// configured.
+func (s *server) attachSentence(err error) string {
+	switch {
+	case errors.Is(err, attach.ErrUnsupported):
+		return "attachments are not supported on this platform"
+	case len(s.attachRoots) == 0:
+		return "attach is disabled: start the server with --attach-root <dir>"
+	case errors.Is(err, attach.ErrDenied):
+		return "the file is not inside an --attach-root as a regular, single-linked file reached without a symlink or '..' component"
+	}
+	return "the attachment could not be opened"
 }
 
 func (s *server) toolAck(raw json.RawMessage) toolResult {
@@ -390,18 +591,67 @@ func (s *server) toolComplete(raw json.RawMessage) toolResult {
 	if strings.TrimSpace(a.MsgID) == "" {
 		return toolFailure(tool + `: "msg_id" is required`)
 	}
-	if a.Outcome != "done" && a.Outcome != "failed" {
-		return toolFailure(tool + `: "outcome" must be "done" or "failed"`)
+	switch a.Outcome {
+	case "done", "failed", "rejected":
+	default:
+		return toolFailure(tool + `: "outcome" must be "done", "failed" or "rejected"`)
 	}
-	if strings.TrimSpace(a.Text) == "" {
-		return toolFailure(tool + `: "text" is required: a completion carries the conclusion, not just a state`)
+	m, err := s.ownMessage(a.MsgID)
+	if err != nil {
+		return toolFailure(tool + ": " + err.Error())
+	}
+	l3 := l3scan.StoredIsL3(m.ContentType)
+	if l3 {
+		if a.Outcome == "rejected" {
+			// A receiver may reject a reference before any outcome exists,
+			// and after: empty text or one fixed reason code, never prose.
+			if !l3scan.ValidRejectReason(a.Text) {
+				return toolFailure(tool + ": GUARD_REQUIRED: a rejected L3 completion carries empty text or a fixed reason code")
+			}
+		} else {
+			// The authorised thing on an L3 thread is the outcome code, not
+			// a hash: the document hash and the code differ by construction.
+			auth, ok := s.allowedFor(a.MsgID)
+			if !ok || !auth.l3 {
+				return toolFailure(tool + ": GUARD_REQUIRED: no ALLOW authorises an outcome for this L3 message")
+			}
+			if auth.value != a.Text {
+				return toolFailure(tool + ": GUARD_DENIED: the completion text is not the outcome that was authorised")
+			}
+		}
+	} else {
+		if a.Outcome == "rejected" {
+			if !l3scan.ValidRejectReason(a.Text) {
+				return toolFailure(tool + ": GUARD_REQUIRED: a rejected completion carries empty text or a fixed reason code")
+			}
+		} else {
+			if strings.TrimSpace(a.Text) == "" {
+				return toolFailure(tool + `: "text" is required: a completion carries the conclusion, not just a state`)
+			}
+			h := bodyHash([]byte(a.Text))
+			if v, ok := s.peekVerdict(a.MsgID); ok {
+				if v.hash != h {
+					return toolFailure(tool + ": GUARD_DENIED: the conclusion is not the draft that was allowed")
+				}
+				s.consumeVerdict(a.MsgID)
+				s.markAllowed(a.MsgID, allowed{value: h})
+			} else if auth, ok := s.allowedFor(a.MsgID); ok {
+				if auth.l3 || auth.value != h {
+					return toolFailure(tool + ": GUARD_DENIED: the conclusion is not the body that was allowed and sent")
+				}
+			} else {
+				// No ALLOW, and no matching sent body: there is no
+				// default-allow path for a conclusion with content.
+				return toolFailure(tool + ": GUARD_REQUIRED: call a2a_guard for the conclusion before completing")
+			}
+		}
 	}
 	c, err := s.client()
 	if err != nil {
 		return toolFailure(fmt.Sprintf("%s: no daemon is serving %s (%v): start the service and try again", tool, s.dir, err))
 	}
-	var m localapi.Message
-	err = c.Do("POST", "/local/v1/complete", &localapi.CompleteRequest{MsgID: a.MsgID, Outcome: a.Outcome, Text: a.Text}, &m)
+	var m2 localapi.Message
+	err = c.Do("POST", "/local/v1/complete", &localapi.CompleteRequest{MsgID: a.MsgID, Outcome: a.Outcome, Text: a.Text}, &m2)
 	if err != nil {
 		var le *localapi.Error
 		if errors.As(err, &le) && le.Code == localapi.CodeConflict && strings.Contains(le.Message, "COMPLETED") {
@@ -411,26 +661,29 @@ func (s *server) toolComplete(raw json.RawMessage) toolResult {
 		}
 		return s.failed(tool, err)
 	}
-	return toolText(fmt.Sprintf("%s %s (outcome %s)", m.MsgID, m.State, a.Outcome))
+	return toolText(fmt.Sprintf("%s %s (outcome %s)", m2.MsgID, m2.State, a.Outcome))
 }
 
 // guardTimeout bounds one helper run: a helper that hangs must not take the
-// frame loop with it, and a timed-out guard has no verdict.
-const guardTimeout = 60 * time.Second
+// frame loop with it, and a timed-out guard has no verdict. It is a variable
+// only so a test can shorten it; production uses the default.
+var guardTimeout = 60 * time.Second
 
 // toolGuard asks the loop guard whether an unattended responder may answer.
 // The rules live in tools/memory/a2a_mem.py and are executed there, never
-// reimplemented here: two copies of a safety rule drift, and the one that
-// drifts is always the one nobody tests. The helper's stdout and stderr are
-// captured into buffers - they never touch the frame stream.
+// reimplemented here. The draft goes on stdin: argv is visible in ps and in
+// crash reports. Only exit 0 is ALLOW, and an ALLOW is bound to the exact
+// bytes that were checked and can be spent once.
 func (s *server) toolGuard(raw json.RawMessage) toolResult {
 	const tool = "a2a_guard"
 	var a struct {
-		MsgID         string `json:"msg_id"`
-		CheckText     string `json:"check_text"`
-		Cap           *int   `json:"cap"`
-		WindowMinutes *int   `json:"window_minutes"`
-		MaxTurn       *int   `json:"max_turn"`
+		MsgID     string `json:"msg_id"`
+		CheckText string `json:"check_text"`
+		// Removed arguments are refused, not ignored: a model must not be
+		// able to raise its own budget by asking the guard for one.
+		Cap           json.RawMessage `json:"cap"`
+		WindowMinutes json.RawMessage `json:"window_minutes"`
+		MaxTurn       json.RawMessage `json:"max_turn"`
 	}
 	if err := decodeArguments(raw, &a); err != nil {
 		return toolFailure(tool + ": " + err.Error())
@@ -438,39 +691,38 @@ func (s *server) toolGuard(raw json.RawMessage) toolResult {
 	if strings.TrimSpace(a.MsgID) == "" {
 		return toolFailure(tool + `: "msg_id" is required`)
 	}
+	if len(a.Cap) > 0 || len(a.WindowMinutes) > 0 || len(a.MaxTurn) > 0 {
+		return toolFailure(tool + ": BAD_ARGS: cap, window_minutes and max_turn are not arguments; limits come from the node configuration")
+	}
+	if strings.TrimSpace(a.CheckText) == "" {
+		return toolFailure(tool + `: "check_text" is required: the guard judges the exact draft, and a reply is authorised by nothing else`)
+	}
 	if err := s.confirmOwn(a.MsgID); err != nil {
 		return toolFailure(tool + ": " + err.Error())
 	}
 	helper, err := guardHelper()
 	if err != nil {
-		return toolFailure(tool + ": " + err.Error())
+		return toolFailure(tool + ": GUARD_UNEVALUABLE: " + err.Error())
 	}
-	args := []string{"guard", "--msg-id", a.MsgID, "--data-dir", s.dir}
+	draft, _ := draftBytes(a.CheckText)
+	args := []string{"guard", "--msg-id", a.MsgID, "--data-dir", s.dir, "--check-text-file", "-"}
 	if db := strings.TrimSpace(os.Getenv("A2A_MEM_DB")); db != "" {
 		args = append(args, "--db", db)
-	}
-	if a.Cap != nil {
-		args = append(args, "--cap", strconv.Itoa(*a.Cap))
-	}
-	if a.WindowMinutes != nil {
-		args = append(args, "--window-minutes", strconv.Itoa(*a.WindowMinutes))
-	}
-	if a.MaxTurn != nil {
-		args = append(args, "--max-turn", strconv.Itoa(*a.MaxTurn))
-	}
-	if a.CheckText != "" {
-		args = append(args, "--check-text", a.CheckText)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), guardTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, helper, args...)
 	cmd.Env = os.Environ()
+	cmd.Stdin = bytes.NewReader(draft)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	runErr := cmd.Run()
 	out := strings.TrimSpace(stdout.String())
 	errText := strings.TrimSpace(stderr.String())
 	if runErr != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return toolFailure(fmt.Sprintf("%s: GUARD_UNEVALUABLE: the helper did not finish within %s", tool, guardTimeout))
+		}
 		var ee *exec.ExitError
 		if errors.As(runErr, &ee) {
 			switch ee.ExitCode() {
@@ -481,41 +733,41 @@ func (s *server) toolGuard(raw json.RawMessage) toolResult {
 					out = "DENY: the guard refused without a reason"
 				}
 				return toolFailure(out)
+			case 4:
+				// A pure acknowledgement is ordinary traffic, not an
+				// authorisation. No verdict is stored.
+				return toolFailure(tool + ": GUARD_DENIED: the helper judged the draft a pure acknowledgement; it cannot authorise a reply")
 			case 2:
-				return toolFailure(unevaluableDetail(errText))
+				return toolFailure(tool + ": GUARD_UNEVALUABLE: " + unevaluableDetail(errText))
 			default:
 				if errText == "" {
 					errText = runErr.Error()
 				}
-				return toolFailure(fmt.Sprintf("guard could not be evaluated: helper exited %d: %s", ee.ExitCode(), errText))
+				return toolFailure(fmt.Sprintf("%s: GUARD_UNEVALUABLE: helper exited %d: %s", tool, ee.ExitCode(), errText))
 			}
 		}
-		// It could not be started, or the timeout killed it. Either way there
-		// is no verdict, and no verdict is never permission.
 		if errText == "" {
 			errText = runErr.Error()
 		}
-		return toolFailure("guard could not be evaluated: " + errText)
+		return toolFailure(tool + ": GUARD_UNEVALUABLE: " + errText)
 	}
 	if out == "" {
 		// Exit 0 is the helper's allow; a silent allow still gets a line.
 		out = "ALLOW"
 	}
+	// Only this path stores a verdict, and it is bound to the bytes that were
+	// handed to the helper.
+	s.storeVerdict(a.MsgID, bodyHash(draft))
 	return toolText(out)
 }
 
-// unevaluableDetail states exit 2 exactly once. The helper already prefixes
-// its own stderr message; a wrapper that prefixes it again produces
-// "guard could not be evaluated: guard could not be evaluated: ...".
+// unevaluableDetail states the helper's own exit-2 sentence exactly once.
 func unevaluableDetail(stderr string) string {
 	stderr = strings.TrimSpace(stderr)
-	switch {
-	case stderr == "":
-		return "guard could not be evaluated: the helper exited 2 without a reason"
-	case strings.HasPrefix(stderr, "guard could not be evaluated:"):
-		return stderr
+	if stderr == "" {
+		return "the helper exited 2 without a reason"
 	}
-	return "guard could not be evaluated: " + stderr
+	return stderr
 }
 
 // guardHelper resolves the memory helper: A2A_GUARD_CMD, then the installed
@@ -570,7 +822,7 @@ func (s *server) toolInbox(raw json.RawMessage) toolResult {
 		}
 		var rows []localapi.Message
 		if err := c.Do("GET", "/local/v1/inbox?"+q.Encode(), nil, &rows); err == nil {
-			return s.encodeRows(tool, rows)
+			return s.encodeRows(tool, redactRows(rows))
 		} else if !noAnswer(err) {
 			// The daemon answered, even if the answer is a refusal: reading
 			// the files behind it would be a second, disagreeing view.
@@ -581,7 +833,44 @@ func (s *server) toolInbox(raw json.RawMessage) toolResult {
 	if err != nil {
 		return toolFailure(tool + ": " + err.Error())
 	}
-	return s.encodeRows(tool, rows)
+	return s.encodeRows(tool, redactRows(rows))
+}
+
+// redactRows withholds an L3 row's text when the body does not match the
+// marker type it was stored under. The check is per type: applying the
+// reference shape to an outcome row would redact every outcome. A near-miss
+// marker is treated as L3 (StoredIsL3), and an unparsable body is withheld:
+// a malformed L3 body is not shown to a model, and an empty string is the only
+// honest answer when the class says "this was not prose".
+func redactRows(rows []localapi.Message) []localapi.Message {
+	for i := range rows {
+		m := &rows[i]
+		if !l3scan.StoredIsL3(m.ContentType) {
+			continue
+		}
+		marker, err := l3scan.MarkerOf(m.ContentType)
+		if err != nil {
+			m.Text, m.Redacted = "", "l3_shape_invalid"
+			continue
+		}
+		switch marker {
+		case l3scan.MarkerRef:
+			var probe struct {
+				Purpose string `json:"purpose"`
+			}
+			_ = json.Unmarshal([]byte(m.Text), &probe)
+			if _, _, verr := l3scan.ValidateReference([]byte(m.Text), map[string]bool{probe.Purpose: true}); verr != nil {
+				m.Text, m.Redacted = "", "l3_shape_invalid"
+			}
+		case l3scan.MarkerOutcome:
+			if _, _, verr := l3scan.ValidateOutcome([]byte(m.Text)); verr != nil {
+				m.Text, m.Redacted = "", "l3_shape_invalid"
+			}
+		default:
+			m.Text, m.Redacted = "", "l3_shape_invalid"
+		}
+	}
+	return rows
 }
 
 func (s *server) toolPeers(raw json.RawMessage) toolResult {
@@ -668,35 +957,49 @@ func noAnswer(err error) bool {
 // turn the guard into either a blanket refusal (the inbox still works) or a
 // blank cheque (the store is not scoped by itself).
 func (s *server) confirmOwn(msgID string) error {
+	_, err := s.ownMessage(msgID)
+	return err
+}
+
+// ownMessage returns the inbox row this bearer holds for msgID. The guard
+// helper judges any message in the store, so without this check an agent-scoped
+// server could ask about another agent's mail and learn from the verdict; the
+// same lookup tells complete whether the row is an L3 marker. The question is
+// asked of the daemon, whose inbox query is already scoped to the bearer. When
+// no daemon answers, the same store the inbox falls back to is the answer,
+// scoped the same way by inboxFromFiles: a stopped daemon must not turn the
+// guard into either a blanket refusal (the inbox still works) or a blank
+// cheque (the store is not scoped by itself).
+func (s *server) ownMessage(msgID string) (*localapi.Message, error) {
 	if c, err := s.client(); err == nil {
 		var rows []localapi.Message
 		err := c.Do("GET", "/local/v1/inbox?all=1", nil, &rows)
 		if err == nil {
-			for _, m := range rows {
-				if m.MsgID == msgID {
-					return nil
+			for i := range rows {
+				if rows[i].MsgID == msgID {
+					return &rows[i], nil
 				}
 			}
-			return errors.New("AGENT_SCOPE: msg_id is not in this bearer's inbox")
+			return nil, errors.New("AGENT_SCOPE: msg_id is not in this bearer's inbox")
 		}
 		if !noAnswer(err) {
 			var le *localapi.Error
 			if errors.As(err, &le) {
-				return fmt.Errorf("%s: cannot confirm the message belongs to this bearer", le.Code)
+				return nil, fmt.Errorf("%s: cannot confirm the message belongs to this bearer", le.Code)
 			}
-			return fmt.Errorf("NO_DAEMON: cannot confirm the message belongs to this bearer (%v)", err)
+			return nil, fmt.Errorf("NO_DAEMON: cannot confirm the message belongs to this bearer (%v)", err)
 		}
 	}
 	rows, err := s.inboxFromFiles(false, true)
 	if err != nil {
-		return fmt.Errorf("NO_DAEMON: cannot confirm the message belongs to this bearer (%v)", err)
+		return nil, fmt.Errorf("NO_DAEMON: cannot confirm the message belongs to this bearer (%v)", err)
 	}
-	for _, m := range rows {
-		if m.MsgID == msgID {
-			return nil
+	for i := range rows {
+		if rows[i].MsgID == msgID {
+			return &rows[i], nil
 		}
 	}
-	return errors.New("AGENT_SCOPE: msg_id is not in this bearer's inbox")
+	return nil, errors.New("AGENT_SCOPE: msg_id is not in this bearer's inbox")
 }
 
 // inboxFromFiles answers the inbox from the store, for a caller whose node has
@@ -753,14 +1056,18 @@ func toolDefs() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "a2a_send",
-			"description": "Send a message to a peer node (or node/agent) over A2A. Returns the message id. Needs the a2a daemon running.",
+			"description": "Send a message to a peer node (or node/agent) over A2A. Returns the message id. Needs the a2a daemon running. A reply (in_reply_to) needs a prior a2a_guard ALLOW for exactly this text; the ALLOW is spent once. data_class \"L3\" sends the reference document in ref, never text or an attachment.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"to":     map[string]any{"type": "string", "description": "peer node id, or node/agent"},
-					"text":   map[string]any{"type": "string", "description": "message text"},
-					"attach": map[string]any{"type": "string", "description": "absolute path of a file to send instead of text"},
-					"idem":   map[string]any{"type": "string", "description": "idempotency key; a retry with the same key is one message"},
+					"to":          map[string]any{"type": "string", "description": "peer node id, or node/agent"},
+					"text":        map[string]any{"type": "string", "description": "message text; refused with data_class L3"},
+					"attach":      map[string]any{"type": "string", "description": "path of a file to send; must be inside an --attach-root, and the server sends its bytes"},
+					"idem":        map[string]any{"type": "string", "description": "idempotency key; a retry with the same key is one message"},
+					"in_reply_to": map[string]any{"type": "string", "description": "msg id of the message this answers; requires a matching a2a_guard ALLOW"},
+					"corr":        map[string]any{"type": "string", "description": "correlation id"},
+					"data_class":  map[string]any{"type": "string", "enum": []string{"L0", "L1", "L2", "L3"}, "description": "declared payload class; L3 is reference-only"},
+					"ref":         map[string]any{"type": "object", "description": "the full L3 reference or outcome document, required with data_class L3"},
 				},
 				"required": []string{"to"},
 			},
@@ -790,30 +1097,27 @@ func toolDefs() []map[string]any {
 		},
 		{
 			"name":        "a2a_complete",
-			"description": "Complete an acknowledged message with an outcome and the conclusion text; the sender receives an outcome receipt. This is what closes a message - a2a_ack alone leaves it TAKEN. Needs the a2a daemon running.",
+			"description": "Complete an acknowledged message with an outcome and the conclusion text; the sender receives an outcome receipt. This is what closes a message - a2a_ack alone leaves it TAKEN. A done/failed conclusion needs an a2a_guard ALLOW for exactly that text. outcome \"rejected\" needs no ALLOW but its text must be empty or a fixed reason code (ref_unavailable, approval_pending, approval_denied, out_of_scope). Needs the a2a daemon running.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"msg_id":  map[string]any{"type": "string", "description": "message id from a2a_inbox"},
-					"outcome": map[string]any{"type": "string", "enum": []string{"done", "failed"}, "description": "how the work ended"},
-					"text":    map[string]any{"type": "string", "description": "the conclusion: what was done or why it failed"},
+					"outcome": map[string]any{"type": "string", "enum": []string{"done", "failed", "rejected"}, "description": "how the work ended"},
+					"text":    map[string]any{"type": "string", "description": "the conclusion; required for done/failed, and must be the draft that was allowed. Optional for rejected (a fixed reason code)."},
 				},
-				"required": []string{"msg_id", "outcome", "text"},
+				"required": []string{"msg_id", "outcome"},
 			},
 		},
 		{
 			"name":        "a2a_guard",
-			"description": "Ask the loop guard (the a2a-mem helper) whether an unattended responder may answer an inbound message. The guard is advisory, but a DENY must not be answered, and exit 2 (could not be evaluated) is not permission. Returns the ALLOW line, or an isError result holding the DENY line verbatim.",
+			"description": "Ask the loop guard (the a2a-mem helper) whether an unattended responder may send this exact draft. check_text is required and goes to the helper on stdin. Only exit 0 is ALLOW; a DENY, an unevaluable helper or any other exit is never permission. An ALLOW authorises that exact text for one send.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"msg_id":         map[string]any{"type": "string", "description": "inbound message id to judge"},
-					"check_text":     map[string]any{"type": "string", "description": "draft answer; also denied when it is nothing but an acknowledgement"},
-					"cap":            map[string]any{"type": "integer", "description": "budget cap for one thread (helper default when omitted)"},
-					"window_minutes": map[string]any{"type": "integer", "description": "budget window in minutes (helper default when omitted)"},
-					"max_turn":       map[string]any{"type": "integer", "description": "maximum turn in a thread (helper default when omitted)"},
+					"msg_id":     map[string]any{"type": "string", "description": "inbound message id to judge"},
+					"check_text": map[string]any{"type": "string", "description": "the exact draft; it is judged and bound byte for byte"},
 				},
-				"required": []string{"msg_id"},
+				"required": []string{"msg_id", "check_text"},
 			},
 		},
 		{

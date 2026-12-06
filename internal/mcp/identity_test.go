@@ -488,7 +488,7 @@ func TestForeignMsgIDRefusedForAckCompleteGuard(t *testing.T) {
 	// is surfaced as AGENT_SCOPE, not turned into a success or a local guess.
 	frames, _ := runFrames(t, opts,
 		toolCallFrame(t, 1, "a2a_ack", map[string]any{"msg_id": "m-foreign"}),
-		toolCallFrame(t, 2, "a2a_complete", map[string]any{"msg_id": "m-foreign", "outcome": "done", "text": "x"}),
+		toolCallFrame(t, 2, "a2a_complete", map[string]any{"msg_id": "m-foreign", "outcome": "rejected", "text": ""}),
 	)
 	for i, name := range []string{"a2a_ack", "a2a_complete"} {
 		if isErr, text := toolOutcome(t, frames[i]); !isErr || !strings.Contains(text, "AGENT_SCOPE") {
@@ -502,7 +502,7 @@ func TestForeignMsgIDRefusedForAckCompleteGuard(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "ran")
 	script := fakeHelper(t, "echo ran > "+marker+"\necho ALLOW")
 	t.Setenv("A2A_GUARD_CMD", script)
-	frames, _ = runFrames(t, opts, toolCallFrame(t, 3, "a2a_guard", map[string]any{"msg_id": "m-foreign"}))
+	frames, _ = runFrames(t, opts, toolCallFrame(t, 3, "a2a_guard", map[string]any{"msg_id": "m-foreign", "check_text": "a draft"}))
 	isErr, text := toolOutcome(t, frames[0])
 	if !isErr || !strings.Contains(text, "AGENT_SCOPE") {
 		t.Fatalf("guard on a foreign id = (isError=%v, %q), want AGENT_SCOPE", isErr, text)
@@ -518,7 +518,7 @@ func TestForeignMsgIDRefusedForAckCompleteGuard(t *testing.T) {
 	}
 
 	// The bearer's own message is allowed through to the helper.
-	frames, _ = runFrames(t, opts, toolCallFrame(t, 4, "a2a_guard", map[string]any{"msg_id": "m-mine"}))
+	frames, _ = runFrames(t, opts, toolCallFrame(t, 4, "a2a_guard", map[string]any{"msg_id": "m-mine", "check_text": "a draft"}))
 	isErr, text = toolOutcome(t, frames[0])
 	if isErr || text != "ALLOW" {
 		t.Fatalf("guard on the bearer's own message = (isError=%v, %q), want ALLOW", isErr, text)
@@ -532,7 +532,7 @@ func TestForeignMsgIDRefusedForAckCompleteGuard(t *testing.T) {
 		_, opts := newFakeNode(t)
 		script := fakeHelper(t, "echo ALLOW")
 		t.Setenv("A2A_GUARD_CMD", script)
-		frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-anything"}))
+		frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-anything", "check_text": "a draft"}))
 		if isErr, text := toolOutcome(t, frames[0]); !isErr || !strings.Contains(text, "AGENT_SCOPE") {
 			t.Fatalf("guard with an empty inbox = (isError=%v, %q), want AGENT_SCOPE", isErr, text)
 		}
@@ -542,7 +542,7 @@ func TestForeignMsgIDRefusedForAckCompleteGuard(t *testing.T) {
 		f.inboxStatus = 500
 		script := fakeHelper(t, "echo ALLOW")
 		t.Setenv("A2A_GUARD_CMD", script)
-		frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-mine"}))
+		frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-mine", "check_text": "a draft"}))
 		if isErr, text := toolOutcome(t, frames[0]); !isErr {
 			t.Fatalf("guard when the inbox call fails = (isError=%v, %q), want a refusal", isErr, text)
 		}
@@ -553,7 +553,7 @@ func TestForeignMsgIDRefusedForAckCompleteGuard(t *testing.T) {
 		s := &server{dir: t.TempDir(), token: "held", scope: agenttok.Scope{Kind: agenttok.KindAgent, ID: "scratch/mcp"}, version: "test"}
 		script := fakeHelper(t, "echo ALLOW")
 		t.Setenv("A2A_GUARD_CMD", script)
-		frame := resultFrame(t, s.toolGuard(json.RawMessage(`{"msg_id":"m-anything"}`)))
+		frame := resultFrame(t, s.toolGuard(json.RawMessage(`{"msg_id":"m-anything","check_text":"a draft"}`)))
 		if isErr, text := toolOutcome(t, frame); !isErr || !strings.Contains(text, "NO_DAEMON") {
 			t.Fatalf("guard with the store unreadable = (isError=%v, %q), want NO_DAEMON", isErr, text)
 		}
@@ -592,24 +592,24 @@ func TestForeignMsgIDRefusedForAckCompleteGuard(t *testing.T) {
 		}
 		script := fakeHelper(t, "echo ALLOW")
 		t.Setenv("A2A_GUARD_CMD", script)
-		frame := resultFrame(t, s.toolGuard(json.RawMessage(`{"msg_id":"m-mine"}`)))
+		frame := resultFrame(t, s.toolGuard(json.RawMessage(`{"msg_id":"m-mine","check_text":"a draft"}`)))
 		if isErr, text := toolOutcome(t, frame); isErr || text != "ALLOW" {
 			t.Fatalf("guard without a daemon on the bearer's own row = (isError=%v, %q), want ALLOW from the store", isErr, text)
 		}
 		// all=1 must include a TAKEN row of the bearer's own; a flipped
 		// flag order would hide it and refuse here.
-		frame = resultFrame(t, s.toolGuard(json.RawMessage(`{"msg_id":"m-mine-taken"}`)))
+		frame = resultFrame(t, s.toolGuard(json.RawMessage(`{"msg_id":"m-mine-taken","check_text":"a draft"}`)))
 		if isErr, text := toolOutcome(t, frame); isErr || text != "ALLOW" {
 			t.Fatalf("guard on the bearer's taken row = (isError=%v, %q), want ALLOW: the ownership query is all=1", isErr, text)
 		}
 		// Another agent's row: the store is not scoped by itself, so this is
 		// the check that the fallback scopes it.
-		frame = resultFrame(t, s.toolGuard(json.RawMessage(`{"msg_id":"m-theirs"}`)))
+		frame = resultFrame(t, s.toolGuard(json.RawMessage(`{"msg_id":"m-theirs","check_text":"a draft"}`)))
 		if isErr, text := toolOutcome(t, frame); !isErr || !strings.Contains(text, "AGENT_SCOPE") {
 			t.Fatalf("guard on another agent's row without a daemon = (isError=%v, %q), want AGENT_SCOPE", isErr, text)
 		}
 		// An id nobody has.
-		frame = resultFrame(t, s.toolGuard(json.RawMessage(`{"msg_id":"m-absent"}`)))
+		frame = resultFrame(t, s.toolGuard(json.RawMessage(`{"msg_id":"m-absent","check_text":"a draft"}`)))
 		if isErr, text := toolOutcome(t, frame); !isErr || !strings.Contains(text, "AGENT_SCOPE") {
 			t.Fatalf("guard on an absent id = (isError=%v, %q), want AGENT_SCOPE", isErr, text)
 		}
