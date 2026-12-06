@@ -253,3 +253,60 @@ Revision 3 adds §0.5, D1 to ARCH-341 (with a test that runs the real parser), t
 
 Round 2 verdicts: _both CHANGES_REQUIRED; revision 3 written 2026-12-06T08:05Z._
 
+## 4. Round 3
+
+Dispatched 2026-12-06T08:06Z, completed 2026-12-06T08:10Z. The task attached this
+record so each reviewer could check closure against their own findings.
+Reviewers: Claude Code (`b2e0b3f0bf8e`), Codex (`8b8ad49a2ee2`).
+Verdicts: **both CHANGES_REQUIRED**, but every remaining item is a concrete,
+closable defect; both confirmed the round-1/2 blockers closed except where noted.
+
+### Claude Code — round 3
+
+- R1-5, R2-2 (completion), R2-4 (gate) upgraded from PARTLY to OPEN with specific
+  gaps. **Accepted:** §4.5 failure semantics + test 18; §2.6 completion requires an
+  ALLOW for any non-`rejected` text + test 35; §3.5 names all tests.
+- [B] `scan` failure unspecified (exit 2 swallowed, as in D1). **Accepted** — exit 2,
+  missing or timeout refuses and alerts; draft scan same.
+- [B] bench is one uid, so the operator-token start-up check would refuse every MCP
+  run. **Accepted** — no override flag; the bench chmods `run/api.token` to 000
+  after the daemon has loaded it, so the check runs its real path; test 16 unit-tests
+  the check.
+- [B] send-side scanner is claimed in Go but the only scanner is Python. **Accepted**
+  — `internal/l3scan` (Go) + one pattern file + shared fixtures with Python.
+- [M] test 17 has no rollback tool. **Accepted** — `scripts/rollback-l3-drain.sh`
+  added to 342, test 17 drives it, plus a two-node in-flight variant.
+- [M] Q3 (root-only data dir) unresolved with no component. **Accepted** — settled:
+  group ACL, no proxy; nodes without ACL capability get no MCP clients.
+- [M] Q1 contradicts "no behaviour change" if 3 is not deployed. **Accepted** —
+  A5 certifies the deployed value; 3 is a recommendation.
+- [m] Inbox rows are not "identical" with `redacted`. **Accepted** — §2.3 wording.
+- [m] Audit echoes body fields on refusal. **Accepted** — refusal events omit them.
+- Count nit: the round-1 header said 7 blockers, six were tagged `[B]`. No finding
+  was dropped: all 32 were transcribed; the count was the reviewer's header.
+
+### Codex — round 3
+
+- [B] The L3 outcome reply contradicts the reference validator: step 3 demands a
+  `ref` body, step 5 forces the ref marker, so a valid outcome fails. **Accepted** —
+  distinct `application/vnd.a2a.l3-outcome+json` document, own branch, own receive
+  rule, `TestL3OutcomeReplyRoundTrip` (test 19).
+- [B] Gate minimum omits attach refusal, allow-list, reply inheritance, rollback.
+  **Accepted** — §3.5 requires all of §4.7 (1–19) and §2.11 (1–35).
+- [B] `scan` returns one status for an acknowledgement and a secret, so acks take the
+  secret path. **Accepted** — exit 3 secret, exit 4 acknowledgement; A6 gets an
+  acknowledgement control that must be journaled and acked.
+- [M] CLI attach lacks a component symlink rule. **Accepted** — `openat`+
+  `O_NOFOLLOW` on every component.
+- [M] Rollback leaves in-flight deliveries undefined. **Accepted** — quiesce
+  barrier: remove allow-list entries, wait outbox empty, 60 s quiet drain, then
+  start.
+- [M] Completion has no default refusal; `rejected` text unrestricted; sent hash
+  undefined after consumption. **Accepted** — §2.6 default refusal, fixed reason
+  codes, `lastAllowedHash`.
+- [M] Blob owner unnamed. **Accepted** — implementer, reviewed by Captain.
+- R2-4 provenance OPEN. **Deferred** (vault-issued handles, owner Captain); both
+  reviewers judged the deferral safe.
+
+Round 3 verdicts: _both CHANGES_REQUIRED; revision 4 written 2026-12-06T08:22Z._
+
