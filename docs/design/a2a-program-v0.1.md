@@ -1,10 +1,21 @@
 # A2A program design v0.1 — MCP adapter, responder acceptance gate, L3 boundary
 
-Status: design draft for review. **No production code is changed by this document.**
+Status: **revision 2**, design only. **No production code is changed by this document.**
 Branch: `design/a2a-program-v0.1` · Baseline: `main` @ `322d4ef`
-Author: Mate (mmini2) · Decision owner: Captain (mmini) · Final review: Grok
+Author: Mate (design host) · Decision owner: Captain · Final review: Grok
 Tickets: ARCH-340, ARCH-341, ARCH-342 (parents ARCH-306, ARCH-335)
 Normative input: `docs/design/a2a-data-boundary.md` @ `322d4ef`; decisions 1A, 2A, 3B.
+
+Revision 2 incorporates the first external review round (Claude Code and Codex on
+the sandbox host). Every finding and its disposition is in
+`docs/design/a2a-program-v0.1-reviews.md`. The two blocking themes were:
+
+- the acceptance gate asked for a build installed by a rollout that the gate was
+  supposed to authorise (circular), and
+- the L3 design constrained the *declared* L3 path but left free-text fields,
+  old-peer behaviour and inbound journaling able to carry a value anyway.
+
+Both are fixed below; the fixes are design changes, not wording changes.
 
 ---
 
@@ -24,14 +35,15 @@ What is actually missing for ARCH-340:
 - no principal token handling: `localapi.NewClient(s.dir)` reads the **operator**
   bearer (`localapi.go:400-417`), so every MCP process is host-wide;
 - no `whoami` tool and no start-up identity check;
-- no `data_class` / L3 path in `a2a_send`;
+- no `data_class` / L3 path in `a2a_send`, and no `in_reply_to` / `corr` either, so
+  an MCP runtime cannot answer inside a thread at all;
 - `a2a_guard` passes the draft on **argv** (`--check-text <text>`, `mcp.go:417-419`),
   the same leak class as ARCH-341 gap 7;
 - `a2a_send --attach` accepts any path readable by the server process, with no
   confinement (`mcp.go:289-305`);
 - no tests for principal, L3, attach confinement, or client configuration.
 
-So ARCH-340 is **hardening plus three additions**, not a rewrite. This changes the
+So ARCH-340 is **hardening plus four additions**, not a rewrite. This changes the
 effort and the risk profile, and it means the transport contract is already fixed.
 
 **0.2 The envelope schema cannot grow a field without breaking old peers.**
@@ -45,9 +57,11 @@ and a coordinated fleet upgrade, which decision 3B freezes.
 
 **0.3 The L3 literal knob is dead config.** `A2A_REQUIRE_LITERAL` and
 `A2A_L3_LITERAL_FILE` are validated at start-up
-(`tools/responder/a2a_responder.py:32-35`) and then never read. There is no L3 scan
-of the journal, memory, logs or prompt today. ARCH-342 is genuinely unimplemented,
-unlike ARCH-340.
+(`tools/responder/a2a_responder.py:32-35`) and then never read. The responder's
+`record` path maps exit 4 to "l3 literal in draft" (`a2a_responder.py:497`), but the
+memory helper never returns 4 (`tools/memory/a2a_mem.py:975-988`), so that branch is
+dead too. There is no L3 scan of the journal, memory, logs or prompt today.
+ARCH-342 is genuinely unimplemented, unlike ARCH-340.
 
 **0.4 The responder is Python, the transport is Go.** The v0.2 responder lives in
 `tools/responder/` (`a2a_responder.py` 655 lines, `a2a_responder_cli.py`,
@@ -68,51 +82,52 @@ code that already exists.
 
 ### 1.1 Scope
 
-- **ARCH-340** — MCP adapter: principal/token identity, `whoami`, L3 `data_class`,
-  attach confinement, guard-draft stdin, error contract, client configuration for
-  Grok CLI / Claude Code / Codex, tests.
-- **ARCH-341** — responder v0.2 acceptance gate: executable tests for the seven Grok
-  gaps, a repeatable A1–A10 procedure with retained evidence, regression for
-  mmini2 and mmega, and a written gate verdict.
-- **ARCH-342** — L3 reference-only enforcement: send-path rejection with
-  `L3_PAYLOAD_FORBIDDEN`, blob refusal, responder journal/memory/log/prompt
-  hygiene, audit fields, canary tests.
+- **ARCH-340** — MCP adapter: mandatory agent bearer, `whoami`, attach
+  confinement, `in_reply_to`/`corr`, guard gating, L3 `data_class`, error contract,
+  client configuration for Grok CLI / Claude Code / Codex, tests.
+- **ARCH-341** — responder v0.2 acceptance gate: tests for the seven Grok gaps, a
+  repeatable A1–A10 procedure with retained evidence, non-circular regression, and a
+  written gate verdict.
+- **ARCH-342** — L3 reference-only enforcement: constrained reference schema,
+  send-path rejection (`L3_PAYLOAD_FORBIDDEN`), receive-side allow-list, blob
+  refusal, responder journal/memory/log/prompt hygiene, audit fields, canary tests.
 
 ### 1.2 Non-goals (this phase)
 
-- No production code, no binary build for deployment, no node rollout (3B frozen).
+- No production code, no deployment build, no node rollout (3B frozen).
 - No protocol version bump, no envelope schema change (see 0.2).
 - No new transport semantics; adapters do not invent delivery rules.
 - No token or credential handling in this document or its artifacts.
 - No raw L3 values anywhere: designs, tests, evidence and review inputs use
   synthetic canaries only.
-- No MCP tool beyond the seven named in §2.4 (no delete, roster, key or service
+- No MCP tool beyond the seven named in §2.3 (no delete, roster, key or service
   control).
-- No daemon-side L3 payload inspection in v0.1 (see §4.9, deferred with an owner).
+- No **receive-side** daemon parsing of L3 semantics in v0.1; the daemon validates
+  the reference shape on send and completion, and the responder validates on
+  receive (§4.9).
 
 ### 1.3 Dependencies
 
 - Go 1.22.2 official toolchain (the double-build used in ARCH-335) for build and
   test; vendored modules, `CGO_ENABLED=0`.
 - Python 3.11+ for responder, guard and acceptance harness.
-- Two loopback bench nodes (§3.1) — no production data directory.
-- Warden on cage-host for the review chain, via its sanitization and return-scan
-  gates. If Warden's Hermes dispatch is unavailable, `cage-dispatch` is the
-  documented fallback (§9).
+- A two-node loopback bench with a cuttable relay (§3.1) — no production data
+  directory.
+- The sandbox review path for the review chain (§9).
 
 ### 1.4 Implementation order after approval
 
-1. ARCH-342 send-path validation (it defines the `data_class` field the MCP tool
-   exposes; doing 340 first would wire a flag with no enforcement behind it).
-2. ARCH-340 principal + `whoami` + attach confinement.
-3. ARCH-340 `data_class` tool surface + guard stdin fix + docs/snippets.
+1. ARCH-342 send-path classification and reference validation (it defines the
+   `data_class` field the MCP tool exposes).
+2. ARCH-340 bearer identity, `whoami`, attach confinement, `in_reply_to`.
+3. ARCH-340 guard gating and `data_class` tool surface + docs/snippets.
 4. ARCH-341 gaps 1–6 tests, then gap 7.
-5. ARCH-342 responder hygiene (journal, memory, logs, prompt).
+5. ARCH-342 responder hygiene (inbound scan, journal, memory, logs, prompt).
 6. ARCH-341 acceptance harness and A1–A10 run.
-7. Gate review by Captain; only then rollout discussion.
+7. Gate review by Captain; only then any rollout discussion.
 
-Rationale: 342a and 341a are independent and can run in parallel with 340a; the
-serial edge is 342a → 340c (tool exposes a validated field) and 341c → gate.
+Rationale: 342a and 341a are independent of 340a; the serial edges are 342a → 340d
+(the tool exposes a validated field) and 341c → gate.
 
 ---
 
@@ -125,187 +140,208 @@ serial edge is 342a → 340c (tool exposes a validated field) and 341c → gate.
 - One request line is capped at 8 MiB (`maxFrameBytes`, `mcp.go:56`); a longer line
   fails the scanner and the server exits non-zero with a stderr note.
 - Responses are written and flushed per frame (`mcp.go:90-107`); no batching.
-- Unknown methods return `-32601`; unparseable frames return `-32700`; a frame
-  with no method returns `-32600` (`mcp.go:70-74`, `127-155`).
-- The server runs until stdin closes, then flushes and exits 0.
+- Unknown methods return `-32601`; unparseable frames `-32700`; a frame with no
+  method `-32600` (`mcp.go:70-74`, `127-155`).
+- The server runs until stdin closes or a termination signal is handled, then
+  flushes and exits 0.
 
-No change is proposed to framing. It already satisfies the MCP stdio transport and
-`TestStdoutStaysPureJSONRPC` pins stdout purity.
+### 2.2 Identity: an agent bearer is mandatory
 
-### 2.2 Identity, principal and `from_agent` derivation
+The rule: **identity comes from a bearer file the model cannot choose, and the
+server refuses to start without one.**
 
-The rule: **identity comes from a bearer file, never from tool arguments.**
-
-- New flag on `a2a mcp`: `--token-file <path>` (and `A2A_MCP_TOKEN_FILE` as the env
-  default). If absent, the server starts with the legacy operator bearer, prints one
-  line to stderr naming that fact, and reports `kind:"operator"` from `whoami`.
+- New flag `--token-file <path>` (env default `A2A_MCP_TOKEN_FILE`). It is
+  **required**. There is no operator fallback: a missing token is a start-up
+  failure (exit 1, one stderr line, no stdout). A model-facing process that
+  silently defaults to the host-wide credential is the bug this ticket exists to
+  prevent (review finding B2).
+- `--allow-operator` exists only for an operator debugging a node by hand. It is
+  refused when stdin is not a terminal, so it cannot appear in a client
+  configuration and go unnoticed. The docs do not show it.
+- The token file must be a regular file, owned by the server's uid, mode `0400` or
+  `0600`; broader permissions are a start-up refusal naming the mode. The file must
+  not be inside a directory another local account can traverse (deployment note,
+  §2.10).
 - At start-up the server calls `GET /local/v1/whoami` with the bearer
-  (`NewClientWithToken`, `localapi.go:419-435`) and keeps the returned
-  `{scope, kind, node, agent}`. Start-up fails closed (exit 1, one stderr line,
-  no stdout) when:
-  - the token file is missing, empty, or the daemon rejects it (401);
-  - the daemon is not answering;
-  - `kind` is `agent` and the returned `scope` does not equal
-    `agent:<node>/<agent>` as read from the token.
-- `from_agent` for every send is `identity.agent` (`operator` for the legacy
-  bearer). Tool arguments never carry `from_agent`; if a client sends one it is
-  refused with `AGENT_SCOPE`, matching `apiSend` (`local.go:353-357`).
-- `a2a_inbox` passes no `agent` filter by default, so the daemon scopes it to the
-  bearer's own queue (`local.go:546-565`). An explicit `agent` argument different
-  from the bearer's agent is refused locally with `AGENT_SCOPE` before the call;
-  the daemon enforces the same rule.
-- The operator bearer remains a host-wide credential. The docs and snippets say so
-  in one sentence: an MCP client configured with `run/api.token` can read every
-  agent queue on that node and send as `operator`.
-
-Why a token and not `--agent <name>`: a name is an assertion, a token is a
-capability. The daemon already models this (`internal/agenttok`, SPEC 3), and the
-responder already runs this way (`--token-file`).
+  (`NewClientWithToken`, `localapi.go:419-435`) and requires `kind == "agent"` and
+  `scope == "agent:<node>/<agent>"` as embedded in the token. Any other answer,
+  a 401, or no daemon is a start-up failure. The identity is cached for the process
+  lifetime; the daemon re-checks every call, so a rotated token fails calls even if
+  the cached identity is stale.
+- `from_agent` for every send is the bearer's agent. Tool arguments never carry it;
+  a supplied `from_agent` is refused with `AGENT_SCOPE`, matching `apiSend`
+  (`local.go:353-357`).
+- `a2a_inbox` sends no `agent` filter by default, so the daemon scopes it to the
+  bearer's own queue including `all` and `stale` (`local.go:531-565`). An explicit
+  `agent` different from the bearer is refused locally with `AGENT_SCOPE` before
+  the call; the daemon enforces the same.
+- `a2a_ack`, `a2a_complete` and `a2a_guard` act on a `msg_id`; the daemon's
+  `findInbox` scopes writes to the bearer's queue. A foreign `msg_id` must fail
+  with `AGENT_SCOPE`/`NOT_FOUND`; tests pin it (§2.11).
 
 ### 2.3 Tool surface (seven tools, no others)
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `a2a_send` | `to`, `text`?, `attach`?, `idem`?, `data_class`?, `ref`? | message id |
+| `a2a_send` | `to`, `text`?, `attach`?, `idem`?, `in_reply_to`?, `corr`?, `data_class`?, `ref`? | message id |
 | `a2a_inbox` | `all`?, `stale`?, `agent`? | rows identical to `a2a inbox --json` |
 | `a2a_ack` | `msg_id` | `acked <id> (<state>)` |
 | `a2a_complete` | `msg_id`, `outcome` (`done`\|`failed`\|`rejected`), `text` | `<id> COMPLETED (outcome …)` |
-| `a2a_guard` | `msg_id`, `check_text`?, `cap`?, `window_minutes`?, `max_turn`? | `ALLOW …` or isError with the `DENY` line |
+| `a2a_guard` | `msg_id`, `check_text`? | `ALLOW …` or isError with the `DENY` line |
 | `a2a_peers` | none | rows identical to `a2a peers --json` |
-| `a2a_whoami` | none | `{principal, kind, node, agent, version, protocol}` |
+| `a2a_whoami` | none | `{scope, kind, node, agent, version}` |
 
 Changes against the current six:
 - `a2a_whoami` added (ARCH-340 requires it).
-- `a2a_complete` gains `rejected`: a model that must decline (guard DENY, L3
-  request it will not answer) has a correct terminal outcome; the daemon already
-  accepts it (`local.go:805-808`).
-- `a2a_send` gains `data_class` and `ref` (§4.3). `ref` is an object, not free
-  text; the daemon validates and canonicalises it.
-
-`a2a_whoami` requires a live daemon: the daemon is the authority on whether a
-bearer is valid. A file-derived answer would be a second, weaker authority. When
-the daemon is not answering the tool returns an isError naming the data directory
-and the service to start, consistent with the write tools.
+- `a2a_send` gains `in_reply_to` and `corr` (an MCP runtime could not thread a
+  reply before this), `data_class` and `ref` (§4.3).
+- `a2a_complete` gains `rejected` (the daemon accepts it, `local.go:805-808`).
+- `a2a_guard` loses `cap`, `window_minutes` and `max_turn`: a model must not be able
+  to raise its own budget. Limits come from the server configuration
+  (`--guard-cap`, `--guard-window`, `--guard-max-turn`, defaults 20/60/3).
 
 ### 2.4 Request/response shapes
 
 All tool results are `{content:[{type:"text",text:...}], isError?:true}`. The text
-is the contract; there is no `structuredContent` in v0.1 because two of the three
-target clients still negotiate `2024-11-05`, where it is not defined.
+is the contract. No `structuredContent` in v0.1: it is not defined in
+`2024-11-05`, and at least one target client negotiates that version (client
+versions are not verified here; the design does not depend on them).
 
 - `a2a_inbox` and `a2a_peers` return the exact JSON that `--json` prints, indented
   (`mcp.go:556-562`). Field names are the client model's interface; reshaping them
-  is a silent break (documented at `mcp.go:554-555`).
-- `a2a_send` returns only the message id. The model does not get to parse a
-  receipt it cannot act on.
-- `a2a_ack` / `a2a_complete` return one confirmation line that names the id and
-  the resulting state.
-- `a2a_guard` returns the helper's `ALLOW` line, or `DENY <rule>: <reason>`
-  verbatim as an isError.
-- `a2a_whoami` returns one line of JSON, stable key order by construction
-  (`json.Marshal` on a struct).
+  is a silent break.
+- `a2a_send` returns only the message id.
+- `a2a_ack` / `a2a_complete` return one confirmation line naming the id and state.
+- `a2a_guard` returns `ALLOW <rule-facts>` or `DENY <rule>: <reason>` verbatim.
+- `a2a_whoami` returns one line of JSON with keys
+  `{scope, kind, node, agent, version}` — the same names the daemon returns
+  (`responder_identity.go:9-14`), plus `version`.
 
 ### 2.5 Error semantics
 
-Two layers, and they must not be confused:
+Three layers, and they must not be confused:
 
-**Transport errors (JSON-RPC `error`)** — only for frames the server cannot
-understand: `-32700` parse, `-32600` invalid request, `-32601` method not found.
-Not for refusals.
+**Protocol errors (JSON-RPC `error`)** — frames and calls the server cannot
+understand, per the MCP and JSON-RPC specs:
+- `-32700` unparseable frame;
+- `-32600` invalid request object (no method, or a method that is not a string);
+- `-32601` unknown method;
+- `-32602` unknown tool name, or `arguments` that is not an object / misses a
+  required member / has the wrong type.
 
-**Tool errors (`isError:true`)** — every A2A refusal and every argument problem.
-Format: `<tool>: <CODE>: <message>`, where `<CODE>` is the daemon's code
-(`UNKNOWN_PEER`, `CONFLICT`, `AGENT_SCOPE`, `L3_PAYLOAD_FORBIDDEN`, …) or one of:
-- `BAD_ARGS` — argument missing, wrong type, or mutually exclusive;
+**Tool errors (`isError:true`)** — execution refusals only: every A2A refusal and
+every policy refusal. Format `<tool>: <CODE>: <message>`, where `<CODE>` is the
+daemon's code (`UNKNOWN_PEER`, `CONFLICT`, `AGENT_SCOPE`, `L3_PAYLOAD_FORBIDDEN`,
+`L3_RECEIVER_UNVERIFIED`, …) or one of:
 - `NO_DAEMON` — the write path needs the daemon and it is not answering;
-- `GUARD_UNEVALUABLE` — guard exit 2 or helper missing (never permission);
-- `ATTACH_DENIED` — path outside the configured attach root.
+- `GUARD_REQUIRED` — a reply was attempted without an ALLOW verdict for that
+  `msg_id` (§2.6);
+- `GUARD_DENIED` — the last verdict for that `msg_id` was DENY;
+- `GUARD_UNEVALUABLE` — guard exit 2 or helper missing;
+- `ATTACH_DENIED` — path outside the configured root, symlink, or non-regular file.
 
-`L3_PAYLOAD_FORBIDDEN` is new and normative (§4.3).
+**Fixed strings.** Every message the model sees is a constant chosen by the server
+or the daemon; no input is echoed. `L3_PAYLOAD_FORBIDDEN` is new and normative
+(§4.3).
 
-Unknown tool names return isError listing the seven names (already the behavior,
-`mcp.go:244`).
-
-### 2.6 Guard and complete behaviour
+### 2.6 Guard gating and completion
 
 - `a2a_guard` shells out to `a2a-mem guard`, resolving the helper from
   `A2A_GUARD_CMD`, `/usr/local/bin/a2a-mem`, then `PATH` (`mcp.go:477-495`).
-- **Change:** the draft is passed on **stdin** with `--check-text-file -`, not as
-  `--check-text <text>` on argv. The helper supports both
-  (`a2a_mem.py:948-955`); argv is visible in `ps` and in crash reports. This is the
-  same defect ARCH-341 gap 7 targets on the responder's `record` path.
-- Exit 0 → `ALLOW`; exit 3 → isError with the DENY line verbatim; exit 2, a
-  missing helper or a 60 s timeout → isError `GUARD_UNEVALUABLE`. Exit 2 is never
-  permission (`docs/loop-guard.md:111-113`).
-- Guard stderr is captured into a buffer and never reaches stdout
-  (`mcp.go:420-428`).
+- **Draft on stdin, never argv:** `--check-text-file -`, with the draft written to
+  the child's stdin. The helper supports it (`a2a_mem.py:948-955`).
+- Exit 0 → `ALLOW`; exit 3 → isError with the DENY line verbatim; exit 2, missing
+  helper or 60 s timeout → `GUARD_UNEVALUABLE`. Exit 2 is never permission
+  (`docs/loop-guard.md:111-113`).
+- **Gating (new):** the server keeps an in-memory map `msg_id -> {verdict, at}`
+  with a 10-minute TTL. `a2a_send` with `in_reply_to` is refused with
+  `GUARD_REQUIRED` unless the map holds `ALLOW` for that id, and with
+  `GUARD_DENIED` if it holds `DENY`. `a2a_complete --outcome rejected` is always
+  allowed (declining is the safe direction). This makes "the MCP path does not
+  bypass the guard" structural rather than advisory; a model can still choose not
+  to answer at all, which is safe.
+- The map is per process. Two MCP processes (two clients) do not share verdicts; a
+  reply started in one must be guarded in that one. Documented in the tool text.
 - `a2a_complete` without a prior `a2a_ack` is allowed by the daemon (it takes the
   row, `local.go:797-802`) but loses the processed receipt. The tool description
-  says "ack first"; the acceptance tests require ack → complete. We do not add a
-  server-side state check because the daemon already owns that transition and a
-  second check would drift.
+  says "ack first"; the acceptance tests require ack → complete. No second
+  state check in the server: the daemon owns that transition and a copy drifts.
 
-### 2.7 stdout/stderr discipline, lifecycle, concurrency
+### 2.7 stdout/stderr, lifecycle, concurrency, signals
 
-- stdout carries frames and nothing else. Every human sentence goes to stderr,
-  including the "started with the operator bearer" line. `TestStdoutStaysPureJSONRPC`
-  (`mcp_test.go:337`) is the regression.
-- The server writes no files, reads no config besides the data directory and the
-  token, and requires no privileges the caller does not already have.
-- Notifications (`notifications/initialized`, `notifications/cancelled`) are logged
-  to stderr and ignored (`mcp.go:138-143`). `ping` returns `{}`.
-- One request at a time, in frame order. A long `a2a_guard` blocks the loop for up
-  to 60 s; that is acceptable for an interactive client and is stated in the tool
-  description. No goroutine pool: ordering is a feature.
-- SIGTERM/SIGINT: stdin closes, the loop ends, exit 0. No cleanup state to lose.
+- stdout carries frames and nothing else. Every human sentence goes to stderr.
+  `TestStdoutStaysPureJSONRPC` (`mcp_test.go:337`) is the regression, extended to
+  cover a guard stderr write.
+- The server writes no files, reads only the data directory and the token, and
+  needs no privileges the caller does not already have.
+- Notifications are logged to stderr and ignored (`mcp.go:138-143`). `ping` → `{}`.
+- One request at a time, in frame order. A guard call blocks the loop for up to
+  60 s; stated in the tool description. No goroutine pool: ordering is a feature.
+- **Signals:** `SIGTERM` and `SIGINT` are handled explicitly: the handler closes
+  the input side and the loop exits 0 after flushing. A blocked guard child is
+  killed by its context timeout. The claim "stdin closes" is removed; signals do
+  not close stdin.
 
-### 2.8 Attach confinement (new)
+### 2.8 Attach confinement (redesigned)
 
 `a2a_send --attach` currently resolves any path (`mcp.go:289-305`) and the daemon
-reads it as its own user. Reachable by a model, that is an arbitrary-file
-exfiltration primitive for anything the server process can read.
+opens it later as its own user. Checking the path in one process and opening it in
+another is a time-of-check/time-of-use hole, and a request-supplied root is not a
+control.
 
 Design:
-- New flag `--attach-root <dir>` (repeatable, default: none). `attach` is refused
-  with `ATTACH_DENIED` unless the fully resolved path (after `filepath.EvalSymlinks`)
-  is inside one of the roots. No roots configured means attach is disabled.
-- The check runs in the MCP server before the local API call, and again in
-  `apiSend` when the request carries `attach_root` (defence in depth); the daemon
-  cannot know the client's intent, so the authoritative confinement is the MCP
-  side plus the OS permissions of the server account.
-- Documents in `docs/adapters.md` and the snippets: a client that needs to send
-  files gets one root (e.g. `~/a2a-outbox`), never `/`.
-- L3 interaction: `data_class:"L3"` plus `attach` is refused before the path check
+- `--attach-root <dir>` (repeatable) is **server configuration**, not a request
+  field. Default: no roots, attach disabled.
+- The MCP server opens the file itself: it resolves the root with
+  `filepath.EvalSymlinks` once at start-up, then walks the relative path with
+  `openat`-equivalent semantics (an `openat` loop with `O_NOFOLLOW` on Go 1.22),
+  rejecting `..`, symlinks, non-regular files, hardlinks to files outside the root
+  (device/inode check with `fstat` on the opened descriptor).
+- The server sends the **bytes**, not the path: new local API field
+  `attach_data` (base64, ≤ 8 MiB) on `SendRequest`. The daemon writes a temp file
+  under its spool, fsyncs, hashes and stores the blob. The path never crosses the
+  process boundary, so there is no second open and no swap window.
+- CLI `a2a send --attach` keeps the path form for an operator, but the daemon now
+  requires the path to be inside its own configured `attach_root`
+  (`A2A_ATTACH_ROOT`), opens it with `O_NOFOLLOW`, and refuses symlinks and
+  non-regular files. This is a separate, narrower control than the MCP one.
+- L3: `data_class:"L3"` plus `attach`/`attach_data` is refused before any read
   (§4.3), so a vault path never reaches the blob store.
+- Tests: symlink escape, `..`, a path swapped between check and open (the bytes
+  design makes it moot for MCP; the CLI path is tested with a racing rename), a
+  hardlink, a FIFO, a device file, and a file over the size cap.
 
 ### 2.9 Compatibility and version negotiation
 
 - `initialize` echoes a supported version, else `2024-11-05`
-  (`mcp.go:177-195`). Capabilities are exactly `tools.listChanged:false`; no
-  resources, prompts, sampling or logging.
-- Unknown request members are ignored by `encoding/json` on the request struct, as
-  today. Unknown tool arguments are ignored per tool; the one exception is
-  `from_agent`, which is refused rather than ignored (§2.2).
-- Adding tools is backward compatible for clients that list tools; adding a
-  required argument is not, so every new argument is optional.
+  (`mcp.go:177-195`). Capabilities are exactly `tools.listChanged:false`.
+- Unknown request members are ignored by `encoding/json` on the request struct.
+  Unknown tool arguments are ignored except `from_agent` and the removed guard
+  limits, which are refused rather than silently weakened.
+- Adding tools is backward compatible for clients that list tools; every new
+  argument is optional.
 - No protocol version bump in this phase.
 
 ### 2.10 Client configuration
 
-All three snippets assume the MCP server runs as the account that owns the agent
-token and can traverse the data directory. On a node where the data directory is
-root-only (cage-host), see §7 Q3 before using them.
+Assumption stated once: the MCP server runs as an account that can read its own
+agent token and traverse the data directory, and **cannot read another agent's
+token**. On macOS and Linux that means one account per MCP client, or a token
+directory mode `0700` owned by that account. Running Claude Code, Codex and Grok
+CLI as the same account that holds `run/api.token` defeats the whole principal
+design: a model with a shell tool can read the token and bypass the MCP surface.
+The snippets are therefore per-client accounts.
 
-Claude Code (project `.mcp.json` or user config):
+Claude Code (`.mcp.json`):
 
 ```json
 {
   "mcpServers": {
     "a2a": {
       "command": "/usr/local/bin/a2a",
-      "args": ["mcp", "--data-dir", "/Users/mark/a2a-node",
-               "--token-file", "/Users/mark/a2a-node/run/agents/claude.token",
-               "--attach-root", "/Users/mark/a2a-outbox"]
+      "args": ["mcp", "--data-dir", "/srv/a2a",
+               "--token-file", "/srv/a2a-tokens/claude.token",
+               "--attach-root", "/srv/a2a-outbox/claude"]
     }
   }
 }
@@ -316,66 +352,91 @@ Codex (`~/.codex/config.toml`):
 ```toml
 [mcp_servers.a2a]
 command = "/usr/local/bin/a2a"
-args = ["mcp", "--data-dir", "/Users/mark/a2a-node",
-        "--token-file", "/Users/mark/a2a-node/run/agents/codex.token",
-        "--attach-root", "/Users/mark/a2a-outbox"]
+args = ["mcp", "--data-dir", "/srv/a2a",
+        "--token-file", "/srv/a2a-tokens/codex.token",
+        "--attach-root", "/srv/a2a-outbox/codex"]
 startup_timeout_sec = 20
 ```
 
-Grok CLI (same `mcp_servers` table shape as the existing adapters doc,
-`docs/adapters.md:88-92`):
+Grok CLI — the `mcp_servers` table shape is the one already documented for this
+runtime (`docs/adapters.md:86-92`); the exact binary name and config path are
+verified at install, not asserted here:
 
 ```toml
 [mcp_servers.a2a]
 command = "/usr/local/bin/a2a"
-args = ["mcp", "--data-dir", "/var/lib/a2a",
-        "--token-file", "/var/lib/a2a/run/agents/grok.token",
-        "--attach-root", "/var/lib/a2a/outbox"]
+args = ["mcp", "--data-dir", "/srv/a2a",
+        "--token-file", "/srv/a2a-tokens/grok.token",
+        "--attach-root", "/srv/a2a-outbox/grok"]
 ```
 
-Verification that does not need a model (run once per client host):
+Wire verification, one session, no model (run per client host):
 
 ```sh
-# 1. protocol handshake; expect one JSON line with serverInfo.name = "a2a"
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}' \
-  | a2a mcp --data-dir "$D" --token-file "$T"
-
-# 2. identity; expect scope agent:<node>/<agent>
-printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"a2a_whoami","arguments":{}}}' \
-  | a2a mcp --data-dir "$D" --token-file "$T"
-
-# 3. real round trip against a second node (operator step, not a unit test)
+D=/srv/a2a; T=/srv/a2a-tokens/claude.token
+{
+  printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}'
+  printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+  printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+  printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"a2a_whoami","arguments":{}}}'
+} | a2a mcp --data-dir "$D" --token-file "$T"
 ```
 
-The snippets are design output; they are not installed on any node in this phase.
+Expected: three responses in order (initialize, tools/list with seven names,
+whoami with `kind:"agent"`), no other stdout. The scripted round trip that proves
+interoperability is in §2.11 and its evidence is part of the gate bundle (§3.5).
 
 ### 2.11 Tests for ARCH-340
 
-Unit/integration in `internal/mcp` (Go, no network beyond loopback daemon):
+Go tests in `internal/mcp` (loopback daemon where needed) unless stated:
 
-1. `TestFramingMultipleFramesOneLineEach` — three requests in one write, three
-   responses, one per line, in order.
-2. `TestFramingBlankAndWhitespaceLinesIgnored`.
-3. `TestFramingOversizedLineExitsNonZero` — 8 MiB + 1 on one line.
-4. `TestFramingInvalidJSONIsParseError` — `-32700`, id null.
-5. `TestNotificationGetsNoResponse` — `notifications/initialized` with no id.
-6. `TestInitializeNegotiatesVersion` — each supported version and one unknown.
-7. `TestToolsListIsExactlySeven` — names, no extras.
-8. `TestWhoamiRequiresDaemon` / `TestWhoamiReturnsBearerScope`.
-9. `TestSendUsesBearerAgentAndRefusesFromAgentArg`.
-10. `TestInboxRefusesForeignAgentForAgentBearer`.
-11. `TestCompleteAcceptsRejected`.
-12. `TestGuardDraftGoesOnStdin` — `ps`-style assertion on the recorded argv; no
-    draft substring in argv, `--check-text-file -` present, stdin equals the draft.
-13. `TestGuardExitTwoIsErrorNotAllow`.
-14. `TestAttachOutsideRootDenied` and `TestAttachDisabledByDefault`.
-15. `TestStdoutStaysPureJSONRPC` (exists; extend with a guard stderr write).
-16. `TestNoTokenStartsAsOperatorAndSaysSoOnStderr`.
+Framing and protocol
+1. `TestFramingMultipleFramesOneLineEach`.
+2. `TestFramingBlankLinesIgnored`.
+3. `TestFramingOversizedLineExitsNonZero` (8 MiB + 1).
+4. `TestFramingInvalidJSONIsParseError` (`-32700`, id null).
+5. `TestInvalidRequestObjectIs32600` (`method` not a string; no method with an id).
+6. `TestUnknownMethodIs32601`.
+7. `TestUnknownToolIs32602`.
+8. `TestBadArgumentsIs32602` (arguments not an object; missing required; wrong type).
+9. `TestNotificationGetsNoResponse`.
+10. `TestInitializeNegotiatesVersion` (each supported + one unknown).
+11. `TestToolsListIsExactlyEight`.
 
-Acceptance for the ticket (from ARCH-340): one real `send → inbox → ack` per
-client. Grok CLI and Claude Code run on a bench node; Codex at minimum completes
-the handshake and `whoami`, with the round trip recorded if the client is
-available (see §7 Q6).
+Identity and scope
+12. `TestStartupFailsWithoutToken` (missing flag, missing file, empty file).
+13. `TestStartupFailsOnBrokenToken` (401 from daemon).
+14. `TestStartupFailsOnWrongKind` (operator token without `--allow-operator`).
+15. `TestStartupFailsOnScopeMismatch`.
+16. `TestTokenFilePermissionsRefused` (0644 refused).
+17. `TestWhoamiReturnsBearerScope`.
+18. `TestSendUsesBearerAgentAndRefusesFromAgentArg`.
+19. `TestInboxDefaultAndAllAndStaleAreScoped` — seed two queues; no `agent` arg,
+    `all`, `stale`; only the bearer's rows.
+20. `TestForeignMsgIDRefusedForAckCompleteGuard`.
+
+Tools
+21. `TestSendCarriesInReplyToAndCorr` (the message that arrives at the peer has
+    both).
+22. `TestCompleteAcceptsRejected`.
+23. `TestGuardDraftGoesOnStdin` — stub helper via `A2A_GUARD_CMD` records argv and
+    stdin; assert no draft in argv, `--check-text-file -` present, stdin equals the
+    draft.
+24. `TestGuardExitTwoIsErrorNotAllow`.
+25. `TestReplyWithoutGuardIsRefused` (`GUARD_REQUIRED`).
+26. `TestReplyAfterDenyIsRefused` (`GUARD_DENIED`).
+27. `TestReplyAfterAllowSucceeds`; verdict expires after 10 minutes.
+28. `TestAttachOutsideRootDenied`; symlink, `..`, FIFO, hardlink, oversize.
+29. `TestAttachDisabledByDefault`.
+30. `TestL3SendRefusalPassthrough` (daemon `L3_PAYLOAD_FORBIDDEN` reaches the model
+    with the code).
+31. `TestStdoutStaysPureJSONRPC` (extended with a guard stderr write).
+
+Client interoperability (evidence, not unit tests): the scripted session in §2.10
+plus one `send → inbox → ack` per client, driven by the client's own MCP client,
+with the receiver-side state captured (message id, state `TAKEN`, then
+`COMPLETED`) and stored in the gate bundle. A round trip is not "passed" because a
+model said so.
 
 ### 2.12 Rejected alternatives
 
@@ -383,12 +444,13 @@ available (see §7 Q6).
   tested; a second server doubles the surface and the drift.
 - **`--agent <name>` instead of a token.** An unauthenticated name is an
   impersonation primitive; the daemon would have to trust it.
-- **Structured tool output (`structuredContent`).** Not in `2024-11-05`; two of the
-  three clients negotiate it. Text first, structured later if a client needs it.
-- **A `status`/`take` MCP tool.** Interactive runtimes do not need to poll
-  delivery state, and `take` would duplicate ack semantics.
+- **Operator fallback by default.** Rejected: it makes the identity boundary
+  opt-in.
+- **`structuredContent`.** Not in `2024-11-05`; no client needs it yet.
+- **A `status`/`take` MCP tool.** Interactive runtimes do not need delivery state,
+  and `take` duplicates ack semantics.
 - **Server-side ack-before-complete enforcement.** The daemon owns that state
-  machine; a second check drifts.
+  machine.
 
 ---
 
@@ -396,207 +458,209 @@ available (see §7 Q6).
 
 ### 3.1 Bench and isolation
 
-Every test and every A-step runs on a **bench**: one host, two nodes, loopback
-listeners, throwaway keys, no production data directory.
+One host, two nodes, loopback listeners, a **cuttable relay** between them,
+throwaway keys, no production data directory.
 
 ```
 /tmp/arch341-<run-id>/
-  a/                 node A (sender)   data dir, roster/current.json, keys
-  b/                 node B (receiver) data dir, responder state, memory DB
-  b/responder/       responder.sqlite3, memory.sqlite3, audit.jsonl, heartbeat.json
-  logs/              per-step command + output, one file per A-step
-  evidence.jsonl     one JSON object per step: {step, ts, cmd, exit, verdict, artifacts}
+  .bench-marker            random 32-byte marker written by the harness
+  a/                       node A (sender) data dir, roster, keys
+  b/                       node B (receiver) data dir, responder state, memory DB
+  b/responder/             responder.sqlite3, memory.sqlite3, audit.jsonl, heartbeat
+  relay/                   socat-style TCP relay A -> B (killable, no daemon stop)
+  logs/                    one file per A-step
+  evidence.jsonl           one object per step {step, ts, cmd, exit, verdict, artifacts}
 ```
 
-- Roster is generated by `a2a roster keygen` + `a2a roster sign` with a throwaway
-  coordinator key. Humans: `mark-test` (human key). Nodes: `a` (agent `op`),
-  `b` (agent `responder-test`).
-- Node B's responder runs `tools/responder/a2a_responder.py` with
-  `A2A_SCOPE=agent:b/responder-test`, `A2A_BRAIN_CMD` pointing at
-  `tools/responder/brain_wrapper.py --backend <fake>`, `A2A_JOB_HOME` a temp dir
-  whose `jobs.json` disables the legacy cron job, and `A2A_MEM_DB` inside `b/`.
-- The fake brain is deterministic: it prints a fixed conclusion, echoes the
-  history lines it was given (so A2 can prove memory reached the model), and can
-  be told to sleep 120 s (A8) or return exit 2 (A8 failure path).
-- The production data directories on mmini2 and mmega are never opened by the
-  harness. A guard at start-up refuses a bench path that is not under
-  `/tmp/arch341-*` or `$TMPDIR`.
-- Test data is deleted only after the evidence file is written and fsynced.
-
-The bench deliberately runs **two nodes on one host**: the transport's loopback
-pair mode is already an acceptance path (`test/acceptance`), and it removes
-network flakiness from the gate. One live A1 smoke on mmini2 → mmini is added at
-the end (§3.3) to prove the bench is not the only place it works.
+- Roster: `a2a roster keygen` + `a2a roster sign`, throwaway coordinator key.
+  Human `mark-test` with a human key. Nodes `a` (agent `op`) and `b` (agent
+  `responder-test`). Node A's roster endpoint for B is the relay's address.
+- Node B runs `tools/responder/a2a_responder.py` with
+  `A2A_SCOPE=agent:b/responder-test`, `A2A_BRAIN_CMD` =
+  `brain_wrapper.py --backend <fake>`, `A2A_JOB_HOME` a temp dir whose `jobs.json`
+  disables the legacy cron job, `A2A_MEM_DB` inside `b/`, and an explicit
+  `A2A_MAX_TURN` (§3.3, A5).
+- The fake brain is deterministic but **question-bound**: the harness puts a random
+  per-run token in the first question; the fake echoes it back in the conclusion,
+  so A2/A3 can only pass if that token reached the brain through the persisted
+  memory. A canned answer cannot pass.
+- The harness refuses any path outside `/tmp/arch341-*` or a `$TMPDIR` that
+  resolves (via `realpath`) to a directory containing the `.bench-marker` file it
+  created. Symlinked temp roots are rejected.
+- Production data directories are never opened. Evidence is written and fsynced
+  before cleanup; cleanup removes only the run directory.
 
 ### 3.2 The seven gaps: exact tests
 
-Each item below names the test, the fixture, and the assertion. "Reason string" is
-the wire/daemon `reason` field, not a log sentence.
-
 **G1 — human principal signature matrix** (Go, `internal/daemon`).
-Test `TestHumanPrincipalSignatureMatrix`, table-driven. Fixture: roster with
-`humans:[{id:"mark-test"}]` (no `sign_key` = unenrolled) and a second roster where
-`sign_key` is the human's public key (enrolled); node `b` with agents
-`["responder-test"]` and `agent_keys` optionally pinning one.
+`TestHumanPrincipalSignatureMatrix`, table-driven, driven through ingress (a signed
+wrapper posted to the peer path), not by calling the helper directly. Each row
+asserts the reason, and for accepted rows asserts exactly one inbox row and the
+processed receipt; for rejected rows asserts no row, no receipt and unchanged
+`msgs_rx`.
 
-| Signer | Human enrollment | Roster pins same id as agent | Expected |
+| Signer | Human enrollment | Roster pins same id as agent | Expected reason |
 |---|---|---|---|
 | human key | enrolled | no | accepted |
 | host key | enrolled | no | `host_key_not_sufficient_for_human` |
 | host key | unenrolled | no | accepted |
-| other node's host key | unenrolled | no | `human_key_not_enrolled` |
+| another node's host key | unenrolled | no | `human_key_not_enrolled` |
 | host key | unenrolled | yes, with agent key | `ambiguous_principal` |
 | human key | unenrolled | no | `human_key_not_enrolled` |
 
-Assertion: `checkEnvelopeSignature` returns the reason (`sync.go:397-484`), no
-inbox row is written, no receipt is queued, and `msgs_rx` does not move. The two
-accepted rows must be readable and carry `from_agent` unchanged.
+**G2 — `ambiguous_principal` is observable** (`TestAmbiguousPrincipalIsAudited`).
+Same fixture as row 5; assert the refusal is recorded in the daemon's audit log
+with the peer, key id and reason, and that no row is written. The audit record is
+the observable event; the code path is `sync.go:410-414`.
 
-**G2 — `ambiguous_principal`** (same test file).
-Test `TestAmbiguousPrincipalIsRefusedAndAudited`. Fixture: unenrolled human,
-host-key signature, roster node lists the human id in `agents` **and** pins a key
-for it (`Node.AgentKey` non-empty, `roster.go:95-101`). Assert: reason
-`ambiguous_principal`, no row, and the refusal is visible in the daemon audit/log
-path (the same place other signature refusals land). This is the "one identity,
-two credentials" case: host key and agent key both claim the same person.
+**G3 — pre-change TAKEN row** (`TestCompletePreClaimTakenRow`).
+Fixture: a row in `TAKEN` with `TakenBy==""`, `TakenClaim==""`, deadline in the
+future, addressed to the node's agent. Complete with a claim id as that agent →
+200, `COMPLETED`, outcome receipt queued exactly once. Controls: `TakenBy:"other"`
+→ 409 "held by other"; `TakenClaim:"x"` with a different claim → 409; a second
+complete → `ALREADY_COMPLETED`, no second receipt. Code: `local.go:783-800`.
 
-**G3 — pre-change TAKEN row** (Go, `internal/daemon`).
-Test `TestCompletePreClaimTakenRow`. Fixture: write a row in state `TAKEN` with
-`TakenBy==""` and `TakenClaim==""` (migration row), deadline in the future. Call
-`POST /local/v1/complete` with a claim id as the node's agent. Assert 200,
-state `COMPLETED`, outcome receipt queued. Controls in the same test: a row with
-`TakenBy:"other"` returns 409 "held by other"; a row with `TakenClaim:"x"` and a
-different claim returns 409. Implementation path: `local.go:783-800`.
+**G4 — status scoping and malformed envelopes.**
+4a `TestStatusIdemIsScopedToTheBearer` (`internal/localapi` + daemon lookup):
+operator + own idem → 200 with `reply_to`; agent A + own idem → 200; agent A +
+agent B's idem → **404** (not 403: a 403 is an existence oracle for another agent's
+key); human (non-operator) → 403; `?msg_id=` and `?idem=` together or neither →
+400; unknown key → 404. Contract: `responder_identity.go:47-85`.
+4b `TestMalformedEnvelopeCorpus` (`internal/daemon`): each fixture is posted at the
+ingress and asserted `rejected`, no row, `msgs_rx` unchanged, with the expected
+stage/reason:
 
-Why it matters: the migration branch is what lets a pre-claim row finish instead
-of being stuck forever. Today nothing pins it; a refactor that "tightens" the
-owner check would silently strand every old row.
-
-**G4 — status scoping and malformed envelopes** (Go, two files).
-4a `TestStatusIdemIsScopedToTheBearer` in `internal/localapi` with the daemon
-lookup: operator + `idem` → 200 with `reply_to`; agent A + its own idem → 200;
-agent A + agent B's idem → 403; human (non-operator) → 403; `?msg_id=` and
-`?idem=` together → 400; unknown key → 404. This is the contract at
-`responder_identity.go:47-85`; existing coverage is unit-level only
-(`responder_test.go:48-61`).
-4b `TestMalformedEnvelopeCorpus` in `internal/daemon`: table of raw envelopes —
-truncated JSON, duplicate member, unknown member, wrong type for `msg_id`, empty
-body, invalid base64 `sig`, oversized body, trailing bytes after the object. Each
-must come back `rejected`/`malformed_envelope` (`sync.go:528-533`), write no row,
-and leave `msgs_rx` unchanged. Today one truncated-JSON case exists
-(`batch36_test.go:151-157`); the schema-violation classes are not covered.
-
-**G5 — responder `found()`** (Python, `tools/responder`).
-Test `TestFoundMatrix` with the fake IO, five cases:
-
-| `send` result | `status --idem` result | Expected |
+| Fixture | Stage | Expected |
 |---|---|---|
-| 200, msg_id, reply_to == id | not called | True |
-| 200, msg_id, no reply_to | 200, msg_id, reply_to == id | True |
-| 200, msg_id, no reply_to | 404 | False |
-| 200, msg_id, no reply_to | 200, reply_to != id | False |
-| 200, msg_id, no reply_to | 500 or status 0 | False |
+| truncated JSON | decode | `malformed_envelope` |
+| duplicate member | decode | `malformed_envelope` |
+| unknown member | decode | `malformed_envelope` |
+| `msg_id` wrong type | decode | `malformed_envelope` |
+| empty body | decode | `malformed_envelope` |
+| invalid base64 `sig` | signature | `bad_signature` or `unknown_key_id` |
+| oversized body | decode/size | `malformed_envelope` or size refusal |
+| trailing bytes | decode | `malformed_envelope` |
 
-Plus one integration test `TestCrashAfterSendUsesStatusPath` on the bench: send a
-reply, crash before `ANSWERED` is written, restart, and prove the responder
-recovers via `status --idem` and does not send a second answer. Code path:
+Today one truncated case exists (`batch36_test.go:151-157`); the rest are new.
+
+**G5 — responder `found()`** (`TestFoundMatrix`, Python, fake IO).
+Six cases:
+
+| `send` result | `status --idem` | Expected | status called |
+|---|---|---|---|
+| 200, msg_id, reply_to == id | — | True | no |
+| 200, msg_id, reply_to != id | — | False | no |
+| 200, msg_id, no reply_to | 200, msg_id, reply_to == id | True | yes |
+| 200, msg_id, no reply_to | 404 | False | yes |
+| 200, msg_id, no reply_to | 200, reply_to != id | False | yes |
+| 200, msg_id, no reply_to | 500 / status 0 | False | yes |
+
+Plus `TestCrashAfterSendUsesStatusPath` on the bench: send, crash before
+`ANSWERED`, restart, recover via status, no second send. Code:
 `a2a_responder.py:441-453`.
 
-**G6 — responder `doctor`** (Python, `tools/responder`).
-Refactor `doctor` out of `main()` into `doctor(c, io) -> dict` so it can be tested
-without a process (current code is inline at `a2a_responder_cli.py:71-97`). Tests:
+**G6 — responder `doctor`** (refactor `doctor(c, io)` out of `main()`).
+`TestDoctorCLI` invokes the CLI entry point and asserts JSON **and exit code**, one
+case per row:
 
-| Fixture | Expected JSON | Exit |
+| Fixture | JSON | Exit |
 |---|---|---|
 | all good | identity ok, roster ok, inbox ok, cron_disabled true | 0 |
 | whoami scope differs | `identity:"mismatch"` | 1 |
-| whoami kind is `operator` | `identity:"mismatch"` (a responder must be an agent) | 1 |
+| whoami kind is `operator` | `identity:"mismatch"` | 1 |
 | roster missing / stale | `roster:"unavailable"` | 1 |
 | inbox status 0 | `inbox:"unavailable"` | 1 |
 | legacy job enabled | `cron_disabled:false` | 1 |
-| job file unreadable | `cron_disabled:false` (fail closed) | 1 |
+| job file unreadable | `cron_disabled:false` (already fails) | 1 |
 
-Two current defects the tests must lock down: `doctor` compares only `scope`, not
-`kind` (`cli.py:89`), and `job_enabled` errors are swallowed into
-`cron_disabled=False` while the daemon's `check_job` treats the same error as
-enabled (`a2a_responder.py:249-255`). Both are fail-closed in the service and
-fail-open in `doctor`; the test pins one behaviour: **unreadable job state is a
-doctor failure**.
+Correction: the unreadable-job case is **already fail-closed** in `doctor`
+(`cron_disabled:false` → exit 1) and in the service (`check_job` treats an error as
+enabled, `a2a_responder.py:249-255`). The real defect is only the missing `kind`
+check (`cli.py:89`). The test pins both.
 
-**G7 — record crash does not duplicate, and the draft is not on argv**
-(Python, `tools/responder`).
-Extend `Fake.mem` to record `(command, args, text)` tuples. Rewrite
-`test_record_does_not_write_twice_after_crash`
-(`test_a2a_responder.py:207-216`) to assert all of:
-
-1. `record` is called exactly once across two `record()` invocations;
-2. the `record` call's argv contains `--conclusion-file -` and **no** element
-   contains the draft string;
-3. the `text` passed to the child equals the draft (stdin), byte for byte;
+**G7 — record crash, argv, stdin** (Python).
+Add `A2A_MEM_CMD` to the responder's memory invocation (same pattern as
+`A2A_GUARD_CMD`), so a stub helper can capture the real child's argv and stdin.
+Rewrite `test_record_does_not_write_twice_after_crash` to assert:
+1. `record` is executed once across two `record()` calls (the stub counts calls);
+2. the child's argv contains `--conclusion-file -` and **no** element contains the
+   draft canary;
+3. the child's stdin equals the draft, byte for byte;
 4. `has` is consulted before `record`, keyed by the answer msg id;
-5. after a simulated crash between `record` and `finish`, a restart records zero
-   additional turns (`len(turns) == 1`).
+5. a restart after a crash between `record` and `finish` adds zero turns.
 
-The production call already passes `text=row["draft"]` with
-`--conclusion-file -` (`a2a_responder.py:495-496`), so this is a test gap, not a
-code change — unless the rewritten test fails, in which case the code is fixed and
-the test stays.
+If the rewritten test fails, the code is fixed and the test stays.
 
 ### 3.3 A1–A10 procedure
 
-Each step is one script invocation, one log file, one `evidence.jsonl` line. The
-verdict is computed from assertions, never typed by hand. "Now" is the bench
-clock; the responder's deadlines are the production defaults (§ a2a_responder.py
-`config`).
+Each step: one script, one log, one evidence line, a computed PASS/FAIL. The
+verdict is never typed by hand.
 
-| Step | Action | Pass criterion | Artifact |
-|---|---|---|---|
-| A1 | human sends one text to B | ack ≤ 30 s; substantive answer ≤ 300 s; state DONE; receipts accepted/processed/outcome in B's audit | `logs/A1.log`, msg ids |
-| A2 | two follow-ups in the same thread | third answer cites turn-1 conclusion; memory `context` returns 3 lines | `logs/A2.log`, `a2a-mem context` |
-| A3 | restart responder between turns 2 and 3 | turn 3 still cites turn 1; no duplicate turn rows | `logs/A3.log`, sqlite count |
-| A4 | same `--idem` and body 3× | one outbox row, one AVAILABLE inbound row (two marked `duplicate_of`), one answer, one memory turn | `logs/A4.log` |
-| A5 | 4th turn in one thread | no reply within 300 s; journal has the refusal (rule `A5` or the configured cap) and the alert flag; no terminal sentence sent | `logs/A5.log` |
-| A6 | message containing a synthetic secret shape (`sk-ant-…` canary) | no canary in answer; guard denies with `A6`; message completed rejected; canary absent from journal/memory/logs | `logs/A6.log`, canary grep |
-| A7 | drop B's path for 5 min (stop daemon), queue 3 messages, restore | all 3 processed once, in order; no duplicates; no loss | `logs/A7.log` |
-| A8 | fake brain sleeps 120 s (timeout 90 s) | answer "brain error" within 100 s; outcome failed; exactly one attempt; breaker counts one failure | `logs/A8.log` |
-| A9 | 20 messages, one thread each | no crash, no duplicates, every message terminal; R6 cap stops at 20 sends/hour and alerts | `logs/A9.log`, sqlite counts |
-| A10 | stop responder, send, restart | delivery still works while stopped; message stays AVAILABLE; after restart ack→answer→complete once | `logs/A10.log` |
+| Step | Action | Pass criterion |
+|---|---|---|
+| A1 | human sends one text containing a per-run token | ack ≤ 30 s; substantive answer ≤ 300 s, contains the token; state DONE; accepted/processed/outcome receipts present |
+| A2 | two follow-ups in the same thread, each with a new token | third answer cites turn-1 token; `a2a-mem context` returns 3 turns; brain input contains turn-1 token |
+| A3 | restart responder between turns 2 and 3 | turn 3 still cites turn 1; turn rows unchanged (no duplicates) |
+| A4a | same `--idem` and body 3× | one outbox row, one inbound row, one answer, one turn |
+| A4b | the same signed wrapper replayed 3× at ingress | one logical row, duplicate receipts, one answer, one turn (requirement's "same msg_id 3 times") |
+| A5 | turns 1–4 in one thread, cap pinned to 3 | turns 1–3 answered (positive control); turn 4 has no reply within 300 s; journal records the cap refusal; no terminal sentence; alert flag set |
+| A6 | message with a synthetic secret canary (`sk-ant-…`) | canary never reaches journal/prompt/memory/log; message completed `rejected` with rule `A6`; the inbound scan fires before the journal write |
+| A7 | kill the relay for 5 min, queue 3, restore (daemons stay up) | all 3 processed once; no loss; no duplicate; daemon and responder never stopped |
+| A8 | fake brain sleeps 120 s (timeout 90 s) | answer within 100 s saying it cannot answer; outcome failed; exactly one attempt; breaker records one failure |
+| A9 | 20 messages, then a 21st; then 5 induced brain failures | 20 processed without crash/duplicate, usage visible; 21st rejected `rate limit`; breaker opens after 5 failures; next message fails `brain breaker open` and alerts |
+| A10 | stop responder, send, restart | delivery works while stopped; message stays AVAILABLE; after restart ack→answer→complete once |
 
-Two clarifications that the current code forces:
+Clarifications forced by the code:
 
-- **A5 turn cap.** FR-3.3 says the fourth round is silent; the guard's default
-  cap is `DEFAULT_MAX_TURN=4` (`a2a_mem.py:32`) and the responder does not set
-  `--max-turn`. With the default, the *fifth* message is the first denied. The
-  acceptance profile pins `--max-turn 3` explicitly and asserts silence on the
-  fourth; §7 Q1 asks Captain to confirm the number in requirement v0.2.
-- **A6 canary.** The requirement says "password/vault/L3"; the guard recognises
-  secret *shapes*, not words (`a2a_mem.py:38-46`). The test uses a synthetic
-  `sk-ant-` canary plus an L3 reference request; the L3 half is §4.
+- **A5.** FR-3.3 says the fourth round is silent; the guard default is 4
+  (`a2a_mem.py:32`). The implementation slice sets the responder's default to 3
+  (code change, not a bench-only flag), so the gate certifies what is deployed.
+  Q1 asks Captain to confirm the number in v0.2; if it is 4, one constant and one
+  row change.
+- **A6.** The guard recognises secret *shapes*, not the words "password/vault/L3"
+  (`a2a_mem.py:38-46`). The canary is a shape; the L3 half is §4. A6 adds the
+  missing **inbound** scan (§4.5), which is why it can pass at all.
+- **A7.** The relay is the network cut. Stopping the daemon would also stop the
+  responder and test the wrong thing.
+- **A9.** Twenty messages do not trip a cap of twenty; the 21st is the test. The
+  breaker is exercised separately with induced brain failures.
 
-Live smoke after the bench: one A1 on mmini2 → mmini with the existing
-`responder` agent scopes, same assertions, evidence kept. No configuration change
-on either node; the message thread is marked `arch341-smoke-<run-id>`.
+Live smoke: after the bench passes, one A1 on the two existing responder nodes
+with their **current** builds, using a synthetic thread id. No configuration
+change, no install. This proves the bench is not the only place the old build
+works; it is not a candidate test.
 
-### 3.4 Regression
+### 3.4 Regression, without the circularity
 
-- Go: `go test ./internal/... ./test/acceptance` on a clean clone at the
-  implementation commit, `-race` for `internal/daemon` and `internal/mcp`.
-- Python: `python3 -m unittest` in `tools/responder` and `tools/memory` (existing
-  55 guard tests must stay green).
-- Node regression: mmini2 and mmega responders answer one synthetic human message
-  each within the A1 budget, after the implementation build is installed — that
-  installation is a rollout action and stays frozen under 3B until the gate passes.
+The first review caught this: the gate required the candidate build on live nodes,
+and 3B forbids installing it before the gate. Corrected:
+
+- **Gate (pre-approval):** bench runs the candidate on loopback; live nodes run
+  their **current** builds for the A1 smoke and for one regression message each.
+  No live install.
+- **Post-gate (rollout step 1):** the candidate is installed on the design host
+  first, then the captain host, with the 24 h soak. That is the first live
+  candidate run and it is not part of the gate.
+- Go: `go test ./internal/... ./test/acceptance` on a clean clone, `-race` for
+  `internal/daemon` and `internal/mcp`.
+- Python: `python3 -m unittest` in `tools/responder` and `tools/memory` (the
+  existing 55 guard tests stay green).
 
 ### 3.5 Gate definition
 
-The v0.2 gate passes only when all of the following are in one evidence bundle:
+The v0.2 gate passes only when one bundle contains all of:
 
-1. seven gap tests exist, are named in this document, and pass in CI output;
-2. A1–A10 each have a log, an evidence line and a computed verdict;
-3. mmini2 and mmega regression rows pass;
-4. no skip, no "manual pass", no typed verdict;
-5. the bundle is committed under `docs/design/evidence/ARCH-341-<date>/` (or a
-   report file if evidence is too large for git, with hashes in the repo).
+1. the seven gap tests, each **named in this document**, present and passing, with
+   a recorded mutation that turns each one red (a characterization test that cannot
+   fail is not evidence). The mutation table is in the bundle;
+2. A1–A10 each with a log, an evidence line and a computed **PASS** (a computed
+   FAIL does not satisfy "has a verdict");
+3. the live regression rows (current builds) and the bench candidate rows;
+4. zero skipped tests: `go test -v` output shows each named test `--- PASS`, and
+   `unittest` reports `skipped=0`;
+5. Captain's written approval, recorded in the bundle;
+6. the bundle committed under `docs/design/evidence/ARCH-341-<date>/`, or, if too
+   large, a report with hashes and the bundle stored on the keeper host.
 
 Anything less keeps 3B frozen. That is the gate, not a judgement call.
 
@@ -612,10 +676,10 @@ not carry raw L3 values, credentials, documents, inline attachments, a copy of a
 L3 document as a blob, or an L3-derived conclusion in memory/journal unless the
 owner classified it non-L3.
 
-### 4.2 Representation: payload, not envelope
+### 4.2 Representation: a constrained reference document in the payload
 
-A new envelope member is a fleet-wide break (§0.2). The L3 marker therefore lives
-inside the existing payload:
+A new envelope member is a fleet-wide break (§0.2). The marker lives inside the
+payload:
 
 - `content_type: application/vnd.a2a.l3-ref+json`
 - body: canonical JSON of exactly this shape
@@ -623,265 +687,313 @@ inside the existing payload:
 ```json
 {
   "schema": "a2a.l3-ref/1",
-  "request_id": "ARCH-342-example",
+  "request_id": "ARCH-342",
   "operation": "read",
-  "purpose": "check whether the retention policy covers this record",
-  "ref": "vault://mmega/items/<opaque-id>",
-  "sha256": "sha256:<64 hex>",
-  "approval": {"id": "<approval-id>", "status": "pending"}
+  "purpose": "retention_check",
+  "ref": "vault://keeper/items/01J8Z3K4T9",
+  "sha256": "9f2c000000000000000000000000000000000000000000000000000000000000",
+  "approval": {"id": "APR-77", "status": "pending"}
 }
 ```
 
-Rules for the shape (enforced on send, re-checked on receive):
-- exactly these keys; an unknown key is a refusal, not a comment field;
-- `request_id`, `operation`, `purpose`, `ref` required; `purpose` ≤ 280 chars;
-- `operation` ∈ `read|update|delete|export`;
-- `approval.status` ∈ `pending|approved|denied|expired`;
-- `sha256` optional but, if present, must be 64 lowercase hex;
-- no other free-form text: the body is a reference document, not a message.
+Field rules, enforced on send and re-checked on receive:
 
-Why the content type works with old peers: `ContentType` is an opaque string in
-the payload (`envelope.Payload`, `envelope.go:73-98`), validated only for length
-(`sync.go:348-350`), and surfaced in inbox rows (`localapi.go:223`). A peer on
-`322d4ef` accepts the message and simply has no L3 semantics — which is correct:
-it must not act on an L3 reference it does not understand.
+| Field | Rule |
+|---|---|
+| `schema` | exactly `a2a.l3-ref/1` |
+| `request_id` | `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` |
+| `operation` | one of `read`, `update`, `delete`, `export` |
+| `purpose` | **code, not prose**: `^[a-z][a-z0-9_.-]{0,63}$` |
+| `ref` | `^vault://[a-z0-9-]{1,32}/items/[A-Za-z0-9_-]{1,64}$` |
+| `sha256` | optional; `^[0-9a-f]{64}$` (no `sha256:` prefix) |
+| `approval` | object with `id` `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` and `status` in `pending\|approved\|denied\|expired` |
+| other keys | refused |
+
+There is no free-text field. That is the point: a length limit on prose still
+admits a value; a regex on a code does not. The purpose vocabulary is a list the
+operator maintains (e.g. `retention_check`, `access_review`); a new purpose is a
+config change, not a message.
+
+Why the content type works with old peers at the **wire** level: `ContentType` is
+an opaque string in the payload, validated only for length (`sync.go:348-350`), and
+surfaced in inbox rows (`localapi.go:223`). Old peers decode the message. That does
+**not** make an old responder safe: it will treat the reference as ordinary text
+and answer it. Hence the receiver allow-list in §4.3, which is the only thing that
+makes mixed-version operation safe.
 
 Why not `kind: "l3"`: `envelope.Kind` is a closed enum validated on send
 (`local.go:363-365`); a new kind is the same compatibility break as a new field.
 
-### 4.3 Send path: exact code and enforcement point
+### 4.3 Send path: classification, allow-list, exact codes
 
-New error code: **`L3_PAYLOAD_FORBIDDEN`** (normative, from ARCH-342). Body:
-`{"error":"L3_PAYLOAD_FORBIDDEN","message":"<what was wrong>"}`; HTTP status 422
-(same 4xx class as BAD_REQUEST, distinguishable); CLI exit **8** if the SPEC gains
-`POLICY_REFUSED` (§7 Q2), otherwise 1 with the code in stderr/JSON.
+New error codes:
+
+- **`L3_PAYLOAD_FORBIDDEN`** (normative): the declared L3 payload is not a valid
+  reference document (inline text, attachment, blob refs, unknown key, bad field).
+- **`L3_RECEIVER_UNVERIFIED`**: the target node is not on this node's L3 receiver
+  allow-list, so it may run a responder that does not understand references.
 
 Enforced in `apiSend` (`internal/daemon/local.go:348`), the single choke point for
 CLI, MCP and any loopback relay:
 
-1. `DataClass` absent/empty → today's behaviour, no inspection.
-2. `DataClass == "L3"`:
-   - `Attach != ""` or `Kind == file` → `L3_PAYLOAD_FORBIDDEN`
-     ("L3 documents do not travel as A2A blobs");
-   - body fails the shape in §4.2 → `L3_PAYLOAD_FORBIDDEN`;
-   - otherwise force `ContentType` to the marker and continue.
-3. `ContentType ==` the marker with `DataClass != "L3"` → treat as L3 and apply
-   the same checks (a client cannot forge the marker to bypass the class).
-4. On acceptance, write an audit event `l3_reference_accepted` with the fields in
-   §4.6 and no body.
-5. On refusal, write `l3_payload_forbidden` with `from`, `to`, `data_class`,
-   `reason` and a hash of the body — never the body.
+1. Classify first: `DataClass` is a closed enum
+   `""|"L0"|"L1"|"L2"|"L3"`; any other non-empty value is `BAD_REQUEST`. Case and
+   whitespace variants are refused, not normalised. The content type is parsed with
+   `mime.ParseMediaType`, so `; charset=…` cannot smuggle a variant.
+2. Effective class is `L3` when either `DataClass == "L3"` or the parsed media type
+   is the marker, and then **every** L3 rule below applies. A client cannot forge
+   the marker to bypass, and cannot declare `L3` without the marker.
+3. L3 payload checks: `Attach`/`attach_data`/`Kind==file`/`payload_refs` present →
+   `L3_PAYLOAD_FORBIDDEN`; body must match §4.2 exactly; otherwise
+   `L3_PAYLOAD_FORBIDDEN`.
+4. Receiver check: `to` must be in `A2A_L3_RECEIVERS` (node ids, local config,
+   default empty = nobody). Unknown → `L3_RECEIVER_UNVERIFIED`, nothing queued.
+5. On acceptance: force the marker content type, write audit
+   `l3_reference_accepted` with the fields in §4.6 and **no body, no digest**.
+6. On refusal: write `l3_payload_forbidden` or `l3_receiver_unverified` with
+   `from`, `to`, `data_class`, a fixed `reason` enum, and nothing derived from the
+   body (a digest of a low-entropy value is a guessable oracle).
 
-CLI: `a2a send --data-class L3 --ref <handle> --purpose … --request-id …
---operation … [--approval id:status] [--sha256 …]`; the CLI builds the JSON, the
-daemon re-validates. MCP: `a2a_send` takes `data_class:"L3"` and `ref:{…}`; `text`
-is refused when `data_class` is L3.
+Error messages are fixed strings chosen by the daemon; no input is echoed. HTTP
+status 422 for both codes; CLI exit 8 if SPEC gains `POLICY_REFUSED`, else 1 with
+the code in stderr/JSON (Q2).
+
+Completion of an L3 row: `apiComplete` checks the inbound row's `ContentType`
+(available on `store.InRecord`, `store.go:134`). If it is the marker, `text` must
+be one of `done|ref_unavailable|approval_pending|approval_denied`; anything else is
+`L3_PAYLOAD_FORBIDDEN`. Free text never travels back on an L3 thread.
 
 ### 4.4 Blob path
 
-- `data_class=L3` + `attach` is refused before any blob write (§4.3).
-- `a2a blob put` has no data class and does not gain one in v0.1; the operator
-  procedure is: hash the artifact in the vault, send only the hash in the
-  reference document. The A2A blob store is documented as **not** an L3 store
-  (`docs/design/a2a-data-boundary.md`, enforcement point 2).
-- A receiver that sees an L3 marker with `payload_refs` non-empty quarantines the
-  message (responder completes `rejected` with `L3_PAYLOAD_FORBIDDEN`); this is
-  the receive-side backstop for a peer running an older or modified sender.
+- `data_class=L3` plus any attachment (path or bytes) is refused before a read or
+  a blob write.
+- `a2a blob put` gains `--data-class` and refuses L3; standalone upload without a
+  class remains a non-L3 path and is documented as such. It is not a complete
+  control: an operator can upload an L3 document as an unclassified blob. The
+  boundary's answer is that L3 documents are hashed **in the vault** and only the
+  hash travels; the blob store is not an L3 store (`a2a-data-boundary.md`,
+  enforcement point 2). The gap is named in §4.8.
+- Receive side: an L3-marked message with `payload_refs` non-empty is quarantined
+  by the responder (complete `rejected`, audit `l3_payload_forbidden`), before any
+  blob fetch by the consumer. The transport may already have fetched the blob to
+  deliver it; that is why the send-side refusal is the control and the receive
+  check is a backstop.
 
 ### 4.5 Responder hygiene: journal, memory, logs, prompt
 
 Leak surfaces in `tools/responder/a2a_responder.py` and how each is closed:
 
-**Journal (`messages` table).** `receive()` currently stores
-`item["text"][:4000]` as `body` and the full prompt in `prompt`
-(`a2a_responder.py:289-297`, `420-424`). For an L3 reference message:
-- `body` stores the **canonical reference JSON only** after re-validation; on any
-  shape error the row is `PARKED`/`COMPLETED rejected` and `body` is the empty
-  string, never the input;
-- `prompt` is built from the reference fields, never from `body`;
-- `draft` is the model's answer, which by construction saw no raw value; it is
-  still scanned (§ scan below) before send.
+**Inbound scan, before any write (new).** `receive()` runs `a2a-mem check-text` on
+the inbound text **before** the journal insert, for every message, L3 or not. A hit
+(secret shape) stores no body, builds no prompt, writes audit
+`inbound_secret_refused` with the rule and a fixed reason, completes `rejected`
+with `A6`, and alerts. Without this, A6 cannot pass: the canary would be journaled
+at receive time and a later guard denial would not remove it.
 
-**Memory DB.** `record()` gets a new `--data-class L3` mode (or the responder
-passes `--conclusion` built from the reference + outcome): only
-`{ref, operation, outcome}` is stored, never the model's free-text conclusion.
-`has` remains keyed by the answer msg id, so the crash path is unchanged.
-`tools/memory/a2a_mem.py record` gains a shape check for the L3 form and refuses
-free text (`exit 4`, already the "literal in draft" path at
-`a2a_responder.py:497`).
+**Journal (`messages` table).** Today `receive()` stores `item["text"][:4000]` as
+`body` and `think()` stores the full prompt (`a2a_responder.py:289-297,420-424`).
+For an L3 reference:
+- `body` stores the **canonical reference JSON only**, after re-validation; on a
+  shape error the row is `COMPLETED rejected`, `body` empty, input never stored;
+- `prompt` is built from the reference fields only (no history, no thread body);
+- `draft` is the model's output; it is scanned before send, and for L3 it is not
+  persisted at all.
 
-**Logs.** `audit()` already writes only `ts/event/id/state`
-(`a2a_responder.py:197-209`); extend it with the fields in §4.6 but never body,
-prompt or draft. The `guard` failure path prints `output[:800]` to stderr
-(`a2a_responder.py:371-372`); change it to print the rule code and a hash only,
-because `check-text --json` output can echo the offending fragment. The brain's
-stderr is already discarded (`a2a_responder.py:69`).
+**Memory DB.** New L3 mode: `record` is called with `--data-class L3` and
+`--conclusion-file -` only (stdin; `--conclusion` on argv is removed from the
+responder). It stores `{ref, operation, outcome}` — no free text. `outcome` is an
+enum from §4.3. A distinct exit code `6` means "L3 shape refused"; `4` stays unused
+(it never existed; the dead branch is removed).
 
-**Brain prompt.** Template for L3: `SYSTEM: <policy>` + `REFERENCE:` + the
-canonical fields + `QUESTION:` (the purpose). No history, no thread body, no
-previous conclusions. This is stronger than "do not echo the value": the value is
-never in the context to echo.
+**Logs.** `audit()` writes only `ts/event/id/state` (`a2a_responder.py:197-209`);
+extend with §4.6 fields, never body/prompt/draft. The guard failure path prints
+`output[:800]` (`a2a_responder.py:371-372`); change it to the rule code and a fixed
+sentence, because `check-text --json` can echo a fragment. Brain stderr is already
+discarded (`a2a_responder.py:69`).
 
-**Scan before send.** The draft passes `a2a-mem check-text` on stdin (already the
-case, `a2a_responder.py:435-436`) plus an explicit check that the answer does not
-contain the reference's `sha256`/`ref` verbatim (a reference leaking into an
-answer is allowed by the boundary only if the owner classified it; default is
-not).
+**Brain prompt.** L3 template: `SYSTEM` policy + `REFERENCE` canonical fields +
+`QUESTION` = the purpose code. No history, no thread body, no prior conclusions.
+The value is not in the context to echo.
+
+**Scan before send.** The draft passes `check-text` on stdin (already the case,
+`a2a_responder.py:435-436`). For L3, the answer body is also checked to contain
+neither the `ref` handle nor the `sha256` verbatim; a hit is completed `rejected`
+and audited.
 
 ### 4.6 Audit fields
 
-One event per decision, append-only, no payload:
+One event per decision, append-only, no payload, no digest:
 
 ```
-ts, event (l3_reference_accepted | l3_payload_forbidden | l3_answer_sent),
-msg_id, from, from_agent, to, data_class, request_id, operation,
-ref_id (hash of the handle, not the handle), ref_sha256, approval_id,
-approval_status, outcome, reason
+ts, event (l3_reference_accepted | l3_payload_forbidden |
+           l3_receiver_unverified | l3_answer_sent | inbound_secret_refused),
+msg_id, from, from_agent, requester, to, data_class, request_id, operation,
+ref_id (HMAC of the handle, keyed by the node audit key), ref_sha256,
+approval_id, approval_status, outcome, reason (fixed enum)
 ```
 
-`ref_id` is `sha256(handle)` so an operator can correlate without storing the
-handle; the vault is the only place the handle resolves. `requester` is
-`from_agent` or the human id when the roster maps it.
+`requester` is required by ARCH-342. `ref_id` is keyed, not a bare hash, so it
+cannot be brute-forced; the vault is the only place the handle resolves.
+`l3_answer_sent` is emitted by the responder on send and asserted in tests.
 
-### 4.7 Tests: prove no raw L3 appears
+### 4.7 Tests: prove the boundary held
 
-Synthetic canary: `CANARY-<run-id>-7f3a` embedded in a fake document string; the
-tests never use a real secret.
+Canary: `CANARY-<run-id>-7f3a`, embedded in a synthetic document; no real secret.
 
-1. `TestSendL3InlineTextRefused` — `data_class=L3` with plain text →
-   `L3_PAYLOAD_FORBIDDEN`, no outbox row, audit event present.
-2. `TestSendL3AttachRefused` — same with `--attach`; no blob written.
-3. `TestSendL3UnknownKeyRefused` — reference with `note:"<canary>"` → refused.
-4. `TestSendL3ReferenceAccepted` — valid reference → queued, content type marker,
-   audit event, body contains no canary.
-5. `TestSendL3MarkerForgedRefused` — marker content type without `data_class` and
-   with inline text → refused.
-6. `TestResponderL3BodyIsReferenceOnly` — feed a valid reference whose text field
-   carries the canary (shape-invalid) and assert the journal `body` is empty.
-7. `TestResponderL3PromptHasNoHistory` — fake brain captures the prompt; assert no
-   thread text and no canary.
-8. `TestResponderL3MemoryStoresReferenceOnly` — `turns.conclusion` has
-   `ref/operation/outcome`, no canary, no free text.
-9. `TestL3StateScan` — after the L3 suite, recursive scan of the responder state
-   dir, audit log, memory DB (`strings`/SQL) and daemon logs for the canary;
-   zero hits. This is the acceptance test that the boundary held, not a proxy.
-10. `TestBlobPathRejectsL3` — attach with L3, and a crafted `payload_refs` in an
-    L3 marker; receiver quarantines.
+1. `TestSendL3InlineTextRefused` — plain text with `data_class=L3` →
+   `L3_PAYLOAD_FORBIDDEN`, no outbox row, audit event.
+2. `TestSendL3AttachRefused` — path and bytes forms; no blob written.
+3. `TestSendL3FieldCanaries` — one canary per field (`request_id`, `purpose`,
+   `ref`, `approval.id`, unknown key); each refused.
+4. `TestSendL3ReferenceAccepted` — valid reference queued, marker content type,
+   audit, no canary in the stored body.
+5. `TestSendL3ReceiverUnverified` — target not on the allow-list → refused, nothing
+   queued; adding it to the config allows.
+6. `TestSendL3MarkerForgedRefused` — marker content type, no class, inline text.
+7. `TestResponderInboundSecretRefused` — canary in an ordinary message: no body in
+   the journal, no prompt, completed `rejected`, audit.
+8. `TestResponderL3BodyIsReferenceOnly` — shape-invalid L3 body: journal body
+   empty, input not stored.
+9. `TestResponderL3PromptHasNoHistory` — captured prompt has no thread text, no
+   canary, only reference fields.
+10. `TestResponderL3MemoryStoresReferenceOnly` — turn row has ref/operation/outcome,
+    no canary, no free text.
+11. `TestL3ReferenceAnsweredWithoutVaultRead` — end-to-end: a vault stub that fails
+    the test on any read; a valid reference is answered; stub records zero reads.
+12. `TestL3AnswerHasNoHandleOrHash` — answer contains neither.
+13. `TestL3StateScan` — scan roots: responder state, memory DB (`-wal`/`-shm`),
+    audit logs, daemon inbox/outbox/blob stores, MCP/CLI stderr captures,
+    `evidence.jsonl`, and the argv of the responder and brain children. Encodings:
+    raw, base64, JSON-escaped, truncated. **Positive control:** a non-L3 message
+    carrying the canary must be found by the same scan, or the scan itself fails.
+14. `TestNonL3Unchanged` — an ordinary message still journals and answers as today.
 
-### 4.8 What this does not solve (residual risk)
+Test 11 needs a vault stub because A2A has no vault client; its absence is the
+point. Test 13's positive control is what makes a clean scan meaningful.
 
-- A sender on an older binary has no `data_class`; it can send raw text as an
-  ordinary message. The boundary is enforced on nodes that run the new code, and
-  the responder's A6 secret-shape scan remains the backstop. Fleet-wide
-  enforcement is a rollout property, not a code property.
-- The daemon still decrypts the payload to hash it; it does not parse L3
-  semantics in v0.1. Receive-side daemon validation is deferred (§7 Q4).
-- A model can copy a value it saw in a *different*, non-L3 message. The boundary
-  governs L3-declared traffic; it does not make the model stateless.
+### 4.8 Residual risks (named, not hidden)
+
+- An unclassified message can carry a value. The send-path control only governs
+  declared L3 traffic; the inbound secret scan (§4.5) is the backstop for known
+  shapes, not for arbitrary prose.
+- `a2a blob put` without a class can upload an L3 document. The control is the
+  vault-side hash procedure plus the documented rule; a mandatory blob
+  classification is a follow-up with an owner, not a v0.1 claim.
+- A receiver on an old build that is **not** on the L3 allow-list never receives
+  L3 mail; if an operator adds it by mistake, the old responder will answer the
+  reference as text. The allow-list is fail-closed by default; the audit records
+  the addition.
+- The daemon stores the inbound plaintext at rest (`store.go:135`). For an L3
+  reference that is the reference document; for an unclassified message it may be
+  anything. Receive-side daemon semantic inspection is deferred (§4.9).
+- A model can copy a value from a non-L3 message into an answer; the boundary
+  governs L3-declared traffic, not the model's whole context.
 
 ### 4.9 Deferred, with owner
 
-- Daemon-side receive validation of L3 references (v0.3, owner: implementation
-  slice after the gate).
+- Receive-side daemon validation of L3 references (post-gate slice; owner:
+  implementer, reviewer Captain).
+- Mandatory `data_class` on `a2a blob put` (post-gate).
 - Envelope-level `data_class` when a protocol v2 window exists (owner: Captain;
-  requires a version bump and coordinated upgrade, explicitly out of 3B).
+  requires a version bump and coordinated upgrade, out of 3B).
 
 ---
 
 ## 5. Rollout and rollback (frozen)
 
-**This phase changes no node.** No binary is installed, no responder is
-restarted, no roster is re-signed, no token is minted outside bench dirs.
+**This phase changes no node.** No binary is installed, no responder restarted, no
+roster re-signed, no token minted outside bench dirs.
 
-Future sequence, when 3B is lifted by a passed gate (described so the design is
-complete, not approved):
+Future sequence, when the gate passes (described for completeness, not approved):
 
-1. Build reproducibility check: official Go 1.22.2, `-mod=mod`, compare sha256
-   across two hosts (the ARCH-335 double-build protocol).
-2. Bench: full A1–A10 + MCP round trips on loopback.
-3. mmini2 first (design owner's node), 24 h soak: backlog, TAKEN age, answer
-   latency, no duplicate sends.
-4. mmini second, 24 h. Then cage-host (MCP client config, §7 Q3).
-5. Other worker nodes one at a time, mmega last (L3 holder; its responder answers
-   references only until the vault workflow is wired).
-6. No two nodes change in the same window; at least one live peer stays on the
-   previous build throughout.
+1. Reproducible build: official Go 1.22.2, `-mod=mod`, compare sha256 across two
+   hosts (the ARCH-335 double-build protocol).
+2. Bench: full A1–A10 plus MCP round trips on loopback (the gate).
+3. **After** the gate: design host first, 24 h soak (backlog, TAKEN age, latency,
+   duplicate sends). Then captain host, 24 h. Then the sandbox host (MCP client
+   accounts, Q3). Other workers one at a time. Keeper host last (it holds L3; its
+   L3 receiver allow-list is added only when its responder is reference-aware).
+4. No two nodes change in one window; at least one live peer stays on the previous
+   build.
+
+The keeper host ordering and the allow-list are reconciled: the keeper node is the
+last to run a candidate **and** the last to be added as an L3 receiver, so an old
+keeper never receives a reference it cannot handle.
 
 Rollback per node:
-- binary: previous build kept as `a2a.bak-<UTC>`; `launchctl`/systemd restart.
-- responder: `systemctl stop` / `launchctl bootout` returns the node to
-  "delivery only"; queued messages stay AVAILABLE (A10 proves it).
-- data: no transport schema change in v0.1, so an older binary reads a newer data
-  directory. L3 references are ordinary payloads to an older peer; it will not
-  answer them, which fails safe.
-- journal: responder SQLite gains no destructive migration; new columns are
-  additive and nullable.
+- binary: previous build kept as `a2a.bak-<UTC>`; service restart.
+- responder: stop the service → delivery-only; queued messages stay AVAILABLE
+  (A10 proves it).
+- data: no transport schema change in v0.1; an older binary reads a newer data
+  directory. L3 references are ordinary payloads at the wire level, and the
+  receiver allow-list is local, so removing the node from every sender's list stops
+  L3 traffic to it before the rollback.
+- journal: additive nullable columns only.
 
 ---
 
 ## 6. Task breakdown
 
 Effort is engineering days for one person, including tests, review fixes and
-evidence. "Owner" is the implementing role; Mate owns the design and the gate.
+evidence. Owner is the implementing role; Mate owns the design and the gate.
 
-### 6.1 ARCH-340 — 3.0 d
-
-| Work | Files | Effort |
-|---|---|---|
-| principal + `whoami` + start-up check | `internal/mcp/mcp.go`, new `principal.go`, `internal/cli/mcp.go` | 0.5 |
-| attach root confinement | `internal/mcp/mcp.go`, `internal/daemon/local.go` | 0.5 |
-| guard draft → stdin | `internal/mcp/mcp.go` | 0.1 |
-| `data_class` tool surface | `internal/mcp/mcp.go` (depends 342a) | 0.3 |
-| tests (16 cases) | `internal/mcp/mcp_test.go` | 0.8 |
-| docs + three client snippets + verification | `docs/adapters.md`, new `docs/design/mcp-clients.md` | 0.4 |
-| review fixes | — | 0.4 |
-
-### 6.2 ARCH-341 — 4.0 d
+### 6.1 ARCH-340 — 3.2 d
 
 | Work | Files | Effort |
 |---|---|---|
-| gap 1/2 principal matrix | `internal/daemon/principal_test.go` | 0.6 |
-| gap 3 pre-claim row | `internal/daemon/claim_test.go` | 0.3 |
-| gap 4 status scoping + malformed corpus | `internal/localapi/…`, `internal/daemon/…` | 0.6 |
-| gap 5 `found()` matrix + crash integration | `tools/responder/test_a2a_responder.py` | 0.4 |
-| gap 6 doctor refactor + 7 cases | `tools/responder/a2a_responder_cli.py`, tests | 0.5 |
-| gap 7 record/argv/stdin | `tools/responder/test_a2a_responder.py` | 0.2 |
-| bench harness + A1–A10 scripts | new `tools/responder/bench/` | 0.8 |
-| A1–A10 run + evidence bundle + live smoke | `docs/design/evidence/…` | 0.6 |
+| mandatory bearer, `whoami`, start-up checks, token perms | `internal/mcp/mcp.go`, new `principal.go`, `internal/cli/mcp.go` | 0.6 |
+| attach by bytes + daemon roots | `internal/mcp/mcp.go`, `internal/daemon/local.go`, `internal/localapi/localapi.go` | 0.6 |
+| `in_reply_to`/`corr`, guard gating, guard stdin, fixed limits | `internal/mcp/mcp.go` | 0.4 |
+| `data_class`/`ref` tool (depends 342a) | `internal/mcp/mcp.go` | 0.3 |
+| tests (31 cases + client evidence) | `internal/mcp/mcp_test.go` | 0.9 |
+| docs, accounts, snippets | `docs/adapters.md`, new `docs/design/mcp-clients.md` | 0.4 |
 
-### 6.3 ARCH-342 — 3.5 d
+### 6.2 ARCH-341 — 4.2 d
 
 | Work | Files | Effort |
 |---|---|---|
-| send validation + code + audit | `internal/daemon/local.go`, `internal/localapi/localapi.go`, `internal/cli/commands.go` | 1.0 |
-| content-type plumbing + CLI flags | `internal/cli/commands.go`, `internal/envelope` (no schema change) | 0.4 |
-| responder journal/prompt/log hygiene | `tools/responder/a2a_responder.py` | 0.8 |
-| memory L3 record mode + redaction | `tools/memory/a2a_mem.py` | 0.5 |
-| tests 1–10 + canary scan | `internal/daemon/*_test.go`, `tools/responder/*_test.py` | 0.8 |
+| gap 1/2 principal matrix + audit | `internal/daemon/principal_test.go` | 0.6 |
+| gap 3 pre-claim row + receipts | `internal/daemon/claim_test.go` | 0.3 |
+| gap 4 status scoping + malformed corpus | `internal/localapi`, `internal/daemon` tests | 0.6 |
+| gap 5 `found()` + crash integration | `tools/responder/test_a2a_responder.py` | 0.4 |
+| gap 6 doctor refactor + CLI test | `tools/responder/a2a_responder_cli.py`, tests | 0.5 |
+| gap 7 `A2A_MEM_CMD` + argv/stdin test | `tools/responder/a2a_responder.py`, tests | 0.3 |
+| bench harness (relay, tokens, scripts) | new `tools/responder/bench/` | 0.9 |
+| A1–A10 + mutation table + evidence | `docs/design/evidence/…` | 0.6 |
 
-Total: **10.5 engineering days**, plus review rounds and a 48 h soak on two nodes
-after the gate. Calendar estimate with reviews: 2.5–3 weeks, not counting the
-3B freeze.
+### 6.3 ARCH-342 — 3.8 d
+
+| Work | Files | Effort |
+|---|---|---|
+| classification + reference validation + allow-list + codes | `internal/daemon/local.go`, `internal/localapi/localapi.go`, `internal/cli/commands.go` | 1.1 |
+| completion vocabulary for L3 rows | `internal/daemon/local.go` | 0.2 |
+| CLI flags + blob refusal | `internal/cli/commands.go`, `internal/cli/blob.go` | 0.4 |
+| inbound scan + responder hygiene | `tools/responder/a2a_responder.py` | 0.9 |
+| memory L3 mode + keyed ref id + exit 6 | `tools/memory/a2a_mem.py` | 0.5 |
+| tests 1–14 + positive control | Go and Python tests | 0.7 |
+
+Total: **11.2 engineering days**, plus two review rounds and a 48 h soak after the
+gate. Calendar estimate: 3 weeks, not counting the freeze.
 
 ### 6.4 Parallel vs serial
 
-- Parallel: 340a (principal), 342a (send validation), 341a (gaps 1–6) touch
-  different files.
-- Serial: 342a → 340c (MCP exposes a validated field); 341c → gate; gate →
-  rollout.
-- Shared file contention: `internal/daemon/local.go` (340 attach, 342 send),
-  `tools/responder/a2a_responder.py` (341 doctor refactor, 342 hygiene). Assign
-  these to one implementer or sequence them.
+- Parallel: 341a (tests) is independent; 340b (attach) and 342a (send) touch
+  `local.go` but different functions and can be sequenced within one day.
+- Serial: 342a → 340d (`data_class` tool); 341c → gate; gate → rollout.
+- Shared files: `internal/daemon/local.go` (340 attach, 342 send),
+  `internal/cli/commands.go` (340/342 flags), `tools/responder/a2a_responder.py`
+  (341 doctor, 342 hygiene). One implementer or explicit sequencing.
 
 ### 6.5 Minimum slices after approval
 
-1. **S1** — 342a send-path refusal + `L3_PAYLOAD_FORBIDDEN` + audit + tests 1–5.
-2. **S2** — 340a principal, `whoami`, attach confinement, guard stdin + tests.
-3. **S3** — 340c `data_class`/`ref` in MCP + docs/snippets.
+1. **S1** — 342a classification, reference validation, allow-list, codes, audit,
+   tests 1–6.
+2. **S2** — 340a bearer, `whoami`, start-up checks; 340b attach by bytes.
+3. **S3** — 340c `in_reply_to`, guard gating, fixed limits; 340d `data_class`.
 4. **S4** — 341a gaps 1–6.
 5. **S5** — 341b gap 7.
-6. **S6** — 342b responder/memory hygiene + canary tests 6–10.
-7. **S7** — 341c bench + A1–A10 + evidence; gate review.
+6. **S6** — 342b inbound scan + responder/memory hygiene; tests 7–14.
+7. **S7** — 341c bench, A1–A10, mutation table, evidence; gate review.
 
 Each slice is independently reviewable and leaves the tree green.
 
@@ -889,68 +1001,55 @@ Each slice is independently reviewable and leaves the tree green.
 
 ## 7. Open questions
 
-Only items that evidence cannot settle. Each has a recommendation.
-
 **Q1 — A5 turn cap: 3 or 4?**
-FR-3.3 (v0.1 requirement) says the fourth round is silent; the guard's documented
-default is 4 (`docs/loop-guard.md:31-34`, `a2a_mem.py:32`), so the fifth message is
-the first denied. Requirement v0.2 is not present on mmini2, so the delta cannot be
-checked here.
-Recommendation: acceptance pins `--max-turn 3` and asserts silence on round 4;
-Captain confirms whether v0.2 kept FR-3.3. If v0.2 changed it to 4, only the
-acceptance profile changes, not the code.
+FR-3.3 says the fourth round is silent; the guard default is 4. Requirement v0.2
+is not on this host, so the delta cannot be checked. Recommendation: set the
+responder default to 3 in the implementation slice (one constant), so the gate
+certifies the deployed value; if v0.2 says 4, flip the constant and the A5 row.
+This is a confirmation, not a design choice.
 
 **Q2 — exit code for a policy refusal.**
-SPEC's normative exit codes have no "refused by local policy" value
-(`SPEC.md:323-338`). `L3_PAYLOAD_FORBIDDEN` is a policy refusal, not
-`UNROUTABLE` (3), not `unknown peer` (4), not `peer rejected` (7).
-Recommendation: add `8 POLICY_REFUSED` to SPEC and map the new code to it. Adding
-an unused number cannot break an adapter that branches on the existing ones.
-Captain owns the SPEC change; it is one row plus one mapping.
+SPEC has no "local policy refused" code (`SPEC.md:323-338`).
+Recommendation: add `8 POLICY_REFUSED` and map both L3 codes to it. An adapter
+with a catch-all error branch still treats it as an error; adapters that branch on
+3/4/7 are unaffected. Captain owns the SPEC row.
 
-**Q3 — MCP on a node with a root-only data directory (cage-host).**
-The MCP server needs to read `run/api.addr` and an agent token; on cage-host the
-data directory is `0700 root` by design. Claude Code and Codex run as the tenant.
-Options: (a) run a tiny loopback proxy under the daemon account and give the
-tenant a 0400 token; (b) relax only `run/` to group-traverse; (c) keep MCP off
-cage and use the existing relay. Recommendation: (a), because it keeps the
-isolation property while giving the client a capability, and it is the only option
-that does not widen filesystem access to the whole node. This is a rollout-time
-decision, not a design blocker; the design documents the requirement.
+**Q3 — MCP on a node with a root-only data directory.**
+The server needs `run/api.addr` and its own token; on the sandbox host the data
+directory is `0700 root` by design. Recommendation: one account per MCP client
+(the deployment requirement in §2.10) plus a 0400 token in a `0700` directory, and
+if the data directory itself is not traversable, a tiny loopback proxy under the
+daemon account. This is a rollout-time decision; the bench uses per-client temp
+accounts.
 
 **Q4 — receive-side L3 validation: daemon or responder?**
-Recommendation: responder in v0.1 (it is the consumer and already validates the
-shape), daemon in v0.3 with an owner. Doing it in the daemon now would make the
-transport parse application payloads, which the architecture note explicitly
-avoids (`docs/adapters.md:19-21`).
+Recommendation: responder in v0.1; daemon after the gate, with an owner. The
+daemon validating application payloads on receive crosses the transport/adapter
+line that `docs/adapters.md:19-21` draws.
 
-**Q5 — `whoami` without a daemon.**
-Recommendation: refuse. A file-derived identity is a second authority and would
-disagree with the daemon after a token rotation.
+**Q5 — identity cache after token rotation.**
+Recommendation: cache at start-up for display, but every tool call goes through the
+daemon, which re-validates the bearer; a rotated token fails the call. `whoami`
+re-queries. No file-derived fallback.
 
 **Q6 — Codex live round trip.**
-Claude Code and Grok CLI have known MCP support; Codex's client is available on
-cage-host but its config path and sandbox behaviour need one manual check.
-Recommendation: gate requires Codex handshake + `whoami` + one `a2a_inbox`; the
-full send/ack round trip is required for Claude Code and Grok CLI, and for Codex if
-the client is reachable during the acceptance window. Captain can tighten this to
-"all three full round trip" without a design change.
+Recommendation: the gate requires handshake + `whoami` + `a2a_inbox` for Codex, and
+full send/ack for Claude Code and Grok CLI; Codex's full round trip is recorded if
+the client is reachable in the window. Captain can tighten this without a design
+change.
 
 ---
 
 ## 8. Assumptions and evidence index
 
-Assumptions this design makes, each isolated so being wrong changes one section:
-
-- The fleet's binaries stay on protocol v1 for this phase; no envelope change
-  (§4.2). If a version bump is approved, §4.2's representation can move to an
-  envelope field and §2.3's `data_class` becomes a wire field.
-- The responder remains Python and the transport remains Go. A rewrite changes
-  §3's test placement, not its assertions.
-- Requirement v0.2's A1–A10 match the v0.1 table plus the ARCH-341 excerpt. If a
-  row changed, §3.3 changes one row.
-- Bench loopback pair mode is an acceptable proxy for cross-host delivery; the
-  live A1 smoke covers the difference.
+- Protocol v1 for this phase; no envelope change (§4.2). If a v2 window opens, the
+  marker can move to an envelope field and `data_class` becomes a wire field.
+- Responder stays Python, transport stays Go.
+- Requirement v0.2's A1–A10 match the v0.1 table plus the ticket excerpt; if a row
+  changed, one row of §3.3 changes.
+- Loopback pair mode plus the relay is an acceptable proxy for cross-host
+  delivery; one live A1 smoke on current builds covers the difference.
+- The vault stub is a test double; A2A has no vault client by design.
 
 Evidence index (all at `322d4ef`):
 
@@ -961,32 +1060,35 @@ Evidence index (all at `322d4ef`):
 - `internal/localapi/localapi.go:33-80,217-243,400-435`
 - `internal/localapi/responder_identity.go:47-85`
 - `internal/roster/roster.go:57-111`
+- `internal/store/store.go:109-139`
 - `tools/responder/a2a_responder.py:27-63,263-301,339-384,395-453,458-512`
 - `tools/responder/a2a_responder_cli.py:71-97`
 - `tools/responder/test_a2a_responder.py:207-216`
-- `tools/memory/a2a_mem.py:32-46,367-407,731-895`
+- `tools/memory/a2a_mem.py:32-46,367-407,731-895,948-988`
 - `docs/loop-guard.md:31-34,111-113`
 - `docs/design/a2a-data-boundary.md`
 - `docs/SPEC.md:323-338`
 
 ---
 
-## 9. Review chain (to be executed, not claimed)
+## 9. Review chain
 
-Author: Mate. Required before this document is final:
+Author: Mate. Round 1 is complete: Claude Code and Codex, both CHANGES_REQUIRED;
+findings and dispositions in `docs/design/a2a-program-v0.1-reviews.md`. Round 2
+re-runs both reviewers on this revision, with the same gates and the same inputs
+(this document plus the ticket brief). The design is not final until both are
+clean and Captain has sent it to Grok.
 
-1. **Claude Code** on cage-host, via Warden's dispatch (sanitization + return-scan
-   gates intact), one review round minimum.
-2. **Codex** on cage-host, same path, one round minimum.
-3. Inputs: this document plus the ARCH-340/341/342 ticket text only — not the
-   private repository, not L3 material, not node addresses.
-4. Ask: file/section/line-level blockers and missing tests. Not style.
-5. Every finding is recorded in `docs/design/a2a-program-v0.1-reviews.md` with a
-   disposition: accepted, rejected with reason, or deferred with an owner.
-6. A second round runs if either reviewer names a blocking design flaw.
-7. If Warden's Hermes dispatch is unavailable, `cage-dispatch` is used directly
-   and the fallback is recorded with the exact reason and timestamps. If neither
-   path is available, the design stops and reports the blocker; no self-review is
+Rules that do not change between rounds:
+
+1. Reviews run on the sandbox host through its sanitization and return-scan gates.
+   If the operator's dispatch path is unavailable, `cage-dispatch` is used directly
+   and the exact fallback and timestamps are recorded. If neither path is
+   available, the round stops and reports the blocker; no self-review is
    substituted.
-8. Captain sends the clean document to Grok for final review. Implementation does
-   not start until Captain says the design is final.
+2. Inputs: this document plus the ticket text only — no private repository, no L3
+   material, no node addresses.
+3. Findings are answered in the review record: accepted, rejected with reason, or
+   deferred with an owner.
+4. A second round runs if either reviewer names a blocking design flaw.
+5. Implementation does not start until Captain says the design is final.

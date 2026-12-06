@@ -1,0 +1,174 @@
+# Review record — A2A program design v0.1
+
+Design: `docs/design/a2a-program-v0.1.md`
+Round 1 dispatched: 2026-12-06T07:35Z (sandbox host, `cage-dispatch`)
+Round 1 completed: 2026-12-06T07:40Z
+Reviewers: Claude Code (`933df31e6c7b`), Codex (`094fa691c873`)
+Verdicts: both CHANGES_REQUIRED
+Revision 2 written: 2026-12-06T07:43Z. Round 2: see §3 at the end.
+
+## 0. Dispatch path and fallback (recorded as required)
+
+The design says reviews run through the sandbox operator agent's dispatch path,
+with `cage-dispatch` as the fallback. The **fallback was used directly**:
+
+- The operator agent's dispatch is a human-facing channel (its responder answers
+  only human principals, R5 in `docs/loop-guard.md`). Mate's A2A principal is
+  `agent:<design-host>/responder`; a dispatch request sent as that principal is
+  parked, not executed.
+- Executing it as the operator's human principal would mean impersonating the
+  operator, which is out of bounds for this task.
+- `cage-dispatch` is itself the sanitization and return-scan gate (root-only,
+  CJK/region/credential rules, return scan on the answer). No gate was bypassed.
+- Inputs were ASCII-only, contained no node addresses, no credentials, no L3
+  material: design document (50,987 bytes) + ticket brief (4,275 bytes) + task
+  file (2,813 bytes).
+- Both dispatches returned `{"verdict":"OK","rc":0}`; outputs are stored verbatim
+  below in §1 and §2.
+
+## 1. Claude Code — round 1, verbatim verdict and findings
+
+VERDICT: CHANGES_REQUIRED
+
+32 findings (7 blockers). Disposition of each:
+
+1. [B] Gate needs a live install that 3B forbids (circular). **Accepted.** §3.4 now
+   separates gate (bench candidate + live current-build regression) from post-gate
+   rollout; §5 ordering reconciled (keeper last in both).
+2. [B] Operator bearer is the default when the token is missing. **Accepted.** §2.2:
+   token mandatory, no fallback; `--allow-operator` only for a TTY.
+3. [B] Attach check is TOCTOU; caller-supplied root is not a control. **Accepted.**
+   §2.8 redesigned: server opens under a configured root and sends bytes
+   (`attach_data`); daemon path form confined to its own root with `O_NOFOLLOW`.
+4. [B] L3 free-text fields (`purpose`, `request_id`, `ref`, `approval.id`) reach
+   audit/journal/prompt. **Accepted.** §4.2 replaces prose with regex-constrained
+   codes/handles; §4.6 adds `requester`; no digest.
+5. [B] A6 canary is journaled before the guard runs. **Accepted.** §4.5 adds an
+   inbound `check-text` scan before the journal write; A6 asserts it.
+6. [B] An old responder will answer an L3 reference as text; "fails safe" is
+   unsupported. **Accepted.** §4.3 adds a fail-closed receiver allow-list
+   (`L3_RECEIVER_UNVERIFIED`); §4.8 and §5 state the rollback rule.
+7. [M] `DataClass`/content-type variants bypass the check. **Accepted.** §4.3.1:
+   closed enum, `mime.ParseMediaType`, no normalisation.
+8. [M] `complete` carries free text back; blob put is ungated. **Accepted.** §4.3
+   completion vocabulary; §4.4 blob class + named residual risk.
+9. [M] Body digest is a guessing oracle; error text can echo input. **Accepted.**
+   §4.3.6: no digest, fixed reason enum, fixed messages.
+10. [M] `--conclusion` on argv contradicts gap 7; `outcome` free text; exit 4
+    conflict. **Accepted.** §4.5: `--conclusion-file -` only, outcome enum, exit 6
+    for L3 shape; the dead exit-4 branch removed.
+11. [M] Scan has no positive control and misses sinks/encodings. **Accepted.**
+    §4.7 test 13: positive control, extended roots (WAL, daemon stores, stderr,
+    argv), four encodings.
+12. [M] No proof a reference is answered without a vault read; `l3_answer_sent`
+    has no emitter; `requester` missing. **Accepted.** §4.6 field; test 11 vault
+    stub; `l3_answer_sent` emitted and asserted.
+13. [M] §1.2 says no daemon L3 inspection, §4.3 does it on send. **Accepted.**
+    §1.2 now says "no receive-side daemon parsing".
+14. [M] Doctor unreadable-job claim is self-contradictory; G6 tests unnamed.
+    **Accepted (fact corrected).** The unreadable case already exits 1; the real
+    defect is the missing `kind` check. §3.2 G6 names `TestDoctorCLI`.
+15. [M] G4b assumes one reason for all malformed inputs. **Accepted.** §3.2 G4b
+    has a stage/reason table; assertions are "rejected, no row, msgs_rx unchanged".
+16. [M] A4 is self-contradictory and does not replay a msg_id. **Accepted.** Split
+    into A4a (sender idem) and A4b (ingress replay of the same wrapper).
+17. [M] A5 pins a non-deployed cap; "no reply" passes if the responder is dead.
+    **Accepted.** §3.3 A5: default becomes 3 in the slice; positive control turns
+    1-3 answered.
+18. [M] A9 submits exactly the cap; breaker never exercised. **Accepted.** A9:
+    20 + a 21st, then 5 induced brain failures for the breaker.
+19. [M] A7 stops the daemon, not the network. **Accepted.** §3.1 cuttable relay;
+    A7 kills the relay only.
+20. [M] Characterization tests cannot fail; skips unenforced; Captain review
+    missing. **Accepted.** §3.5: mutation table, `--- PASS` per test, `skipped=0`,
+    Captain's written approval.
+21. [M] Tokens readable by the model's account. **Accepted.** §2.2 token
+    permissions; §2.10 one account per MCP client; deployment requirement.
+22. [M] Missing MCP error/token/foreign-id tests. **Accepted.** §2.11 adds 12-31.
+23. [M] Model can raise guard limits; send never invokes guard. **Accepted.**
+    §2.3 limits removed from the tool; §2.6 gating makes a reply without ALLOW a
+    `GUARD_REQUIRED` refusal.
+24. [M] Model-driven round trip is nondeterministic and unbundled. **Accepted.**
+    §2.11: receiver-state evidence in the bundle.
+25. [m] Scope parsing/caching/field-name mismatch. **Accepted.** §2.2 cache policy;
+    §2.4 one field set `{scope,kind,node,agent,version}`.
+26. [m] SIGTERM does not close stdin. **Accepted.** §2.7 explicit handlers.
+27. [m] Client version claims are unverifiable. **Accepted.** §2.4/§2.10 remove the
+    claim; Grok snippet marked "verified at install".
+28. [m] Bench guard accepts any TMPDIR and follows symlinks. **Accepted.** §3.1
+    `realpath` + `.bench-marker`.
+29. [m] 340a and 342a share `local.go`, yet are called parallel. **Accepted.** §6.4
+    restated.
+30. [m] Editing damage in test names and cross-references. **Accepted.** Rewritten;
+    ASCII pass applied only to the review copy, not the repo document.
+31. [m] "Unused exit code cannot break an adapter" is too strong. **Accepted.** Q2
+    now says a catch-all branch still errors.
+32. [m] 403 on a foreign idem is an existence oracle. **Accepted.** G4a returns 404.
+
+Claude's answers to the five questions: Q1 no (argv evidence missing) -> fixed by
+tests 23/G7 with a child recorder; Q2 wire-compatible, semantics unproven -> fixed
+by the receiver allow-list; Q3 no (characterization tests) -> fixed by the mutation
+table; Q4 no (gate could pass without exercising) -> fixed by A4b, A7, A9, A5
+positive control, computed PASS; Q5 partly -> fixed by mandatory bearer, per-client
+accounts, foreign-id tests, per-call daemon re-validation.
+
+## 2. Codex — round 1, verbatim verdict and findings
+
+VERDICT: CHANGES_REQUIRED
+
+27 findings (11 blockers). Disposition of each:
+
+1. [B] Gate/install circularity. **Accepted** — same fix as Claude 1.
+2. [B] A computed FAIL satisfies the gate wording; Captain review missing.
+   **Accepted** — §3.5 requires computed PASS + written approval.
+3. [B] Operator fallback default. **Accepted** — §2.2.
+4. [B] Attach TOCTOU / caller root. **Accepted** — §2.8.
+5. [B] Classification order and unsupported classes. **Accepted** — §4.3.1-2.
+6. [B] Old responder answers references; rollback unsafe. **Accepted** — §4.3
+   allow-list, §4.8, §5.
+7. [B] L3 field constraints; sha prefix mismatch. **Accepted** — §4.2 table.
+8. [B] Blob put ungated; quarantine after admission. **Accepted** — §4.4 send-side
+   control named, receive check labelled a backstop, residual risk in §4.8.
+9. [B] Draft can reach the journal before validation; free-form output cannot be
+   proven clean. **Accepted** — §4.5 inbound scan before write; L3 draft not
+   persisted.
+10. [B] A6 hygiene keyed off the marker. **Accepted** — inbound scan applies to all
+    messages.
+11. [M] Audit fields incomplete; digest oracle; helper errors echo. **Accepted** —
+    §4.3.6/§4.6.
+12. [M] Single canary, no vault test, no non-L3 control. **Accepted** — tests 11-14.
+13. [B] MCP acceptance ends at ack; guard optional. **Accepted** — §2.6 gating,
+    §2.11 evidence includes ack -> complete.
+14. [M] Foreign-queue isolation not proven for default/all/stale. **Accepted** —
+    §2.11 #19-20.
+15. [M] Responder argv issue described as code, not coverage. **Accepted** — §3.2
+    G7 states it is a test gap; the child recorder settles it.
+16. [M] G1 mixes helper and ingress assertions; G2 has no observable event.
+    **Accepted** — G1 driven through ingress; G2 asserts the audit record.
+17. [M] G4 reasons/stage and bearer setup. **Accepted** — G4a/G4b tables.
+18. [M] G5 misses the direct mismatched-reply_to branch. **Accepted** — row added.
+19. [M] G6 needs a named CLI test with exit codes. **Accepted** — `TestDoctorCLI`.
+20. [M] G3 ownership/receipt assertions underspecified. **Accepted** — G3 controls
+    and single-receipt assertion.
+21. [B] A4 can pass by collapsing sends. **Accepted** — A4b ingress replay.
+22. [B] A9 never exercises the cap or breaker. **Accepted** — A9 phases.
+23. [M] A5/A7/A8 wording vs ticket. **Accepted** — A5 cap, A7 relay, A8 wording.
+24. [M] Fake brain canned answer cannot prove memory. **Accepted** — per-run token
+    echoed only if it reached the brain.
+25. [M] MCP verification commands are not one session and omit initialization.
+    **Accepted** — §2.10 single session with `notifications/initialized`.
+26. [M] Unknown tool / bad params belong in JSON-RPC `-32602`. **Accepted** — §2.5.
+27. [m] Signals. **Accepted** — §2.7.
+
+Codex's answers: Q1 no (no run evidence) -> child recorder tests; Q2 wire-compatible,
+mixed-version unsafe -> allow-list; Q3 no (G6/G5/G7 incomplete) -> named tests,
+mutation table; Q4 gate could accept inadequate evidence -> computed PASS + mutation
++ Captain; Q5 partly -> mandatory bearer, per-client accounts, isolation tests.
+
+## 3. Round 2
+
+Dispatched after revision 2 with the same gates, same ticket brief, and a task
+file that asks both reviewers to verify the blocking findings are actually closed.
+Results are appended below when the round completes.
+
+Round 2 verdicts: _pending at the time this file was first committed._
