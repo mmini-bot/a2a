@@ -345,3 +345,34 @@ Codex round 4 dispositions (revision 5):
 Round 4 verdicts: _Codex CHANGES_REQUIRED; Claude blocked by the gate; revision 5
 written 2026-12-06T08:31Z._
 
+## 6. Round 5
+
+Dispatched 2026-12-06T08:56Z with generic attachment names; Claude's dispatch
+passed the gate this time. Reviewers: Claude Code (`e3f8bdd60154`), Codex
+(`991269c4fa46`). Verdicts: both CHANGES_REQUIRED, but with **no design defect** -
+two text/test-definition blockers each.
+
+Claude:
+1. [B] §9/preamble claimed round 4 had two reviewers; the record says Claude was
+   blocked. **Accepted.** Corrected in the preamble and §9.
+2. [B] Test 16 was a unit test in one place and a bench start-up in another, so the
+   gate could stay green with the check unwired. **Accepted.** Split into 16 (unit,
+   diagnostic asserted) and 36 `TestBenchOperatorTokenGate` (real start-up, 0400 →
+   exit 1, 000 → whoami); gate names 36.
+3. Notes: canonicaliser ownership; one enum; outcome redaction shape; MCP guard
+   limits vs responder; tests 18/19 slices; emitter names; rollback reach; socket
+   write permission. **All accepted** (§2.6, §4.2, §2.4, §2.3, §6.3, §4.6, §5, Q3).
+
+Codex:
+1. [B] A5 could pass with cap 4 though the ticket says turn 4 silent. **Accepted.**
+   Sign-off requires deployed cap 3 unless Captain changes the criterion (Q1).
+2. [B] An ALLOW for an L3 outcome reply could not authorise its completion, because
+   the hash covered the document and completion uses `done`. **Accepted.** §2.6
+   binds the completion to the authorised `outcome` code; test 19 runs through
+   completion and refuses a different code.
+3. [STILL OPEN -> fixed] Quiet timer reset only on a reference arrival. **Accepted.**
+   Both marker types reset it.
+4. Provenance remains the agreed deferral (owner Captain).
+
+Round 5 verdicts: _both CHANGES_REQUIRED; revision 6 written 2026-12-06T09:02Z._
+
