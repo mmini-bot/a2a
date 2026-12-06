@@ -775,6 +775,172 @@ class RealMemoryPathTests(unittest.TestCase):
         self.assertEqual(rc, 1)
 
 
+MEM_STUB = '''\
+"""G7's memory CLI: the production argv and stdin arrive here, not a fake.
+
+Every invocation is appended to A2A_MEM_STUB_LOG as one JSON line (the
+subcommand, the argv and the stdin it was handed). `record` also appends the
+message id to A2A_MEM_STUB_STATE, so a second write for one message is visible
+as a second log line even though the store is keyed by message.
+"""
+import json
+import os
+import sys
+from pathlib import Path
+
+command, args = sys.argv[1], sys.argv[2:]
+stdin = sys.stdin.read()
+with Path(os.environ["A2A_MEM_STUB_LOG"]).open("a", encoding="utf-8") as out:
+    out.write(json.dumps({"command": command, "argv": [command] + args,
+                          "stdin": stdin}) + "\\n")
+if command == "has":
+    msg = args[args.index("--msg-id") + 1]
+    state = Path(os.environ["A2A_MEM_STUB_STATE"])
+    known = state.read_text(encoding="utf-8").split() if state.exists() else []
+    sys.exit(0 if msg in known else 1)
+if command == "record":
+    msg = args[args.index("--msg-id") + 1]
+    with Path(os.environ["A2A_MEM_STUB_STATE"]).open("a", encoding="utf-8") as out:
+        out.write(msg + "\\n")
+elif command not in ("context", "scan", "guard"):
+    sys.exit(2)
+sys.exit(0)
+'''
+
+
+class RecordOnceTests(unittest.TestCase):
+    """ARCH-341 S6 gap 7: one answered message becomes one turn, once.
+
+    The memory CLI is the stub above, reached through A2A_MEM_CMD, so what is
+    asserted is the production call and not a double of it: the argv `record()`
+    builds, the stdin the draft arrives on, and the order of `has` and
+    `record`. A second write for one message is counted as a second line in the
+    stub's log, so "one turn" cannot be satisfied by a store that silently
+    replaces.
+    """
+
+    DRAFT = "The data port is 7443; one turn, one write."
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.data = self.root / "data"
+        self.state_file = self.root / "mem-state.txt"
+        self.log = self.root / "mem-log.jsonl"
+        self.log.touch()
+        self.stub = self.root / "mem_stub.py"
+        self.stub.write_text(MEM_STUB, encoding="utf-8")
+        roster = self.root / "roster.json"
+        roster.write_text(json.dumps({"humans": ["HUMAN_A"], "nodes": {}}), encoding="utf-8")
+        os.utime(roster, (1000, 1000))
+        self.c = config({
+            "A2A_DATA_DIR": str(self.data), "A2A_SCOPE": "agent:NODE_A/AGENT_A",
+            "A2A_ROSTER_PATH": str(roster), "A2A_BRAIN_CMD": "BRAIN_CMD",
+            "A2A_BRAIN_MODEL": "MODEL_A", "A2A_JOB_ID": "JOB_A",
+            "A2A_JOB_HOME": str(self.root / "jobs"),
+            "A2A_MEM_DB": str(self.root / "memory.sqlite3"),
+            "A2A_MEM_CMD": "%s %s" % (sys.executable, self.stub),
+            "A2A_MEM_STUB_LOG": str(self.log),
+            "A2A_MEM_STUB_STATE": str(self.state_file)})
+        self.fake = FakeTransportRealMemory(IO(self.c))
+        self.fake.draft = self.DRAFT
+        self.r = Responder(self.c, self.fake, lambda: self.fake.now)
+        self.addCleanup(self.r.close)
+
+    def intake(self):
+        self.r.receive({"msg_id": "m1", "from": "NODE_B", "from_agent": "HUMAN_A",
+                        "kind": "text", "text": "question"}, self.r.members())
+
+    def row(self):
+        return self.r.query("SELECT * FROM messages WHERE id='m1'")[0]
+
+    def advance(self, steps):
+        # ACKED -> THINKING -> DRAFTED -> SENDING -> ANSWERED -> record -> done
+        for _ in range(steps):
+            self.r.step(self.row())
+            self.fake.now += 11
+
+    def entries(self):
+        return [json.loads(line) for line in
+                self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def calls(self, command):
+        return [entry for entry in self.entries() if entry["command"] == command]
+
+    @staticmethod
+    def flags(argv):
+        return dict(zip(argv[1::2], argv[2::2]))
+
+    def turns(self):
+        return self.state_file.read_text(encoding="utf-8").split() if \
+            self.state_file.exists() else []
+
+    def test_one_answer_writes_one_turn_from_stdin(self):
+        self.intake()
+        self.advance(4)
+        self.assertEqual(self.row()["state"], "COMPLETED")
+        self.assertEqual(self.row()["reason"], "")
+        records = self.calls("record")
+        self.assertEqual(len(records), 1, self.entries())
+        argv = records[0]["argv"]
+        flags = self.flags(argv)
+        self.assertEqual(flags.get("--conclusion-file"), "-")
+        self.assertEqual(flags["--msg-id"], "answer-m1")
+        self.assertEqual(flags["--data-dir"], str(self.data))
+        # The text travels on stdin. In argv it would be in `ps` for every
+        # process on the host, and a file argument would be a draft path.
+        self.assertNotIn("--conclusion", flags)
+        self.assertNotIn(self.DRAFT, argv)
+        self.assertEqual([a for a in argv[1:] if Path(a).is_file()], [])
+        self.assertEqual(records[0]["stdin"], self.DRAFT)
+        # The argv production built is one the real memory CLI accepts.
+        build_parser().parse_args(argv)
+        self.assertEqual(self.turns(), ["answer-m1"])
+        # `has` is asked first, about the same message.
+        has = self.calls("has")
+        self.assertEqual(len(has), 1, self.entries())
+        self.assertEqual(self.flags(has[0]["argv"])["--msg-id"], "answer-m1")
+        order = [entry["command"] for entry in self.entries()]
+        self.assertLess(order.index("has"), order.index("record"))
+        self.assertEqual(self.flags(has[0]["argv"])["--db"], str(self.root / "memory.sqlite3"))
+
+    def test_second_record_call_writes_no_second_turn(self):
+        self.intake()
+        self.advance(3)
+        self.assertEqual(self.row()["state"], "ANSWERED")
+        finish = self.r.finish
+        self.r.finish = lambda *args, **kwargs: None   # crash after the write
+        try:
+            self.r.step(self.row())    # ANSWERED -> RECORDING, the turn is written
+            self.assertEqual(self.row()["state"], "RECORDING")
+            self.r.step(self.row())    # RECORDING -> the second call must stop at `has`
+        finally:
+            self.r.finish = finish
+        self.assertEqual(len(self.calls("record")), 1, self.entries())
+        self.assertEqual(len(self.calls("has")), 2)
+        self.assertEqual(self.turns(), ["answer-m1"])
+
+    def test_restart_replay_of_the_completed_answer_writes_no_turn(self):
+        self.intake()
+        self.advance(4)
+        self.assertEqual(self.row()["state"], "COMPLETED")
+        self.assertEqual(len(self.calls("record")), 1)
+        # What a crash between the write and the receipt leaves: the turn is
+        # stored, the row is not finished. A restarted responder must find the
+        # turn, not write it again.
+        self.r.change(self.row(), "RECORDING")
+        self.r.close()
+        self.r = Responder(self.c, self.fake, lambda: self.fake.now)
+        self.addCleanup(self.r.close)
+        self.r.startup()
+        self.r.step(self.row())
+        self.assertEqual(self.row()["state"], "COMPLETED")
+        self.assertEqual(len(self.calls("record")), 1, self.entries())
+        self.assertEqual(self.turns(), ["answer-m1"])
+        self.assertEqual(len(self.calls("has")), 2)
+
+
 class FoundMatrixTests(unittest.TestCase):
     """ARCH-341 gap 5: `found()` decides whether an answer is already out.
 
