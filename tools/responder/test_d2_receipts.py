@@ -174,13 +174,10 @@ class D2Fake:
         row = self.inbox.get(msg)
         if row is None:
             return {"status": 404, "code": "NOT_FOUND"}
-        if row["state"] == "DONE":
+        if row["state"] == "COMPLETED":
             if self.claims.get(msg) != claim:
                 return {"status": 409, "code": "CONFLICT"}
-            done = self.done.get(msg, ("done", ""))[0]
-            return {"status": 409, "code": "ALREADY_COMPLETED", "msg_id": msg,
-                    "message": "message %s is already COMPLETED with outcome %s"
-                               % (msg, done)}
+            return {"status": 409, "code": "ALREADY_COMPLETED"}
         if row["state"] == "AVAILABLE":
             self.claims[msg] = claim
             row["state"] = "TAKEN"
@@ -188,7 +185,7 @@ class D2Fake:
             return {"status": 409, "code": "CONFLICT"}
         if self.claims.get(msg) != claim:
             return {"status": 409, "code": "CONFLICT"}
-        row["state"] = "DONE"
+        row["state"] = "COMPLETED"
         self.done[msg] = (outcome, text)
         return {"status": 200}
 
@@ -987,7 +984,7 @@ class Recovery(Base):
     def test_window_after_daemon_complete_before_local_transition(self):
         self._crash(point="after-complete")
         self.assertEqual(self.state("c1"), "COMPLETING")
-        self.assertEqual(self.fake.inbox["c1"]["state"], "DONE")
+        self.assertEqual(self.fake.inbox["c1"]["state"], "COMPLETED")
         self.restart(advance=100)
         self.assert_closed("c1")
 
@@ -1029,12 +1026,12 @@ class Recovery(Base):
         self.close_one("c1")
         self.assertEqual(self.state("c1"), "COMPLETED")
 
-    def test_already_completed_rejected_waits(self):
+    def test_already_completed_under_our_claim_completes(self):
         self.fake.add_parent(PARENT)
         self.fake.add_receipt("c1")
-        # The daemon says the row was completed with a different outcome.
-        self.fake.inbox["c1"]["state"] = "DONE"
-        self.fake.done["c1"] = ("rejected", "no")
+        # The real CLI returns only 409 ALREADY_COMPLETED; the daemon gates it
+        # on the caller holding this row's claim, and D2 always completes done.
+        self.fake.inbox["c1"]["state"] = "COMPLETED"
         self.fake.claims["c1"] = "stored-claim"
         self.r._insert({"msg_id": "c1", "from": NODE, "from_agent": PEER,
                         "kind": "msg.text", "content_type": MARKER_TYPE,
@@ -1043,7 +1040,7 @@ class Recovery(Base):
                        close_meaning=CLOSE_MEANING, parent_msg_id=PARENT, carrier="marker")
         self.fake.now += 100
         self.r.maintenance()
-        self.assertEqual(self.state("c1"), "RECONCILING")
+        self.assertEqual(self.state("c1"), "COMPLETED")
 
     def test_foreign_claim_parks(self):
         row = self._crash(point="after-ack")

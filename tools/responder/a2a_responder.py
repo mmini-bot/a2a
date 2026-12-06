@@ -1066,7 +1066,7 @@ class Responder:
             if inbox_state == "found" and isinstance(item, dict):
                 if item.get("state") == "TAKEN" and self.claim_probe(row) == "foreign":
                     return self._hold_park(row, expect, "receipt_claim_conflict")
-                if item.get("state") == "DONE":
+                if item.get("state") == "COMPLETED":
                     # The completion exists; its answer decides whether it is
                     # ours (design 3.6.3, live calls).
                     return self.complete_close(row)
@@ -1117,7 +1117,12 @@ class Responder:
         if isinstance(message, str):
             found = ALREADY_RE.match(message)
             return bool(found) and found.group(1) == "done"
-        return False
+        # The real CLI prints only {"status":409,"code":"ALREADY_COMPLETED"}
+        # with no message or outcome.  The daemon answers this code only to
+        # the holder of the row's claim, and D2 always completes with `done`,
+        # so the code itself is sufficient evidence here.  The text branch
+        # above remains for older daemons that include their sentence.
+        return result.get("code") == "ALREADY_COMPLETED"
 
     def mark_completed(self, row):
         done = self.cas(row, "COMPLETING", "COMPLETED", last_attempt_at=self.now())
@@ -1219,7 +1224,7 @@ class Responder:
             if probe == "foreign":
                 return self._hold_park(row, state, "receipt_claim_conflict")
             return self.reconcile(row, state, "receipt reconcile")
-        if inbox_state == "DONE":
+        if inbox_state == "COMPLETED":
             return self.complete_close(row)
         if inbox_state in ("EXPIRED", "CANCELLED"):
             return self.reconcile(row, state, "receipt reconcile")
