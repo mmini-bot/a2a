@@ -429,18 +429,29 @@ func NewClient(dataDir string) (*Client, error) {
 // of run/api.token. It exists for a service account that holds an agent bearer
 // but must not be able to read the operator token.
 func NewClientWithToken(dataDir, tokenFile string) (*Client, error) {
-	addr, err := readRunFile(filepath.Join(dataDir, "run", "api.addr"))
-	if err != nil {
-		return nil, err
-	}
 	tok, err := readRunFile(tokenFile)
 	if err != nil {
 		return nil, fmt.Errorf("bearer token: %w", err)
 	}
+	c, err := NewClientWithBearer(dataDir, tok)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// NewClientWithBearer is NewClient with a bearer the caller already holds. A
+// server that verified its identity at start-up uses this: the bearer it was
+// checked against is the bearer it keeps using, whatever the file says later.
+func NewClientWithBearer(dataDir, token string) (*Client, error) {
+	addr, err := readRunFile(filepath.Join(dataDir, "run", "api.addr"))
+	if err != nil {
+		return nil, err
+	}
 	if err := LoopbackProblem(addr); err != nil {
 		return nil, err
 	}
-	return &Client{Addr: addr, Token: tok, HTTP: &http.Client{Timeout: 75 * time.Second}}, nil
+	return &Client{Addr: addr, Token: token, HTTP: &http.Client{Timeout: 75 * time.Second}}, nil
 }
 
 // HeaderPID and HeaderStarted are what every local API response says about the

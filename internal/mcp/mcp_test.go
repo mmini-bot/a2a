@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -26,24 +27,39 @@ const fixturePrincipal = "agent:scratch/mcp"
 // status codes). It answers whoami so a server can start, and records what each
 // tool asked it, so "scoped to the bearer" is observable rather than assumed.
 type fakeNode struct {
-	mu        sync.Mutex
-	messages  map[string]*localapi.Message
-	last      *localapi.CompleteRequest
-	lastSend  *localapi.SendRequest
-	lastInbox url.Values
-	inbox     []localapi.Message
-	who       localapi.Whoami
-	whoStatus int
-	foreign   map[string]bool
-	ackCalls  int
+	mu          sync.Mutex
+	messages    map[string]*localapi.Message
+	last        *localapi.CompleteRequest
+	lastSend    *localapi.SendRequest
+	lastInbox   url.Values
+	inbox       []localapi.Message
+	who         localapi.Whoami
+	whoStatus   int
+	inboxStatus int
+	foreign     map[string]bool
+	ackCalls    int
+	// token is the only bearer this daemon accepts. Every route checks it,
+	// so a passing tool test is evidence that the tool sent the agent
+	// bearer and not something else.
+	token    string
+	lastAuth string
 }
 
 func newFakeNode(t *testing.T) (*fakeNode, Options) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		// The fixture's refusals are POSIX: a mode-0400 bearer, a mode-0644
+		// bearer, and a mode-000 operator token this account cannot open.
+		// os.Chmod on Windows sets none of those, so these tests would be
+		// asserting on a mode the platform does not have.
+		t.Skip("the identity tests use POSIX file modes; run them on Unix")
+	}
+	token := fixturePrincipal + ":" + strings.Repeat("a", 40)
 	f := &fakeNode{
 		messages: map[string]*localapi.Message{},
 		who:      localapi.Whoami{Scope: fixturePrincipal, Kind: "agent", Node: "scratch", Agent: "mcp"},
 		foreign:  map[string]bool{},
+		token:    token,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/local/v1/complete", f.handleComplete)
@@ -69,8 +85,15 @@ func newFakeNode(t *testing.T) (*fakeNode, Options) {
 	if err := os.Chmod(opToken, 0o000); err != nil {
 		t.Fatalf("chmod api.token: %v", err)
 	}
+	// The gate these tests rely on is "this account cannot read the file".
+	// Root (and a uid with CAP_DAC_OVERRIDE) can, so there is nothing to
+	// test there; say so instead of failing every start-up.
+	if fh, err := os.Open(opToken); err == nil {
+		fh.Close()
+		t.Skip("this account can read mode 000 (running as root?): the operator-token gate is a non-root check")
+	}
 	tokenPath := filepath.Join(dir, "mcp.token")
-	if err := os.WriteFile(tokenPath, []byte(fixturePrincipal+":"+strings.Repeat("a", 40)+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(tokenPath, []byte(token+"\n"), 0o600); err != nil {
 		t.Fatalf("write mcp token: %v", err)
 	}
 	return f, Options{DataDir: dir, TokenFile: tokenPath, Principal: fixturePrincipal, Version: "test"}
@@ -86,7 +109,25 @@ func writeErr(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, localapi.Error{Code: code, Message: message})
 }
 
+// authorized is the daemon's own rule: the bearer must be the one this fake
+// node was given. Without it the tests could not tell which token the server
+// used, and "the bearer is used" would be an assumption.
+func (f *fakeNode) authorized(w http.ResponseWriter, r *http.Request) bool {
+	f.mu.Lock()
+	f.lastAuth = r.Header.Get("Authorization")
+	ok := f.lastAuth == "Bearer "+f.token
+	f.mu.Unlock()
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "bad or missing token")
+		return false
+	}
+	return true
+}
+
 func (f *fakeNode) handleWhoami(w http.ResponseWriter, r *http.Request) {
+	if !f.authorized(w, r) {
+		return
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.whoStatus != 0 {
@@ -97,9 +138,16 @@ func (f *fakeNode) handleWhoami(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeNode) handleInbox(w http.ResponseWriter, r *http.Request) {
+	if !f.authorized(w, r) {
+		return
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lastInbox = r.URL.Query()
+	if f.inboxStatus != 0 {
+		writeErr(w, f.inboxStatus, "INTERNAL", "inbox is broken")
+		return
+	}
 	rows := f.inbox
 	if rows == nil {
 		rows = []localapi.Message{}
@@ -108,6 +156,9 @@ func (f *fakeNode) handleInbox(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeNode) handleSend(w http.ResponseWriter, r *http.Request) {
+	if !f.authorized(w, r) {
+		return
+	}
 	var req localapi.SendRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, localapi.CodeBadRequest, err.Error())
@@ -120,6 +171,9 @@ func (f *fakeNode) handleSend(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeNode) handleAck(w http.ResponseWriter, r *http.Request) {
+	if !f.authorized(w, r) {
+		return
+	}
 	var req localapi.AckRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, localapi.CodeBadRequest, err.Error())
@@ -136,6 +190,9 @@ func (f *fakeNode) handleAck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeNode) handleComplete(w http.ResponseWriter, r *http.Request) {
+	if !f.authorized(w, r) {
+		return
+	}
 	var req localapi.CompleteRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, localapi.CodeBadRequest, err.Error())

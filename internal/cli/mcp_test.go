@@ -49,6 +49,17 @@ func TestMCPCommandRequiresIdentity(t *testing.T) {
 			if !strings.HasPrefix(last, "a2a mcp: ") || !strings.Contains(last, c.want) {
 				t.Fatalf("the last stderr line %q is not the refusal naming %s (all: %q)", last, c.want, stderr.String())
 			}
+			// The refusal is one line, not a sentence wrapped over several:
+			// the operator reads one sentence and the client sees none.
+			n := 0
+			for _, line := range lines {
+				if strings.HasPrefix(line, "a2a mcp: ") {
+					n++
+				}
+			}
+			if n != 1 {
+				t.Fatalf("%d refusal lines, want exactly one (all: %q)", n, stderr.String())
+			}
 		})
 	}
 }

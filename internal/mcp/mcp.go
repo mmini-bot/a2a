@@ -89,11 +89,11 @@ const (
 // refuses the bearer, or a bearer scoped to a different principal all end the
 // process with an error and no stdout at all.
 func Serve(in io.Reader, out io.Writer, opts Options) error {
-	scope, err := VerifyIdentity(opts.DataDir, opts.TokenFile, opts.Principal)
+	scope, token, err := VerifyIdentity(opts.DataDir, opts.TokenFile, opts.Principal)
 	if err != nil {
 		return err
 	}
-	s := &server{dir: opts.DataDir, tokenFile: opts.TokenFile, scope: scope, version: opts.Version, log: opts.Stderr}
+	s := &server{dir: opts.DataDir, token: token, scope: scope, version: opts.Version, log: opts.Stderr}
 	if s.log == nil {
 		s.log = io.Discard
 	}
@@ -126,10 +126,13 @@ func Serve(in io.Reader, out io.Writer, opts Options) error {
 }
 
 type server struct {
-	dir       string
-	tokenFile string
-	// scope is the identity the bearer named at start-up and the identity
-	// every tool call is made as. from_agent is never an argument.
+	dir string
+	// token is the bearer read and verified at start-up. It is held in
+	// memory, not re-read per call: the identity that passed the check is
+	// the identity every tool call uses, whatever the file says later.
+	token string
+	// scope is the identity the bearer named at start-up. from_agent is
+	// never an argument.
 	scope   agenttok.Scope
 	version string
 	log     io.Writer
@@ -139,7 +142,7 @@ type server struct {
 // door: the operator token (run/api.token) is never read by this process, so
 // a model driving the tools cannot borrow the wider scope even by accident.
 func (s *server) client() (*localapi.Client, error) {
-	return localapi.NewClientWithToken(s.dir, s.tokenFile)
+	return localapi.NewClientWithBearer(s.dir, s.token)
 }
 
 type request struct {
@@ -548,17 +551,17 @@ func (s *server) toolInbox(raw json.RawMessage) toolResult {
 	agent := strings.TrimSpace(a.Agent)
 	// One bearer, one queue. Naming another agent is refused before the call,
 	// and naming none is not a filter: the daemon scopes the answer to the
-	// bearer, including all and stale. The two tests behind this rule are the
-	// bypasses it closes - an explicit foreign agent, and an empty filter
-	// that used to mean "everyone" to a file reader.
+	// bearer, including all and stale. Naming the bearer's own agent is
+	// accepted for clients that send it, but it is still not forwarded: the
+	// design's rule is that the request carries no agent filter, and an empty
+	// filter that a file reader once took as "everyone" is the bypass this
+	// closes. The daemon's answer is the same either way, because the daemon
+	// scopes to the bearer too.
 	if agent != "" && agent != s.scope.Actor() {
 		return toolFailure(tool + ": AGENT_SCOPE: this bearer may read only its own queue")
 	}
 	if c, err := s.client(); err == nil {
 		q := url.Values{}
-		if agent != "" {
-			q.Set("agent", agent)
-		}
 		switch {
 		case a.Stale:
 			q.Set("stale", "1")
@@ -602,8 +605,9 @@ func (s *server) toolPeers(raw json.RawMessage) toolResult {
 }
 
 // toolWhoami reports the identity the bearer named at start-up. It is the
-// answer the start-up check already proved - the bearer's scope - and it never
-// consults a caller-supplied name.
+// answer the start-up check proved, and it is the identity every tool call
+// actually uses (the token is held, not re-read), so it cannot drift from the
+// bearer's scope. No caller-supplied name is consulted.
 func (s *server) toolWhoami(raw json.RawMessage) toolResult {
 	const tool = "a2a_whoami"
 	if err := decodeArguments(raw, nil); err != nil {
