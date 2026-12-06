@@ -324,6 +324,14 @@ func (n *Node) validateInbound(peerID string, e *envelope.Envelope, raw []byte) 
 		return inboundVerdict{reason: "unknown_kind"}
 	}
 	if reason, ok := n.checkEnvelopeSignature(e, raw); !ok {
+		// An ambiguous principal is a refusal of the identity that signed,
+		// not of the payload: the audit names the key it was signed with, so
+		// an operator can see which key made the principal ambiguous. No other
+		// signature refusal carries a key id (the undeliverable path names
+		// the payload's encryption key instead).
+		if reason == "ambiguous_principal" {
+			return inboundVerdict{reason: reason, keyID: e.KeyID}
+		}
 		return inboundVerdict{reason: reason}
 	}
 	dl, err := ids.Parse(e.Deadline)
@@ -371,6 +379,13 @@ func (n *Node) validateInbound(peerID string, e *envelope.Envelope, raw []byte) 
 	}
 	if envelope.PayloadHash(plain) != e.PayloadHash {
 		return inboundVerdict{reason: "payload_hash_mismatch"}
+	}
+	// The inline cap is a contract boundary, not an HTTP one: a body can be
+	// small enough for the server and still carry a payload over the limit.
+	// Checked after the hash so a sender cannot sign its way past the cap,
+	// and before any commit. Exactly the limit is accepted.
+	if len(plain) > envelope.MaxInlinePayload {
+		return inboundVerdict{reason: "payload_too_large"}
 	}
 	return inboundVerdict{plain: plain}
 }
