@@ -67,6 +67,7 @@ func TestCompletePreClaimTakenRow(t *testing.T) {
 	const id = "m-preclaim-taken"
 	const claim = "00000000-0000-4000-a000-000000000301"
 	putTakenRow(t, b, id, "", "")
+	beforeReceipts := totalReceipts(b)
 
 	rec := claimTestPost(t, b, tok, "/local/v1/complete",
 		`{"msg_id":"`+id+`","outcome":"done","text":"answered","claim_id":"`+claim+`"}`)
@@ -77,8 +78,10 @@ func TestCompletePreClaimTakenRow(t *testing.T) {
 	if row == nil || row.State != envelope.RxCompleted || row.Outcome != "done" {
 		t.Fatalf("pre-claim TAKEN row after complete: %+v", row)
 	}
-	if got := receiptRowsFor(b, id); got != 1 {
-		t.Fatalf("outcome receipts = %d, want 1", got)
+	// Exactly one receipt in the whole queue, not one under this id: an extra
+	// receipt under another id is still a receipt the sender would receive.
+	if got := totalReceipts(b); got != beforeReceipts+1 {
+		t.Fatalf("outcome receipts = %d, want exactly 1", got-beforeReceipts)
 	}
 	var raw string
 	for _, o := range b.st.ListOut(func(o *store.OutRecord) bool {

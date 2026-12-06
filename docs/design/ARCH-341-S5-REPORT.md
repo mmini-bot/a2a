@@ -158,7 +158,7 @@ Each mutation was applied locally, the named test run, and the file restored;
 | G1 | drop the enrolled-human branch in `checkEnvelopeSignature` | `host-key-enrolled` fails |
 | G3 main | force the owner check so the empty-owner branch is skipped | pre-claim row answers 409 |
 | G4a daemon | drop the non-operator scope in the `apiStatus` idem lookup | `daemon-agent-foreign` answers 200 with B's row |
-| G4a human | drop the operator/agent kind gate in `ResponderStatus` | `human-bearer` answers 404, not 403 |
+| G4a human | drop the operator/agent kind gate in `ResponderStatus` | `human-bearer` answers 404, and `human-cannot-read-an-own-row` answers 200 |
 | G4a handler | drop the row-sender check in `ResponderStatus` | `handler-scope-check-403` answers 200 |
 | G4b | parse with `encoding/json` instead of `jcs.Unmarshal` | duplicate/unknown member read as `bad_signature` |
 | G5 | make `found()` accept any status row | `direct-mismatch`, `status-mismatch`, `status-200-no-reply-to` fail |
@@ -242,6 +242,23 @@ Again both rejected, converging on the same small set; all adopted.
   `EISDIR` for any user.
 - **Claude non-blocker**: the report's file:line references were stale; they now
   point at the current lines.
+
+### Round 4
+
+Rejected again on three test-strength points; all adopted.
+
+- **Codex 1 / Claude 2**: G3's first completion (and G1's post-ack count) still
+  counted receipts by `ReceiptFor`, so a second receipt under another id would
+  pass. Both are now whole-queue deltas of exactly one, with the binding and
+  outcome still verified on the single queued row.
+- **Claude 1**: `human-cannot-read-an-own-row` built the row with a guessed
+  sender, so an ownership-only handler might also refuse it. It now resolves the
+  human identity through the handler's own auth and uses `who.Agent` as the row
+  sender, and asserts the resolved kind is `human`. The gate-drop mutation now
+  turns both human rows red (200 and 404-to-403 respectively).
+- **Claude 3**: `invalid-base64-sig` accepted `unknown_key_id`, which a
+  key-lookup regression would also produce. It now requires `bad_signature`
+  alone; production answers `bad_signature`, so no new defect.
 
 ## 7. Limits of this slice
 

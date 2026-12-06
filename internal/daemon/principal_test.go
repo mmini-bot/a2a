@@ -210,15 +210,17 @@ func TestHumanPrincipalSignatureMatrix(t *testing.T) {
 					t.Fatalf("msgs_rx = %d after an accepted envelope, want 1", got)
 				}
 				// Acknowledge as the node's operator: the row must then owe the
-				// sender one processed receipt, and only one.
+				// sender one processed receipt, and only one, counted across the
+				// whole queue so a receipt under another id still fails.
 				door := startDoor(t, b)
+				beforeReceipts := totalReceiptRows(b)
 				code, body := door.do(t, http.MethodPost, "/local/v1/ack",
 					map[string]any{"msg_id": e.MsgID})
 				if code != http.StatusOK {
 					t.Fatalf("ack of the accepted row: HTTP %d (%s)", code, body)
 				}
-				if got := receiptRows(b, e.MsgID); got != 1 {
-					t.Fatalf("receipt rows after ack = %d, want 1", got)
+				if got := totalReceiptRows(b); got != beforeReceipts+1 {
+					t.Fatalf("receipt rows after ack = %d, want exactly 1", got-beforeReceipts)
 				}
 				rawReceipt := ""
 				for _, o := range b.st.ListOut(func(o *store.OutRecord) bool {

@@ -237,12 +237,18 @@ func TestStatusIdemIsScopedToTheBearer(t *testing.T) {
 	// handler must refuse even a row the human "sent", or a handler that only
 	// checked ownership would pass this surface.
 	t.Run("human-cannot-read-an-own-row", func(t *testing.T) {
-		own := func(*http.Request, localapi.ResponderIdentity, string, string) (localapi.ResponderStatusRow, error) {
-			return localapi.ResponderStatusRow{ID: "out-mark", Sender: "mark",
-				SenderNode: b.cfg.NodeID, ReplyTo: "in-out-mark"}, nil
-		}
+		// The row is built from the identity the handler resolves, so an
+		// ownership-only check would admit it; only the kind gate can refuse.
 		req := httptest.NewRequest(http.MethodGet, "/status?idem=key-mark", nil)
 		req.Header.Set("Authorization", "Bearer "+human)
+		who, ok := auth(req)
+		if !ok || who.Kind != "human" {
+			t.Fatalf("the human bearer resolved to %+v, want kind human", who)
+		}
+		own := func(*http.Request, localapi.ResponderIdentity, string, string) (localapi.ResponderStatusRow, error) {
+			return localapi.ResponderStatusRow{ID: "out-mark", Sender: who.Agent,
+				SenderNode: b.cfg.NodeID, ReplyTo: "in-out-mark"}, nil
+		}
 		rec := httptest.NewRecorder()
 		localapi.ResponderStatus(auth, own)(rec, req)
 		if rec.Code != http.StatusForbidden {
@@ -355,7 +361,7 @@ func TestMalformedEnvelopeCorpus(t *testing.T) {
 		{"wrong-msg_id-type", "decode", []byte(withWrongMsgIDType), []string{"malformed_envelope"}},
 		{"empty", "decode", []byte{}, []string{"malformed_envelope"}},
 		{"trailing-bytes", "decode", []byte(text + " x"), []string{"malformed_envelope"}},
-		{"invalid-base64-sig", "signature", []byte(invalidSig), []string{"bad_signature", "unknown_key_id"}},
+		{"invalid-base64-sig", "signature", []byte(invalidSig), []string{"bad_signature"}},
 		{"oversized-body", "size", oversized, []string{"malformed_envelope", "payload_too_large", "oversized_body"}},
 	}
 	if len(oversized) <= validSize {
