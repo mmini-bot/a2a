@@ -536,17 +536,17 @@ Expected: three responses, seven tool names, `kind:"agent"`, no other stdout.
     `GUARD_REQUIRED`. Test 4.7-9 additionally asserts the secret rejection's wire
     text is empty.
 
-Client interoperability is evidence, not a unit test: the one-session check plus
-one real `send → inbox → ack` for **Grok CLI and Claude Code**, which both must show
-the full round trip (the ticket's minimum, Q6); **Hermes Agent and DeepSeek Harness
-are also mandatory clients** and must complete the MCP handshake, `tools/list`,
-`a2a_whoami` and one `a2a_inbox` read, escalating to the full round trip when their
-harness can call tools (a harness that cannot call tools is a recorded blocked gap,
-never a pass); and, if reachable, Codex — minimum a handshake (`initialize`),
-`a2a_whoami` and one `a2a_inbox` read, escalating to the full round trip only if it
-is available. An unreachable client is recorded as unreachable, never as a pass.
-Receiver-side state (msg id, `TAKEN`, then `COMPLETED`) is captured in the gate
-bundle. A model saying "it worked" is not evidence.
+Client interoperability is evidence, not a unit test. **Four clients are mandatory and
+must each pass a full round trip**: Grok CLI, Claude Code, Hermes Agent and DeepSeek
+Harness. “Full round trip” means the one-session MCP check plus `send → inbox → ack`,
+with receiver state (msg id, `TAKEN`, then `COMPLETED`) captured in the gate bundle.
+A mandatory client that is missing, unreachable, cannot call MCP tools, or cannot
+complete the round trip is a **failed gate item**, never a blocked gap or a pass.
+Record the client name, version, launch method and artifact path for each. Codex is
+optional: if reachable, it must show a handshake (`initialize`), `a2a_whoami` and one
+`a2a_inbox` read; the full round trip is required only if Codex is declared available.
+An unreachable Codex is recorded as unreachable, not as a pass. A model saying “it
+worked” is not evidence.
 
 ### 2.12 Rejected alternatives
 
@@ -698,15 +698,14 @@ One bundle, all of:
    ambiguity, both rollback phases and the two caps;
 4. a non-L3 regression run on the candidate (ordinary message, journal + answer);
 5. the live current-build rows;
-6. MCP client evidence at the Q6 minimum: **Grok CLI and Claude Code full round
-   trip** (one-session check plus `send → inbox → ack`, receiver state captured);
-   **Hermes Agent and DeepSeek Harness are mandatory clients** with handshake,
-   `tools/list`, `a2a_whoami` and one `a2a_inbox` read, and the full round trip when
-   their harness can call tools (a harness that cannot call tools is a recorded
-   blocked gap, not a pass); for Codex, handshake + `a2a_whoami` + `a2a_inbox` if it
-   is reachable, and the full round trip only if it is available. An unreachable
-   Codex is recorded as unreachable; Grok, Claude, Hermes Agent or DeepSeek Harness
-   missing is a failed gate item, not a gap;
+6. MCP client evidence at the Q6 minimum: **four mandatory clients — Grok CLI,
+   Claude Code, Hermes Agent and DeepSeek Harness — each pass a full round trip**
+   (one-session check plus `send → inbox → ack`, receiver state captured). A
+   mandatory client that is missing, unreachable, cannot call MCP tools, or cannot
+   complete the round trip is a **failed gate item**, never a blocked gap or a pass;
+   record client name, version, launch method and artifact path. Codex is optional:
+   if reachable, handshake + `a2a_whoami` + `a2a_inbox`; full round trip only if
+   declared available; unreachable Codex is recorded, not passed;
 7. zero skips: `--- PASS` per named test, `unittest` `skipped=0`;
 8. Captain's written approval.
 
@@ -1857,14 +1856,14 @@ daemon post-gate.
 **Q5 — identity cache.** Start-up check + per-call daemon re-validation; `whoami`
 re-queries.
 
-**Q6 — client minimum: DECIDED.** Gate evidence is a full round trip for **Grok CLI
-and Claude Code**, plus **Hermes Agent and DeepSeek Harness as mandatory clients**:
-each of the latter two must complete the MCP handshake, `tools/list`, `a2a_whoami`
-and one `a2a_inbox` read, and the full round trip when its harness can call tools (a
-harness that cannot call tools is a recorded blocked gap, never a pass). Codex gives
-handshake + `a2a_whoami` + `a2a_inbox` if it is reachable, and the full round trip
-only if it is available (§2.11, §3.5 item 6). Grok, Claude, Hermes Agent or DeepSeek
-Harness missing fails the gate item; an unreachable Codex is recorded as such.
+**Q6 — client minimum: DECIDED.** Four clients are mandatory and each must pass a
+full round trip: **Grok CLI, Claude Code, Hermes Agent and DeepSeek Harness**
+(one-session MCP check plus `send → inbox → ack`, receiver state captured; record
+client name, version, launch method and artifact path). A mandatory client that is
+missing, unreachable, cannot call MCP tools, or cannot complete the round trip is a
+**failed gate item**, never a blocked gap or a pass. Codex is optional: if reachable,
+handshake + `a2a_whoami` + `a2a_inbox`; full round trip only if declared available;
+an unreachable Codex is recorded as unreachable, not as a pass (§2.11, §3.5 item 6).
 
 **Q7 — purpose allow-list ownership.** The operator maintains it in node config
 (`A2A_L3_PURPOSES`); a new purpose is a config change, not a message. No question
