@@ -1,6 +1,6 @@
 # A2A program design v0.1 — MCP adapter, responder acceptance gate, L3 boundary
 
-Status: **revision 17**, design only. **No production code is changed by this document.**
+Status: **revision 18**, design only. **No production code is changed by this document.**
 Branch: `design/a2a-program-v0.1` · Baseline: `main` @ `322d4ef`
 Author: Mate (design host) · Decision owner: Captain · Final review: Grok
 Tickets: ARCH-340, ARCH-341, ARCH-342 (parents ARCH-306, ARCH-335)
@@ -50,8 +50,9 @@ joins the receipt pair to the **closed message** and runs as a `verify-receipts`
 subcommand rather than a paragraph. A11 is 27 bench fixtures (including two explicit default-mode
 fixtures and a real-guard case) plus a Go invariant. Revision 17 closes round 16's
 findings: recovery reads the inbox row because one `NOT_FOUND` code means both "still
-available" and "gone" (`local.go:665-668,697-700`), so `taken_by`/`taken_claim` join the
-projection and a CAS plus an age gate replace the probe; the duplicate-parent index keeps
+available" and "gone" (`local.go:665-668,697-700`), so recovery combines the inbox read
+with a claim-only ownership check, projects no claim at all, and uses a CAS plus an age
+gate; the duplicate-parent index keeps
 `COMPLETED` and `RECONCILING` rows occupying their parent; `RECONCILING` rows stay counted
 in the budget; a foreign claim parks `receipt_claim_conflict`; and a responder downgrade
 requires draining in-flight autoclose rows. Revisions 1–11 are untouched,
@@ -900,9 +901,10 @@ its ack may already have landed, so it is not a freed slot. At
 `>= 20` the row parks `receipt_budget` and alerts. Because the reservation is the durable
 decision, a pending close occupies a slot before its ack, the count survives a restart,
 and a burst cannot slip past while completions are delayed. Recovery completions bypass
-the count; they are not new decisions. A reservation is released only by a terminal park
-under `receipt_autoclose_off`/`receipt_autoclose_policy`, written in the same transaction
-as the park.
+the count; they are not new decisions. A `RECONCILING` row keeps its parent-index slot indefinitely (step 6) and its budget slot
+for 60 minutes of `reserved_at`, after which it stops counting: a row waiting for evidence
+must not throttle a peer forever. A terminal park releases both, written in the same
+transaction as the park, whichever reason it carries.
 
 Order inside the transaction: the parent index conflict is decided first (it is the
 cheaper and more specific refusal), then the budget count. The guard, however, runs
@@ -937,45 +939,78 @@ after an ack or complete was attempted.
 2. `ack` with the stored claim. `ack()` branches on `autoclose` **before** today's
    `not admitted -> rejected` rule, so the row becomes `ACKED` and `wake` is not set.
 3. `complete` with outcome `done` and `--text receipt_auto_closed`.
-4. on `COMPLETED`, **durably** write the `receipt_autoclose` event (flushed and synced
-   before the flag), then set `audited=1`. The `audit_intent` row is authoritative:
-   `maintenance()` re-exports any intent without an event, and also rows with
-   `audited=0` whose intent has none. The guarantee is **one logical event per closed
-   `msg_id`**; raw lines may repeat and the reader de-duplicates.
+4. on `COMPLETED` — the terminal transition, not before — **durably** write the
+   `receipt_autoclose` event (flushed and synced before the flag), then set `audited=1`.
+   The `audit_intent` row is authoritative **only for a row that reached `COMPLETED`**:
+   `maintenance()` re-exports an intent whose row is `COMPLETED` and has no event, and also
+   rows with `audited=0` whose intent has none. An intent whose row never completed is not
+   exported — an event claiming a close that did not happen is worse than a missing one.
+   The guarantee is **one logical event per closed `msg_id`**; raw lines may repeat and the
+   reader de-duplicates.
 
-**Recovery reads the inbox row, not a claim probe.** `ack --claim-only` cannot answer
-"did my ack commit": on an AVAILABLE row it returns the same `NOT_FOUND` code that a
+**Recovery reads the inbox row, and never exposes a claim.** `ack --claim-only` cannot
+answer "did my ack commit": on an AVAILABLE row it returns the same `NOT_FOUND` code a
 missing, receipt-kind or rejected row returns (`takeClaim`, `local.go:697-700`;
-`findInbox`, `local.go:665-668`). Treating that code as proof would be acting on a
-guess — the exact defect round 16 found. So the inbox projection gains `taken_by` and
-`taken_claim` (read-only, like the material it already shows, `opview/inbox.go:20-29`),
-and one inbox read answers both questions:
+`findInbox`, `local.go:665-668`). But the claim itself must **not** be projected: it is the
+capability that authorises `complete` (`local.go:708-714`), and the inbox view is readable by
+MCP clients (§2.3), so publishing `taken_claim` would let any local reader finish a row the
+responder holds, with its own outcome and detail. Recovery therefore combines two
+authenticated reads and needs no new field:
 
-| Inbox read | Meaning | Recovery |
+1. **the inbox row** (`state`, presence) — already projected (`opview/inbox.go:20-29`);
+2. **`ack --claim-id <ours> --claim-only`**, called **only when the row reads `TAKEN`**,
+   to learn ownership: `OK` means our claim, `CONFLICT` means another's, and anything else
+   is unreadable.
+
+| Inbox read | Then | Result |
 |---|---|---|
-| row present, `state=AVAILABLE` | the ack never committed | after the age gate, re-validate policy (§3.6.7), then ack+complete or park `receipt_autoclose_off`/`_policy` |
-| row present, `state=TAKEN`, `taken_claim` is ours | a processed receipt is out | complete; the flag is irrelevant |
-| row present, `state=TAKEN`, `taken_claim` is another's | someone else holds it | park `receipt_claim_conflict` and alert: that is affirmative evidence, not a wait |
-| row present, `state=DONE`, completion retried | `ALREADY_COMPLETED` carries the outcome | `COMPLETED` only if outcome `done` **and** detail `receipt_auto_closed`; otherwise `RECONCILING` and alert |
-| row present, `state=EXPIRED`/`CANCELLED` | the row died without our ack | `RECONCILING` (Q9), alert; no park, no close |
-| row absent, or hidden because `rejected` | nothing can be proven | `RECONCILING` (Q9), alert |
+| row present, `state=AVAILABLE` | nothing further | after the age gate, re-validate policy (§3.6.7), then ack+complete or park `receipt_autoclose_off`/`_policy` |
+| row present, `state=TAKEN` | claim-only → `OK` | a processed receipt is out: complete, flag irrelevant |
+| row present, `state=TAKEN` | claim-only → `CONFLICT` | park `receipt_claim_conflict` and alert |
+| row present, `state=DONE` | retry `complete` under our claim | `ALREADY_COMPLETED` with `done` **and** `receipt_auto_closed` → `COMPLETED`; anything else → `RECONCILING` |
+| row present, `state=EXPIRED`/`CANCELLED` | — | `RECONCILING` (Q9), alert |
+| row absent, hidden as `rejected`, or a field missing/mistyped/unknown | — | `RECONCILING` (Q9), alert — never a park on unreadable input |
 
-**Two guards against the race the probe could not see.** Every transition is a
-compare-and-swap on the expected state, so a late `ack` result cannot overwrite a
-decision recovery already made; and recovery touches a row only after an **age gate** of
-the ack timeout plus a margin, so it never races the original call. A park is permitted
-only on a read taken after that gate. A test kills the process between the ACKED
-transition and the complete, and another delays the ack past the gate, to prove the
-ordering rather than assert it.
+`TAKEN` is not a guess: the daemon writes the processed receipt in the same durable
+transaction as the state change (`commitReceipt`, `local.go:735-750`), so "TAKEN" and
+"the peer is owed a receipt that exists" are one fact, not two. A test asserts that the
+close never runs on a row whose receipt enqueue did not commit.
 
-`maintenance()` runs this table every cycle for `RECONCILING` rows and for `ACKING` rows
-past the gate. `responder reconcile --msg-id <id> --park <reason>` is the operator verb
-for a row that will never resolve (Q9 condition): it is a human decision, written with an
-audit event, and it is the only way a `RECONCILING` row becomes terminal by hand.
+**No field is trusted without its type.** A missing `state`, an unknown state, a state of
+the wrong type, or a claim-only answer that is neither `OK` nor `CONFLICT` all go to
+`RECONCILING`; `receipt_claim_conflict` is used only on a well-typed, positively foreign
+claim. The same rule governs the `DONE` row: a foreign completion with a matching detail
+is not ours, and only the claim-authenticated `complete` call can say otherwise.
 
-So the guarantee is exact: **after ownership is proven the close completes; when it
-cannot be proven the row waits in `RECONCILING` with an alert and resumes when evidence
-returns; a terminal park requires proof the ack never committed, or a human.**
+**Live calls, not just recovery.** An `ack` or `complete` made in the normal flow has its
+own mapping, so a stranded row cannot hide between the two paths:
+
+| Live result | Meaning | Action |
+|---|---|---|
+| `ack` 200 / `complete` 200 | committed | advance the local state |
+| `ack` `CONFLICT` (taken by another) | foreign | park `receipt_claim_conflict` |
+| `ack` `NOT_FOUND` | cannot tell available from gone | `RECONCILING` |
+| `complete` `ALREADY_COMPLETED` | ours if the claim matches, proven by the call | `COMPLETED` only with `done`/`receipt_auto_closed` |
+| any 4xx other than the above | refused | `RECONCILING` if an ack may have committed, else park the applicable reason |
+| 5xx, timeout, connection error | unknown | `RECONCILING` |
+
+**Two guards against the race.** Every transition is a compare-and-swap, so a late result
+cannot overwrite a decision already made; and recovery touches a row only after an **age
+gate** of twice the ack timeout plus 30 s, measured on a monotonic clock, so it does not
+start while the original call can still be running. The gate bounds the client's view; it
+cannot bound the daemon's handler, so a **park** gets one more read after a further margin:
+if that read shows `TAKEN` with our claim, the row moves `PARKED → ACKED` by CAS and
+completes, with an audit event recording the reversal. A park is therefore never the last
+word on a row whose ack landed late — which is what case 14(h) asserts, as an end state and
+not as an alert.
+
+`maintenance()` runs this table every cycle for rows in `RECONCILING`, and for rows in
+`ACKING`, `ACKED`, `COMPLETING` or `COMPLETED` with `audited=0` whose last transition is
+older than the gate — a stranded row must have an owner, or it is neither a park nor a
+close. `responder reconcile --msg-id <id> --park <fixed reason>` is the operator verb for a
+row that will never resolve (Q9 condition): it is a human decision, it works only from
+`RECONCILING` by CAS, its reason must be one of `receipt_park_manual` or a ladder reason,
+and it writes an audit event carrying the last evidence read.
 
 Consequences, each asserted: no brain call (`wake` unset; `think()` runs only for `ACKED`
 rows with `admitted=1`, `a2a_responder.py:395-397,500-512`); no reply body (only the
@@ -999,7 +1034,12 @@ Crash and ambiguity windows:
 
 #### 3.6.4 Ordering relative to the guard
 
-Order inside `receive()`: dedupe → S7 `scan` → steps 1–6 → guard → steps 8–9.
+Order inside `receive()`: dedupe → S7 `scan` → steps 1–5 → guard (step 7) → one
+transaction that enforces step 6 (the parent index) then step 8 (the budget) → step 9.
+Step 6 is checked **after** the guard, not before it, because it is enforced by the same
+insert as the budget; a duplicate whose guard fails therefore reports the guard reason. The
+ladder table lists the checks, not the exact statement order, and §3.6.5's "first refusal"
+refers to the ordered checks 1–5 and 7.
 
 **The licence is a DENY with rule `R2` or `R5`.** Exit 3 with a schema-valid
 `{"verdict":"deny","rule":"R2"|"R5"}` licences the close. Everything else parks: exit 0 →
@@ -1082,7 +1122,7 @@ pair lives on the peer: this node can prove the journal↔event set locally and 
 report pair evidence as `unverified` without a peer read. `verify-receipts` does the local
 half — set equality of closed `msg_id`s (older than five minutes) and logical event
 `msg_id`s, plus `RECONCILING` age — and names `pair_evidence=unverified` rather than
-implying a check it did not run. A missing pair is therefore a bench assertion (case 21),
+implying a check it did not run. A missing pair is therefore a bench assertion (case 22),
 not a claim the watchdog makes.
 
 Alerts, each a fixed name with a fixed trigger:
@@ -1122,10 +1162,10 @@ watchdog built from a count would have missed three of these.
     roster loaded. All pass and the mode is on → ack + complete (reusing the reservation).
     Mode `off` → park `receipt_autoclose_off`. Any check fails → park
     `receipt_autoclose_policy`;
-  - inbox `TAKEN` with `taken_claim` ours → a processed receipt is already out: complete
-    regardless of the flag. Ownership is proof; re-validating after the fact would
+  - inbox `TAKEN` and a claim-only probe returns `OK` → a processed receipt is already out:
+    complete regardless of the flag. Ownership is proof; re-validating after the fact would
     contradict a receipt the peer holds;
-  - inbox `TAKEN` with another claim → park `receipt_claim_conflict` and alert;
+  - inbox `TAKEN` and the probe returns `CONFLICT` → park `receipt_claim_conflict`;
   - row absent, expired, cancelled, hidden as `rejected`, or the API down → `RECONCILING`
     (§3.6.3), never a park and never a completion.
 - **Down-level safety.** `ACKING` rows carry `admitted=0`, and an older responder's `ack()`
@@ -1172,16 +1212,16 @@ ack, and effects that happened before a fault are recorded, not asserted away.
 | 11 | guard: exit 2, missing, timeout, malformed, duplicate keys, missing `rule`, `rule` numeric, trailing garbage, exit 0, exit 0+DENY, exit 3+ALLOW, exit 3 with `R4`/`A5`/`R7`/`R6`/`R3` | `marker` | `receipt_guard_unevaluable` for unusable/contradictory, `receipt_guard_allow` for exit 0, `receipt_guard_rule` for loop rules; zero ack, zero complete |
 | 12 | **real** `a2a-mem` guard, pinned expectations: agent + marker document → exit 3, rule `R5`, **close expected**; agent + literal `ACK` → exit 3, rule `R2` **or** `R5`, **close expected**; `operator` + marker → **close expected** | `marker` / `marker+literal` | a park in any of the three is a **FAIL** and a design finding, recorded as such — a park is never counted as a pass |
 | 13 | crash windows: six transitions + lost append after the flag | `marker` | one COMPLETED, one pair, one logical event, brain 0; the lost append is re-exported by `maintenance()` |
-| 14 | recovery: (a) ack landed, local `ACKED` lost; (b) `ALREADY_COMPLETED` with `done`/`receipt_auto_closed`; (c) `ALREADY_COMPLETED` with `rejected`; (d) foreign claim (`taken_claim` another's); (e) row expired; (f) row hidden as `rejected`; (g) the operator verb; (h) a late ack after the gate | `marker` | (a) COMPLETED; (b) COMPLETED; (c) RECONCILING + alert; (d) `receipt_claim_conflict` + alert; (e,f) RECONCILING + alert, no new ack/complete; (g) PARKED with the audit event; (h) the CAS rejects the stale write and the alert names it |
+| 14 | recovery: (a) ack landed, local `ACKED` lost; (b) `ALREADY_COMPLETED` with `done`/`receipt_auto_closed`; (c) `ALREADY_COMPLETED` with `rejected`; (d) claim-only `CONFLICT`; (e) row expired; (f) row hidden as `rejected`; (g) the operator verb; (h) a late ack landing after a pre-ack park | `marker` | (a) COMPLETED; (b) COMPLETED; (c) RECONCILING + alert; (d) `receipt_claim_conflict` + alert; (e,f) RECONCILING + alert, no new ack/complete; (g) PARKED with the audit event and the fixed reason; (h) **end state COMPLETED**, not PARKED: the post-park read sees our `TAKEN` and the reversal is audited |
 | 15 | overdue: a `RECONCILING` row with the clock advanced 25 h | `marker` | `receipt reconcile overdue` fires, re-fires on the documented cadence, `responder status` shows the row, `verify-receipts` exits non-zero with the row in `reconcile` |
 | 16 | replay: same `msg_id` ×3; signed wrapper ×3 | `marker` | one close, one event, one pair, brain 0 |
 | 17 | duplicate parent: a second carrier with a fresh `msg_id` **issued concurrently** and **sequentially after** the first close | `marker` | one close; the second parks `receipt_duplicate_parent` in both orders |
-| 18 | mode `off`; unrecognised value; a rollback park | `off` | today's behaviour for receipt-shaped rows; one start-up alert for the unknown value, once; `receipt_autoclose_off` on the recovered pre-ack decision; **non-human scan rows still park** (§4.5) |
+| 18 | mode `off`: an unrecognised mode value; a receipt-shaped row; a non-human row at scan exit 3; exit 2; exit 4 | `off` | today's behaviour for receipt-shaped rows; one start-up alert for the unknown value, once; the exit-3 and exit-2 non-human rows **park** (`scan_refused`, `scan_unevaluable`, empty body) because the scan routing is mode-independent; the exit-4 non-human row gets **no ack** and parks `non-human sender`, because the ladder does not run with the mode off |
 | 19 | rollback: `ACKING`+`AVAILABLE` with `off`; `ACKING`+our `TAKEN` with `off`; `ACKING`+`AVAILABLE`, mode narrowed `marker+literal`→`marker`; `ACKING`+`AVAILABLE`, pair removed | both | `receipt_autoclose_off`; COMPLETED; `receipt_autoclose_policy`; `receipt_autoclose_policy` |
 | 20 | budget: 21 reserved closes to peer P (distinct parents), completions delayed, restart mid-run; a second peer Q closing concurrently; a P row in `RECONCILING` | `marker` | P: 20 counted (RECONCILING included), 21st `receipt_budget`; Q unaffected by P's count; the reconciling row still occupies its slot |
 | 21 | vetoes: marker + `payload_refs` → `blobs`; marker + `kind=file`; a **well-formed** L3-typed row injected; a marker reply whose parent is L3; parent row written before the migration | `marker` | first two `non-human sender`; L3 row `non-human sender`; L3 parent `receipt_l3_parent`; pre-migration parent `receipt_l3_parent` |
 | 22 | watch fixture: two closes sharing a parent, one event deleted, one pair missing | `marker` | `verify-receipts` exits non-zero naming the `msg_id` with no event and reporting `pair_evidence=unverified`; the missing pair is asserted by the peer recorder |
-| 23 | Go: receipt ingest; status projection for a sent row; a pre-migration row; an S1-promoted reply; the inbox projection's `taken_by`/`taken_claim` | — | no inbox row, outbox advances, no receipt emitted; both class fields always present; pre-migration `known=false`; **stored class equals the wire class for the promoted reply**; the claim fields match the store |
+| 23 | Go: receipt ingest; status projection for a sent row; a pre-migration row; an S1-promoted reply; the inbox projection | — | no inbox row, outbox advances, no receipt emitted; both class fields always present; pre-migration `known=false`; **stored class equals the wire class for the promoted reply**; **no claim value appears anywhere in the projection** |
 
 A11's PASS is every bench case 1–22 including their sub-cases (27 fixtures) **plus** the Go
 case 23, each with its own expected result. Cases 12, 14(h) and 17 are the three that can
@@ -1198,10 +1238,10 @@ fail in a way that looks like success, which is why each states what a failure l
 - **Go:** `internal/store/store.go` (`OutRecord.ContentType`, `OutRecord.ContentTypeKnown`,
   one additive migration), the class write **where the envelope is built** in
   `internal/daemon/local.go` (after S1's classification and inheritance), its read in
-  `GetOut`/`StatusOf`, `internal/localapi/localapi.go` (`Status` gains both class fields;
-  `Message` gains `taken_by`/`taken_claim`), `internal/opview/inbox.go` (fill those two from
-  the record), tests in the store package, a daemon test for the promoted-reply equality,
-  and an `opview` test for the receipt filter. If `a2a status --json` re-marshals the
+  `GetOut`/`StatusOf`, `internal/localapi/localapi.go` (`Status` gains both class fields), tests in the store
+  package, a daemon test for the promoted-reply equality, and an `opview` test that asserts
+  **no claim value is ever projected** (the recovery design needs none, and a leaked claim
+  would be a capability). If `a2a status --json` re-marshals the
   response, `internal/cli/commands.go` is touched as well — the same file S1 edits. The
   partial unique index of step 6 is **not** here: it belongs to the responder's own journal
   table, created by its migration, and it is Python's schema, not the Go store's.
@@ -1529,8 +1569,11 @@ from that row and re-exported by `maintenance()` until it lands (§3.6.3, §3.6.
 `receipt_shape_invalid`, `receipt_link_unverified`, `receipt_l3_parent`,
 `receipt_duplicate_parent`, `receipt_guard_allow`, `receipt_guard_rule`,
 `receipt_guard_unevaluable`, `receipt_budget`, `receipt_classify_error`,
-`receipt_autoclose_off`, `receipt_autoclose_policy`, and the non-terminal
-`receipt_recovery_pending` carried by a `RECONCILING` row.
+`receipt_autoclose_off`, `receipt_autoclose_policy`, `receipt_claim_conflict`,
+`receipt_park_manual` (the operator verb only), and the non-terminal
+`receipt_recovery_pending` carried by a `RECONCILING` row. The `--park` verb accepts only
+`receipt_park_manual` or a ladder reason — never free text — for the same no-interpolation
+reason as every other audit field.
 
 On refusal events the body-derived fields (`request_id`, `ref_id`, `approval_id`,
 `approval_status`) are omitted; only `reason` and the peer/agent/event are written,
@@ -1606,6 +1649,12 @@ to test the scanner's limits.
   fail-closed default, audited addition, and the rollback drain.
 - Daemon inbox plaintext at rest may hold an unclassified value; receive-side
   daemon inspection is deferred.
+- **D2's non-human scan park leaves the body in the daemon inbox** until the 20-hour TTL,
+  where revision 11 completed the row as `rejected` (which hides it). The body is stored
+  nowhere in the responder journal — the park row carries an empty body — and the scanner
+  refusal is audited, but a local inbox reader can still see the payload for that window.
+  This is a deliberate consequence of not completing a row on an unevaluable or refused
+  scan (§4.5), and it is named rather than traded away silently.
 
 ### 4.9 Deferred, with owner
 
@@ -1701,8 +1750,8 @@ Rollback per node:
 | Work | Files | Effort |
 |---|---|---|
 | ladder 1–9, `RECONCILING` and its CAS transitions, age gate, operator verb, strict guard parser, budget reservation, journal migration with the partial unique index, export and retry, `A2A_AGENT_NODES` loader | `tools/responder/a2a_responder.py` | 0.8 |
-| outbox **wire** class (two fields, migration, write at the envelope builder, read in `GetOut`/`StatusOf`), `Status` class fields, `Message` + inbox `taken_by`/`taken_claim`, store test, promoted-reply daemon test, receipt-filter `opview` test (plus `commands.go` if `status` re-marshals) | `internal/store`, `internal/daemon/local.go`, `internal/localapi`, `internal/opview`, Go tests | 0.5 |
-| unit tests: ladder, six crash windows, the nine recovery cases, late-ack race, replay, duplicate parent sequential and concurrent, budget with `RECONCILING`, policy revalidation | `tools/responder/test_a2a_responder.py` | 0.5 |
+| outbox **wire** class (two fields, migration, write at the envelope builder, read in `GetOut`/`StatusOf`), `Status` class fields, store test, promoted-reply daemon test, `opview` tests for the receipt filter and for "no claim is projected" (plus `commands.go` if `status` re-marshals) | `internal/store`, `internal/daemon/local.go`, `internal/localapi`, `internal/opview`, Go tests | 0.5 |
+| unit tests: ladder, six crash windows, the eight recovery cases, late-ack reversal, replay, duplicate parent sequential and concurrent, budget with `RECONCILING`, policy revalidation | `tools/responder/test_a2a_responder.py` | 0.5 |
 | A11 cases 1–22 with sub-cases (27 fixtures), S9b, with the S8 harness | `tools/responder/bench/` | 0.4 |
 | `verify-receipts` and `autoclosed`, watchdog query/thresholds/cadence, env example, and the four non-human route rewrites in S7's tests | `a2a_responder_cli.py`, `deploy/responder-watchdog.md`, `deploy/responder.env.example`, S7 tests | 0.3 |
 
@@ -1758,12 +1807,13 @@ excluding the freeze.
    cannot go green on S4 alone; S4 builds the guard and send half that test 19
    drives, S7 completes it.
 8. **S8** 341c bench/A1–A11/mutation/evidence, with S9b's A11 cases; gate review.
-9. **S9a = D2 implementation** (§3.6): the ladder, carrier tags, guard gate, journal
-   columns, reconciliation state, budget reservation, export intent, ack/complete, unit
-   tests, the outbox wire-class field with its migration and unique index, and the Go
-   invariant (case 23). Runs in parallel with S3/S4 once **S1 has landed** (the stored
-   class must be S1's wire class) and **S7's `receive()` change is in**; before S8 so the
-   bench has the code. **S9b = A11 cases 1–22 with their sub-cases (27 fixtures)**,
+9. **S9a = D2 implementation** (§3.6): the ladder, carrier tags, guard gate,
+   reconciliation state, budget reservation, export intent, ack/complete, unit tests, and
+   **two migrations**: the responder journal (columns plus the step-6 partial unique index,
+   Python's schema) and the outbox class columns (Go's store); plus the Go invariant
+   (case 23). Runs in parallel with S3/S4 once **S1 has landed** (the stored class must be
+   S1's wire class) and **S7's `receive()` change is in**; before S8 so the bench has the
+   code. **S9b = A11 cases 1–22 with their sub-cases (27 fixtures)**,
    authored with the S8 harness and run in the gate bundle. No protocol change, no change
    to send behaviour for human senders, no `a2a_mem.py` change.
 
@@ -1904,7 +1954,8 @@ parks only on proof the ack never committed); the stored parent class had to be 
 park mode-independently, which **narrows revision 11** on four enumerated routes; and
 `ack --claim-only` could not prove ownership at all, because one code answers both
 "available" and "gone" (`local.go:665-668,697-700`), so recovery now reads the inbox row
-and needs `taken_by`/`taken_claim` in the projection. Per-finding dispositions are in
+and the projection must not carry the claim (a leaked claim is a capability), so recovery
+combines the inbox read with a claim-only ownership check. Per-finding dispositions are in
 `docs/design/a2a-program-v0.1-reviews.md` §13. **No approval is claimed for D2** — a
 round 17 closure pass is the next step, and D2 implementation waits for Captain's release
 like the rest of the design. Q8 (the literal-carrier default) and Q9 (what a pruned daemon

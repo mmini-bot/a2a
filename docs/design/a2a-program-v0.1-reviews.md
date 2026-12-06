@@ -967,3 +967,62 @@ that the population is wider than pruning, since the 20-hour inbox TTL is below 
 
 Still design only. No production code, node, configuration or data directory is touched.
 Revision 17 is committed and round 17 re-runs both lanes.
+
+### Round 17 (revision 17) — both CHANGES_REQUIRED
+
+Round 17 dispatched revision 17 to both lanes (Claude `30109da6a94b`, Codex
+`998fb6e4ac70`); both returned CHANGES_REQUIRED, with 4 and 7 blockers. Revision 18
+answers them. The important one:
+
+**The claim must not be projected.** Revision 17 proposed exposing `taken_claim` in the
+inbox view so recovery could read ownership in one call. Claude pointed out that the claim
+is the capability which authorises `complete` (`local.go:708-714`) and that the inbox view
+is readable by MCP clients (§2.3) — so any local reader could have completed a row the
+responder held, with its own outcome and detail, and recovery would then have read that
+foreign `done`/`receipt_auto_closed` as ours. **Accepted, and the field is gone.** Recovery
+now combines the existing inbox read (`state`, presence) with `ack --claim-only` called
+**only when the row reads `TAKEN`**: `OK` means ours, `CONFLICT` means another's, anything
+else is unreadable and waits. No new field is needed, and case 23 asserts that no claim
+value appears in the projection.
+
+The rest, briefly:
+
+- **Unverifiable recovery values** (Claude 2, Codex 2): any missing, mistyped or unknown
+  inbox field goes to `RECONCILING`; `receipt_claim_conflict` only on a well-typed foreign
+  claim; a `DONE` row counts only when the claim-authenticated `complete` retry answers
+  `ALREADY_COMPLETED` with `done` and `receipt_auto_closed`.
+- **Live calls had no mapping** (Claude 3): §3.6.3 now has a per-response table for the
+  normal `ack`/`complete` path, and `maintenance()` owns stranded `ACKING`, `ACKED`,
+  `COMPLETING` and `COMPLETED(audited=0)` rows past the gate.
+- **The age gate cannot bound the daemon's handler** (Claude 4, Codex 1): a pre-ack park is
+  followed by one further read after a margin; if it shows our `TAKEN`, the row moves
+  `PARKED → ACKED` by CAS and completes, with an audited reversal. Case 14(h) now asserts
+  the **end state**, not an alert.
+- **Intent export before a close** (Codex 5, round-12 items 5 and 8): export is confined to
+  rows that reached `COMPLETED`; an intent for a row that never closed is never exported.
+- **`TAKEN` and the receipt enqueue must be one fact** (Codex 4): stated as an invariant with
+  the code reference (`commitReceipt`, `local.go:735-750`) and a test that the close never
+  runs on a row whose receipt enqueue did not commit.
+- **Index and migration ownership** (Codex NB3): §6.5 now names two migrations — the
+  responder journal (columns plus the partial unique index) and the Go outbox columns.
+- **Reason enum** (Claude NB2): `receipt_claim_conflict` and `receipt_park_manual` added; the
+  `--park` verb accepts only those or a ladder reason, never free text.
+- **Step-6 ordering** (Claude NB1): §3.6.4 states once that step 6 is enforced by the same
+  transaction as step 8 and therefore runs after the guard, and that §3.6.5's "first
+  refusal" refers to checks 1–5 and 7.
+- **Counts and references** (Claude NB3): the recovery fixture has eight situations, not
+  nine; the watch fixture is case 22.
+- **Case 18** (Claude NB4): the scan inputs are now listed (exit 3, exit 2, exit 4 under
+  `off`) with the expectation for each.
+- **Budget release** (Claude NB5): a `RECONCILING` row keeps its parent slot indefinitely and
+  its budget slot for 60 minutes of `reserved_at`; a terminal park releases both.
+- **Age gate** (Claude NB6): twice the ack timeout plus 30 s, on a monotonic clock, and case
+  15's injected clock uses the same source.
+- **Secret body in the inbox** (Claude NB7): added to §4.8 — under D2 a non-human scan
+  refusal parks instead of completing as `rejected`, so the payload stays readable until
+  the 20-hour TTL. Named, not hidden.
+- **Estimate** (Claude NB8): 2.5 d stands; the claim redesign removes a field rather than
+  adding one, and S8's injection is separate work in S8's own estimate.
+
+Still design only. No production code, node, configuration or data directory is touched.
+Revision 18 is committed and round 18 runs on it.
