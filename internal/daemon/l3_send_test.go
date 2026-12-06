@@ -504,8 +504,27 @@ func TestReplyInheritsL3FromParent(t *testing.T) {
 	before := len(a.st.ListOut(nil))
 	_, err = sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: "m-not-held", Text: outcomeBody("ARCH-342", "done")})
 	wantRefusal(t, err, localapi.CodeBadRequest)
+	if strings.Contains(err.Error(), "m-not-held") {
+		t.Fatalf("the error echoes the unknown parent id: %v", err)
+	}
 	if after := len(a.st.ListOut(nil)); after != before {
 		t.Fatalf("a row was queued for a reply whose parent is unknown: %d -> %d", before, after)
+	}
+	// An unknown peer is resolved before the payload is read: it answers
+	// UNKNOWN_PEER, and no L3 refusal is audited for a message that never
+	// reached the policy.
+	refusals := len(auditEvents(t, a.dataDir, "l3_payload_forbidden"))
+	_, err = sendL3(t, a, localapi.SendRequest{To: "no-such-peer", DataClass: "L3", Text: "prose"})
+	wantRefusal(t, err, localapi.CodeUnknownPeer)
+	if n := len(auditEvents(t, a.dataDir, "l3_payload_forbidden")); n != refusals {
+		t.Fatalf("an unknown peer produced an L3 refusal audit")
+	}
+	// A destination that cannot be a node id is not repeated back.
+	pasted := "sk-" + strings.Repeat("A", 40)
+	_, err = sendL3(t, a, localapi.SendRequest{To: pasted, DataClass: "L3", Text: refBody()})
+	wantRefusal(t, err, localapi.CodeUnknownPeer)
+	if strings.Contains(err.Error(), pasted) {
+		t.Fatalf("the error echoes the destination value: %v", err)
 	}
 }
 

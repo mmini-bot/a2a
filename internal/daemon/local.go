@@ -19,6 +19,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/blob"
 	"github.com/mmini-bot/a2a/internal/doctor"
 	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/l3scan"
 	"github.com/mmini-bot/a2a/internal/localapi"
@@ -383,6 +384,12 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 	// can reach that point) and so that an unknown peer keeps answering
 	// UNKNOWN_PEER, the precedence this endpoint has always had.
 	if _, ok := n.rosterNode(to); !ok || to == n.cfg.NodeID {
+		// A value that cannot even be a node id is not repeated back: it may be
+		// something pasted into the wrong flag. A plausible id is echoed, since
+		// it is the caller's own input and a typo is what this error explains.
+		if !identity.ValidNodeID(to) {
+			return nil, apiErr(localapi.CodeUnknownPeer, "the destination is not a peer in roster seq %d", n.rs.Seq())
+		}
 		return nil, apiErr(localapi.CodeUnknownPeer, "%q is not a peer in roster seq %d", to, n.rs.Seq())
 	}
 	// L3 classification and payload validation happen here, before anything is
