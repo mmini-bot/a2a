@@ -509,3 +509,143 @@ Captain acceptance) instead of leaving it as the earlier "pending" wording.
 
 No production code, node, configuration or data directory is touched by this
 revision. It is design text and review history only.
+
+## 13. D2 addendum — round 12 (revision 12) and revision 13
+
+D2 was approved as an item by Captain after the overnight watch. It was reviewed as
+a **delta**: the full design plus a D2 brief and a task that restricted the round to
+§3.6 and the entries it touches. Dispatch path unchanged (`cage-dispatch` on the
+sandbox host, sanitisation and return-scan gate, ASCII inputs, generic attachment
+names `design.md`, `tickets.md`, `review-task.md`). Both dispatches returned
+`{"verdict":"OK","rc":0}`.
+
+Round 12: Claude Code `7cfb4becc13f`, Codex `366057fc9556`.
+**Verdicts: both CHANGES_REQUIRED** (Claude 10 blockers, Codex 8; heavy overlap).
+
+Reviewer limitation, recorded because it matters: **neither reviewer had the code
+tree** (only the design and the brief). Claude said so explicitly and checked the
+code claims for internal consistency only. Every file:line in §3.6 is therefore
+evidence the implementer must re-verify, not a fact a reviewer confirmed.
+
+### Claude Code — round 12, dispositions
+
+1. [B] No classification clause excludes attachments or `payload_refs`, so a marker
+   message with a file would close and discard the attachment. **Accepted.** §3.6.2
+   step 1 is now a veto list (attachments, `payload_refs`, `kind=file`, L3 types,
+   non-`msg.text` kinds), and case 15 asserts it.
+2. [B] C1 is defined negatively ("outside the human set"), so an unknown sender — or
+   a human when the roster fails or lists the name as an agent too — could qualify.
+   **Accepted.** §3.6.2 step 3 is a positive rule: roster **agents** or exactly
+   `operator`; anything else is `receipt_sender_unverified`; a roster that cannot be
+   read stops the poll. Cases 5 and the overlap case assert it.
+3. [B] The guard's order is not stated; if R5 precedes the loop rules, a non-human
+   sender masks them, and `A5` looked like an acceptance label. **Accepted in part.**
+   §3.6.1 and §3.6.4 now state the real order (R2, R5, R4, A5, R7, R6, A6, R3) and
+   the exit mapping (0 ALLOW; 3 DENY with the `--json` rule; 2 or any other code
+   unevaluable; code and JSON disagreeing unevaluable). §3.6.4 also states the
+   masking consequence instead of claiming loop rules run. **Rejected:** requiring
+   the guard to evaluate and report every matching rule. That changes an approved
+   component's semantics and its 55 tests for a case D2 does not need: a non-human
+   row is denied at R2/R5 today, so D2 changes the row's terminal state, not the
+   guard's verdict, and the close sends nothing. The "any other rule → park" branch
+   is kept as a defence against a future reorder.
+4. [B] C4's parent test is a deny-list of three states, so `FAILED`, unknown states
+   and a wrong-peer parent pass. **Accepted.** §3.6.2 step 5 is an allow-list
+   (`ACCEPTED`, `PROCESSED`, `DONE`, `FAILED_OUTCOME`, `REJECTED`, `BLOB_WAITING`)
+   plus `peer == sender` and `kind != receipt`; everything else parks. Case 4.
+5. [B] The journal insert and the audit event are separate writes, so a crash
+   between them leaves a completed row with no event and the watch reports its own
+   anomaly. **Accepted.** The event moved to the `COMPLETED` transition, with an
+   `audited` flag, a start-up repair pass, and reader-side de-duplication by
+   `msg_id` (§3.6.3, §3.6.6). Case 9.
+6. [B] "A close never half-lands" is false once the ack has landed. **Accepted.**
+   Rollback is specified by state: before the ack the row parks; after the ack it
+   completes regardless of the flag, because a processed receipt is already out
+   (§3.6.7). Case 14.
+7. [B] "Re-read per message from the loaded config" is incoherent: an environment
+   variable cannot change in a running process. **Accepted.** Rollback is a
+   restart, stated as such; the responder reads its configuration once
+   (`a2a_responder.py:30-63`). §3.6.7.
+8. [B] Park reasons contradict each other across §3.6.2, §3.6.5 and the cases;
+   `kind=file` cannot be `receipt_shape_invalid`; marker plus L3 content type cannot
+   occur. **Accepted.** §3.6.2 is now a ladder with one reason per step: a row that
+   fails the carrier keeps today's `non-human sender`, and D2 reasons apply only
+   after the carrier matches. The unreachable L3-plus-marker wording is deleted and
+   case 8 became case 15.
+9. [B] S9 is called independent of S5/S6, shares `test_a2a_responder.py` with them,
+   and its bench cases need the S8 harness that S9 was placed before. **Accepted.**
+   Split into S9a (implementation, unit tests, Go invariant; parallel with S3/S4,
+   after S1 and S7) and S9b (A11 bench cases with the S8 harness). §3.6.9, §6.4,
+   §6.5.
+10. [B] A11 has no idempotent-replay case. **Accepted.** Case 10 (same `msg_id` 3×,
+    replayed wrapper 3×) and case 14 (rollback) were added; case 9 now names three
+    crash windows.
+11. [M1] §4.6 does not list the new event or fields. **Accepted** — §4.6 updated.
+12. [M2] The 1:1 mismatch is called an alert but no alert is defined. **Accepted** —
+    `receipt autoclose mismatch`, implemented by the watchdog.
+13. [M3] `complete --text` for a `done` outcome, and whether `ack()` acked a
+    non-admitted row. **Accepted** — `apiComplete` validates only the outcome
+    (`local.go:772-774`), the text appears as the receipt `detail`, and `ack()`
+    branches on `autoclose` before the `not admitted → rejected` rule.
+14. [M4] The parent's recipient must equal the sender. **Accepted** — step 5.
+15. [M5] The default `marker` cannot close the rows the watch saw, and "Mark's habit
+    fix" is unverifiable. **Accepted.** Q8 and §3.6.10 say plainly that the default
+    fixes the structural case only and the literal arm is needed for `msg.text`; the
+    personal reference is gone, replaced by "the operator has replaced the text
+    acknowledgement with a receipt ack — a habit, not a control".
+16. [m1] §3.3 is still titled A1–A10. **Accepted** — renamed, and §1.1 too.
+17. [m2] The rate alert does not throttle. **Accepted** — stated.
+18. [m3] The unknown-mode alert can fire repeatedly if the flag is re-read.
+    **Accepted** — once per process (the flag is read at start-up).
+19. [m4] 0.4 d for the tests is tight. **Accepted** — estimate raised to 1.1 d
+    (0.4 implementation, 0.3 unit tests, 0.3 bench, 0.1 docs).
+
+### Codex — round 12, dispositions
+
+1. [B] Negative identity admits an unknown or blank sender. **Accepted** — as
+   Claude 2.
+2. [B] Parent deny-list, no acceptance evidence, no L3-parent exclusion, and the
+   payload vetoes live only in §3.6.5. **Accepted in part.** Steps 1 and 5 now carry
+   the vetoes and the allow-list. On the L3 parent: the outbox status row carries no
+   content type (`localapi.go:308-330`), so the responder cannot classify the parent
+   itself; the veto is S1's reply inheritance (a reply to an L3 parent is L3 and a
+   `msg.text` body is refused at send, `local.go:348-363`). §3.6.9 therefore states a
+   deployment precondition — **S1 first, and a node without S1 must not enable D2** —
+   rather than implying a check that does not exist. This is the honest version of
+   the finding.
+3. [B] An early R2/R5 does not establish that later rules ran; the exit mapping is
+   ambiguous. **Accepted** — as Claude 3, including the rejection of changing the
+   guard.
+4. [B] An unavailable inbound scanner takes §4.5's terminal `rejected` path before
+   D2 can park; unexpected results have no route. **Accepted.** §4.5 adds the
+   qualification: for a non-human candidate, exit 2, a missing helper, a timeout and
+   any code outside 0/2/3/4 **parks** rather than completing; the human path is
+   unchanged. Case 7.
+5. [B] A crash between insert and the separate audit write; no reconciliation before
+   retry. **Accepted** — repair pass, `audited` flag, and the crash table in §3.6.3;
+   the claim makes the ack idempotent (`local.go:708-714`).
+6. [B] No live reload, and an `ACKING` row may already be acked; parking it strands a
+   half-close. **Accepted** — restart semantics plus the ack cutoff (§3.6.7).
+7. [B] Case 9 conflates crash windows and cannot show recovery from a committed
+   complete whose result was lost. **Accepted** — three named windows in case 9, with
+   exactly one processed receipt, one outcome receipt, one event, zero brain calls.
+8. [M] The watch must distinguish audit intent from terminal success, and name the
+   correlation key. **Accepted** — the event is written on `COMPLETED` only, and the
+   watch table gained a correlation row.
+9. [M] A11 wording: "receipt carrier" for the fixture, explicit positive/human/
+   refusal expectations, fixed reasons, exit-4 controls. **Accepted** — the matrix
+   was rewritten with explicit expectations per row and a human exit-4 control.
+10. [M] More cases (unknown sender, wrong-peer or L3 parent, unknown kind,
+    `payload_refs`, malformed helper, scanner failure, in-flight disable), the Go
+    test file in the file list, A11 named in S8, and the estimate. **Accepted** —
+    cases 3–5, 7, 8, 14, 15; the file list and S8 naming updated.
+11. [m] Q8: choosing `marker+literal` as the default would change §3.6.2/§3.6.7 and
+    the default-mode tests. **Accepted** — Q8 now says either answer changes only the
+    mode row and Q8 itself, because the matrix runs both modes.
+12. [m] §9 should say revision 11's chain is closed and round 12 covers D2.
+    **Accepted** — §9 restated, with the round-12 ids and verdicts and an explicit
+    "no approval is claimed".
+
+Revision 13 is written. No production code, node, configuration or data directory is
+touched. A round 13 re-run of both reviewers is required before any approval is
+recorded; §9 says exactly that.
