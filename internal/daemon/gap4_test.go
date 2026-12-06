@@ -70,6 +70,15 @@ func daemonIdemLookup(n *reachNode) localapi.ResponderLookup {
 	}
 }
 
+// totalReceiptRows counts every queued receipt, whichever message it names.
+func totalReceiptRows(n *wireNode) int {
+	count := 0
+	for range n.st.ListOut(func(o *store.OutRecord) bool { return o.IsReceipt }) {
+		count++
+	}
+	return count
+}
+
 func putIdemRow(t *testing.T, n *reachNode, msgID, fromAgent, key string) {
 	t.Helper()
 	if err := n.st.PutOut(&store.OutRecord{MsgID: msgID, Peer: "a", Kind: envelope.KindText,
@@ -176,6 +185,24 @@ func TestStatusIdemIsScopedToTheBearer(t *testing.T) {
 			}
 		})
 	}
+
+	// The handler's own scope check is a second line behind the lookup: a row
+	// that reaches it from another sender is refused 403, never echoed. The
+	// daemon's rule hides the row first (404), so this path is pinned with a
+	// lookup that hands the foreign row over deliberately.
+	t.Run("handler-scope-check-403", func(t *testing.T) {
+		forward := func(*http.Request, localapi.ResponderIdentity, string, string) (localapi.ResponderStatusRow, error) {
+			return localapi.ResponderStatusRow{ID: "out-beta", Sender: "beta",
+				SenderNode: b.cfg.NodeID, ReplyTo: "in-out-beta"}, nil
+		}
+		req := httptest.NewRequest(http.MethodGet, "/status?idem=key-beta", nil)
+		req.Header.Set("Authorization", "Bearer "+alpha)
+		rec := httptest.NewRecorder()
+		localapi.ResponderStatus(auth, forward)(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("a foreign row handed to the handler: HTTP %d, want 403", rec.Code)
+		}
+	})
 }
 
 // fakeSignedPlain builds and signs one envelope with an arbitrary plaintext, so
@@ -225,6 +252,14 @@ func TestMalformedEnvelopeCorpus(t *testing.T) {
 		invalidSig = text[:sigAt] + `"sig":"!!!not-base64!!!"` + text[sigAt+len(`"sig":"`)+end+1:]
 	}
 
+	oversized := fakeSignedPlain(t, a, b, "", a.keys.Sign, make([]byte, envelope.MaxInlinePayload+1))
+	if _, err := envelope.Parse(oversized); err != nil {
+		// The fixture must be structurally sound: if it were refused because
+		// the mutation broke the JSON, the size row would prove nothing.
+		t.Fatalf("the oversized fixture does not parse: %v", err)
+	}
+	validSize := len(text)
+
 	fixtures := []struct {
 		name    string
 		stage   string
@@ -238,14 +273,37 @@ func TestMalformedEnvelopeCorpus(t *testing.T) {
 		{"empty", "decode", []byte{}, []string{"malformed_envelope"}},
 		{"trailing-bytes", "decode", []byte(text + " x"), []string{"malformed_envelope"}},
 		{"invalid-base64-sig", "signature", []byte(invalidSig), []string{"bad_signature", "unknown_key_id"}},
-		{"oversized-body", "size", fakeSignedPlain(t, a, b, "", a.keys.Sign,
-			make([]byte, envelope.MaxInlinePayload+1)), []string{"malformed_envelope", "payload_too_large", "oversized_body"}},
+		{"oversized-body", "size", oversized, []string{"malformed_envelope", "payload_too_large", "oversized_body"}},
+	}
+	if len(oversized) <= validSize {
+		t.Fatalf("the oversized fixture is %d bytes, not larger than the valid %d", len(oversized), validSize)
+	}
+
+	// The positive control: the builder and the ingress path accept a
+	// normal-sized envelope. Without it, the corpus could pass because every
+	// fixture is broken for a reason unrelated to the class it names. It gets
+	// its own message id: a redelivery of an accepted id is answered from the
+	// dedupe row without re-validating the signature, which would mask the
+	// corpus rows.
+	controlRaw := fakeSignedPlain(t, a, b, "", a.keys.Sign, []byte("a valid control body"))
+	beforeVisible := len(b.st.ListIn(opview.InboxFilter("", true, time.Now())))
+	beforeRx := peerMsgsRx(b, a.cfg.NodeID)
+	control := b.acceptInbound(a.cfg.NodeID, envelope.Wrapper{Attempt: 1, Envelope: controlRaw}, pathPushedByPeer)
+	if control.Status != store.AnswerAccepted {
+		t.Fatalf("positive control: valid envelope answered %q %q, want accepted", control.Status, control.Reason)
+	}
+	if got := len(b.st.ListIn(opview.InboxFilter("", true, time.Now()))); got != beforeVisible+1 {
+		t.Fatalf("positive control left %d readable rows, want %d", got, beforeVisible+1)
+	}
+	if got := peerMsgsRx(b, a.cfg.NodeID); got != beforeRx+1 {
+		t.Fatalf("positive control moved msgs_rx to %d, want %d", got, beforeRx+1)
 	}
 
 	for _, f := range fixtures {
 		t.Run(f.name, func(t *testing.T) {
 			beforeVisible := len(b.st.ListIn(opview.InboxFilter("", true, time.Now())))
 			beforeRx := peerMsgsRx(b, a.cfg.NodeID)
+			beforeReceipts := totalReceiptRows(b)
 
 			ans := b.acceptInbound(a.cfg.NodeID, envelope.Wrapper{Attempt: 1, Envelope: f.raw}, pathPushedByPeer)
 
@@ -266,9 +324,12 @@ func TestMalformedEnvelopeCorpus(t *testing.T) {
 				if row, ok := b.st.FindIn(id); ok && !row.Rejected {
 					t.Fatalf("%s stored an unreadable, non-rejected row: %+v", f.name, row)
 				}
-				if got := receiptRows(b, id); got != 0 {
-					t.Fatalf("%s queued %d receipts, want 0", f.name, got)
-				}
+			}
+			// Count the whole receipt queue, not only the rows under the id the
+			// answer named: a refusal can omit an id, and a bug could queue a
+			// receipt under another one.
+			if got := totalReceiptRows(b); got != beforeReceipts {
+				t.Fatalf("%s queued %d receipts, want %d (none new)", f.name, got-beforeReceipts, 0)
 			}
 			if got := peerMsgsRx(b, a.cfg.NodeID); got != beforeRx {
 				t.Fatalf("%s moved msgs_rx from %d to %d", f.name, beforeRx, got)

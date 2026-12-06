@@ -810,14 +810,17 @@ class FoundMatrixTests(unittest.TestCase):
              dict(send_ok, reply_to="in-2"), None, False, False),
             ("status-match",
              send_ok, {"status": 200, "msg_id": "answer-1", "reply_to": "in-1"}, True, True),
+            # The non-200 rows carry a reply_to that *would* match. Only the
+            # status code can make these false, so deleting that check turns
+            # the rows red instead of leaving them green on the binding alone.
             ("status-404",
-             send_ok, {"status": 404}, False, True),
+             send_ok, {"status": 404, "msg_id": "answer-1", "reply_to": "in-1"}, False, True),
             ("status-mismatch",
              send_ok, {"status": 200, "msg_id": "answer-1", "reply_to": "in-2"}, False, True),
             ("status-500",
-             send_ok, {"status": 500}, False, True),
+             send_ok, {"status": 500, "msg_id": "answer-1", "reply_to": "in-1"}, False, True),
             ("status-0",
-             send_ok, {"status": 0}, False, True),
+             send_ok, {"status": 0, "msg_id": "answer-1", "reply_to": "in-1"}, False, True),
         ]
         for name, result, status, expected, consulted in cases:
             with self.subTest(name):

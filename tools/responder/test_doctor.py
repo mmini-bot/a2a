@@ -133,7 +133,13 @@ class DoctorCLITests(unittest.TestCase):
             self.assertIs(body.get("cron_disabled"), False, body)
 
         with self.subTest("job-unreadable"):
-            (self.job_home / "jobs.json").unlink()
+            # Start from a job that is known disabled, then make the file
+            # unreadable. Deleting the file the previous case left enabled
+            # would let a cached "enabled" answer pass for a read failure.
+            self.write_job(False)
+            job = self.job_home / "jobs.json"
+            job.chmod(0)
+            self.addCleanup(job.chmod, 0o600)
             code, body = self.doctor()
             self.assertEqual(code, 1, body)
             self.assertIs(body.get("cron_disabled"), False, body)
