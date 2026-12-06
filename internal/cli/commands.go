@@ -552,13 +552,12 @@ func runComplete(args []string, stdout, stderr io.Writer) error {
 	if err := c.Do("POST", "/local/v1/complete", &localapi.CompleteRequest{MsgID: pos[0], Outcome: *outcome, Text: *text, ClaimID: *claim}, &m); err != nil {
 		if *js {
 			var e *localapi.Error
-			if errors.As(err, &e) {
+			if errors.As(err, &e) && (e.Code == localapi.CodeNotFound || e.Code == localapi.CodeConflict) {
 				status := http.StatusConflict
-				code := e.Code
 				if e.Code == localapi.CodeNotFound {
-					status, code = http.StatusNotFound, "NOT_TAKEN"
+					status = http.StatusNotFound
 				}
-				return printJSON(stdout, map[string]any{"status": status, "code": code})
+				return printJSON(stdout, map[string]any{"status": status, "code": e.Code})
 			}
 		}
 		return err

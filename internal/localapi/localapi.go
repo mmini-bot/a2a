@@ -431,7 +431,7 @@ func NewClientWithToken(dataDir, tokenFile string) (*Client, error) {
 	if err := LoopbackProblem(addr); err != nil {
 		return nil, err
 	}
-	return &Client{Addr: addr, Token: tok, HTTP: &http.Client{Timeout: 30 * time.Second}}, nil
+	return &Client{Addr: addr, Token: tok, HTTP: &http.Client{Timeout: 75 * time.Second}}, nil
 }
 
 // HeaderPID and HeaderStarted are what every local API response says about the

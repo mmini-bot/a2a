@@ -10,7 +10,7 @@ import os
 import sqlite3
 import sys
 
-from a2a_responder import Responder, config
+from a2a_responder import IO, Responder, config, roster
 
 
 def load_env(filename):
@@ -31,7 +31,8 @@ def load_env(filename):
 
 
 def journal(config):
-    db = sqlite3.connect(config["A2A_RESPONDER_DB"])
+    path = os.path.realpath(config["A2A_RESPONDER_DB"])
+    db = sqlite3.connect("file:" + path + "?mode=ro", uri=True)
     db.row_factory = sqlite3.Row
     return db
 
@@ -70,8 +71,32 @@ def main(argv=None):
         if args.command == "run":
             responder.run()
         elif args.command == "doctor":
-            responder.startup()
-            print(json.dumps({"identity": "ok", "roster": "ok", "cron_disabled": True}))
+            io = IO(c)
+            identity = io.api("whoami")
+            try:
+                roster(c["A2A_ROSTER_PATH"], c["ROSTER_MAX_AGE"], responder.now())
+                roster_ok = True
+            except (OSError, ValueError, TypeError, AttributeError, KeyError):
+                roster_ok = False
+            inbox = io.api("inbox", "--wait", "0")
+            rows = inbox.get("rows", []) if inbox.get("status") == 200 else []
+            ownerless = [row.get("msg_id") for row in rows
+                         if row.get("state") == "TAKEN" and not row.get("taken_claim")]
+            cron_disabled = False
+            try:
+                cron_disabled = not io.job_enabled()
+            except (OSError, ValueError, KeyError):
+                cron_disabled = False
+            result = {
+                "identity": "ok" if identity.get("scope") == c["A2A_SCOPE"] else "mismatch",
+                "roster": "ok" if roster_ok else "unavailable",
+                "inbox": "ok" if inbox.get("status") == 200 else "unavailable",
+                "cron_disabled": cron_disabled,
+                "ownerless_taken": ownerless,
+            }
+            print(json.dumps(result, sort_keys=True))
+            return 0 if all((result["identity"] == "ok", result["roster"] == "ok",
+                             result["inbox"] == "ok", result["cron_disabled"])) else 1
         elif args.command == "dismiss":
             responder.dismiss(args.msg_id, args.reason)
         elif args.command == "rollback":

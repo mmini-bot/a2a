@@ -687,11 +687,16 @@ func (n *Node) apiAck(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if req.ClaimOnly && req.ClaimID == "" {
+		// Claim-only must never fall back to take(): the flag exists
+		// precisely to inspect a claim without taking an AVAILABLE row.
+		return nil, apiErr(localapi.CodeNotFound, "message %s is not TAKEN", req.MsgID)
+	}
 	if req.ClaimID != "" {
 		if err := n.takeClaim(m, agentOf(r), req.ClaimID, req.ClaimOnly); err != nil {
 			return nil, err
 		}
-	} else if err := n.take(m); err != nil {
+	} else if err := n.take(m, agentOf(r)); err != nil {
 		return nil, err
 	}
 	m, _ = n.st.FindIn(req.MsgID)
@@ -733,7 +738,7 @@ func (n *Node) takeClaim(m *store.InRecord, caller, claim string, claimOnly bool
 
 // take moves AVAILABLE -> TAKEN and records, in the same durable write, the
 // processed receipt the sender is owed.
-func (n *Node) take(m *store.InRecord) error {
+func (n *Node) take(m *store.InRecord, caller string) error {
 	if m.State == envelope.RxTaken {
 		return nil
 	}
@@ -753,6 +758,7 @@ func (n *Node) take(m *store.InRecord) error {
 			return apiErr(localapi.CodeConflict, "message %s is past its deadline", r.MsgID)
 		}
 		r.TakenAt = ids.Now()
+		r.TakenBy = caller
 		r.SetState(envelope.RxTaken, "ack")
 		return nil
 	})
@@ -770,11 +776,27 @@ func (n *Node) apiComplete(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if req.ClaimID != "" && (m.TakenClaim == "" || m.TakenClaim != req.ClaimID || m.TakenBy != agentOf(r)) {
-		return nil, apiErr(localapi.CodeConflict, "message %s is not held by claim %s", m.MsgID, req.ClaimID)
+	if req.ClaimID != "" {
+		if m.State != envelope.RxTaken {
+			return nil, apiErr(localapi.CodeConflict, "message %s is %s, not TAKEN", m.MsgID, m.State)
+		}
+		if m.TakenBy != agentOf(r) {
+			// A pre-claim TAKEN row may have no owner recorded. Treat it as a
+			// migration row: the first caller that presents a claim may finish
+			// it, rather than leaving it stuck forever. Rows written since
+			// claims exist always name their owner.
+			if !(m.TakenBy == "" && m.TakenClaim == "") {
+				return nil, apiErr(localapi.CodeConflict, "message %s is held by %s", m.MsgID, m.TakenBy)
+			}
+		}
+		if m.TakenClaim != "" && m.TakenClaim != req.ClaimID {
+			return nil, apiErr(localapi.CodeConflict, "message %s is not held by claim %s", m.MsgID, req.ClaimID)
+		}
+		// A pre-claim TAKEN row has no TakenClaim; the caller that owns it may
+		// finish it, which is the migration path for rows taken before claims.
 	}
 	if m.State == envelope.RxAvailable {
-		if err := n.take(m); err != nil {
+		if err := n.take(m, agentOf(r)); err != nil {
 			return nil, err
 		}
 	} else if m.State != envelope.RxTaken {
@@ -845,10 +867,20 @@ func (n *Node) apiStatus(r *http.Request) (any, error) {
 		if !ok {
 			return localapi.IdemStatus{Status: http.StatusNotFound}, nil
 		}
+		// An idempotency key is caller-private. An agent or human bearer may
+		// only resolve keys of messages it sent; the legacy operator may
+		// inspect any row.
+		if p := principalOf(r); !p.IsOperator() && o.FromAgent != p.Actor() {
+			return localapi.IdemStatus{Status: http.StatusNotFound}, nil
+		}
 		var env struct {
 			InReplyTo string `json:"in_reply_to"`
 		}
-		_ = json.Unmarshal(o.Envelope, &env)
+		if err := json.Unmarshal(o.Envelope, &env); err != nil || env.InReplyTo == "" {
+			// A row that cannot prove what it answers is not a committed
+			// answer for this key. Fail closed instead of returning 200.
+			return localapi.IdemStatus{Status: http.StatusNotFound}, nil
+		}
 		return localapi.IdemStatus{Status: http.StatusOK, MsgID: o.MsgID, ReplyTo: env.InReplyTo}, nil
 	}
 	if id != "" {

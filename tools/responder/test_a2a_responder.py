@@ -22,6 +22,7 @@ class Fake:
         self.now = 1000
         self.status_override = None
         self.send_error = None
+        self.record_calls = 0
 
     def job_enabled(self):
         return self.enabled
@@ -66,7 +67,10 @@ class Fake:
             return 0, "[]"
         if command == "guard":
             return self.guard
+        if command == "has":
+            return (0 if args[args.index("--msg-id") + 1] in self.turns else 1), ""
         if command == "record":
+            self.record_calls += 1
             self.turns.add(args[args.index("--msg-id") + 1])
         if command == "check-text":
             return self.guard
@@ -198,6 +202,16 @@ class ResponderTests(unittest.TestCase):
         self.r.finish = lambda *args, **kwargs: None
         self.step()
         self.crash("RECORDING", "COMPLETED", "done", 1)
+        self.assertEqual(len(self.fake.turns), 1)
+
+    def test_record_does_not_write_twice_after_crash(self):
+        self.intake()
+        row = self.row()
+        self.r.change(row, "RECORDING", answer="answer-1", draft="conclusion")
+        self.r.finish = lambda *args, **kwargs: None
+        self.r.record(self.row())
+        self.r.record(self.row())
+        self.assertEqual(self.fake.record_calls, 1)
         self.assertEqual(len(self.fake.turns), 1)
 
     def test_crash_completing_before_effect(self):

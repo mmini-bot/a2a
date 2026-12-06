@@ -213,6 +213,20 @@ class MemoryTest(unittest.TestCase):
         self.assertIn("final answer", lines[0])
         self.assertNotIn("first draft", lines[0])
 
+    def test_has_and_conclusion_file(self):
+        self.write_message("m1")
+        path = Path(self.tmp.name) / "conclusion.txt"
+        path.write_text("from a file", encoding="utf-8")
+        code, out, err = self.run_main("record", "--msg-id", "m1",
+                                       "--conclusion-file", str(path),
+                                       "--data-dir", str(self.data))
+        self.assertEqual(code, 0, err)
+        self.assertIn("recorded", out)
+        code, _, _ = self.run_main("has", "--msg-id", "m1")
+        self.assertEqual(code, 0)
+        code, _, _ = self.run_main("has", "--msg-id", "missing")
+        self.assertEqual(code, 1)
+
     # -- acceptance 6 -----------------------------------------------------
 
     def test_210_turns_are_pruned_to_200(self):

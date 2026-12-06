@@ -18,6 +18,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/jcs"
 	"github.com/mmini-bot/a2a/internal/pairmode"
+	"github.com/mmini-bot/a2a/internal/roster"
 	"github.com/mmini-bot/a2a/internal/store"
 )
 
@@ -374,18 +375,18 @@ func (n *Node) validateInbound(peerID string, e *envelope.Envelope, raw []byte) 
 	return inboundVerdict{plain: plain}
 }
 
-// rosterHuman reports whether the signed roster names this id as a person.
-func (n *Node) rosterHuman(id string) bool {
+// rosterHuman returns the signed human principal named by id, if any.
+func (n *Node) rosterHuman(id string) (roster.Human, bool) {
 	r, _ := n.rs.Current()
 	if r == nil {
-		return false
+		return roster.Human{}, false
 	}
 	for _, h := range r.Humans {
 		if h.ID == id {
-			return true
+			return h, true
 		}
 	}
-	return false
+	return roster.Human{}, false
 }
 
 // checkEnvelopeSignature answers who is allowed to have signed this envelope:
@@ -399,7 +400,18 @@ func (n *Node) checkEnvelopeSignature(e *envelope.Envelope, raw []byte) (reason 
 		return "unknown_sender", false
 	}
 	if e.KeyID == identity.Fingerprint(host) {
-		if n.rosterHuman(e.FromAgent) {
+		if h, human := n.rosterHuman(e.FromAgent); human {
+			// A human with an enrolled key must sign with that key. Only an
+			// unenrolled human may rely on the host key of the node they act
+			// from (principal design, migration path).
+			if h.SignKey != "" {
+				return "host_key_not_sufficient_for_human", false
+			}
+			if rn, found := n.rosterNode(e.From); found && rn.HasAgent(h.ID) {
+				if _, pinned := rn.AgentKey(h.ID); pinned {
+					return "ambiguous_principal", false
+				}
+			}
 			if _, err := envelope.VerifyRaw(raw, host); err != nil {
 				return "bad_signature", false
 			}
@@ -422,8 +434,26 @@ func (n *Node) checkEnvelopeSignature(e *envelope.Envelope, raw []byte) (reason 
 		}
 		return "", true
 	}
-	// Not the host key. The only other key that may sign for an agent is the one
-	// the signed roster pins for it.
+	// Not the host key. A human's enrolled key is valid only for that human;
+	// an unenrolled human has no key identity on the wire.
+	if h, human := n.rosterHuman(e.FromAgent); human {
+		if h.SignKey == "" {
+			return "human_key_not_enrolled", false
+		}
+		humanPub, err := roster.ParseHumanSignKey(h.SignKey)
+		if err != nil {
+			return "human_key_unreadable", false
+		}
+		if e.KeyID != identity.Fingerprint(humanPub) {
+			return "unknown_key_id", false
+		}
+		if _, err := envelope.VerifyRaw(raw, humanPub); err != nil {
+			return "bad_signature", false
+		}
+		return "", true
+	}
+	// The only other key that may sign for an agent is the one the signed
+	// roster pins for it.
 	if isHostIdentity(e.FromAgent) {
 		return "unknown_key_id", false
 	}

@@ -177,8 +177,9 @@ class Responder:
               INSERT OR IGNORE INTO breaker VALUES (1, 0, 0);""")
             try:
                 self.db.execute("ALTER TABLE messages ADD COLUMN peer TEXT")
-            except sqlite3.OperationalError:
-                pass
+            except sqlite3.OperationalError as exc:
+                if "duplicate column name" not in str(exc).lower():
+                    raise
         except BaseException:
             if hasattr(self, "db"):
                 self.db.close()
@@ -438,8 +439,18 @@ class Responder:
             self.alert("draft truncated", row["id"])
 
     def found(self, result, row):
-        return (result["status"] == 200 and isinstance(result.get("msg_id"), str)
-                and bool(result["msg_id"]))
+        if not (result["status"] == 200 and isinstance(result.get("msg_id"), str)
+                and bool(result["msg_id"])):
+            return False
+        # A send response has no reply_to. Ask the idempotency status endpoint
+        # and require the outbox row to prove it answers this inbound message;
+        # a bare outbox hit is not enough.
+        if not result.get("reply_to"):
+            result = self.io.api("status", "--idem", row["idem"])
+            if not (result["status"] == 200 and isinstance(result.get("msg_id"), str)
+                    and bool(result["msg_id"])):
+                return False
+        return result.get("reply_to") == row["id"]
 
     def answered(self, row, result):
         self.change(row, "ANSWERED", answer=result["msg_id"], sent=self.now(), sent_kind="answer")
@@ -472,9 +483,17 @@ class Responder:
 
     def record(self, row):
         row = self.change(row, "RECORDING")
-        rc, _ = self.io.mem("record", "--msg-id", row["answer"],
-                            "--conclusion", row["draft"],
-                            "--data-dir", self.c["A2A_DATA_DIR"])
+        # A crash after record but before finish must not write the turn twice
+        # (or change it). The turn is keyed by the inbound answer id.
+        db = self.c.get("A2A_MEM_DB")
+        common = ["--msg-id", row["answer"]]
+        if db:
+            common += ["--db", db]
+        rc, _ = self.io.mem("has", *common)
+        if rc == 0:
+            return self.finish(row, "done", "")
+        rc, _ = self.io.mem("record", *common, "--conclusion-file", "-",
+                            "--data-dir", self.c["A2A_DATA_DIR"], text=row["draft"])
         reason = "l3 literal in draft" if rc == 4 else "memory record failed" if rc else ""
         self.finish(row, "done", reason, alert=bool(reason))
 

@@ -406,6 +406,16 @@ def record(
     return peer, thread_root, turn
 
 
+def has_record(msg_id: str, db_path: Path | None = None) -> bool:
+    """True when this message id already has a stored turn."""
+    conn = connect(db_path)
+    try:
+        row = conn.execute("SELECT 1 FROM turns WHERE msg_id = ?", (msg_id,)).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
 def context(data_dir: Path, msg_id: str, limit: int = 8, db_path: Path | None = None):
     """Return formatted turns of this message's thread, oldest first."""
     walked = walk_thread(data_dir, msg_id)
@@ -903,9 +913,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     rec = sub.add_parser("record", help="store the conclusion for one message")
     rec.add_argument("--msg-id", required=True)
-    rec.add_argument("--conclusion", required=True)
+    rec.add_argument("--conclusion")
+    rec.add_argument("--conclusion-file", help="read the conclusion from a file ('-' for stdin)")
     rec.add_argument("--data-dir")
     rec.add_argument("--db")
+
+    has = sub.add_parser("has", help="exit 0 when this message id already has a turn")
+    has.add_argument("--msg-id", required=True)
+    has.add_argument("--db")
 
     prn = sub.add_parser("prune", help="delete entries older than the retention")
     prn.add_argument("--data-dir")
@@ -957,9 +972,22 @@ def main(argv=None) -> int:
             return 0
 
         if args.command == "record":
-            peer, root, turn = record(data_dir, args.msg_id, args.conclusion, db_path)
+            conclusion = args.conclusion
+            if args.conclusion_file:
+                if args.conclusion_file == "-":
+                    conclusion = sys.stdin.read()
+                else:
+                    with open(args.conclusion_file, encoding="utf-8") as source:
+                        conclusion = source.read()
+            if not conclusion:
+                print("record: --conclusion or --conclusion-file is required", file=sys.stderr)
+                return 2
+            peer, root, turn = record(data_dir, args.msg_id, conclusion, db_path)
             print("recorded %s turn %d for %s/%s" % (args.msg_id, turn, peer, root))
             return 0
+
+        if args.command == "has":
+            return 0 if has_record(args.msg_id, db_path) else 1
 
         if args.command == "prune":
             removed = prune(data_dir, args.days, db_path)
