@@ -167,8 +167,89 @@ mutation table; Q4 gate could accept inadequate evidence -> computed PASS + muta
 
 ## 3. Round 2
 
-Dispatched after revision 2 with the same gates, same ticket brief, and a task
-file that asks both reviewers to verify the blocking findings are actually closed.
-Results are appended below when the round completes.
+Dispatched 2026-12-06T07:44Z; completed 2026-12-06T07:52Z. Same gates, same ticket
+brief; the task asked for closure on round-1 blockers plus any new blocker.
+Reviewers: Claude Code (`a973b386b719`), Codex (`8348778ae9a8`).
+Verdicts: **both CHANGES_REQUIRED** (new blockers, mostly over-claims that survived
+revision 2). Revision 3 addresses them; round 3 then re-runs both.
 
-Round 2 verdicts: _pending at the time this file was first committed._
+### Claude Code — round 2 (6 findings, 4 blockers)
+
+1. [B] §§2.6, 4.2, 4.3 still claim "no free text" but `request_id`/`approval.id`/
+   `ref` admit 32-64 chars, and `idem`/`corr` were unconstrained; audit logged
+   `request_id`. **Partly accepted.** §4.2: `purpose` is now an allow-listed code,
+   `idem`/`corr` constrained, every reference string scanned for known secret
+   shapes; §4.6 logs `ref_id` (HMAC) not the handle, no digest. **Residual named**
+   in §4.2/§4.8: a grammar-valid random string is not detectable; only vault-issued
+   signed handles close it (deferred, owner Captain).
+2. [B] Guard ALLOW keyed to `msg_id` only, `check_text` optional, `complete` free
+   text; an ALLOW could authorise any body for 10 min. **Accepted.** §2.6 binds the
+   verdict to `sha256(draft)`, consumes it on use, requires `check_text` for a
+   reply, and requires `complete` text to match the sent draft hash.
+3. [B] The identity boundary is only on the MCP surface; a model with a shell reads
+   its own token, the operator token, or edits its config. **Accepted as scope,
+   with a control.** §2.2 states the threat model normatively, refuses to start if
+   the uid can read `run/api.token`, and §2.10 requires one account per client. The
+   claim is now "the tool surface has no unguarded reply path", not "a model cannot
+   bypass the guard". Shell-in-same-account is out of scope by construction.
+4. [B] Gate can pass without exercising L3 or MCP. **Accepted.** §3.5 requires the
+   §4.7 L3 tests and the §2.11 identity/guard tests on the candidate, plus a
+   non-L3 candidate regression.
+5. [M] `ref_sha256` in audit contradicts "no digest". **Accepted.** Removed from
+   §4.6; hash stays in the payload.
+6. [M] "Free text never travels back" only covered `apiComplete`; a reply via
+   `apiSend` could carry prose. **Accepted.** §4.3 effective-L3 includes a reply
+   whose parent row is L3; reply body must be an outcome code.
+7. [M] Inbound `check-text` channel unspecified (argv risk). **Accepted.** §4.5
+   `scan --text-file -` on stdin; same scanner for history and drafts.
+8. [M] Invalid marker body is still returned verbatim by `a2a_inbox`. **Accepted.**
+   §2.4 withholds `text` and sets `redacted:"l3_shape_invalid"`.
+9. [m] `TestToolsListIsExactlyEight` while the table lists seven. **Accepted.**
+   Renamed; table is the list.
+10. [m] Evidence `cmd` could itself put a canary on argv. **Accepted.** §3.1
+    redacts `cmd`; canaries travel by stdin/env only.
+11. [m] `ref` argument cannot express `operation`/`purpose`/`approval`; broadcast
+    unspecified. **Accepted.** §2.3 `ref` is the full object; L3 is single-target
+    by field design.
+
+Claude's round-2 answers: Q1 no (gate could skip L3/MCP) -> §3.5; Q2 yes through
+grammar-valid ids and free-text replies -> constrained + residual named; Q3 yes
+(shell) -> threat model corrected, not hand-waved.
+
+### Codex — round 2 (9 findings, 7 blockers)
+
+1. [B] A1's token echo is a weak target; A2/A3 can pass from thread history rather
+   than memory. **Accepted.** A2/A3 add an emptied-DB control; A1 requires a
+   question-specific answer, not a canned line.
+2. [B] A9's breaker probes come after the rate cap, so the cap blocks them before
+   the brain. **Accepted.** Breaker phase runs on a fresh human peer/quota scope.
+3. [B] L3 reply policy missing at the send path. **Accepted** — same as Claude 6.
+4. [B] A grammar admits values; provenance unaddressed. **Deferred with owner**
+   (vault-issued handles, §4.9). Shape + scanner + allow-list is the enforceable
+   part; §4.2 states the limit rather than claiming a classifier.
+5. [B] Rollback: queued L3 rows still reach an old responder after the allow-list
+   change. **Accepted.** §5 requires a drain/quarantine before an old responder
+   starts, and aborts the rollback otherwise.
+6. [B] `--token-file` selects the bearer; there is no independent expected
+   principal. **Accepted.** `--principal` mandatory and compared at start-up.
+7. [B] Guard verdict cache. **Accepted** — same as Claude 2.
+8. [M] One global positive control; seed each sink. **Accepted.** Test 15 seeds
+   each sink separately with four encodings.
+9. [M] Client-minimum inconsistency between §3.5 and Q6. **Accepted.** Both say
+   Grok CLI + Claude Code; Codex if reachable.
+
+Codex's round-2 answers: Q1 no (A9 quota, A2 history) -> fixed; Q2 yes (grammar,
+unclassified, unclassified blobs) -> partial, residual in §4.8; Q3 yes (flag) ->
+`--principal`.
+
+### Design-discovered defect D1 (author, verified in the baseline)
+
+`a2a_responder.py:410-419` calls `a2a-mem history` and `a2a-mem check-text`;
+`a2a_mem.py:907-955` defines neither. Both exit 2 and `think()` silently drops
+history, so A2/A3 would fail today. The unit test fake implements the two
+non-existent subcommands (`test_a2a_responder.py:64-73`), which is why it hid.
+Revision 3 adds §0.5, D1 to ARCH-341 (with a test that runs the real parser), the
+`scan` subcommand, and a rule that fakes implement only real commands.
+
+Round 2 verdicts: _both CHANGES_REQUIRED; revision 3 written 2026-12-06T08:05Z._
+
