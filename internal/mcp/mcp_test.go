@@ -44,6 +44,8 @@ type fakeNode struct {
 	sendStatus int
 	sendCode   string
 	sendMsg    string
+	// completeStatus fails a completion after the guard allowed it.
+	completeStatus int
 	// token is the only bearer this daemon accepts. Every route checks it,
 	// so a passing tool test is evidence that the tool sent the agent
 	// bearer and not something else.
@@ -223,6 +225,10 @@ func (f *fakeNode) handleComplete(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.last = &req
+	if f.completeStatus >= 500 {
+		writeErr(w, f.completeStatus, "INTERNAL", "the completion could not be stored")
+		return
+	}
 	if f.foreign[req.MsgID] {
 		writeErr(w, http.StatusForbidden, localapi.CodeAgentScope, "this bearer is scoped to agent \"mcp\" and cannot complete a message for another agent")
 		return

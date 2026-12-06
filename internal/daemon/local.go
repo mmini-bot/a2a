@@ -377,7 +377,7 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 	// attach_data is up to 8 MiB of bytes, which is roughly 10.7 MiB once
 	// base64-encoded. The body bound must cover that before JSON decoding
 	// reads it; every other endpoint keeps the inline limit.
-	if err := decodeLimit(r, &req, int64(attach.MaxBytes)*4/3+(64<<10)); err != nil {
+	if err := decodeLimit(r, &req, int64(attach.MaxBytes)*4/3+2*envelope.MaxInlinePayload+(64<<10)); err != nil {
 		return nil, err
 	}
 	if req.FromAgent != "" && req.FromAgent != agentOf(r) {
@@ -486,8 +486,9 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 	switch {
 	case req.AttachData != "":
 		// Bound the allocation before it happens; DecodeString would accept
-		// anything the HTTP body allowed.
-		if n := base64.StdEncoding.DecodedLen(len(req.AttachData)); n > attach.MaxBytes {
+		// anything the HTTP body allowed. DecodedLen rounds the final padded
+		// group up, so allow its two-byte overestimate and check exactly after.
+		if n := base64.StdEncoding.DecodedLen(len(req.AttachData)); n > attach.MaxBytes+2 {
 			return nil, apiErr(localapi.CodeTooLarge, "attachment is larger than %d bytes", attach.MaxBytes)
 		}
 		b, derr := base64.StdEncoding.DecodeString(req.AttachData)
@@ -536,7 +537,7 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 		// retry writes nothing new, and the check now sees the same hash the
 		// envelope will carry. A conflict still writes no outbox row.
 		if existing, ok := n.st.FindOutByIdem(req.IdempotencyKey); ok {
-			return n.idemSendResult(existing, to, toAgent, kind, req.FromAgent, payloadHash, hashes)
+			return n.idemSendResult(existing, to, toAgent, kind, req.FromAgent, payloadHash, req.InReplyTo, req.CorrelationID, ct, hashes)
 		}
 	}
 	dl := time.Now().Add(time.Duration(dls) * time.Second)
@@ -562,7 +563,7 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 	// the loser does not become a second row.
 	stored, reused, err := n.st.PutOutNew(o)
 	if reused {
-		return n.idemSendResult(stored, to, toAgent, kind, req.FromAgent, e.PayloadHash, hashes)
+		return n.idemSendResult(stored, to, toAgent, kind, req.FromAgent, e.PayloadHash, req.InReplyTo, req.CorrelationID, ct, hashes)
 	}
 	if !n.outboxWritten(e.MsgID, "send", err) {
 		return nil, apiErr(localapi.CodeDiskLow, "outbox commit failed: %v", err)
@@ -581,8 +582,13 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 // The same body returns that message's id and status and does not wake the
 // peer again. A different body, recipient, kind, or sending agent returns the
 // original id as a conflict and does not enqueue or overwrite anything.
-func (n *Node) idemSendResult(existing *store.OutRecord, to, toAgent string, kind envelope.Kind, fromAgent, payloadHash string, blobs []string) (any, error) {
-	if existing.Peer == to && existing.ToAgent == toAgent && existing.Kind == kind &&
+func (n *Node) idemSendResult(existing *store.OutRecord, to, toAgent string, kind envelope.Kind, fromAgent, payloadHash, inReplyTo, corr, ct string, blobs []string) (any, error) {
+	sameThread := false
+	if e, perr := envelope.Parse(existing.Envelope); perr == nil {
+		sameThread = e.InReplyTo == inReplyTo && e.Payload != nil && e.Payload.ContentType == ct
+	}
+	if sameThread && existing.Peer == to && existing.ToAgent == toAgent && existing.Kind == kind &&
+		existing.CorrelationID == corr &&
 		existing.FromAgent == fromAgent && existing.PayloadHash == payloadHash && sameStrings(existing.BlobHashes, blobs) {
 		return &localapi.SendResponse{
 			MsgID: existing.MsgID, State: string(existing.State),

@@ -180,3 +180,24 @@ func TestSendL3AttachPathRefusedBeforeOpen(t *testing.T) {
 		t.Fatal("an L3 message stored its attachment")
 	}
 }
+
+// Exactly 8 MiB is allowed: the base64 precheck must not reject the final
+// padded group's two-byte overestimate.
+func TestSendAttachDataAtMaxBytesIsAccepted(t *testing.T) {
+	a, _ := l3Cluster(t)
+	data := make([]byte, attach.MaxBytes)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	resp, err := sendL3(t, a, localapi.SendRequest{
+		To: "b", Kind: "file",
+		AttachData: base64.StdEncoding.EncodeToString(data),
+		AttachName: "max.bin",
+	})
+	if err != nil {
+		t.Fatalf("send at exactly MaxBytes: %v", err)
+	}
+	if out, ok := a.st.GetOut(resp.MsgID); !ok || len(out.BlobHashes) != 1 || out.BlobHashes[0] != blob.HashBytes(data) {
+		t.Fatalf("max-size attachment was not stored as one blob")
+	}
+}

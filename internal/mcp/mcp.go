@@ -446,6 +446,10 @@ func (s *server) toolSend(raw json.RawMessage) toolResult {
 	if a.InReplyTo != "" {
 		if m, rerr := s.ownMessage(a.InReplyTo); rerr == nil {
 			replyL3 = l3scan.StoredIsL3(m.ContentType)
+		} else if !strings.HasPrefix(rerr.Error(), "AGENT_SCOPE:") {
+			// The row could not be read for a reason other than absence: do not
+			// guess the class and fall through to the prose path.
+			return toolFailure(tool + ": " + rerr.Error())
 		}
 	}
 	if replyL3 && !l3 {
@@ -620,6 +624,7 @@ func (s *server) toolComplete(raw json.RawMessage) toolResult {
 		return toolFailure(tool + ": " + err.Error())
 	}
 	l3 := l3scan.StoredIsL3(m.ContentType)
+	approvedByVerdict := ""
 	if l3 {
 		if a.Outcome == "rejected" {
 			// A receiver may reject a reference before any outcome exists,
@@ -664,7 +669,7 @@ func (s *server) toolComplete(raw json.RawMessage) toolResult {
 					return toolFailure(tool + ": GUARD_DENIED: the conclusion is not the draft that was allowed")
 				}
 				s.consumeVerdict(a.MsgID)
-				s.markAllowed(a.MsgID, allowed{value: h})
+				approvedByVerdict = h
 			} else {
 				// No ALLOW, and no matching sent body: there is no
 				// default-allow path for a conclusion with content.
@@ -687,8 +692,42 @@ func (s *server) toolComplete(raw json.RawMessage) toolResult {
 		}
 		return s.failed(tool, err)
 	}
+	if approvedByVerdict != "" {
+		// Recorded only after the daemon accepted it: a failed POST must not
+		// leave a "sent body" that a later completion could rely on.
+		s.markAllowed(a.MsgID, allowed{value: approvedByVerdict})
+	}
 	return toolText(fmt.Sprintf("%s %s (outcome %s)", m2.MsgID, m2.State, a.Outcome))
 }
+
+// guardOutputCap bounds what one helper run may write. A helper that streams
+// without end must not exhaust memory before the timeout can stop it.
+const guardOutputCap = 64 << 10
+
+// cappedBuffer keeps at most max bytes and records that more arrived; Write
+// still reports success so the child is not killed by a broken pipe before
+// the frame loop has decided the run is unevaluable.
+type cappedBuffer struct {
+	buf  bytes.Buffer
+	max  int
+	over bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if room := c.max - c.buf.Len(); room > 0 {
+		if len(p) <= room {
+			c.buf.Write(p)
+		} else {
+			c.buf.Write(p[:room])
+			c.over = true
+		}
+	} else {
+		c.over = true
+	}
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string { return c.buf.String() }
 
 // guardTimeout bounds one helper run: a helper that hangs must not take the
 // frame loop with it, and a timed-out guard has no verdict. guardWaitDelay is
@@ -751,9 +790,13 @@ func (s *server) toolGuard(raw json.RawMessage) toolResult {
 	cmd.Env = os.Environ()
 	cmd.WaitDelay = guardWaitDelay
 	cmd.Stdin = bytes.NewReader(draft)
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr cappedBuffer
+	stdout.max, stderr.max = guardOutputCap, guardOutputCap
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	runErr := cmd.Run()
+	if stdout.over || stderr.over {
+		return toolFailure(fmt.Sprintf("%s: GUARD_UNEVALUABLE: the helper wrote more than %d bytes", tool, guardOutputCap))
+	}
 	out := strings.TrimSpace(stdout.String())
 	errText := strings.TrimSpace(stderr.String())
 	if runErr != nil {

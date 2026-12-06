@@ -13,13 +13,34 @@ import (
 // openRoot opens a root once, at start-up, and returns the directory
 // descriptor the walk descends from. Holding the descriptor is the point: a
 // later rename of the root, or of one of its ancestors, cannot redirect the
-// walk, because no walk ever resolves the root's name again. O_NOFOLLOW also
-// refuses a root that is a symlink at this moment; ResolveRoots has already
-// resolved the operator's spelling.
+// walk, because no walk ever resolves the root's name again.
+//
+// The open walks from "/" one component at a time with O_NOFOLLOW, so it pins
+// the object at the resolved path: EvalSymlinks resolved the spelling, and
+// this walk refuses a symlink at any component instead of resolving it a
+// second time.
 func openRoot(path string) (*os.File, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if !strings.HasPrefix(path, "/") {
+		return nil, fmt.Errorf("%w: root is not absolute", ErrDenied)
+	}
+	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
+	}
+	for _, part := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
+		if part == "" {
+			continue
+		}
+		if part == "." || part == ".." {
+			unix.Close(fd)
+			return nil, fmt.Errorf("%w: root has a relative component", ErrDenied)
+		}
+		nfd, oerr := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		unix.Close(fd)
+		if oerr != nil {
+			return nil, oerr
+		}
+		fd = nfd
 	}
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
@@ -39,6 +60,12 @@ func openRoot(path string) (*os.File, error) {
 // The descriptor returned is the one that was checked, so there is no second
 // open and no swap window. The root descriptor is duplicated for the walk and
 // is never closed here: the root lives for the process.
+//
+// Residual: an intermediate directory renamed out of the root between two
+// openat calls is still walked (its descriptor follows it). Preventing that
+// needs a beneath-root lookup (Linux openat2 RESOLVE_BENEATH) with no macOS
+// equivalent, and it needs write access inside the root, where the same file
+// could be placed directly.
 func openConfined(root *os.File, rel string, max int64) (*os.File, error) {
 	parts := strings.Split(rel, "/")
 	if len(parts) == 0 {

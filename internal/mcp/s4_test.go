@@ -741,3 +741,58 @@ func TestCompleteUnknownIDGuarded(t *testing.T) {
 		t.Fatalf("complete of an absent message = (isError=%v, %q), want a 404 naming ghost-42", isErr, text)
 	}
 }
+
+// A helper that floods its output is unevaluable, not a memory exhaustion.
+func TestGuardHelperOutputIsBounded(t *testing.T) {
+	f, opts := newFakeNode(t)
+	f.inbox = []localapi.Message{{MsgID: "m-1", State: "AVAILABLE"}}
+	t.Setenv("A2A_GUARD_CMD", fakeHelper(t, "head -c 200000 /dev/zero | tr '\\0' A"))
+	frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_guard", map[string]any{
+		"msg_id": "m-1", "check_text": "a draft",
+	}))
+	isErr, text := toolOutcome(t, frames[0])
+	if !isErr || !strings.Contains(text, "GUARD_UNEVALUABLE") {
+		t.Fatalf("flooding helper = (isError=%v, %q), want GUARD_UNEVALUABLE", isErr, text)
+	}
+	if f.lastSend != nil {
+		t.Fatal("a flooding helper authorised a send")
+	}
+}
+
+// A completion the daemon refused must not leave an authorisation behind: the
+// retry needs a fresh ALLOW.
+func TestFailedCompletionDoesNotAuthoriseRetry(t *testing.T) {
+	f, opts := newFakeNode(t)
+	f.messages["m-1"] = &localapi.Message{MsgID: "m-1", State: "TAKEN"}
+	f.inbox = []localapi.Message{{MsgID: "m-1", State: "AVAILABLE"}}
+	allowHelper(t)
+	f.completeStatus = 500
+	frames, _ := runFrames(t, opts,
+		toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-1", "check_text": "conclusion"}),
+		toolCallFrame(t, 2, "a2a_complete", map[string]any{"msg_id": "m-1", "outcome": "done", "text": "conclusion"}),
+		toolCallFrame(t, 3, "a2a_complete", map[string]any{"msg_id": "m-1", "outcome": "done", "text": "conclusion"}),
+	)
+	if isErr, text := toolOutcome(t, frames[1]); !isErr {
+		t.Fatalf("first completion should fail: %q", text)
+	}
+	if isErr, text := toolOutcome(t, frames[2]); !isErr || !strings.Contains(text, "GUARD_REQUIRED") {
+		t.Fatalf("retry after a failed completion = (isError=%v, %q), want GUARD_REQUIRED", isErr, text)
+	}
+}
+
+// If the parent row cannot be read (the daemon answers an error, not an empty
+// inbox), the class is unknown and the send fails closed instead of taking the
+// prose path.
+func TestReplyLookupFailureFailsClosed(t *testing.T) {
+	f, opts := newFakeNode(t)
+	f.inboxStatus = 500
+	frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_send", map[string]any{
+		"to": "b", "in_reply_to": "m-1", "text": "a prose answer",
+	}))
+	if isErr, text := toolOutcome(t, frames[0]); !isErr {
+		t.Fatalf("send with an unreadable parent was accepted: %q", text)
+	}
+	if f.lastSend != nil {
+		t.Fatal("the send reached the daemon")
+	}
+}
