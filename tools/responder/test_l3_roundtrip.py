@@ -15,16 +15,19 @@ What each half proves:
   * a changed document is refused before it is sent;
   * a completion with a code other than the authorised outcome is refused, and
     the authorised code completes;
-  * the same bytes received by the responder are validated, audited as
-    `l3_answer_received`, and rendered as a pointer sentence with no handle,
-    digest or prose.
+  * the same bytes received from a roster agent are validated, audited as
+    `l3_answer_received`, journalled as only {request_id, outcome} with no body,
+    and parked for D2 to close; an invalid outcome is parked `scan_refused`;
+  * the pointer sentence is rendered by the operator's production status path,
+    with no handle, digest or prose;
+  * the human receipt path still closes, as the control.
 
 The sending daemon's `l3_answer_sent` audit is asserted in
 internal/daemon/l3_send_test.go (test 8's positive half) on a real daemon; this
 test asserts the receiver's half and the bytes the sender produced. The
 direct-daemon bypass half of test 19 is
-TestS7DirectDaemonL3SendIsValidated in the same package, which posts to apiSend
-without MCP and is still refused.
+TestS7DirectDaemonL3SendIsValidated in the same package, which posts an outcome
+document and prose to apiSend without MCP and is refused at both.
 """
 
 from __future__ import annotations
@@ -52,7 +55,8 @@ if str(HERE.parent / "memory") not in sys.path:
 
 import l3doc  # noqa: E402
 from a2a_responder import Responder, config  # noqa: E402
-from test_a2a_responder import Fake  # noqa: E402
+from a2a_responder_cli import status_rows  # noqa: E402
+from test_a2a_responder import DaemonFaithful, completion_accepted  # noqa: E402
 
 OUTCOME = {"schema": "a2a.l3-outcome/1", "request_id": "ARCH-342", "outcome": "done"}
 OUTCOME_RAW = json.dumps(OUTCOME)
@@ -96,6 +100,9 @@ class FakeDaemon:
     def __init__(self):
         self.sends = []
         self.completes = []
+        # The reference row the MCP server answers. A completion on it is
+        # checked with the daemon's L3 vocabulary, not accepted blindly.
+        self.l3_rows = {"m-1"}
         daemon = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -131,8 +138,13 @@ class FakeDaemon:
                     daemon.sends.append(body)
                     return self._json({"msg_id": "m-out", "state": "QUEUED"})
                 if self.path.startswith("/local/v1/complete"):
+                    msg_id = body.get("msg_id", "m-1")
+                    if msg_id in daemon.l3_rows and not completion_accepted(
+                            body.get("outcome"), body.get("text", "")):
+                        return self._json({"error": "L3_PAYLOAD_FORBIDDEN",
+                                           "message": "completion of an L3 message carries an outcome code"}, 422)
                     daemon.completes.append(body)
-                    return self._json({"msg_id": body.get("msg_id", "m-1")})
+                    return self._json({"msg_id": msg_id})
                 return self._json({"code": "BAD_REQUEST"}, 400)
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -264,38 +276,81 @@ class OutcomeRoundTripTests(unittest.TestCase):
         self.assertFalse(is_err, text)
         self.assertEqual(self.daemon.completes[0].get("text"), "done")
 
-        # Receiver side: the same bytes, validated as an outcome receipt.
+        # Receiver side: an agent sender, not a person. The same bytes are
+        # validated as an outcome receipt; the journal keeps only the request
+        # id and the code, the audit names the receipt, and the row stays
+        # parked because D2, not S7, closes a non-human receipt.
         responder, fake = self.responder()
-        responder.receive({"msg_id": "m-out", "from_agent": "HUMAN_A",
+        fake.mark_l3("m-out")
+        responder.receive({"msg_id": "m-out", "from": "NODE_B", "from_agent": "AGENT_B",
                            "kind": "text", "content_type": l3doc.MEDIA_OUTCOME,
                            "text": request["text"]}, responder.members())
         row = responder.query("SELECT * FROM messages WHERE id='m-out'")[0]
+        self.assertEqual(row["l3"], 1)
         self.assertEqual(row["l3_kind"], "outcome")
+        self.assertEqual(row["request_id"], "ARCH-342")
         self.assertEqual(row["l3_outcome"], "done")
         self.assertEqual(row["body"], "")
-        self.assertEqual(row["state"], "COMPLETED")
-        self.assertEqual(fake.completed.get("m-out"), "done")
-        self.assertEqual(fake.completed_texts.get("m-out"), "done")
+        self.assertIsNone(row["prompt"])
+        self.assertEqual(row["state"], "PARKED")
+        self.assertEqual(row["reason"], "non-human sender")
+        self.assertNotIn("m-out", fake.claims)
+        self.assertNotIn("m-out", fake.completed)
         audit = [json.loads(line) for line in
                  (responder.c["state"] / "audit.jsonl").read_text().splitlines()]
         self.assertIn("l3_answer_received", [event["event"] for event in audit])
         self.assertIn("l3_answer_received", [event["event"] for event in audit
                                             if event.get("outcome") == "done"])
-        sentence = responder.pointer(row)
+        # The pointer sentence is rendered by the production read path (the
+        # operator's `status` view), never stored.
+        rows = [item for item in status_rows(responder.c) if item["id"] == "m-out"]
+        sentence = rows[0]["pointer"]
         self.assertIn("ARCH-342", sentence)
         self.assertIn("completed", sentence)
         self.assertNotIn("vault://", sentence)
         self.assertNotIn("sha256", sentence)
+        self.assertNotIn("schema", row["body"])
         self.assertEqual(fake.prompts, [])
+
+        # An invalid outcome document is not a receipt: it parks with the fixed
+        # refusal reason, an empty body, no ack and no completion.
+        responder.receive({"msg_id": "m-bad", "from": "NODE_B", "from_agent": "AGENT_B",
+                           "kind": "text", "content_type": l3doc.MEDIA_OUTCOME,
+                           "text": json.dumps(dict(OUTCOME, outcome="maybe"))},
+                          responder.members())
+        bad = responder.query("SELECT * FROM messages WHERE id='m-bad'")[0]
+        self.assertEqual(bad["state"], "PARKED")
+        self.assertEqual(bad["reason"], "scan_refused")
+        self.assertEqual(bad["body"], "")
+        self.assertNotIn("m-bad", fake.claims)
+        self.assertNotIn("m-bad", fake.completed)
+        audit = [json.loads(line) for line in
+                 (responder.c["state"] / "audit.jsonl").read_text().splitlines()]
+        refused = [event for event in audit
+                   if event["event"] == "l3_payload_forbidden" and event.get("id") == "m-bad"]
+        self.assertEqual(len(refused), 1, audit)
+        self.assertEqual(refused[0]["reason"], "bad_field")
+
+        # The human path is unchanged: a person's outcome receipt still closes
+        # with the code. This is the control for the non-human park above.
+        fake.mark_l3("m-human")
+        responder.receive({"msg_id": "m-human", "from": "NODE_B", "from_agent": "HUMAN_A",
+                           "kind": "text", "content_type": l3doc.MEDIA_OUTCOME,
+                           "text": request["text"]}, responder.members())
+        human = responder.query("SELECT * FROM messages WHERE id='m-human'")[0]
+        self.assertEqual(human["state"], "COMPLETED")
+        self.assertEqual(fake.completed.get("m-human"), "done")
+        self.assertEqual(fake.completed_texts.get("m-human"), "done")
 
     def responder(self):
         data = self.root / "responder"
         data.mkdir()
         roster = data / "roster.json"
-        roster.write_text(json.dumps({"humans": ["HUMAN_A"], "nodes": {}}),
-                          encoding="utf-8")
+        roster.write_text(json.dumps({
+            "humans": ["HUMAN_A"], "nodes": {"NODE_B": {"agents": ["AGENT_B"]}}}),
+            encoding="utf-8")
         os.utime(roster, (1000, 1000))
-        fake = Fake()
+        fake = DaemonFaithful()
         c = config({"A2A_DATA_DIR": str(data), "A2A_SCOPE": fake.scope,
                     "A2A_ROSTER_PATH": str(roster), "A2A_BRAIN_CMD": "BRAIN_CMD",
                     "A2A_BRAIN_MODEL": "MODEL_A", "A2A_JOB_ID": "JOB_A",

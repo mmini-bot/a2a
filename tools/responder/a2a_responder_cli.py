@@ -11,6 +11,7 @@ import sqlite3
 import sys
 import time
 
+import l3doc
 from a2a_responder import IO, Responder, config, roster
 
 
@@ -38,6 +39,32 @@ def journal(config):
     return db
 
 
+def status_rows(config):
+    """The operator's read view of the journal.
+
+    An L3 outcome receipt carries only request_id and its outcome code, so the
+    pointer sentence is rendered here, from those fields, at read time. This is
+    the only place a person sees it; it is never stored.
+    """
+    db = journal(config)
+    try:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
+        base = "id,state,sender,reason,outcome,admitted"
+        l3 = ("l3_kind,request_id,l3_outcome"
+              if {"l3_kind", "request_id", "l3_outcome"} <= columns else None)
+        query = "SELECT " + (base + ("," + l3 if l3 else "")) + \
+                " FROM messages ORDER BY changed DESC"
+        rows = []
+        for row in db.execute(query):
+            item = dict(row)
+            if item.get("l3_kind") == "outcome":
+                item["pointer"] = l3doc.pointer_for(item)
+            rows.append(item)
+        return rows
+    finally:
+        db.close()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--config")
@@ -60,13 +87,7 @@ def main(argv=None):
             env["A2A_TOKEN_FILE"] = args.token_file
         c = config(env)
         if args.command == "status":
-            db = journal(c)
-            try:
-                rows = [dict(row) for row in db.execute(
-                    "SELECT id,state,sender,reason,outcome,admitted FROM messages ORDER BY changed DESC")]
-            finally:
-                db.close()
-            print(json.dumps(rows, indent=2, sort_keys=True))
+            print(json.dumps(status_rows(c), indent=2, sort_keys=True))
             return 0
         if args.command == "doctor":
             io = IO(c)
@@ -78,8 +99,9 @@ def main(argv=None):
                 roster_ok = False
             inbox = io.api("inbox", "--wait", "1ms")
             rows = inbox.get("rows", []) if inbox.get("status") == 200 else []
-            ownerless = [row.get("msg_id") for row in rows
-                         if row.get("state") == "TAKEN" and not row.get("taken_claim")]
+            # The inbox view names a row's state, not its claim: TAKEN rows are
+            # the ones a consumer holds. There is no owner field to inspect.
+            taken = [row.get("msg_id") for row in rows if row.get("state") == "TAKEN"]
             cron_disabled = False
             try:
                 cron_disabled = not io.job_enabled()
@@ -90,7 +112,7 @@ def main(argv=None):
                 "roster": "ok" if roster_ok else "unavailable",
                 "inbox": "ok" if inbox.get("status") == 200 else "unavailable",
                 "cron_disabled": cron_disabled,
-                "ownerless_taken": ownerless,
+                "taken": taken,
             }
             print(json.dumps(result, sort_keys=True))
             return 0 if all((result["identity"] == "ok", result["roster"] == "ok",

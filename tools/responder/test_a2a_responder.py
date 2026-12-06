@@ -15,7 +15,7 @@ if str(HERE.parent / "memory") not in sys.path:
     sys.path.insert(0, str(HERE.parent / "memory"))
 
 from a2a_mem import build_parser  # noqa: E402
-from a2a_responder import IO, Responder, child, config  # noqa: E402
+from a2a_responder import IO, Responder, child, completion_text, config  # noqa: E402
 import l3doc  # noqa: E402
 import leakscan  # noqa: E402
 
@@ -34,6 +34,23 @@ def real_subcommands():
     raise AssertionError("a2a-mem defines no subcommands")
 
 
+DAEMON_OUTCOMES = frozenset({
+    "done", "ref_unavailable", "approval_pending", "approval_denied", "out_of_scope",
+})
+
+
+def completion_accepted(outcome, text):
+    """The completion vocabulary of internal/daemon/l3.go, written out here.
+
+    The sets are literal rather than imported from the responder: this is the
+    daemon's side of the contract, so a change in the responder's constants
+    must show up as a refusal here, not travel with it.
+    """
+    if outcome == "rejected":
+        return text == "" or text in (DAEMON_OUTCOMES - {"done"})
+    return text in DAEMON_OUTCOMES
+
+
 class Fake:
     # The design's fake set: exactly the subcommands D1 made the responder use,
     # plus record, has and guard. Anything else is an invented interface.
@@ -42,6 +59,7 @@ class Fake:
     def __init__(self):
         self.claims, self.answers, self.completed = {}, {}, {}
         self.completed_texts = {}
+        self.complete_calls = []
         self.prompts = []
         self.turns = set()
         self.calls = []
@@ -61,6 +79,16 @@ class Fake:
         self.status_override = None
         self.send_error = None
         self.record_calls = 0
+        self.record_rc = 0
+        # Live daemon vocabulary (internal/daemon/local.go) and the L3
+        # completion validator (internal/daemon/l3.go). A strict fake refuses
+        # the same texts the daemon refuses, so responder drift is red here.
+        self.l3_rows = set()
+        self.strict_completion = False
+        self.fail_complete_once = set()
+
+    def mark_l3(self, *msg_ids):
+        self.l3_rows.update(msg_ids)
 
     def job_enabled(self):
         return self.enabled
@@ -73,10 +101,11 @@ class Fake:
             claim = args[args.index("--claim-id") + 1]
             msg = args[2]
             if "--claim-only" in args and msg not in self.claims:
-                return {"status": 404, "code": "NOT_TAKEN"}
-            winner = self.claims.setdefault(msg, claim)
-            if winner != claim:
-                return {"status": 409, "code": "ALREADY_TAKEN", "taken_claim": winner}
+                return {"status": 404, "code": "NOT_FOUND"}
+            if msg in self.claims and self.claims[msg] != claim:
+                return {"status": 409, "code": "CONFLICT"}
+            self.claims.setdefault(msg, claim)
+            return {"status": 200}
         if command == "send":
             if self.send_error:
                 return self.send_error
@@ -92,12 +121,19 @@ class Fake:
             claim = args[args.index("--claim-id") + 1]
             msg = args[-1]
             outcome = args[args.index("--outcome") + 1]
+            text = args[args.index("--text") + 1]
+            self.complete_calls.append((msg, outcome, text))
+            if msg in self.fail_complete_once:
+                self.fail_complete_once.discard(msg)
+                return {"status": 422, "code": "L3_PAYLOAD_FORBIDDEN"}
             if self.claims.get(msg) != claim:
-                return {"status": 409, "code": "CLAIM_MISMATCH"}
+                return {"status": 409, "code": "CONFLICT"}
             if msg in self.completed:
                 return {"status": 409, "code": "ALREADY_COMPLETED", "msg_id": msg}
+            if self.strict_completion and msg in self.l3_rows and not completion_accepted(outcome, text):
+                return {"status": 422, "code": "L3_PAYLOAD_FORBIDDEN"}
             self.completed[msg] = outcome
-            self.completed_texts[msg] = args[args.index("--text") + 1]
+            self.completed_texts[msg] = text
             return {"status": 200}
         return {"status": 200}
 
@@ -138,6 +174,8 @@ class Fake:
             return (0 if args[args.index("--msg-id") + 1] in self.turns else 1), ""
         if command == "record":
             self.record_calls += 1
+            if self.record_rc:
+                return self.record_rc, ""
             self.turns.add(args[args.index("--msg-id") + 1])
         return 0, ""
 
@@ -147,6 +185,18 @@ class Fake:
         if self.block:
             self.block.wait(90)
         return 0, self.draft
+
+
+class DaemonFaithful(Fake):
+    """A transport double that applies the daemon's L3 completion validator.
+
+    Tests mark the message ids that arrived as L3 rows; a completion on one of
+    them with free prose is refused 422, exactly as internal/daemon/l3.go does.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.strict_completion = True
 
 
 class ResponderTests(unittest.TestCase):
@@ -532,7 +582,7 @@ class ResponderTests(unittest.TestCase):
         api = self.fake.api
         def released(command, *args, **kwargs):
             if command == "complete":
-                return {"status": 409, "code": "NOT_TAKEN"}
+                return {"status": 404, "code": "NOT_FOUND"}
             return api(command, *args, **kwargs)
         self.fake.api = released
         self.intake()
@@ -803,6 +853,177 @@ class ResponderTests(unittest.TestCase):
         self.assertEqual(self.row("draft")["state"], "COMPLETED")
         self.assertEqual(self.fake.completed.get("draft"), "rejected")
         self.assertEqual(self.send_calls(), [])
+
+
+class L3CompletionTests(unittest.TestCase):
+    """The responder completes an L3 row only with the daemon's vocabulary.
+
+    Every fixture here runs against DaemonFaithful, which applies the validator
+    in internal/daemon/l3.go: a free-form text is 422 and the row stays TAKEN.
+    """
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.fake = DaemonFaithful()
+        roster_path = self.root / "roster.json"
+        roster_path.write_text(json.dumps({
+            "humans": ["HUMAN_A"], "nodes": {"NODE_B": {"agents": ["AGENT_B"]}}}),
+            encoding="utf-8")
+        os.utime(roster_path, (1000, 1000))
+        self.c = config({
+            "A2A_DATA_DIR": str(self.root / "data"), "A2A_SCOPE": self.fake.scope,
+            "A2A_ROSTER_PATH": str(roster_path), "A2A_BRAIN_CMD": "BRAIN_CMD",
+            "A2A_BRAIN_MODEL": "MODEL_A", "A2A_JOB_ID": "JOB_A",
+            "A2A_JOB_HOME": str(self.root / "jobs"),
+            "A2A_L3_PURPOSES": "retention_check",
+            "A2A_MEM_DB": str(self.root / "memory.sqlite3")})
+        self.r = Responder(self.c, self.fake, lambda: self.fake.now)
+        self.addCleanup(self.r.close)
+
+    def l3ref(self, **changes):
+        document = {
+            "schema": "a2a.l3-ref/1", "request_id": "ARCH-342", "operation": "read",
+            "purpose": "retention_check", "ref": "vault://keeper/items/01J8Z3K4T9",
+            "approval": {"id": "APR-77", "status": "pending"},
+        }
+        document.update(changes)
+        return json.dumps(document)
+
+    def intake(self, msg, text=None, content_type=None, sender="HUMAN_A"):
+        item = {"msg_id": msg, "from": "NODE_B", "from_agent": sender,
+                "kind": "text", "text": self.l3ref() if text is None else text}
+        if content_type is None and text is None:
+            content_type = l3doc.MEDIA_REF
+        if content_type:
+            item["content_type"] = content_type
+        self.r.receive(item, self.r.members())
+
+    def row(self, msg="ref"):
+        return self.r.query("SELECT * FROM messages WHERE id=?", (msg,))[0]
+
+    def test_completion_matrix_is_the_daemon_vocabulary(self):
+        # Every text the responder can emit for an L3 row. If a branch grows a
+        # new free-form reason, one of these rows turns red before a send does.
+        cases = [
+            ("rejected", "purpose_not_allowed"),
+            ("rejected", "busy; retry later"),
+            ("rejected", "scan_unevaluable"),
+            ("rejected", "memory record failed"),
+            ("rejected", "not_a_document"),
+            ("rejected", "unsupported kind"),
+            ("rejected", "rate limit"),
+            ("rejected", "guard error"),
+            ("rejected", "draft_secret_refused"),
+            ("rejected", "acknowledgement"),
+            ("rejected", "send error"),
+            ("rejected", "responder rollback"),
+            ("rejected", ""),
+            ("failed", "crashed while thinking"),
+            ("failed", "brain error"),
+            ("failed", "brain breaker open"),
+            ("failed", "send error"),
+            ("failed", "responder rollback"),
+            ("done", "done"),
+            ("done", ""),
+        ]
+        allowed_rejected = {""} | (set(DAEMON_OUTCOMES) - {"done"})
+        for outcome, reason in cases:
+            with self.subTest(outcome=outcome, reason=reason):
+                text = completion_text(outcome, reason, True)
+                allowed = allowed_rejected if outcome == "rejected" else set(DAEMON_OUTCOMES)
+                self.assertIn(text, allowed)
+                # The fake is the daemon's side: it must accept what the
+                # responder would put on the wire.
+                self.assertTrue(completion_accepted(outcome, text))
+                # A free-form reason must have been replaced, not passed on.
+                if reason not in allowed and reason != "":
+                    self.assertNotEqual(text, reason)
+        # Non-L3 rows keep the free-form text they had: this is an L3 rule.
+        self.assertEqual(completion_text("rejected", "busy; retry later", False),
+                         "busy; retry later")
+        # The daemon side refuses the old free-form values, so these fixtures
+        # are capable of catching blocker 1 rather than merely agreeing with it.
+        for outcome, old in (("rejected", "busy; retry later"),
+                             ("rejected", "scan_unevaluable"),
+                             ("rejected", "memory record failed"),
+                             ("failed", "crashed while thinking")):
+            self.assertFalse(completion_accepted(outcome, old))
+
+    def test_refuse_l3_checks_422_and_retries_with_empty_text(self):
+        # The daemon refuses the first completion (a drifted vocabulary); the
+        # row is TAKEN, so refuse() must retry with empty text, which every
+        # rejected completion may carry, instead of walking away.
+        self.fake.fail_complete_once.add("bad")
+        self.fake.mark_l3("bad")
+        self.intake("bad", text='{"schema":"a2a.l3-outcome/1"}',
+                    content_type=l3doc.MEDIA_OUTCOME)
+        self.assertEqual(self.r.query("SELECT * FROM messages"), [])
+        self.assertEqual(self.fake.completed.get("bad"), "rejected")
+        self.assertEqual(self.fake.completed_texts.get("bad"), "")
+        calls = [call for call in self.fake.complete_calls if call[0] == "bad"]
+        self.assertEqual(len(calls), 2, calls)
+        self.assertEqual(calls[0][2], "")  # already legal, but refused once
+        self.assertEqual(calls[1][2], "")
+
+    def test_busy_l3_reference_completes_with_empty_text(self):
+        reference, canonical = l3doc.validate_reference(self.l3ref(), self.c["L3_PURPOSES"])
+        self.r._insert({"msg_id": "busy", "from": "NODE_B", "from_agent": "HUMAN_A",
+                        "kind": "text"}, "ACKED", body=canonical.decode("ascii"),
+                       reason="busy; retry later", admitted=0, claim="claim-busy",
+                       l3=1, l3_kind="ref", request_id=reference["request_id"])
+        self.fake.mark_l3("busy")
+        self.fake.claims["busy"] = "claim-busy"
+        self.r.step(self.row("busy"))
+        self.assertEqual(self.fake.completed.get("busy"), "rejected")
+        self.assertEqual(self.fake.completed_texts.get("busy"), "")
+
+    def test_l3_record_failure_completes_with_empty_text(self):
+        self.fake.record_rc = 1
+        self.intake("ref")
+        self.fake.mark_l3("ref")
+        self.r.step(self.row("ref"))
+        self.assertEqual(self.fake.completed.get("ref"), "rejected")
+        self.assertEqual(self.fake.completed_texts.get("ref"), "")
+        self.assertEqual(self.r.last_error, "memory record failed")
+
+    def test_l3_thinking_crash_completes_with_an_outcome_code(self):
+        # A crash between THINKING and RECORDING leaves an L3 row; the failure
+        # completion must still be one of the five codes.
+        self.intake("ref")
+        self.fake.mark_l3("ref")
+        self.r.change(self.row("ref"), "THINKING")
+        self.r.step(self.row("ref"))
+        self.assertEqual(self.fake.completed.get("ref"), "failed")
+        self.assertEqual(self.fake.completed_texts.get("ref"), "ref_unavailable")
+
+
+class ConfigTests(unittest.TestCase):
+    """The small configuration contracts the S5d/S6 carry-over named."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def base(self, **extra):
+        env = {"A2A_DATA_DIR": str(self.root / "data"),
+               "A2A_SCOPE": "agent:NODE_A/AGENT_A",
+               "A2A_BRAIN_CMD": "BRAIN_CMD", "A2A_BRAIN_MODEL": "MODEL_A",
+               "A2A_JOB_ID": "JOB_A", "A2A_JOB_HOME": str(self.root / "jobs")}
+        env.update(extra)
+        return env
+
+    def test_memory_db_alias_and_canonical_name_wins(self):
+        c = config(self.base(A2A_MEMORY_DB="/old/memory.db"))
+        self.assertEqual(c["A2A_MEM_DB"], "/old/memory.db")
+        c = config(self.base(A2A_MEMORY_DB="/old/memory.db", A2A_MEM_DB="/new/memory.db"))
+        self.assertEqual(c["A2A_MEM_DB"], "/new/memory.db")
+
+    def test_malformed_mem_cmd_is_unevaluable_not_an_exception(self):
+        io = IO(config(self.base(A2A_MEM_CMD="'/unterminated")))
+        self.assertEqual(io.mem("scan", "--text-file", "-", text="x")[0], 2)
 
 
 class L3EvidenceTests(unittest.TestCase):

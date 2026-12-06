@@ -310,6 +310,33 @@ def pointer_sentence(outcome, request_id):
     return "Reference %s: %s" % (request_id, sentence)
 
 
+def _row_field(row, name):
+    try:
+        return row[name]
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
+def pointer_for(row):
+    """Render the pointer sentence for one journal row, at read time.
+
+    The row is an outcome receipt when l3_kind is "outcome"; its stored fields
+    are only request_id and the outcome code. Nothing is stored that could name
+    a value, and a row without a valid pair renders as empty rather than an
+    error.
+    """
+    if _row_field(row, "l3_kind") != "outcome":
+        return ""
+    request_id = _row_field(row, "request_id")
+    outcome = _row_field(row, "l3_outcome")
+    if not isinstance(request_id, str) or not REQUEST_ID_RE.match(request_id):
+        return ""
+    try:
+        return pointer_sentence(outcome, request_id)
+    except L3Error:
+        return ""
+
+
 def memory_conclusion(reference):
     """The only conclusion an L3 turn may store: ref, operation, outcome."""
     return canonical({"ref": reference["ref"], "operation": reference["operation"],

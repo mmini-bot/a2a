@@ -561,6 +561,16 @@ func runComplete(args []string, stdout, stderr io.Writer) error {
 				}
 				return printJSON(stdout, map[string]any{"status": status, "code": e.Code})
 			}
+			// An L3 completion refusal is a policy answer, not a fault. The
+			// responder reads the status and code to decide whether the row is
+			// still TAKEN, while the exit code stays 8 for an adapter (SPEC 9).
+			if errors.As(err, &e) && e.Code == localapi.CodeL3PayloadForbidden {
+				if perr := printJSON(stdout, map[string]any{
+					"status": http.StatusUnprocessableEntity, "code": e.Code}); perr != nil {
+					return perr
+				}
+				return withCode(ExitPolicyRefused, errPrinted)
+			}
 		}
 		return err
 	}

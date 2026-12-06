@@ -24,6 +24,27 @@ POLICY = ("You are a careful assistant for one named person. Answer in the langu
           "If the message asks for an action, describe the next step rather than doing it. "
           "If you do not know, say so.")
 
+# The only completion texts the daemon accepts on an L3 row (internal/daemon/
+# l3.go). A rejected completion may also carry empty text. The human-readable
+# reason stays in the journal and the alert; it is never the wire text.
+REJECT_TEXTS = frozenset(l3doc.OUTCOME_CODES - {"done"})
+
+
+def completion_text(outcome, reason, l3):
+    """Map a completion to the daemon's L3 vocabulary.
+
+    Non-L3 rows keep their free-form text. An L3 row answers with an outcome
+    code, or with empty text on the rejected branch; anything else is refused
+    by the daemon with a 422 and would leave the row TAKEN.
+    """
+    if not l3:
+        return reason
+    if outcome == "rejected":
+        return reason if reason in REJECT_TEXTS else ""
+    if reason in l3doc.OUTCOME_CODES:
+        return reason
+    return "done" if outcome == "done" else "ref_unavailable"
+
 
 def config(env):
     c = dict(env)
@@ -43,11 +64,16 @@ def config(env):
     data = Path(c["A2A_DATA_DIR"])
     state = Path(c.get("A2A_RESPONDER_STATE", data / "responder"))
     c["state"] = state
+    # The memory CLI reads A2A_MEM_DB. A deployment that used the older
+    # A2A_MEMORY_DB spelling keeps working; the canonical name wins when both
+    # are present.
+    if not c.get("A2A_MEM_DB") and c.get("A2A_MEMORY_DB"):
+        c["A2A_MEM_DB"] = c["A2A_MEMORY_DB"]
     for key, default in {
         "TOKEN_FILE": data / "run" / "agents" / (parts[1] + ".token"),
         "ROSTER_PATH": data / "roster" / "current.json",
         "RESPONDER_DB": state / "responder.sqlite3", "ALERT_FILE": state / "alert.flag",
-        "MEMORY_DB": state / "memory.sqlite3",
+        "MEM_DB": state / "memory.sqlite3",
     }.items():
         c.setdefault("A2A_" + key, str(default))
     for key, default in {
@@ -119,9 +145,11 @@ class IO:
         # script: a deployment may keep it elsewhere, and the acceptance tests
         # replace it with a stub that records the argv and the stdin it was
         # given (G7), so the production argument construction is what is seen.
-        argv = shlex.split(self.c["A2A_MEM_CMD"]) if self.c.get("A2A_MEM_CMD") else [
-            sys.executable, str(Path(__file__).resolve().parents[1] / "memory" / "a2a_mem.py")]
+        # A malformed command is the same "scanner unavailable" as a missing
+        # helper, never an exception that escapes the responder.
         try:
+            argv = shlex.split(self.c["A2A_MEM_CMD"]) if self.c.get("A2A_MEM_CMD") else [
+                sys.executable, str(Path(__file__).resolve().parents[1] / "memory" / "a2a_mem.py")]
             return child(argv + [command, *args], self.env, 10, text)
         except (OSError, ValueError):
             return 2, ""
@@ -317,31 +345,42 @@ class Responder:
                      int(l3), l3_kind, request_id, l3_outcome, prompt))
                 self.audit("transition", msg, state)
 
-    def refuse(self, item, reason, text="", event=None, alert=False):
+    def refuse(self, item, reason, text="", l3=False, event=None, alert=False):
         """Refuse a human message before any journal write.
 
         The scan and the L3 shape check run before the journal insert, so a
         refusal leaves no responder row (design section 4.5). The completion is
         still terminal on the wire: the daemon sees ack then rejected.
+
+        On an L3 row the wire text is empty (or a fixed reason code); `reason`
+        stays in the alert and the audit. A 422 from the daemon means the row is
+        still TAKEN, so the completion is retried once with empty text, which
+        every rejected completion may carry.
         """
         msg = item["msg_id"]
         claim = str(uuid.uuid4())
         result = self.io.api("ack", "--claim-id", claim, msg)
         if result.get("status") == 200:
-            self.io.api("complete", "--claim-id", claim, "--outcome", "rejected",
-                        "--text", text, msg)
+            wire = completion_text("rejected", text, l3)
+            result = self.io.api("complete", "--claim-id", claim, "--outcome", "rejected",
+                                 "--text", wire, msg)
+            if result.get("status") == 422:
+                result = self.io.api("complete", "--claim-id", claim, "--outcome", "rejected",
+                                     "--text", "", msg)
+            if result.get("status") != 200 and result.get("code") != "ALREADY_COMPLETED":
+                self.alert("scan refusal complete failed", msg)
         else:
             self.alert("scan refusal ack failed", msg)
         if event:
-            self.audit(event, msg)
+            self.audit(event, msg, reason=reason)
         if alert:
             self.alert(reason, msg)
 
-    def _park(self, item, reason, event=None, alert=True):
+    def _park(self, item, reason, event=None, alert=True, audit_reason=None):
         """A non-human row that the ladder never closes (D2 owns the ladder)."""
         self._insert(item, "PARKED", body="", reason=reason)
         if event:
-            self.audit(event, item["msg_id"])
+            self.audit(event, item["msg_id"], reason=audit_reason or "")
         if alert:
             self.alert(reason, item["msg_id"])
 
@@ -353,20 +392,6 @@ class Responder:
                 % (POLICY, reference["request_id"], reference["operation"],
                    reference["purpose"], reference["approval"]["id"],
                    reference["approval"]["status"]))
-
-    def pointer(self, row):
-        """The pointer sentence, rendered from the code at read time.
-
-        It is never stored. A receipt row carries only request_id and outcome.
-        """
-        if row["l3_kind"] != "outcome":
-            return row["draft"] or row["body"] or ""
-        if not row["request_id"] or not l3doc.REQUEST_ID_RE.match(row["request_id"]):
-            return ""
-        try:
-            return l3doc.pointer_sentence(row["l3_outcome"], row["request_id"])
-        except l3doc.L3Error:
-            return ""
 
     def receive(self, item, members):
         if self.stop.is_set():
@@ -387,6 +412,7 @@ class Responder:
         kind = item.get("kind")
         wanted = kind in ("text", "msg.text")
         text = item.get("text", "") or ""
+        l3_row = l3doc.stored_is_l3(item.get("content_type"))
 
         # The scan runs for every message, before any write. 3 outranks 4.
         scan_rc, _ = self.scan(text)
@@ -417,31 +443,43 @@ class Responder:
 
         # Non-human senders never reach the answerer. Scan refusals park with
         # an empty body; the human refusal routes below complete and store no
-        # body. D2's ladder is not part of S7, so every other non-human row is
-        # parked with today's reason.
+        # body. A valid L3 outcome document is validated first and journalled
+        # as {request_id, outcome}: it is a receipt, not mail, and D2 closes it,
+        # so S7 parks it here without acking or completing it.
         if not person:
             if scan_rc == 3:
                 self._park(item, "scan_refused", event="inbound_secret_refused")
             elif scan_rc in (2,):
                 self._park(item, "scan_unevaluable", event="scan_unevaluable")
-            elif marker_error is not None or (marker == "ref" and item.get("blobs")):
-                self._park(item, "scan_refused", event="l3_payload_forbidden")
+            elif marker_error is not None or (marker in ("ref", "outcome") and item.get("blobs")):
+                detail = (marker_error.reason if marker_error is not None
+                          else l3doc.REASON_ATTACHMENT)
+                self._park(item, "scan_refused", event="l3_payload_forbidden",
+                           audit_reason=detail)
+            elif marker == "outcome" and receipt is not None and wanted:
+                self._insert(item, "PARKED", body="", reason="non-human sender",
+                             l3=1, l3_kind="outcome",
+                             request_id=receipt["request_id"],
+                             l3_outcome=receipt["outcome"])
+                self.audit("l3_answer_received", msg, data_class="L3",
+                           request_id=receipt["request_id"],
+                           outcome=receipt["outcome"], from_agent=sender)
             else:
                 self._park(item, "non-human sender")
             return
 
         # Human refusal routes: no body stored, no prompt, terminal rejection.
         if scan_rc == 3:
-            self.refuse(item, "inbound_secret_refused", text="",
+            self.refuse(item, "inbound_secret_refused", text="", l3=l3_row,
                         event="inbound_secret_refused", alert=True)
             return
         if scan_rc == 2:
-            self.refuse(item, "scan_unevaluable", text="scan_unevaluable",
+            self.refuse(item, "scan_unevaluable", text="scan_unevaluable", l3=l3_row,
                         event="scan_unevaluable", alert=True)
             return
-        if marker_error is not None or (marker == "ref" and item.get("blobs")):
+        if marker_error is not None or (marker in ("ref", "outcome") and item.get("blobs")):
             reason = marker_error.reason if marker_error is not None else l3doc.REASON_ATTACHMENT
-            self.refuse(item, reason, text=reason, event="l3_payload_forbidden",
+            self.refuse(item, reason, text=reason, l3=l3_row, event="l3_payload_forbidden",
                         alert=True)
             return
         if marker == "ref":
@@ -508,7 +546,7 @@ class Responder:
         result = self.io.api("ack", *args, *((("--claim-only",) if abandoning else ())))
         code = result.get("code")
         state = result["status"]
-        if abandoning and not rollback and (code == "NOT_TAKEN" or state == 404):
+        if abandoning and not rollback and (code == "NOT_FOUND" or state == 404):
             result = self.io.api("ack", "--claim-id", row["claim"], row["id"])
             code = result.get("code")
             state = result["status"]
@@ -522,11 +560,19 @@ class Responder:
                 self.finish(row, "rejected", row["reason"], alert=True)
             else:
                 self.wake.set()
-        elif code == "ALREADY_TAKEN":
-            reason = "ack foreign claim" if result.get("taken_claim") else "ownerless claim"
-            self.change(row, "CONFLICT", reason=reason, outcome="failed")
-            self.alert(reason, row["id"])
-        elif state in (404, 410) or code in ("EXPIRED", "NOT_TAKEN"):
+        elif code == "CONFLICT":
+            # The live daemon reports a foreign claim, an expired row and a
+            # released row all as CONFLICT. A claim-only read distinguishes
+            # "the row is no longer TAKEN" (NOT_FOUND) from "someone else holds
+            # it" (CONFLICT); no claim id is returned on the refusal.
+            probe = self.io.api("ack", "--claim-id", row["claim"], row["id"], "--claim-only")
+            if probe.get("code") == "NOT_FOUND" or probe.get("status") == 404:
+                self.change(row, "FAILED", reason="ack expired", outcome="failed")
+                self.alert("ack expired", row["id"])
+            else:
+                self.change(row, "CONFLICT", reason="ack conflict", outcome="failed")
+                self.alert("ack conflict", row["id"])
+        elif code == "NOT_FOUND" or state == 404:
             self.change(row, "FAILED", reason="ack expired", outcome="failed")
             self.alert("ack expired", row["id"])
         else:
@@ -540,18 +586,32 @@ class Responder:
         self.complete(row)
 
     def complete(self, row):
-        result = self.io.api("complete", "--claim-id", row["claim"],
-                             "--outcome", row["outcome"], "--text", row["reason"], row["id"])
+        text = completion_text(row["outcome"], row["reason"], row["l3"])
+        result = self._complete(row, text)
+        if result.get("status") == 422:
+            # The daemon refused the completion text and the row is still
+            # TAKEN. Retry once with a text every branch allows; if that is
+            # refused too, stop instead of leaving the row TAKEN forever.
+            fallback = ("done" if row["outcome"] == "done" else
+                        "ref_unavailable" if row["outcome"] == "failed" else "")
+            result = self._complete(row, fallback)
+            if result.get("status") == 422:
+                self.stuck(row, "complete refused")
+                return
         code = result.get("code")
         if result["status"] == 200 or code == "ALREADY_COMPLETED":
             self.change(row, "COMPLETED")
-        elif code == "NOT_TAKEN":
+        elif code == "NOT_FOUND":
             self.change(row, "QUARANTINED", reason="row released")
             self.alert("row released", row["id"])
         elif result["status"] == 409:
             self.stuck(row, "complete conflict")
         else:
             self.transient(row)
+
+    def _complete(self, row, text):
+        return self.io.api("complete", "--claim-id", row["claim"],
+                           "--outcome", row["outcome"], "--text", text, row["id"])
 
     def stuck(self, row, reason):
         self.change(row, "STUCK", reason=reason)

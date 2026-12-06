@@ -814,8 +814,10 @@ func TestSendNonL3Unchanged(t *testing.T) {
 
 // 19 (direct-daemon half). A caller that skips MCP and posts to apiSend is
 // still validated: the guard is a client-side authorisation, not the boundary.
-// This is the half of test 19 that keeps the round trip from passing on the
-// responder alone.
+// The bypass is exercised with the outcome document itself, not only prose:
+// an outcome marker on a new message, an outcome document with an extra
+// member, and an invalid outcome code are all refused before a row exists,
+// while the valid reply is accepted with the outcome marker.
 func TestS7DirectDaemonL3SendIsValidated(t *testing.T) {
 	a, _ := l3Cluster(t)
 	_, err := sendL3(t, a, localapi.SendRequest{
@@ -823,4 +825,55 @@ func TestS7DirectDaemonL3SendIsValidated(t *testing.T) {
 	})
 	wantRefusal(t, err, "L3_PAYLOAD_FORBIDDEN")
 	noRowQueued(t, a)
+
+	// An outcome document is a reply by role. Posting it as a new message,
+	// with the outcome marker, is the document-level bypass attempt.
+	_, err = sendL3(t, a, localapi.SendRequest{
+		To: "b", Kind: "msg.text", ContentType: l3scan.MediaOutcome,
+		Text: outcomeBody("ARCH-342", "done"),
+	})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	noRowQueued(t, a)
+	if evs := auditEvents(t, a.dataDir, "l3_payload_forbidden"); len(evs) == 0 ||
+		evs[len(evs)-1]["reason"] != l3scan.ReasonReplyRole {
+		t.Fatalf("the new-message outcome was not refused as a reply-role mismatch: %v", evs)
+	}
+
+	// A real reply is the only place an outcome document is valid. The parent
+	// is a reference this node sent, so the child inherits the L3 class.
+	parent, err := sendL3(t, a, localapi.SendRequest{To: "b", DataClass: "L3", Text: refBody()})
+	if err != nil {
+		t.Fatalf("the parent reference was refused: %v", err)
+	}
+	withProse := `{"schema":"a2a.l3-outcome/1","request_id":"ARCH-342","outcome":"done","note":"all finished"}`
+	_, err = sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: parent.MsgID, Text: withProse})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	if evs := auditEvents(t, a.dataDir, "l3_payload_forbidden"); len(evs) == 0 ||
+		evs[len(evs)-1]["reason"] != l3scan.ReasonUnknownKey {
+		t.Fatalf("the outcome document with an extra member was not refused as unknown_key: %v", evs)
+	}
+	// An outcome code outside the enum is refused on the same path.
+	_, err = sendL3(t, a, localapi.SendRequest{
+		To: "b", InReplyTo: parent.MsgID,
+		Text: `{"schema":"a2a.l3-outcome/1","request_id":"ARCH-342","outcome":"maybe"}`,
+	})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	// The valid document is accepted and the transport forces the marker.
+	resp, err := sendL3(t, a, localapi.SendRequest{
+		To: "b", InReplyTo: parent.MsgID, Text: outcomeBody("ARCH-342", "done"),
+	})
+	if err != nil {
+		t.Fatalf("a valid outcome reply was refused: %v", err)
+	}
+	out, ok := a.st.GetOut(resp.MsgID)
+	if !ok {
+		t.Fatal("the accepted outcome reply has no outbox row")
+	}
+	e, err := envelope.Parse(out.Envelope)
+	if err != nil || e.Payload == nil || e.Payload.ContentType != l3scan.MediaOutcome {
+		t.Fatalf("the outcome marker was not forced: %+v", e)
+	}
+	if got := auditEvents(t, a.dataDir, "l3_answer_sent"); len(got) != 1 || got[0]["outcome"] != "done" {
+		t.Fatalf("outcome acceptance not audited: %v", got)
+	}
 }

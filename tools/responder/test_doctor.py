@@ -37,7 +37,8 @@ if command == "whoami":
 if command == "inbox":
     if os.environ.get("A2A_STUB_INBOX", "ok") != "ok":
         sys.exit(1)
-    print(json.dumps({{"messages": []}}))
+    rows = json.loads(os.environ.get("A2A_STUB_INBOX_ROWS", "[]"))
+    print(json.dumps({{"messages": rows}}))
     sys.exit(0)
 sys.exit(2)
 '''
@@ -128,6 +129,13 @@ class DoctorCLITests(unittest.TestCase):
                 self.assertEqual(code, want_exit, "%s: exit %d (%s)" % (name, code, body))
                 for field, value in want.items():
                     self.assertEqual(body.get(field), value, "%s: %s" % (name, body))
+
+        with self.subTest("taken-state"):
+            rows = [{"msg_id": "m1", "state": "TAKEN"},
+                    {"msg_id": "m2", "state": "AVAILABLE"}]
+            code, body = self.doctor(A2A_STUB_INBOX_ROWS=json.dumps(rows))
+            self.assertEqual(code, 0, body)
+            self.assertEqual(body.get("taken"), ["m1"], body)
 
         with self.subTest("roster-missing"):
             self.write_roster(fresh=True, missing=True)
