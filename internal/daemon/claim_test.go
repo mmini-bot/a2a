@@ -98,6 +98,10 @@ func TestCompletePreClaimTakenRow(t *testing.T) {
 		if got := receiptRowsFor(b, "m-preclaim-foreign"); got != 0 {
 			t.Fatalf("foreign TAKEN row queued %d receipts, want 0", got)
 		}
+		row, _ := b.st.FindIn("m-preclaim-foreign")
+		if row == nil || row.State != envelope.RxTaken || row.TakenBy != "other-agent" || row.Outcome != "" {
+			t.Fatalf("a refused complete changed the foreign row: %+v", row)
+		}
 	})
 
 	t.Run("wrong-claim-is-refused", func(t *testing.T) {
@@ -114,6 +118,11 @@ func TestCompletePreClaimTakenRow(t *testing.T) {
 		}
 		if got := receiptRowsFor(b, "m-preclaim-wrong-claim"); got != 0 {
 			t.Fatalf("wrong claim queued %d receipts, want 0", got)
+		}
+		row, _ := b.st.FindIn("m-preclaim-wrong-claim")
+		if row == nil || row.State != envelope.RxTaken || row.TakenBy != "responder" ||
+			row.TakenClaim != held || row.Outcome != "" {
+			t.Fatalf("a refused complete changed the wrong-claim row: %+v", row)
 		}
 	})
 

@@ -129,15 +129,16 @@ func TestStatusIdemIsScopedToTheBearer(t *testing.T) {
 		token string
 		query string
 		want  int
+		msgID string
 		reply string
 	}{
-		{"operator-own-idem", opTok, "idem=key-op", 200, "in-out-op"},
-		{"agent-own-idem", alpha, "idem=key-alpha", 200, "in-out-alpha"},
-		{"agent-beta-own-idem", beta, "idem=key-beta", 200, "in-out-beta"},
-		{"human-bearer", human, "idem=key-op", 403, ""},
-		{"both-selectors", opTok, "msg_id=out-op&idem=key-op", 400, ""},
-		{"neither-selector", opTok, "", 400, ""},
-		{"unknown-key", opTok, "idem=key-unknown", 404, ""},
+		{"operator-own-idem", opTok, "idem=key-op", 200, "out-op", "in-out-op"},
+		{"agent-own-idem", alpha, "idem=key-alpha", 200, "out-alpha", "in-out-alpha"},
+		{"agent-beta-own-idem", beta, "idem=key-beta", 200, "out-beta", "in-out-beta"},
+		{"human-bearer", human, "idem=key-op", 403, "", ""},
+		{"both-selectors", opTok, "msg_id=out-op&idem=key-op", 400, "", ""},
+		{"neither-selector", opTok, "", 400, "", ""},
+		{"unknown-key", opTok, "idem=key-nobody-sent", 404, "", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -145,11 +146,10 @@ func TestStatusIdemIsScopedToTheBearer(t *testing.T) {
 			if code != tc.want {
 				t.Fatalf("status %s: HTTP %d (%v), want %d", tc.name, code, body, tc.want)
 			}
-			if tc.reply != "" && body["reply_to"] != tc.reply {
-				t.Fatalf("status %s reply_to = %q, want %q", tc.name, body["reply_to"], tc.reply)
-			}
-			if tc.want == 200 && body["msg_id"] == "" {
-				t.Fatalf("status %s answered 200 without a msg_id: %v", tc.name, body)
+			// The exact row: a constant id or another row's id is not an answer.
+			if body["msg_id"] != tc.msgID || body["reply_to"] != tc.reply {
+				t.Fatalf("status %s = msg_id %q reply_to %q, want %q %q",
+					tc.name, body["msg_id"], body["reply_to"], tc.msgID, tc.reply)
 			}
 		})
 	}
@@ -159,8 +159,10 @@ func TestStatusIdemIsScopedToTheBearer(t *testing.T) {
 	// caller that the key exists. The lookup hides the foreign row, so this is
 	// the propagation check on top of the handler's own 403 below.
 	t.Run("no-existence-oracle", func(t *testing.T) {
+		// Same bearer on both sides: a non-operator must not be able to tell
+		// "exists but not yours" from "does not exist".
 		fc, foreign := rawCall(alpha, "idem=key-beta")
-		uc, unknown := rawCall(opTok, "idem=key-unknown")
+		uc, unknown := rawCall(alpha, "idem=key-nobody-sent")
 		if fc != uc || !bytes.Equal(foreign, unknown) {
 			t.Fatalf("foreign key answers %d %s, unknown answers %d %s", fc, foreign, uc, unknown)
 		}
@@ -208,7 +210,7 @@ func TestStatusIdemIsScopedToTheBearer(t *testing.T) {
 
 	t.Run("daemon-no-existence-oracle", func(t *testing.T) {
 		fc, foreign := localCall(alpha, "key-beta")
-		uc, unknown := localCall(opTok, "key-unknown")
+		uc, unknown := localCall(alpha, "key-nobody-sent")
 		if fc != uc || !bytes.Equal(foreign, unknown) {
 			t.Fatalf("foreign key answers %d %s, unknown answers %d %s", fc, foreign, uc, unknown)
 		}
@@ -229,6 +231,11 @@ func TestStatusIdemIsScopedToTheBearer(t *testing.T) {
 		localapi.ResponderStatus(auth, forward)(rec, req)
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("a foreign row handed to the handler: HTTP %d, want 403", rec.Code)
+		}
+		// Refused means not echoed: neither the row id nor its binding may
+		// appear in the body.
+		if body := rec.Body.String(); strings.Contains(body, "out-beta") || strings.Contains(body, "in-out-beta") {
+			t.Fatalf("the 403 body leaks the foreign row: %s", body)
 		}
 	})
 }
@@ -261,12 +268,13 @@ func fakeSignedPlain(t *testing.T, from, to *wireNode, fromAgent string, key ed2
 	return raw
 }
 
-// countNonRejectedRows counts every stored inbound row a consumer could see,
-// including rows the inbox projection would show for another peer. A refusal
-// that merely hides a row instead of rejecting it still fails this.
+// countNonRejectedRows counts every stored inbound row that is not a refusal,
+// including rows an inbox projection would hide (wrong recipient, stale, not
+// AVAILABLE). It reads the store unfiltered: a refusal that merely hides a row
+// instead of rejecting it still fails this.
 func countNonRejectedRows(n *wireNode) int {
 	count := 0
-	for _, r := range n.st.ListIn(opview.InboxFilter("", true, time.Now())) {
+	for _, r := range n.st.ListIn(func(*store.InRecord) bool { return true }) {
 		if !r.Rejected {
 			count++
 		}

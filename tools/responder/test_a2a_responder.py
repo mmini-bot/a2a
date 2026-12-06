@@ -810,6 +810,18 @@ class FoundMatrixTests(unittest.TestCase):
              dict(send_ok, reply_to="in-2"), None, False, False),
             ("status-match",
              send_ok, {"status": 200, "msg_id": "answer-1", "reply_to": "in-1"}, True, True),
+            # Reachable negative shapes: the live 404 carries neither field,
+            # and a 200 without reply_to is the send-without-binding shape.
+            ("status-404-live-shape",
+             send_ok, {"status": 404}, False, True),
+            ("status-200-no-reply-to",
+             send_ok, {"status": 200, "msg_id": "answer-1"}, False, True),
+            ("status-200-empty-reply-to",
+             send_ok, {"status": 200, "msg_id": "answer-1", "reply_to": ""}, False, True),
+            # The binding is the row id, not the answer's own message id: an
+            # answer whose msg_id differs is still the answer to this row.
+            ("status-200-other-msg-id",
+             send_ok, {"status": 200, "msg_id": "answer-9", "reply_to": "in-1"}, True, True),
             # The non-200 rows carry a reply_to that *would* match. Only the
             # status code can make these false, so deleting that check turns
             # the rows red instead of leaving them green on the binding alone.
@@ -832,6 +844,9 @@ class FoundMatrixTests(unittest.TestCase):
                 self.assertEqual(bool(status_queries), consulted,
                                  "%s: status consulted=%s" % (name, bool(status_queries)))
                 if consulted:
-                    self.assertEqual(status_queries[0][1][-1], "key-1",
+                    args = status_queries[0][1]
+                    self.assertIn("--idem", args,
+                                  "%s: status was not asked with the idem selector: %r" % (name, args))
+                    self.assertEqual(args[args.index("--idem") + 1], "key-1",
                                      "%s: status was not asked for the row's idempotency key" % name)
         self.fake.status_override = None

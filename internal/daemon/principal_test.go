@@ -246,7 +246,12 @@ func TestHumanPrincipalSignatureMatrix(t *testing.T) {
 			if row, ok := b.st.FindIn(e.MsgID); ok && !row.Rejected {
 				t.Fatalf("the store holds an unreadable, non-rejected row for a refused envelope: %+v", row)
 			}
-			if got := receiptRows(b, e.MsgID); got != 0 {
+			// Counts are queue-wide and store-wide: a receipt queued under
+			// another id, or a row the projection hides, is still a row.
+			if got := countNonRejectedRows(b); got != 0 {
+				t.Fatalf("refused envelope left %d stored, non-rejected rows, want 0", got)
+			}
+			if got := totalReceiptRows(b); got != 0 {
 				t.Fatalf("refused envelope queued %d receipts, want 0", got)
 			}
 			if got := peerMsgsRx(b, a.cfg.NodeID); got != 0 {
@@ -279,6 +284,12 @@ func TestAmbiguousPrincipalIsAudited(t *testing.T) {
 	}
 	if row, ok := b.st.FindIn(e.MsgID); ok && !row.Rejected {
 		t.Fatalf("the ambiguous envelope is stored as a deliverable row: %+v", row)
+	}
+	if got := countNonRejectedRows(b); got != 0 {
+		t.Fatalf("the ambiguous envelope left %d stored, non-rejected rows, want 0", got)
+	}
+	if got := totalReceiptRows(b); got != 0 {
+		t.Fatalf("the ambiguous envelope queued %d receipts, want 0", got)
 	}
 
 	rawAudit, err := os.ReadFile(filepath.Join(b.dir, "log", "audit.log"))

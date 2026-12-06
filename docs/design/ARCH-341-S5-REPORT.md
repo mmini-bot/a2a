@@ -72,16 +72,16 @@ cd tools/responder && python3 -m unittest test_a2a_responder test_doctor
 
 ```
 go test ./test/acceptance -count=1 -timeout 900s
+  --- FAIL: TestT5NoThirdParty   (A2A_PCAP unset; needs root to capture)
+  FAIL github.com/mmini-bot/a2a/test/acceptance 306.857s
 ```
 
-- `TestT5NoThirdParty` fails because `A2A_PCAP` is unset: the scenario runs, the
-  capture needs root. Same as S4.
-- `TestCeremonyWithoutARosterSaysItSawNone` failed in the first full run: the
-  ceremony's own cleanup asked a daemon to stop and it was still running 5 s
-  later (`batch27_test.go:191`), which kept the workspace. Rerun alone:
-  `go test ./test/acceptance -run TestCeremonyWithoutARosterSaysItSawNone
-  -count=1` → `ok 28.856s`. The first failure was resource contention from the
-  concurrent unit run, not a code difference; it is recorded rather than hidden.
+Every other scenario passes, including `TestCeremonyWithoutARosterSaysItSawNone`.
+That test failed once earlier while the unit suites ran concurrently: its own
+cleanup asked a daemon to stop and it was still running 5 s later
+(`batch27_test.go:191`), which kept the workspace. Rerun alone it passed in
+28.856 s; the failure was contention, not a code difference, and is recorded
+rather than hidden.
 
 ## 3. Production defects exposed (not fixed, not weakened)
 
@@ -161,7 +161,7 @@ Each mutation was applied locally, the named test run, and the file restored;
 | G4a human | drop the operator/agent kind gate in `ResponderStatus` | `human-bearer` answers 404, not 403 |
 | G4a handler | drop the row-sender check in `ResponderStatus` | `handler-scope-check-403` answers 200 |
 | G4b | parse with `encoding/json` instead of `jcs.Unmarshal` | duplicate/unknown member read as `bad_signature` |
-| G5 | make `found()` accept any status row | `direct-mismatch`, `status-mismatch` fail |
+| G5 | make `found()` accept any status row | `direct-mismatch`, `status-mismatch`, `status-200-no-reply-to` fail |
 | G6 scope | make the identity field always `ok` | `scope-mismatch` fails |
 | G6 job | swallow the job read error as `cron_disabled=True` | `job-unreadable`, `job-invalid-json` fail |
 
@@ -195,7 +195,31 @@ being acted on.
 
 ### Round 2
 
-(see §6.1)
+Both reviewers rejected again, with mostly new points; all were adopted.
+
+- **Claude 1 / Codex 1**: `countNonRejectedRows` read through `opview.InboxFilter`,
+  which already drops rejected rows, so it could not see a hidden row. Fixed:
+  the count now reads the store with a match-all predicate, and the same
+  unfiltered count plus the whole receipt queue are used for G1 and G2 refusals.
+- **Claude 2 / Codex 2**: the oracle rows compared a foreign key read by alpha
+  with an unknown key read by the operator, so an agent-specific leak could
+  pass. Fixed: both keys are read by alpha on both surfaces.
+- **Claude 3**: the handler's success rows accepted any non-empty `msg_id`.
+  Fixed: the exact id is asserted.
+- **Claude 4 / Codex 3**: G5 replaced reachable failure shapes with fabricated
+  ones. Fixed: the reachable rows (404 with no fields, 200 without `reply_to`,
+  200 with an empty `reply_to`) sit beside the probes, plus a 200 whose
+  `msg_id` differs but whose binding matches.
+- **Claude 5 / Codex 5**: the selector check only looked at the last argument.
+  Fixed: `--idem` and its value are both asserted.
+- **Claude 4 (G3/G4a state)**: the refusal rows asserted only the status code.
+  Fixed: the G3 controls now require the row to stay TAKEN with its owner, claim
+  and empty outcome; the 403 body must not contain the foreign row or its
+  binding.
+- **Codex 6** (G2 must require a stored rejected row): not adopted. The design's
+  G2 row says "no row"; requiring the dedupe row would assert the opposite. The
+  test requires any stored row to be `Rejected` and the store to hold no
+  non-rejected row, which is the strongest reading consistent with the design.
 
 ## 7. Limits of this slice
 
