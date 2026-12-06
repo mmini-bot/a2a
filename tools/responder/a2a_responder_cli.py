@@ -9,6 +9,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 
 from a2a_responder import IO, Responder, config, roster
 
@@ -67,18 +68,15 @@ def main(argv=None):
                 db.close()
             print(json.dumps(rows, indent=2, sort_keys=True))
             return 0
-        responder = Responder(c)
-        if args.command == "run":
-            responder.run()
-        elif args.command == "doctor":
+        if args.command == "doctor":
             io = IO(c)
             identity = io.api("whoami")
             try:
-                roster(c["A2A_ROSTER_PATH"], c["ROSTER_MAX_AGE"], responder.now())
+                roster(c["A2A_ROSTER_PATH"], c["ROSTER_MAX_AGE"], time.time())
                 roster_ok = True
             except (OSError, ValueError, TypeError, AttributeError, KeyError):
                 roster_ok = False
-            inbox = io.api("inbox", "--wait", "0")
+            inbox = io.api("inbox")
             rows = inbox.get("rows", []) if inbox.get("status") == 200 else []
             ownerless = [row.get("msg_id") for row in rows
                          if row.get("state") == "TAKEN" and not row.get("taken_claim")]
@@ -97,6 +95,9 @@ def main(argv=None):
             print(json.dumps(result, sort_keys=True))
             return 0 if all((result["identity"] == "ok", result["roster"] == "ok",
                              result["inbox"] == "ok", result["cron_disabled"])) else 1
+        responder = Responder(c)
+        if args.command == "run":
+            responder.run()
         elif args.command == "dismiss":
             responder.dismiss(args.msg_id, args.reason)
         elif args.command == "rollback":
