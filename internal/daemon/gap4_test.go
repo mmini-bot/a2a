@@ -1,0 +1,278 @@
+package daemon
+
+// ARCH-341 gap 4, both halves.
+//
+// 4a TestStatusIdemIsScopedToTheBearer: the responder status surface refuses a
+// human bearer, refuses an ambiguous query, and resolves an idempotency key only
+// for the principal that sent it - a foreign key is "missing", not "forbidden",
+// so the surface is not an existence oracle. The lookup is the daemon's own
+// rule (apiStatus): a non-operator sees only the rows it sent. The same keys are
+// read through the real /local/v1/status door so the handler contract and the
+// daemon contract are checked together.
+//
+// 4b TestMalformedEnvelopeCorpus: every malformed class the design names is
+// refused at its stated stage, writes no readable row, queues no receipt and
+// leaves msgs_rx alone.
+
+import (
+	"crypto/ed25519"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mmini-bot/a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/opview"
+	"github.com/mmini-bot/a2a/internal/store"
+)
+
+// responderIdentityFor maps a bearer scope to the identity the responder
+// status handler sees, with the same operator naming the daemon's whoami uses.
+func responderIdentityFor(p agenttok.Scope) localapi.ResponderIdentity {
+	kind := string(p.Kind)
+	if p.IsOperator() {
+		kind = "operator"
+	}
+	return localapi.ResponderIdentity{Scope: p.Principal(), Kind: kind, Node: p.Node(), Agent: p.Actor()}
+}
+
+// daemonIdemLookup is the daemon's idempotency lookup rule, the one apiStatus
+// applies: find the row, then hide it from any non-operator caller that did not
+// send it (404, not 403). It is the lookup the responder status handler is
+// documented to be given; the test writes real outbox rows and reads them
+// through this function so the handler is not tested against invented data.
+func daemonIdemLookup(n *reachNode) localapi.ResponderLookup {
+	return func(_ *http.Request, caller localapi.ResponderIdentity, _, idem string) (localapi.ResponderStatusRow, error) {
+		if idem == "" {
+			return localapi.ResponderStatusRow{}, localapi.ErrResponderStatusMissing
+		}
+		o, ok := n.st.FindOutByIdem(idem)
+		if !ok {
+			return localapi.ResponderStatusRow{}, localapi.ErrResponderStatusMissing
+		}
+		if caller.Kind != "operator" && o.FromAgent != caller.Agent {
+			return localapi.ResponderStatusRow{}, localapi.ErrResponderStatusMissing
+		}
+		var env struct {
+			InReplyTo string `json:"in_reply_to"`
+		}
+		if err := json.Unmarshal(o.Envelope, &env); err != nil || env.InReplyTo == "" {
+			return localapi.ResponderStatusRow{}, localapi.ErrResponderStatusMissing
+		}
+		return localapi.ResponderStatusRow{ID: o.MsgID, Sender: o.FromAgent,
+			SenderNode: n.cfg.NodeID, ReplyTo: env.InReplyTo}, nil
+	}
+}
+
+func putIdemRow(t *testing.T, n *reachNode, msgID, fromAgent, key string) {
+	t.Helper()
+	if err := n.st.PutOut(&store.OutRecord{MsgID: msgID, Peer: "a", Kind: envelope.KindText,
+		FromAgent: fromAgent, IdempotencyKey: key, State: envelope.Accepted,
+		Envelope:  []byte(`{"msg_id":"` + msgID + `","in_reply_to":"in-` + msgID + `"}`),
+		CreatedAt: "2026-01-01T00:00:00Z", Deadline: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStatusIdemIsScopedToTheBearer(t *testing.T) {
+	_, b := batch5Cluster(t)
+	alpha := mintFor(t, b, agenttok.Scope{Kind: agenttok.KindAgent, ID: b.cfg.NodeID + "/alpha"})
+	beta := mintFor(t, b, agenttok.Scope{Kind: agenttok.KindAgent, ID: b.cfg.NodeID + "/beta"})
+	human := mintFor(t, b, agenttok.Scope{Kind: agenttok.KindHuman, ID: "mark"})
+	opTok := readTokenFile(t, b.dataDir+"/run/api.token")
+
+	putIdemRow(t, b, "out-op", agenttok.OperatorAgent, "key-op")
+	putIdemRow(t, b, "out-alpha", "alpha", "key-alpha")
+	putIdemRow(t, b, "out-beta", "beta", "key-beta")
+
+	auth := func(r *http.Request) (localapi.ResponderIdentity, bool) {
+		p, ok := b.agents.Scope(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		if !ok {
+			return localapi.ResponderIdentity{}, false
+		}
+		return responderIdentityFor(p), true
+	}
+	status := localapi.ResponderStatus(auth, daemonIdemLookup(b))
+
+	call := func(tok, query string) (int, map[string]string) {
+		req := httptest.NewRequest(http.MethodGet, "/status?"+query, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		status(rec, req)
+		var body map[string]string
+		_ = json.Unmarshal(rec.Body.Bytes(), &body)
+		return rec.Code, body
+	}
+
+	cases := []struct {
+		name  string
+		token string
+		query string
+		want  int
+		reply string
+	}{
+		{"operator-own-idem", opTok, "idem=key-op", 200, "in-out-op"},
+		{"agent-own-idem", alpha, "idem=key-alpha", 200, "in-out-alpha"},
+		{"agent-beta-own-idem", beta, "idem=key-beta", 200, "in-out-beta"},
+		{"agent-foreign-idem", alpha, "idem=key-beta", 404, ""},
+		{"human-bearer", human, "idem=key-op", 403, ""},
+		{"both-selectors", opTok, "msg_id=out-op&idem=key-op", 400, ""},
+		{"neither-selector", opTok, "", 400, ""},
+		{"unknown-key", opTok, "idem=key-unknown", 404, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, body := call(tc.token, tc.query)
+			if code != tc.want {
+				t.Fatalf("status %s: HTTP %d (%v), want %d", tc.name, code, body, tc.want)
+			}
+			if tc.reply != "" && body["reply_to"] != tc.reply {
+				t.Fatalf("status %s reply_to = %q, want %q", tc.name, body["reply_to"], tc.reply)
+			}
+			if tc.want == 200 && body["msg_id"] == "" {
+				t.Fatalf("status %s answered 200 without a msg_id: %v", tc.name, body)
+			}
+		})
+	}
+
+	// The same rules through the real local API door: the CLI and the responder
+	// resolve these keys with GET /local/v1/status, not with the handler above.
+	for _, tc := range []struct {
+		name, token, key string
+		want             int
+		msgID, replyTo   string
+	}{
+		{"operator-own", opTok, "key-op", 200, "out-op", "in-out-op"},
+		{"agent-own", alpha, "key-alpha", 200, "out-alpha", "in-out-alpha"},
+		{"agent-foreign", alpha, "key-beta", 404, "", ""},
+		{"unknown", opTok, "key-unknown", 404, "", ""},
+	} {
+		t.Run("daemon-"+tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/local/v1/status?idem="+tc.key, nil)
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+			rec := httptest.NewRecorder()
+			b.local(b.apiStatus)(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("local status %s: HTTP %d (%s)", tc.name, rec.Code, rec.Body.String())
+			}
+			var got localapi.IdemStatus
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Status != tc.want {
+				t.Fatalf("local status %s = %d (%s), want %d", tc.name, got.Status, rec.Body.String(), tc.want)
+			}
+			// found() depends on these two fields: without reply_to the
+			// responder cannot prove the row answers this message.
+			if got.MsgID != tc.msgID || got.ReplyTo != tc.replyTo {
+				t.Fatalf("local status %s = msg_id %q reply_to %q, want %q %q",
+					tc.name, got.MsgID, got.ReplyTo, tc.msgID, tc.replyTo)
+			}
+		})
+	}
+}
+
+// fakeSignedPlain builds and signs one envelope with an arbitrary plaintext, so
+// the corpus can include a payload that is over the inline limit.
+func fakeSignedPlain(t *testing.T, from, to *wireNode, fromAgent string, key ed25519.PrivateKey, plain []byte) []byte {
+	t.Helper()
+	target, ok := from.rosterNode(to.cfg.NodeID)
+	if !ok {
+		t.Fatalf("%s is not in %s's roster", to.cfg.NodeID, from.cfg.NodeID)
+	}
+	encPub, err := identity.ParseEncKey(target.EncKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := envelope.Seal(plain, "text/plain; charset=utf-8", encPub, identity.Fingerprint(encPub.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := envelope.Envelope{V: envelope.Version, MsgID: ids.UUIDv7(), From: from.cfg.NodeID, FromAgent: fromAgent,
+		To: to.cfg.NodeID, Kind: envelope.KindText, CreatedAt: ids.Now(),
+		Deadline: ids.Format(time.Now().Add(time.Hour)), RosterSeq: from.rs.Seq(),
+		Payload: p, PayloadHash: envelope.PayloadHash(plain)}
+	e.KeyID = identity.Fingerprint(key.Public().(ed25519.PublicKey))
+	raw, err := envelope.Sign(&e, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestMalformedEnvelopeCorpus(t *testing.T) {
+	a, b, _, _ := newWirePair(t)
+	valid := fakeSignedPlain(t, a, b, "", a.keys.Sign, []byte("a valid body"))
+	e, err := envelope.Parse(valid)
+	if err != nil {
+		t.Fatalf("the reference envelope does not parse: %v", err)
+	}
+	msgLine := `"msg_id":"` + e.MsgID + `"`
+	text := string(valid)
+	withDuplicateMember := strings.Replace(text, msgLine, msgLine+","+msgLine, 1)
+	withUnknownMember := strings.Replace(text, "{", `{"note":"x",`, 1)
+	withWrongMsgIDType := strings.Replace(text, msgLine, `"msg_id":7`, 1)
+	sigAt := strings.Index(text, `"sig":"`)
+	invalidSig := text
+	if sigAt >= 0 {
+		end := strings.Index(text[sigAt+len(`"sig":"`):], `"`)
+		invalidSig = text[:sigAt] + `"sig":"!!!not-base64!!!"` + text[sigAt+len(`"sig":"`)+end+1:]
+	}
+
+	fixtures := []struct {
+		name    string
+		stage   string
+		raw     []byte
+		reasons []string
+	}{
+		{"truncated", "decode", []byte(text[:len(text)/2]), []string{"malformed_envelope"}},
+		{"duplicate-member", "decode", []byte(withDuplicateMember), []string{"malformed_envelope"}},
+		{"unknown-member", "decode", []byte(withUnknownMember), []string{"malformed_envelope"}},
+		{"wrong-msg_id-type", "decode", []byte(withWrongMsgIDType), []string{"malformed_envelope"}},
+		{"empty", "decode", []byte{}, []string{"malformed_envelope"}},
+		{"trailing-bytes", "decode", []byte(text + " x"), []string{"malformed_envelope"}},
+		{"invalid-base64-sig", "signature", []byte(invalidSig), []string{"bad_signature", "unknown_key_id"}},
+		{"oversized-body", "size", fakeSignedPlain(t, a, b, "", a.keys.Sign,
+			make([]byte, envelope.MaxInlinePayload+1)), []string{"malformed_envelope", "payload_too_large", "oversized_body"}},
+	}
+
+	for _, f := range fixtures {
+		t.Run(f.name, func(t *testing.T) {
+			beforeVisible := len(b.st.ListIn(opview.InboxFilter("", true, time.Now())))
+			beforeRx := peerMsgsRx(b, a.cfg.NodeID)
+
+			ans := b.acceptInbound(a.cfg.NodeID, envelope.Wrapper{Attempt: 1, Envelope: f.raw}, pathPushedByPeer)
+
+			if ans.Status != store.AnswerRejected {
+				t.Fatalf("%s (%s stage): answer %q reason %q, want rejected", f.name, f.stage, ans.Status, ans.Reason)
+			}
+			okReason := false
+			for _, want := range f.reasons {
+				okReason = okReason || ans.Reason == want
+			}
+			if !okReason {
+				t.Fatalf("%s (%s stage): reason %q, want one of %v", f.name, f.stage, ans.Reason, f.reasons)
+			}
+			if got := len(b.st.ListIn(opview.InboxFilter("", true, time.Now()))); got != beforeVisible {
+				t.Fatalf("%s left %d readable rows, want %d (none new)", f.name, got, beforeVisible)
+			}
+			if id := ans.MsgID; id != "" {
+				if row, ok := b.st.FindIn(id); ok && !row.Rejected {
+					t.Fatalf("%s stored an unreadable, non-rejected row: %+v", f.name, row)
+				}
+				if got := receiptRows(b, id); got != 0 {
+					t.Fatalf("%s queued %d receipts, want 0", f.name, got)
+				}
+			}
+			if got := peerMsgsRx(b, a.cfg.NodeID); got != beforeRx {
+				t.Fatalf("%s moved msgs_rx from %d to %d", f.name, beforeRx, got)
+			}
+		})
+	}
+}
