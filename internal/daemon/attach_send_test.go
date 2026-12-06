@@ -117,3 +117,66 @@ func TestSendL3AttachDataRefusedBeforeRead(t *testing.T) {
 
 // The wire body must actually be the bytes: a response that echoed a path
 // would make the test above pass while the daemon opened something else.
+
+func TestSendAttachPathHardlinkIsRefused(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("A2A_ATTACH_ROOT", root)
+	a, _ := l3Cluster(t)
+	body := filepath.Join(root, "note.txt")
+	if err := os.WriteFile(body, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "linked.txt")
+	if err := os.Link(body, link); err != nil {
+		t.Fatal(err)
+	}
+	_, err := sendL3(t, a, localapi.SendRequest{To: "b", Kind: "file", Attach: link})
+	wantRefusal(t, err, localapi.CodeAttachDenied)
+}
+
+func TestSendAttachPathDotDotIsRefused(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("A2A_ATTACH_ROOT", root)
+	a, _ := l3Cluster(t)
+	if err := os.WriteFile(filepath.Join(root, "note.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// filepath.Join would clean the .., so build the string by hand.
+	raw := root + "/../" + filepath.Base(root) + "/note.txt"
+	_, err := sendL3(t, a, localapi.SendRequest{To: "b", Kind: "file", Attach: raw})
+	wantRefusal(t, err, localapi.CodeAttachDenied)
+}
+
+func TestSendAttachDataInvalidBase64Refused(t *testing.T) {
+	a, _ := l3Cluster(t)
+	_, err := sendL3(t, a, localapi.SendRequest{To: "b", Kind: "file", AttachData: "!!!"})
+	wantRefusal(t, err, localapi.CodeBadRequest)
+}
+
+func TestSendPathAndDataRefused(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("A2A_ATTACH_ROOT", root)
+	a, _ := l3Cluster(t)
+	path := filepath.Join(root, "note.txt")
+	if err := os.WriteFile(path, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := sendL3(t, a, localapi.SendRequest{To: "b", Kind: "file", Attach: path,
+		AttachData: base64.StdEncoding.EncodeToString([]byte("hello"))})
+	wantRefusal(t, err, localapi.CodeBadRequest)
+}
+
+func TestSendL3AttachPathRefusedBeforeOpen(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("A2A_ATTACH_ROOT", root)
+	a, _ := l3Cluster(t)
+	path := filepath.Join(root, "secret.bin")
+	if err := os.WriteFile(path, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := sendL3(t, a, localapi.SendRequest{To: "b", Kind: "file", DataClass: "L3", Text: refBody(), Attach: path})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	if blob.Has(a.dataDir, blob.HashBytes([]byte("secret"))) {
+		t.Fatal("an L3 message stored its attachment")
+	}
+}

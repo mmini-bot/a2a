@@ -5,34 +5,60 @@ package attach
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"golang.org/x/sys/unix"
 )
 
-// openConfined walks rel below root with openat + O_NOFOLLOW and returns the
-// leaf descriptor. Every intermediate component must be a real directory; the
-// leaf must be a regular file with one link. The descriptor returned is the
-// one that was checked, so there is no second open and no swap window.
-func openConfined(root, rel string, max int64) (*os.File, error) {
-	rootFD, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+// openRoot opens a root once, at start-up, and returns the directory
+// descriptor the walk descends from. Holding the descriptor is the point: a
+// later rename of the root, or of one of its ancestors, cannot redirect the
+// walk, because no walk ever resolves the root's name again. O_NOFOLLOW also
+// refuses a root that is a symlink at this moment; ResolveRoots has already
+// resolved the operator's spelling.
+func openRoot(path string) (*os.File, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
-	parts := strings.Split(rel, string(filepath.Separator))
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		unix.Close(fd)
+		return nil, fmt.Errorf("%w: root is not a directory", ErrDenied)
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}
+
+// openConfined walks rel below the already-open root with openat +
+// O_NOFOLLOW and returns the leaf descriptor. Every intermediate component
+// must be a real directory; the leaf must be a regular file with one link.
+// The descriptor returned is the one that was checked, so there is no second
+// open and no swap window. The root descriptor is duplicated for the walk and
+// is never closed here: the root lives for the process.
+func openConfined(root *os.File, rel string, max int64) (*os.File, error) {
+	parts := strings.Split(rel, "/")
 	if len(parts) == 0 {
-		unix.Close(rootFD)
 		return nil, ErrDenied
 	}
-	cur := rootFD
+	cur, err := unix.Dup(int(root.Fd()))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := unix.FcntlInt(uintptr(cur), unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
+		unix.Close(cur)
+		return nil, err
+	}
 	for i, part := range parts {
 		if part == "" || part == "." || part == ".." {
 			unix.Close(cur)
 			return nil, ErrDenied
 		}
 		last := i == len(parts)-1
-		flags := unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+		flags := unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NOCTTY
 		if last {
 			// A FIFO must not stall the walk: O_NONBLOCK makes open return
 			// and the fstat below refuses it. It is ignored for regular files.
@@ -55,6 +81,13 @@ func openConfined(root, rel string, max int64) (*os.File, error) {
 
 // checkedLeaf applies the inode rules the path walk cannot express: regular
 // file, exactly one link, and the caller's size ceiling when it set one.
+//
+// A device is opened before this check because there is no portable way to
+// fstat a name without opening it; O_NOCTTY keeps a tty from becoming the
+// controlling terminal, and O_NONBLOCK keeps a FIFO from stalling. The
+// residual (an open handler of a device under an operator-chosen root runs
+// once) is accepted: creating a device node needs privilege the attachment
+// writer does not have.
 func checkedLeaf(fd int, name string, max int64) (*os.File, error) {
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
@@ -74,4 +107,11 @@ func checkedLeaf(fd int, name string, max int64) (*os.File, error) {
 		return nil, fmt.Errorf("%w: file is larger than %d bytes", ErrDenied, max)
 	}
 	return os.NewFile(uintptr(fd), name), nil
+}
+
+func closeRoot(r *Root) {
+	if r.dir != nil {
+		r.dir.Close()
+		r.dir = nil
+	}
 }

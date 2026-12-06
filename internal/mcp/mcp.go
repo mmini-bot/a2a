@@ -215,26 +215,29 @@ func (s *server) markAllowed(msgID string, a allowed) {
 	s.lastAllowed[msgID] = a
 }
 
+// allowedFor reports the body a spent ALLOW authorised. It has no expiry on
+// purpose: the body was sent, and a conclusion may legitimately be filed long
+// after the send. The TTL governs a verdict waiting to be used, not a fact
+// about what was already sent.
 func (s *server) allowedFor(msgID string) (allowed, bool) {
 	a, ok := s.lastAllowed[msgID]
 	return a, ok
 }
 
-// draftBytes is the exact byte string the guard saw and the hash binds. An L3
-// outcome document is canonicalised first: the bytes that would be signed are
-// the contract, not the client's spelling of them. Prose is hashed verbatim;
-// no JSON parse is attempted on it.
-func draftBytes(check string) ([]byte, bool) {
+// draftBytes is the exact byte string the guard saw and the hash binds. On an
+// L3 row the draft is an outcome document and is canonicalised first: the
+// bytes that would be signed are the contract, not the client's spelling of
+// them. On every other row the bytes pass through verbatim, even if they
+// happen to look like JSON with a schema member: prose is prose, and the class
+// comes from the stored row, never from the draft's own claim.
+func draftBytes(check string, l3 bool) []byte {
 	raw := []byte(check)
-	var probe struct {
-		Schema string `json:"schema"`
-	}
-	if json.Unmarshal(raw, &probe) == nil && probe.Schema == l3scan.SchemaOutcome {
+	if l3 {
 		if canon, err := jcs.Transform(raw); err == nil {
-			return canon, true
+			return canon
 		}
 	}
-	return raw, false
+	return raw
 }
 
 func bodyHash(b []byte) string {
@@ -434,6 +437,20 @@ func (s *server) toolSend(raw json.RawMessage) toolResult {
 		return toolFailure(tool + ": BAD_ARGS: data_class must be empty, L0, L1, L2 or L3")
 	}
 	l3 := a.DataClass == "L3"
+	// The stored parent decides whether this is an L3 thread, not only the
+	// caller's declaration. A reply that omits data_class must not take the
+	// prose path and reach the attachment read before anything refuses it; an
+	// inbox row that cannot be read leaves the caller's class in force and the
+	// daemon still enforces the thread.
+	replyL3 := false
+	if a.InReplyTo != "" {
+		if m, rerr := s.ownMessage(a.InReplyTo); rerr == nil {
+			replyL3 = l3scan.StoredIsL3(m.ContentType)
+		}
+	}
+	if replyL3 && !l3 {
+		return toolFailure(tool + ": L3_PAYLOAD_FORBIDDEN: this message is an L3 thread; declare data_class L3 and send an outcome document")
+	}
 	text := a.Text
 	if l3 {
 		// L3 is a reference document, not prose, and never bytes. The attach
@@ -470,6 +487,11 @@ func (s *server) toolSend(raw json.RawMessage) toolResult {
 		IdempotencyKey: a.Idem, InReplyTo: a.InReplyTo, CorrelationID: a.Corr,
 		DataClass: a.DataClass, DeadlineS: int64((24 * time.Hour) / time.Second),
 	}
+	if a.InReplyTo != "" && strings.TrimSpace(a.Attach) != "" {
+		// Refused before the file is read: a reply is authorised by the guard,
+		// and the guard binds text, not bytes.
+		return toolFailure(tool + ": BAD_ARGS: a guarded reply carries text; an attachment cannot be authorised by the guard")
+	}
 	if strings.TrimSpace(a.Attach) != "" {
 		// The server opens the file itself, under its own root, and sends
 		// the bytes: a path the daemon would open later is a different
@@ -486,9 +508,6 @@ func (s *server) toolSend(raw json.RawMessage) toolResult {
 		// A reply is authorised by an ALLOW bound to these exact bytes. No
 		// verdict, no send; a different draft is not the one that was
 		// checked. The verdict is spent on this one body.
-		if req.AttachData != "" {
-			return toolFailure(tool + ": BAD_ARGS: a guarded reply carries text; an attachment cannot be authorised by the guard")
-		}
 		v, ok := s.peekVerdict(a.InReplyTo)
 		if !ok {
 			return toolFailure(tool + ": GUARD_REQUIRED: call a2a_guard for the draft before sending a reply")
@@ -618,6 +637,9 @@ func (s *server) toolComplete(raw json.RawMessage) toolResult {
 			if auth.value != a.Text {
 				return toolFailure(tool + ": GUARD_DENIED: the completion text is not the outcome that was authorised")
 			}
+			if a.Outcome != auth.value {
+				return toolFailure(tool + ": GUARD_DENIED: the outcome field must be the authorised code, not a different state")
+			}
 		}
 	} else {
 		if a.Outcome == "rejected" {
@@ -629,16 +651,20 @@ func (s *server) toolComplete(raw json.RawMessage) toolResult {
 				return toolFailure(tool + `: "text" is required: a completion carries the conclusion, not just a state`)
 			}
 			h := bodyHash([]byte(a.Text))
-			if v, ok := s.peekVerdict(a.MsgID); ok {
+			// The body that was sent is the authority on what the conclusion
+			// may be; a newer verdict is for the next send, not a replacement
+			// for the one already spent. Only when nothing was sent does a
+			// fresh ALLOW let a conclusion through, and it is spent here.
+			if auth, ok := s.allowedFor(a.MsgID); ok {
+				if auth.l3 || auth.value != h {
+					return toolFailure(tool + ": GUARD_DENIED: the conclusion is not the body that was allowed and sent")
+				}
+			} else if v, ok := s.peekVerdict(a.MsgID); ok {
 				if v.hash != h {
 					return toolFailure(tool + ": GUARD_DENIED: the conclusion is not the draft that was allowed")
 				}
 				s.consumeVerdict(a.MsgID)
 				s.markAllowed(a.MsgID, allowed{value: h})
-			} else if auth, ok := s.allowedFor(a.MsgID); ok {
-				if auth.l3 || auth.value != h {
-					return toolFailure(tool + ": GUARD_DENIED: the conclusion is not the body that was allowed and sent")
-				}
 			} else {
 				// No ALLOW, and no matching sent body: there is no
 				// default-allow path for a conclusion with content.
@@ -665,9 +691,14 @@ func (s *server) toolComplete(raw json.RawMessage) toolResult {
 }
 
 // guardTimeout bounds one helper run: a helper that hangs must not take the
-// frame loop with it, and a timed-out guard has no verdict. It is a variable
-// only so a test can shorten it; production uses the default.
-var guardTimeout = 60 * time.Second
+// frame loop with it, and a timed-out guard has no verdict. guardWaitDelay is
+// the extra grace before exec closes the pipes: a grandchild that inherited
+// stdout must not keep Run waiting after the helper itself was killed. Both
+// are variables only so a test can shorten them.
+var (
+	guardTimeout   = 60 * time.Second
+	guardWaitDelay = 2 * time.Second
+)
 
 // toolGuard asks the loop guard whether an unattended responder may answer.
 // The rules live in tools/memory/a2a_mem.py and are executed there, never
@@ -697,14 +728,19 @@ func (s *server) toolGuard(raw json.RawMessage) toolResult {
 	if strings.TrimSpace(a.CheckText) == "" {
 		return toolFailure(tool + `: "check_text" is required: the guard judges the exact draft, and a reply is authorised by nothing else`)
 	}
-	if err := s.confirmOwn(a.MsgID); err != nil {
+	m, err := s.ownMessage(a.MsgID)
+	if err != nil {
 		return toolFailure(tool + ": " + err.Error())
 	}
+	// A fresh check replaces any pending authorisation. Clearing first means a
+	// later DENY, an unevaluable run or a timeout cannot leave an earlier
+	// ALLOW spendable: the latest verdict for a message is the only one.
+	s.consumeVerdict(a.MsgID)
 	helper, err := guardHelper()
 	if err != nil {
 		return toolFailure(tool + ": GUARD_UNEVALUABLE: " + err.Error())
 	}
-	draft, _ := draftBytes(a.CheckText)
+	draft := draftBytes(a.CheckText, l3scan.StoredIsL3(m.ContentType))
 	args := []string{"guard", "--msg-id", a.MsgID, "--data-dir", s.dir, "--check-text-file", "-"}
 	if db := strings.TrimSpace(os.Getenv("A2A_MEM_DB")); db != "" {
 		args = append(args, "--db", db)
@@ -713,6 +749,7 @@ func (s *server) toolGuard(raw json.RawMessage) toolResult {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, helper, args...)
 	cmd.Env = os.Environ()
+	cmd.WaitDelay = guardWaitDelay
 	cmd.Stdin = bytes.NewReader(draft)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr

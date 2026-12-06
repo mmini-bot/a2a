@@ -18,6 +18,7 @@ func testRoots(t *testing.T) (Root, string) {
 	if err != nil {
 		t.Fatalf("ResolveRoots: %v", err)
 	}
+	t.Cleanup(roots[0].Close)
 	return roots[0], dir
 }
 
@@ -169,5 +170,43 @@ func TestResolveRootsRefusesMissingAndFile(t *testing.T) {
 	}
 	if _, err := ResolveRoots([]string{"  "}); err == nil {
 		t.Fatal("an empty root was accepted")
+	}
+}
+
+// The root descriptor, not the root's name, is the boundary: renaming the
+// root after start-up and putting a symlink in its place must not redirect a
+// later attach.
+func TestRootSwapAfterStartupIsRefused(t *testing.T) {
+	root, dir := testRoots(t)
+	outside := t.TempDir()
+	writeFile(t, filepath.Join(outside, "secret.txt"), "secret")
+	moved := dir + ".moved"
+	if err := os.Rename(dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Rename(moved, dir)
+	if err := os.Symlink(outside, dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open([]Root{root}, filepath.Join(dir, "secret.txt")); !errors.Is(err, ErrDenied) {
+		t.Fatalf("attach through a swapped root = %v, want ErrDenied", err)
+	}
+}
+
+// A device node is refused by the inode rule. Creating one needs privilege, so
+// this drives checkedLeaf with a descriptor for /dev/null: the rule that
+// rejects a non-regular leaf is what is under test, not the open.
+func TestCheckedLeafRejectsDevice(t *testing.T) {
+	f, err := os.Open("/dev/null")
+	if err != nil {
+		t.Skipf("no /dev/null: %v", err)
+	}
+	defer f.Close()
+	fd, err := syscall.Dup(int(f.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := checkedLeaf(fd, "null", 0); !errors.Is(err, ErrDenied) {
+		t.Fatalf("checkedLeaf(/dev/null) = %v, want ErrDenied", err)
 	}
 }

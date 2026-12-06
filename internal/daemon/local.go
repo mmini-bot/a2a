@@ -478,12 +478,18 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 	// traffic was refused above (an L3 message may not carry bytes), so this
 	// point is reachable only for non-L3 messages. attach_data is already in
 	// memory; a path is opened under A2A_ATTACH_ROOT with the no-symlink walk
-	// and the same descriptor is hashed and stored - no second open.
+	// and that same descriptor is stored - it is never reopened, and it is
+	// read exactly once, into the store.
 	var attachBytes []byte
 	var attachFile *os.File
 	attachName := ""
 	switch {
 	case req.AttachData != "":
+		// Bound the allocation before it happens; DecodeString would accept
+		// anything the HTTP body allowed.
+		if n := base64.StdEncoding.DecodedLen(len(req.AttachData)); n > attach.MaxBytes {
+			return nil, apiErr(localapi.CodeTooLarge, "attachment is larger than %d bytes", attach.MaxBytes)
+		}
 		b, derr := base64.StdEncoding.DecodeString(req.AttachData)
 		if derr != nil {
 			return nil, apiErr(localapi.CodeBadRequest, "attach_data is not valid base64")
@@ -505,26 +511,8 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 		defer f.Close()
 		attachName = safeAttachName(f.Name())
 	}
-	payloadHash := envelope.PayloadHash([]byte(req.Text))
-	var hashes []string
-	if attachFile != nil {
-		h, _, herr := blob.HashReader(attachFile)
-		if herr != nil {
-			return nil, apiErr(localapi.CodeBadRequest, "attach: the file could not be read")
-		}
-		if _, serr := attachFile.Seek(0, io.SeekStart); serr != nil {
-			return nil, apiErr(localapi.CodeBadRequest, "attach: the file could not be rewound")
-		}
-		hashes = []string{h}
-	} else if attachBytes != nil {
-		hashes = []string{blob.HashBytes(attachBytes)}
-	}
-	if req.IdempotencyKey != "" {
-		if existing, ok := n.st.FindOutByIdem(req.IdempotencyKey); ok {
-			return n.idemSendResult(existing, to, toAgent, kind, req.FromAgent, payloadHash, hashes)
-		}
-	}
 	var refs []envelope.BlobRef
+	var hashes []string
 	if attachFile != nil {
 		hash, size, perr := blob.PutReader(n.dataDir, attachFile)
 		if perr != nil {
@@ -541,6 +529,15 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 		refs = []envelope.BlobRef{{Hash: hash, Size: size, ContentType: "application/octet-stream", Name: attachName}}
 		hashes = []string{hash}
 		n.log.Info("blob stored for send", "hash", hash, "size", size, "name", attachName)
+	}
+	payloadHash := envelope.PayloadHash([]byte(req.Text))
+	if req.IdempotencyKey != "" {
+		// Checked after the blob store: the store is content-addressed, so a
+		// retry writes nothing new, and the check now sees the same hash the
+		// envelope will carry. A conflict still writes no outbox row.
+		if existing, ok := n.st.FindOutByIdem(req.IdempotencyKey); ok {
+			return n.idemSendResult(existing, to, toAgent, kind, req.FromAgent, payloadHash, hashes)
+		}
 	}
 	dl := time.Now().Add(time.Duration(dls) * time.Second)
 	e, raw, err := n.makeEnvelope(to, kind, []byte(req.Text), ct, envOpts{FromAgent: req.FromAgent, ToAgent: toAgent,

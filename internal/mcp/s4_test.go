@@ -2,7 +2,8 @@ package mcp
 
 // S4: attach confinement, hash-bound guard, completion binding, and the
 // data_class surface. Tests 22-35 of design v0.1 section 2.11 that belong to
-// this slice; 34 (stdout purity) lives in mcp_test.go and is extended there.
+// this slice, plus 37 (an L3 rejection needs no ALLOW); 34 (stdout purity)
+// lives in mcp_test.go and is extended there.
 
 import (
 	"encoding/base64"
@@ -594,4 +595,149 @@ func TestL3RejectBeforeAuthorisation(t *testing.T) {
 			t.Fatalf("prose rejection = (isError=%v, %q), want GUARD_REQUIRED", isErr, got)
 		}
 	})
+}
+
+// A later check clears the earlier authorisation even when it refuses: the
+// latest verdict for a message is the only one that can be spent.
+func TestGuardDenyWithdrawsEarlierAllow(t *testing.T) {
+	f, opts := newFakeNode(t)
+	f.inbox = []localapi.Message{{MsgID: "m-1", State: "AVAILABLE"}}
+	count := filepath.Join(t.TempDir(), "count")
+	t.Setenv("COUNT", count)
+	t.Setenv("A2A_GUARD_CMD", fakeHelper(t, `n=$(cat "$COUNT" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$COUNT"
+if [ "$n" -eq 2 ]; then echo "DENY: the draft changed"; exit 4; fi
+echo ALLOW`))
+	frames, _ := runFrames(t, opts,
+		toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-1", "check_text": "first draft"}),
+		toolCallFrame(t, 2, "a2a_guard", map[string]any{"msg_id": "m-1", "check_text": "second draft"}),
+		toolCallFrame(t, 3, "a2a_send", map[string]any{"to": "b", "in_reply_to": "m-1", "text": "first draft"}),
+	)
+	if isErr, text := toolOutcome(t, frames[0]); isErr {
+		t.Fatalf("first guard: %s", text)
+	}
+	if isErr, text := toolOutcome(t, frames[1]); !isErr || !strings.Contains(text, "GUARD_DENIED") {
+		t.Fatalf("second guard = (isError=%v, %q), want GUARD_DENIED", isErr, text)
+	}
+	if isErr, text := toolOutcome(t, frames[2]); !isErr || !strings.Contains(text, "GUARD_REQUIRED") {
+		t.Fatalf("send after a later DENY = (isError=%v, %q), want GUARD_REQUIRED", isErr, text)
+	}
+	if f.lastSend != nil {
+		t.Fatal("a send reached the daemon after its authorisation was withdrawn")
+	}
+}
+
+// A verdict does not wait forever to be used.
+func TestGuardVerdictExpires(t *testing.T) {
+	base := time.Now()
+	s := &server{}
+	s.now = func() time.Time { return base }
+	s.storeVerdict("m-1", "h")
+	if _, ok := s.peekVerdict("m-1"); !ok {
+		t.Fatal("a fresh verdict is not available")
+	}
+	s.now = func() time.Time { return base.Add(guardTTL + time.Second) }
+	if _, ok := s.peekVerdict("m-1"); ok {
+		t.Fatal("a verdict older than guardTTL is still available")
+	}
+}
+
+// A helper's grandchild must not hold the frame loop after the helper is gone.
+func TestGuardGrandchildCannotHangTheLoop(t *testing.T) {
+	f, opts := newFakeNode(t)
+	f.inbox = []localapi.Message{{MsgID: "m-1", State: "AVAILABLE"}}
+	t.Setenv("A2A_GUARD_CMD", fakeHelper(t, "echo ALLOW\nsleep 5 &"))
+	oldT, oldW := guardTimeout, guardWaitDelay
+	guardTimeout, guardWaitDelay = 2*time.Second, 150*time.Millisecond
+	defer func() { guardTimeout, guardWaitDelay = oldT, oldW }()
+	start := time.Now()
+	frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_guard", map[string]any{
+		"msg_id": "m-1", "check_text": "a draft",
+	}))
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("the guard frame took %s with a grandchild holding stdout", elapsed)
+	}
+	if isErr, text := toolOutcome(t, frames[0]); !isErr || !strings.Contains(text, "GUARD_UNEVALUABLE") {
+		t.Fatalf("grandchild guard = (isError=%v, %q), want GUARD_UNEVALUABLE", isErr, text)
+	}
+}
+
+// Prose that happens to carry an L3 schema member is still prose: the class
+// comes from the stored row, so no canonicalisation is applied to it.
+func TestGuardDoesNotCanonicaliseProseByItsOwnClaim(t *testing.T) {
+	f, opts := newFakeNode(t)
+	f.inbox = []localapi.Message{{MsgID: "m-1", State: "AVAILABLE"}}
+	allowHelper(t)
+	const draft = `{ "schema": "a2a.l3-outcome/1", "outcome": "done", "request_id": "r-1" }`
+	frames, _ := runFrames(t, opts,
+		toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-1", "check_text": draft}),
+		toolCallFrame(t, 2, "a2a_send", map[string]any{"to": "b", "in_reply_to": "m-1", "text": draft}),
+	)
+	if isErr, text := toolOutcome(t, frames[0]); isErr {
+		t.Fatalf("guard: %s", text)
+	}
+	if isErr, text := toolOutcome(t, frames[1]); isErr {
+		t.Fatalf("send of the same prose: %s", text)
+	}
+}
+
+// An omitted data_class on an L3 parent is refused before an attachment could
+// be read, and an L3 reply carrying bytes is refused as an L3 violation.
+func TestL3ReplyDetectedFromParent(t *testing.T) {
+	f, opts := newFakeNode(t)
+	f.inbox = []localapi.Message{{MsgID: "m-1", State: "AVAILABLE", ContentType: l3scan.MediaRef}}
+	for _, v := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"no class", map[string]any{"to": "b", "in_reply_to": "m-1", "text": "a prose answer"}},
+		{"attach path", map[string]any{"to": "b", "in_reply_to": "m-1", "data_class": "L3", "ref": json.RawMessage(`{"schema":"a2a.l3-ref/1","request_id":"r-1"}`), "attach": "/etc/hosts"}},
+	} {
+		t.Run(v.name, func(t *testing.T) {
+			frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_send", v.args))
+			if isErr, text := toolOutcome(t, frames[0]); !isErr || !strings.Contains(text, "L3_PAYLOAD_FORBIDDEN") {
+				t.Fatalf("%s = (isError=%v, %q), want L3_PAYLOAD_FORBIDDEN", v.name, isErr, text)
+			}
+			if f.lastSend != nil {
+				t.Fatal("an L3 send reached the daemon")
+			}
+		})
+	}
+}
+
+// The outcome field must be the code that was authorised, not merely text that
+// matches while a different state is forwarded.
+func TestL3CompleteOutcomeMustMatchAuthorisedCode(t *testing.T) {
+	f, opts := newFakeNode(t)
+	f.messages["m-1"] = &localapi.Message{MsgID: "m-1", State: "TAKEN"}
+	f.inbox = []localapi.Message{{MsgID: "m-1", State: "AVAILABLE", ContentType: l3scan.MediaRef}}
+	allowHelper(t)
+	doc := `{"schema":"a2a.l3-outcome/1","request_id":"r-1","outcome":"done"}`
+	frames, _ := runFrames(t, opts,
+		toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-1", "check_text": doc}),
+		toolCallFrame(t, 2, "a2a_send", map[string]any{"to": "b", "in_reply_to": "m-1", "data_class": "L3", "ref": json.RawMessage(doc)}),
+		toolCallFrame(t, 3, "a2a_complete", map[string]any{"msg_id": "m-1", "outcome": "failed", "text": "done"}),
+	)
+	if isErr, text := toolOutcome(t, frames[1]); isErr {
+		t.Fatalf("L3 outcome send: %s", text)
+	}
+	if isErr, text := toolOutcome(t, frames[2]); !isErr || !strings.Contains(text, "GUARD_DENIED") {
+		t.Fatalf("mismatched outcome = (isError=%v, %q), want GUARD_DENIED", isErr, text)
+	}
+}
+
+// A guarded completion of an absent message still reaches the daemon and names
+// the id in the 404, rather than being swallowed by the guard check.
+func TestCompleteUnknownIDGuarded(t *testing.T) {
+	f, opts := newFakeNode(t)
+	f.inbox = []localapi.Message{{MsgID: "ghost-42", State: "AVAILABLE"}}
+	allowHelper(t)
+	frames, _ := runFrames(t, opts,
+		toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "ghost-42", "check_text": "conclusion"}),
+		toolCallFrame(t, 2, "a2a_send", map[string]any{"to": "b", "in_reply_to": "ghost-42", "text": "conclusion"}),
+		toolCallFrame(t, 3, "a2a_complete", map[string]any{"msg_id": "ghost-42", "outcome": "done", "text": "conclusion"}),
+	)
+	isErr, text := toolOutcome(t, frames[2])
+	if !isErr || !strings.Contains(text, "ghost-42") {
+		t.Fatalf("complete of an absent message = (isError=%v, %q), want a 404 naming ghost-42", isErr, text)
+	}
 }

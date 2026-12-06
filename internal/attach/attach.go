@@ -27,8 +27,10 @@ import (
 	"strings"
 )
 
-// MaxBytes is the largest attachment either form accepts: bytes on the wire
-// (base64 in attach_data) and a file read by the daemon or the MCP server.
+// MaxBytes is the largest attachment the MCP attach path accepts, as decoded
+// bytes (base64 in attach_data). The daemon's operator path form is bounded by
+// the blob store instead, because it streams rather than sitting in a JSON
+// body.
 const MaxBytes = 8 << 20
 
 // ErrDenied is returned for every rule above. Callers turn it into
@@ -39,8 +41,10 @@ var ErrDenied = errors.New("attachment denied")
 var ErrUnsupported = errors.New("attachment confinement is not supported on this platform")
 
 // Root is a resolved attachment root. Path is absolute and has no symlink
-// component: ResolveRoots calls EvalSymlinks once, at start-up, so a root that
-// later becomes a symlink cannot widen the boundary without a restart.
+// component: ResolveRoots calls EvalSymlinks once, at start-up. dir is the
+// directory descriptor opened at that moment; every walk descends from it, so
+// renaming the root or an ancestor after start-up cannot redirect a later
+// attach.
 type Root struct {
 	Path string
 	// given is the absolute, cleaned spelling the operator configured. On
@@ -48,13 +52,28 @@ type Root struct {
 	// the given prefix while Path is the resolved one; matching both keeps
 	// the walk on the resolved tree without rejecting the OS's own alias.
 	given string
+	// dir is the open root descriptor. Nil means the root was closed.
+	dir *os.File
 }
 
-// ResolveRoots resolves every configured root. A root that does not exist, is
-// not a directory, or cannot be resolved is an error: a typo must not silently
-// disable attachments or point at something else.
+// Close releases a root descriptor. A server keeps its roots for its lifetime;
+// tests and short-lived tools call this.
+func (r *Root) Close() { closeRoot(r) }
+
+// ResolveRoots resolves every configured root and opens it once. A root that
+// does not exist, is not a directory, is a symlink at open time, or cannot be
+// resolved is an error: a typo must not silently disable attachments or point
+// at something else.
 func ResolveRoots(raw []string) ([]Root, error) {
 	roots := make([]Root, 0, len(raw))
+	ok := false
+	defer func() {
+		if !ok {
+			for i := range roots {
+				roots[i].Close()
+			}
+		}
+	}()
 	for i, r := range raw {
 		r = strings.TrimSpace(r)
 		if r == "" {
@@ -68,12 +87,13 @@ func ResolveRoots(raw []string) ([]Root, error) {
 		if err != nil {
 			return nil, fmt.Errorf("attach root %d does not resolve: %v", i+1, err)
 		}
-		st, err := os.Stat(resolved)
-		if err != nil || !st.IsDir() {
-			return nil, fmt.Errorf("attach root %d is not a directory", i+1)
+		dir, err := openRoot(resolved)
+		if err != nil {
+			return nil, fmt.Errorf("attach root %d cannot be opened: %v", i+1, err)
 		}
-		roots = append(roots, Root{Path: resolved, given: filepath.Clean(abs)})
+		roots = append(roots, Root{Path: resolved, given: filepath.Clean(abs), dir: dir})
 	}
+	ok = true
 	return roots, nil
 }
 
@@ -129,9 +149,12 @@ func OpenMax(roots []Root, name string, max int64) (*os.File, error) {
 		if !ok {
 			continue
 		}
-		f, err := openConfined(root.Path, rel, max)
+		f, err := openConfined(root.dir, rel, max)
 		if err == nil {
 			return f, nil
+		}
+		if errors.Is(err, ErrUnsupported) {
+			return nil, err
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			// A path inside a configured root that is refused is a refusal,
