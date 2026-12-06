@@ -310,3 +310,38 @@ closable defect; both confirmed the round-1/2 blockers closed except where noted
 
 Round 3 verdicts: _both CHANGES_REQUIRED; revision 4 written 2026-12-06T08:22Z._
 
+## 5. Round 4
+
+Dispatched 2026-12-06T08:23Z. Codex returned (`c912c975b768`), verdict
+CHANGES_REQUIRED: R1-5, the acknowledgement split, the completion rule and the gate
+coverage were CLOSED; two new blockers and two partly-open items remained.
+
+The Claude dispatch was **rewritten by the return-scan gate** before it ran:
+`REWRITE_REQUIRED`, because the task/attachment set contained internal filenames
+(`a2a-*.md`) and the phrase "L3 outcome document", which the gate treats as
+clearance taxonomy. No reviewer output was produced, and the gate was not bypassed.
+The input was relabelled with generic attachment names (`design.md`, `tickets.md`,
+`review-record.md`) and re-dispatched in round 5 (§6).
+
+Codex round 4 dispositions (revision 5):
+
+1. [B] Outcome reply has no guard seam: `§2.6` hashed `send.text`, which an outcome
+   reply does not carry. **Accepted** — guard hashes the JCS canonical bytes of the
+   outcome document; same bytes are sent; test 19 drives MCP guard → send → receive
+   and includes a changed-document refusal.
+2. [B] Outcome receipt has no journal branch. **Accepted** — `§4.5` stores
+   `{request_id, outcome}` only, renders the sentence at read time.
+3. [B] Bench hard-codes cap 3 while `§7` allows 4. **Accepted** — cap is read from
+   the candidate's deployed default, recorded in evidence; A5 is parametric and
+   states the turn-4/turn-5 consequence.
+4. [B] Rollback drain names references only. **Accepted** — both marker types;
+   test 17 holds a reference and an outcome in flight.
+5. [STILL OPEN] Bench identity: mode 000 is not a denial for a privileged process.
+   **Accepted** — harness asserts non-root; test 16 runs two real start-ups
+   (readable → exit 1; 000 → starts and answers).
+6. [STILL OPEN] Provenance deferral. **Remains the agreed post-gate residual**,
+   owned by Captain; not a blocker for this phase.
+
+Round 4 verdicts: _Codex CHANGES_REQUIRED; Claude blocked by the gate; revision 5
+written 2026-12-06T08:31Z._
+
