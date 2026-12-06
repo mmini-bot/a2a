@@ -30,7 +30,11 @@ ELLIPSIS = "\u2026"
 # Loop guard defaults (docs/loop-guard.md, R6 and A5).
 DEFAULT_BUDGET_CAP = 20
 DEFAULT_WINDOW_MINUTES = 60
-DEFAULT_MAX_TURN = 4
+# Q1 (design v0.1 section 7): turns 1-3 are answered, the fourth is silent.
+DEFAULT_MAX_TURN = 3
+# L3 memory mode refuses a conclusion that is not a pointer-only turn. It is a
+# distinct exit so an operator can tell a shape refusal from a write failure.
+RECORD_EXIT_L3_SHAPE = 6
 
 # A6: secret shapes that must never leave the machine inside an answer. These
 # are token-prefixed or structural rather than "some long random string": a bare
@@ -558,14 +562,66 @@ def _now_iso() -> str:
 # --------------------------------------------------------------------------
 # commands
 
+L3_OPERATIONS = frozenset({"read", "update", "delete", "export"})
+L3_OUTCOMES = frozenset({
+    "done", "ref_unavailable", "approval_pending", "approval_denied", "out_of_scope",
+})
+L3_REF_RE = re.compile(r"^vault://[a-z0-9-]{1,32}/items/[A-Za-z0-9_-]{1,64}$")
+
+
+def _l3_pairs(pairs):
+    seen = set()
+    for key, _ in pairs:
+        if key in seen:
+            raise ValueError("duplicate key")
+        seen.add(key)
+    return dict(pairs)
+
+
+def l3_conclusion(text: str) -> str:
+    """Return the canonical pointer-only conclusion, or raise ValueError.
+
+    Design section 4.5: an L3 turn stores {ref, operation, outcome} and no free
+    text. The outcome is an enum. Every value is ASCII by grammar, so compact
+    sorted JSON is the same canonical form the receiver validated.
+    """
+    try:
+        value = json.loads(text, object_pairs_hook=_l3_pairs,
+                           parse_constant=lambda _v: (_ for _ in ()).throw(ValueError("constant")))
+    except (ValueError, TypeError, RecursionError):
+        raise ValueError("not a JSON object") from None
+    if not isinstance(value, dict) or set(value) != {"ref", "operation", "outcome"}:
+        raise ValueError("keys must be exactly ref, operation, outcome")
+    ref, operation, outcome = value["ref"], value["operation"], value["outcome"]
+    if not all(isinstance(v, str) and v for v in (ref, operation, outcome)):
+        raise ValueError("values must be strings")
+    if not L3_REF_RE.match(ref):
+        raise ValueError("ref is not a vault handle")
+    if operation not in L3_OPERATIONS:
+        raise ValueError("operation is not allowed")
+    if outcome not in L3_OUTCOMES:
+        raise ValueError("outcome is not an allowed code")
+    try:
+        for v in (ref, operation, outcome):
+            v.encode("ascii")
+    except UnicodeEncodeError:
+        raise ValueError("values must be ASCII") from None
+    for _name, pattern in load_secret_patterns():
+        if pattern.search(ref) or pattern.search(operation) or pattern.search(outcome):
+            raise ValueError("a value matches a secret shape")
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+
 
 def record(
     data_dir: Path,
     msg_id: str,
     conclusion: str,
     db_path: Path | None = None,
+    data_class: str = "",
 ):
     """Store or replace this message's turn. Returns (peer, thread_root, turn)."""
+    if data_class == "L3":
+        conclusion = l3_conclusion(conclusion)
     walked = walk_thread(data_dir, msg_id)
     if walked is None:
         raise LookupError("message %r not found under %s" % (msg_id, data_dir / "state"))
@@ -1005,7 +1061,7 @@ def _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text, max_turn)
     # A5 - the round cap. A thread that has run this long between agents is a
     # loop even when every hop looked legitimate; past the cap the responder
     # acknowledges and says nothing else.
-    if max_turn and len(chain) >= max_turn:
+    if max_turn and len(chain) > max_turn:
         return (
             "deny",
             "A5",
@@ -1136,6 +1192,8 @@ def build_parser() -> argparse.ArgumentParser:
     rec.add_argument("--msg-id", required=True)
     rec.add_argument("--conclusion")
     rec.add_argument("--conclusion-file", help="read the conclusion from a file ('-' for stdin)")
+    rec.add_argument("--data-class", choices=("", "L3"), default="",
+                     help="L3 stores the pointer-only conclusion {ref, operation, outcome}")
     rec.add_argument("--data-dir")
     rec.add_argument("--db")
 
@@ -1207,7 +1265,21 @@ def main(argv=None) -> int:
 
         if args.command == "record":
             conclusion = args.conclusion
-            if args.conclusion_file:
+            if args.data_class == "L3":
+                # The pointer-only conclusion travels on stdin only: a canary
+                # must not appear on a command line (design section 4.5).
+                if args.conclusion is not None or args.conclusion_file != "-":
+                    print("record: L3 needs --conclusion-file - and no --conclusion",
+                          file=sys.stderr)
+                    return RECORD_EXIT_L3_SHAPE
+                try:
+                    stream = getattr(sys.stdin, "buffer", sys.stdin)
+                    raw = stream.read()
+                    conclusion = raw.decode("utf-8", "strict") if isinstance(raw, bytes) else raw
+                except (OSError, ValueError) as exc:
+                    print("record: cannot read the conclusion: %s" % exc, file=sys.stderr)
+                    return RECORD_EXIT_L3_SHAPE
+            elif args.conclusion_file:
                 if args.conclusion_file == "-":
                     conclusion = sys.stdin.read()
                 else:
@@ -1216,7 +1288,14 @@ def main(argv=None) -> int:
             if not conclusion:
                 print("record: --conclusion or --conclusion-file is required", file=sys.stderr)
                 return 2
-            peer, root, turn = record(data_dir, args.msg_id, conclusion, db_path)
+            try:
+                peer, root, turn = record(data_dir, args.msg_id, conclusion, db_path,
+                                          args.data_class)
+            except ValueError as exc:
+                if args.data_class != "L3":
+                    raise
+                print("record: L3 conclusion refused: %s" % exc, file=sys.stderr)
+                return RECORD_EXIT_L3_SHAPE
             print("recorded %s turn %d for %s/%s" % (args.msg_id, turn, peer, root))
             return 0
 

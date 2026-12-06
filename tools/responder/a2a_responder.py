@@ -13,7 +13,8 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "memory"))
-from a2a_mem import ASCII_SPACE, roster, sent_count
+from a2a_mem import ASCII_SPACE, roster, sent_count  # noqa: E402
+import l3doc  # noqa: E402
 
 ACTIVE = ("ACKING", "ACKED", "THINKING", "DRAFTED", "SENDING", "ANSWERED",
           "RECORDING", "COMPLETING")
@@ -54,12 +55,16 @@ def config(env):
         "ANSWER_DEADLINE": 300, "ANSWER_RETRY_DEADLINE": 420, "QUEUE_MAX": 2,
         "ROSTER_MAX_AGE": 86400, "R6_CAP": 20, "BREAKER_FAILS": 5, "BREAKER_OPEN": 600,
         "HEARTBEAT_INTERVAL": 30, "CRON_CHECK_INTERVAL": 60, "CLAIM_TTL": 3600,
-        "PARKED_TTL": 72000,
+        "PARKED_TTL": 72000, "MAX_TURN": 3,
     }.items():
         value = int(c.get("A2A_" + key, default))
         if value < 1:
             raise ValueError("invalid " + key)
         c[key] = value
+    # An L3 purpose allow-list is an operator statement, default empty (fail
+    # closed). A malformed entry empties the list rather than silently allowing
+    # one of its neighbours; l3doc does not echo the entry.
+    c["L3_PURPOSES"] = l3doc.purposes_from_env(c.get("A2A_L3_PURPOSES", ""))
     return c
 
 
@@ -177,7 +182,8 @@ class Responder:
               changed REAL, ack REAL, prompt TEXT, draft TEXT, idem TEXT, answer TEXT,
               sent REAL, sent_kind TEXT, truncated INTEGER DEFAULT 0,
               attempts INTEGER DEFAULT 0, retry_at REAL DEFAULT 0,
-              failures INTEGER DEFAULT 0, ambiguous INTEGER DEFAULT 0);
+              failures INTEGER DEFAULT 0, ambiguous INTEGER DEFAULT 0,
+              l3 INTEGER DEFAULT 0, l3_kind TEXT, request_id TEXT, l3_outcome TEXT);
               CREATE TABLE IF NOT EXISTS breaker (
               id INTEGER PRIMARY KEY, failures INTEGER, until REAL);
               INSERT OR IGNORE INTO breaker VALUES (1, 0, 0);""")
@@ -186,6 +192,14 @@ class Responder:
             except sqlite3.OperationalError as exc:
                 if "duplicate column name" not in str(exc).lower():
                     raise
+            # Additive migration for the L3 journal (design section 4.5).
+            for column, decl in (("l3", "INTEGER DEFAULT 0"), ("l3_kind", "TEXT"),
+                                 ("request_id", "TEXT"), ("l3_outcome", "TEXT")):
+                try:
+                    self.db.execute("ALTER TABLE messages ADD COLUMN " + column + " " + decl)
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column name" not in str(exc).lower():
+                        raise
         except BaseException:
             if hasattr(self, "db"):
                 self.db.close()
@@ -200,7 +214,15 @@ class Responder:
         with self.mutex:
             return self.db.execute(sql, args).fetchall()
 
-    def audit(self, event, msg="", state=""):
+    def audit(self, event, msg="", state="", **fields):
+        # section 4.6: fixed fields only. A caller may add a schema constant
+        # (request_id, outcome, data_class, from_agent), never a body.
+        entry = {"ts": self.now(), "event": event, "id": msg[:8], "state": state}
+        for key in ("data_class", "request_id", "operation", "approval_id",
+                    "approval_status", "outcome", "reason", "kind", "from_agent",
+                    "guard_rule"):
+            if key in fields and fields[key] not in (None, ""):
+                entry[key] = fields[key]
         with self.mutex:
             path = self.c["state"] / "audit.jsonl"
             if path.exists() and path.stat().st_size >= 10_000_000:
@@ -209,8 +231,7 @@ class Responder:
                     if previous.exists():
                         previous.replace(path.with_suffix(".jsonl." + str(index)))
             with path.open("a", encoding="ascii") as output:
-                output.write(json.dumps({"ts": self.now(), "event": event,
-                                         "id": msg[:8], "state": state}) + "\n")
+                output.write(json.dumps(entry) + "\n")
                 output.flush()
                 os.fsync(output.fileno())
 
@@ -266,6 +287,87 @@ class Responder:
         self.identity()
         self.members()
 
+    def scan(self, text):
+        """Classify inbound text with the memory CLI's scanner.
+
+        0 clean, 3 secret shape, 4 pure acknowledgement, 2 unevaluable. A
+        missing helper, a timeout and any unexpected code are all 2: an
+        unavailable scanner must not read as permission to answer.
+        """
+        rc, detail = self.io.mem("scan", "--text-file", "-", text=text)
+        if rc not in (0, 2, 3, 4):
+            rc = 2
+        return rc, detail
+
+    def _insert(self, item, state, body="", reason="", admitted=0, claim=None,
+                l3=0, l3_kind=None, request_id=None, l3_outcome=None, prompt=None):
+        msg = item["msg_id"]
+        sender = item.get("from_agent", "").strip(ASCII_SPACE)
+        now = self.now()
+        with self.mutex:
+            with self.db:
+                self.db.execute("""INSERT INTO messages
+                    (id,state,sender,peer,thread,body,claim,admitted,reason,created,
+                     first_seen,changed,l3,l3_kind,request_id,l3_outcome,prompt)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (msg, state, sender, item.get("from", ""),
+                     item.get("thread_id") or item.get("in_reply_to") or msg,
+                     body, claim, int(admitted), reason,
+                     item.get("available_at", now), now, now,
+                     int(l3), l3_kind, request_id, l3_outcome, prompt))
+                self.audit("transition", msg, state)
+
+    def refuse(self, item, reason, text="", event=None, alert=False):
+        """Refuse a human message before any journal write.
+
+        The scan and the L3 shape check run before the journal insert, so a
+        refusal leaves no responder row (design section 4.5). The completion is
+        still terminal on the wire: the daemon sees ack then rejected.
+        """
+        msg = item["msg_id"]
+        claim = str(uuid.uuid4())
+        result = self.io.api("ack", "--claim-id", claim, msg)
+        if result.get("status") == 200:
+            self.io.api("complete", "--claim-id", claim, "--outcome", "rejected",
+                        "--text", text, msg)
+        else:
+            self.alert("scan refusal ack failed", msg)
+        if event:
+            self.audit(event, msg)
+        if alert:
+            self.alert(reason, msg)
+
+    def _park(self, item, reason, event=None, alert=True):
+        """A non-human row that the ladder never closes (D2 owns the ladder)."""
+        self._insert(item, "PARKED", body="", reason=reason)
+        if event:
+            self.audit(event, item["msg_id"])
+        if alert:
+            self.alert(reason, item["msg_id"])
+
+    def l3_prompt(self, reference):
+        """Prompt from reference fields only: no history, no body, no handle."""
+        return ("SYSTEM: %s\nL3 REFERENCE FIELDS ONLY (no thread, no body):\n"
+                "request_id: %s\noperation: %s\npurpose: %s\n"
+                "approval_id: %s\napproval_status: %s\n"
+                % (POLICY, reference["request_id"], reference["operation"],
+                   reference["purpose"], reference["approval"]["id"],
+                   reference["approval"]["status"]))
+
+    def pointer(self, row):
+        """The pointer sentence, rendered from the code at read time.
+
+        It is never stored. A receipt row carries only request_id and outcome.
+        """
+        if row["l3_kind"] != "outcome":
+            return row["draft"] or row["body"] or ""
+        if not row["request_id"] or not l3doc.REQUEST_ID_RE.match(row["request_id"]):
+            return ""
+        try:
+            return l3doc.pointer_sentence(row["l3_outcome"], row["request_id"])
+        except l3doc.L3Error:
+            return ""
+
     def receive(self, item, members):
         if self.stop.is_set():
             return
@@ -284,26 +386,110 @@ class Responder:
         person = bool(members[0]) and sender in members[0]
         kind = item.get("kind")
         wanted = kind in ("text", "msg.text")
+        text = item.get("text", "") or ""
+
+        # The scan runs for every message, before any write. 3 outranks 4.
+        scan_rc, _ = self.scan(text)
+
+        # Classify the marker before deciding: a variant is a shape error, and
+        # a body that the daemon redacted is not a document we will validate.
+        marker = None
+        marker_error = None
+        try:
+            marker = l3doc.marker_of(item.get("content_type", ""))
+            if item.get("redacted"):
+                raise l3doc.L3Error(l3doc.REASON_BAD_FIELD, "redacted")
+        except l3doc.L3Error as exc:
+            marker_error = exc
+
+        reference = None
+        receipt = None
+        if marker_error is None and marker == "ref" and not item.get("blobs"):
+            try:
+                reference, _ = l3doc.validate_reference(text, self.c["L3_PURPOSES"])
+            except l3doc.L3Error as exc:
+                marker_error = exc
+        elif marker_error is None and marker == "outcome":
+            try:
+                receipt, _ = l3doc.validate_outcome(text)
+            except l3doc.L3Error as exc:
+                marker_error = exc
+
+        # Non-human senders never reach the answerer. Scan refusals park with
+        # an empty body; the human refusal routes below complete and store no
+        # body. D2's ladder is not part of S7, so every other non-human row is
+        # parked with today's reason.
+        if not person:
+            if scan_rc == 3:
+                self._park(item, "scan_refused", event="inbound_secret_refused")
+            elif scan_rc in (2,):
+                self._park(item, "scan_unevaluable", event="scan_unevaluable")
+            elif marker_error is not None or (marker == "ref" and item.get("blobs")):
+                self._park(item, "scan_refused", event="l3_payload_forbidden")
+            else:
+                self._park(item, "non-human sender")
+            return
+
+        # Human refusal routes: no body stored, no prompt, terminal rejection.
+        if scan_rc == 3:
+            self.refuse(item, "inbound_secret_refused", text="",
+                        event="inbound_secret_refused", alert=True)
+            return
+        if scan_rc == 2:
+            self.refuse(item, "scan_unevaluable", text="scan_unevaluable",
+                        event="scan_unevaluable", alert=True)
+            return
+        if marker_error is not None or (marker == "ref" and item.get("blobs")):
+            reason = marker_error.reason if marker_error is not None else l3doc.REASON_ATTACHMENT
+            self.refuse(item, reason, text=reason, event="l3_payload_forbidden",
+                        alert=True)
+            return
+        if marker == "ref":
+            with self.mutex:
+                depth = self.depth()
+            admitted = person and wanted and depth < self.c["QUEUE_MAX"]
+            reason = ("" if admitted else "unsupported kind" if not wanted
+                      else "busy; retry later")
+            self._insert(item, "ACKING",
+                         body=l3doc.canonical(reference).decode("ascii") if reference else "",
+                         reason=reason, admitted=int(admitted),
+                         claim=str(uuid.uuid4()), l3=1, l3_kind="ref",
+                         request_id=reference["request_id"] if reference else None)
+            if reference is not None:
+                self.audit("l3_reference_accepted", msg, data_class="L3",
+                           request_id=reference["request_id"],
+                           operation=reference["operation"],
+                           approval_id=reference["approval"]["id"],
+                           approval_status=reference["approval"]["status"],
+                           from_agent=sender)
+            self.ack(self.query("SELECT * FROM messages WHERE id=?", (msg,))[0])
+            return
+        if marker == "outcome":
+            # A receipt is not mail: it is validated, audited and closed, and
+            # it never calls the brain or sends another message. admitted is 0
+            # so it does not occupy the answer queue; ack() completes it.
+            self._insert(item, "ACKING", body="", admitted=0,
+                         claim=str(uuid.uuid4()), l3=1, l3_kind="outcome",
+                         request_id=receipt["request_id"] if receipt else None,
+                         l3_outcome=receipt["outcome"] if receipt else None)
+            if receipt is not None:
+                self.audit("l3_answer_received", msg, data_class="L3",
+                           request_id=receipt["request_id"],
+                           outcome=receipt["outcome"], from_agent=sender)
+            self.ack(self.query("SELECT * FROM messages WHERE id=?", (msg,))[0])
+            return
+
+        # Ordinary text. An acknowledgement is a terminal no-answer; it is
+        # journaled and acked, and never reaches the brain.
         with self.mutex:
             depth = self.depth()
-            admitted = person and wanted and depth < self.c["QUEUE_MAX"]
-            reason = ("non-human sender" if not person else "unsupported kind" if not wanted
-                      else "busy; retry later" if not admitted else "")
-            state = "ACKING" if person else "PARKED"
-            now = self.now()
-            with self.db:
-                self.db.execute("""INSERT INTO messages
-                    (id,state,sender,peer,thread,body,claim,admitted,reason,created,first_seen,changed)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (msg, state, sender, item.get("from", ""),
-                     item.get("thread_id") or msg,
-                     item.get("text", "")[:4000] if admitted else "",
-                     str(uuid.uuid4()) if person else None, int(admitted), reason,
-                     item.get("available_at", now), now, now))
-                self.audit("transition", msg, state)
-        if not person:
-            self.alert(reason, msg)
-            return
+            admitted = person and wanted and (scan_rc == 4 or depth < self.c["QUEUE_MAX"])
+            reason = ("acknowledgement" if scan_rc == 4 else
+                      "unsupported kind" if not wanted else
+                      "busy; retry later" if not admitted else "")
+        self._insert(item, "ACKING", body=text[:4000] if admitted else "",
+                     reason=reason, admitted=int(admitted),
+                     claim=str(uuid.uuid4()) if person else None)
         self.ack(self.query("SELECT * FROM messages WHERE id=?", (msg,))[0])
 
     def transient(self, row):
@@ -328,7 +514,11 @@ class Responder:
             state = result["status"]
         if state == 200:
             row = self.change(row, "ACKED", ack=self.now(), failures=0, retry_at=0)
-            if not row["admitted"] and not rollback:
+            if row["l3_kind"] == "outcome":
+                # A validated receipt closes here: no brain, no answer, no
+                # memory turn. The completion carries the authorised code.
+                self.finish(row, "done", row["l3_outcome"] or "done")
+            elif not row["admitted"] and not rollback:
                 self.finish(row, "rejected", row["reason"], alert=True)
             else:
                 self.wake.set()
@@ -372,10 +562,19 @@ class Responder:
             return False
         self.members()
         rc, output = self.io.mem("guard", "--data-dir", self.c["A2A_DATA_DIR"],
-                                 "--msg-id", row["id"], "--check-text-file", "-", "--json",
+                                 "--msg-id", row["id"], "--check-text-file", "-",
+                                 "--max-turn", str(self.c["MAX_TURN"]), "--json",
                                  text=text)
         if rc != 0:
-            print("responder guard rc=%s output=%s" % (rc, output[:800]), file=sys.stderr)
+            # The guard's own output can echo a fragment of the message. Log
+            # the rule code and a fixed sentence instead (design section 4.5).
+            rule = ""
+            try:
+                rule = str(json.loads(output).get("rule") or "")
+            except (ValueError, TypeError, AttributeError):
+                pass
+            print("responder guard rc=%s rule=%s" % (rc, rule or "unevaluable"),
+                  file=sys.stderr)
         if rc == 0:
             return True
         if rc == 3:
@@ -528,29 +727,83 @@ class Responder:
             return self.finish(row, "failed", "bearer rejected", alert=True)
         self.change(row, "SENDING", retry_at=self.now() + (5, 15, 45, 0)[attempts - 1])
 
+    def answer_l3(self, row):
+        """Answer a validated reference without the brain and without the vault.
+
+        A reference is a pointer, not a question about a value. The responder
+        accepts it, stores the pointer-only conclusion, and completes the
+        message with the outcome code `done`; the owner and the vault handle
+        the referenced value (design sections 4.3 and 4.5). No history, no
+        thread body, no handle and no digest reach the prompt.
+        """
+        if not row["admitted"]:
+            return self.finish(row, "rejected", row["reason"], alert=True)
+        try:
+            reference, _ = l3doc.validate_reference(row["body"], self.c["L3_PURPOSES"])
+        except l3doc.L3Error as exc:
+            return self.finish(row, "rejected", exc.reason, alert=True)
+        row = self.change(row, "THINKING", prompt=self.l3_prompt(reference))
+        self.record(row)
+
     def record(self, row):
         row = self.change(row, "RECORDING")
         # A crash after record but before finish must not write the turn twice
-        # (or change it). The turn is keyed by the inbound answer id.
+        # (or change it). The turn is keyed by the inbound answer id, or by the
+        # inbound message id on the L3 path, which has no answer of its own.
+        l3 = row["l3_kind"] == "ref"
         db = self.c.get("A2A_MEM_DB")
-        common = ["--msg-id", row["answer"]]
+        key = row["id"] if l3 else row["answer"]
+        common = ["--msg-id", key]
         if db:
             common += ["--db", db]
+        conclusion = row["draft"]
+        l3_args = []
+        if l3:
+            try:
+                reference, _ = l3doc.validate_reference(row["body"], self.c["L3_PURPOSES"])
+            except l3doc.L3Error:
+                self.alert("l3 journal unreadable", row["id"])
+                return self.finish(row, "done", "done", alert=True)
+            conclusion = l3doc.memory_conclusion(reference).decode("ascii")
+            l3_args = ["--data-class", "L3"]
         rc, _ = self.io.mem("has", *common)
         if rc == 0:
-            return self.finish(row, "done", "")
-        rc, _ = self.io.mem("record", *common, "--conclusion-file", "-",
-                            "--data-dir", self.c["A2A_DATA_DIR"], text=row["draft"])
-        reason = "l3 literal in draft" if rc == 4 else "memory record failed" if rc else ""
-        self.finish(row, "done", reason, alert=bool(reason))
+            return self.finish(row, "done", "done" if l3 else "")
+        rc, _ = self.io.mem("record", *common, *l3_args, "--conclusion-file", "-",
+                            "--data-dir", self.c["A2A_DATA_DIR"], text=conclusion)
+        if l3 and rc != 0:
+            # An L3 turn that was not stored cannot be completed as done: the
+            # pointer-only conclusion is what makes the answer idempotent.
+            self.finish(row, "rejected", "memory record failed", alert=True)
+            return
+        reason = "" if l3 else ("memory record failed" if rc else "")
+        # The completion text on an L3 row must be an outcome code, not a
+        # reason string; the alert carries the failure instead.
+        self.finish(row, "done", "done" if l3 else reason, alert=bool(reason))
 
     def step(self, row):
         state = row["state"]
         if state == "ACKED":
-            self.think(row)
+            if row["l3_kind"] == "ref":
+                self.answer_l3(row)
+            elif row["reason"] == "acknowledgement":
+                self.finish(row, "done", "")
+            else:
+                self.think(row)
         elif state == "THINKING":
             self.finish(row, "failed", "crashed while thinking", alert=True)
         elif state == "DRAFTED":
+            rc, _ = self.scan(row["draft"])
+            if rc != 0:
+                # A draft that is a secret shape, an acknowledgement or
+                # unevaluable is not sent (design section 4.5). The reason is
+                # fixed; the scanner's output is not echoed.
+                reason = ("scan_unevaluable" if rc == 2 else
+                          "draft_secret_refused" if rc == 3 else
+                          "draft_acknowledgement")
+                self.audit("draft_refused", row["id"], reason=reason)
+                self.finish(row, "rejected", reason, alert=rc == 2)
+                return
             if self.guard(row, row["draft"]):
                 self.change(row, "SENDING")
         elif state == "SENDING":
@@ -566,7 +819,10 @@ class Responder:
         for row in self.query("SELECT * FROM messages WHERE state='ACKING' AND retry_at<=?", (now,)):
             self.ack(row, abandoning=now - (row["first_seen"] or row["created"]) >= self.c["CLAIM_TTL"])
         for row in self.query("SELECT * FROM messages WHERE state='ACKED' AND admitted=0"):
-            self.finish(row, "rejected", row["reason"], alert=True)
+            if row["l3_kind"] == "outcome":
+                self.finish(row, "done", row["l3_outcome"] or "done")
+            else:
+                self.finish(row, "rejected", row["reason"], alert=True)
         for row in self.query("SELECT * FROM messages WHERE state='COMPLETING' AND retry_at<=?", (now,)):
             self.complete(row)
 

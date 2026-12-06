@@ -131,6 +131,38 @@ class MemoryTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_l3_record_is_stdin_only_and_pointer_only(self):
+        # Design section 4.5: an L3 conclusion travels on stdin, never argv,
+        # and the stored turn is exactly {ref, operation, outcome}.
+        self.write_message("m1")
+        pointer = {"ref": "vault://keeper/items/01J8Z3K4T9",
+                   "operation": "read", "outcome": "done"}
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(pointer))):
+            code, out, err = self.run_main(
+                "record", "--msg-id", "m1", "--data-class", "L3",
+                "--conclusion-file", "-", "--data-dir", str(self.data))
+        self.assertEqual(code, 0, err)
+        conn = sqlite3.connect(str(self.db))
+        try:
+            stored = json.loads(conn.execute(
+                "SELECT conclusion FROM turns WHERE msg_id='m1'").fetchone()[0])
+        finally:
+            conn.close()
+        self.assertEqual(set(stored), {"ref", "operation", "outcome"})
+        self.assertEqual(stored, pointer)
+
+        # argv is refused before anything is stored, with the L3 shape exit.
+        code, _, err = self.run_main(
+            "record", "--msg-id", "m1", "--data-class", "L3",
+            "--conclusion", json.dumps(pointer), "--data-dir", str(self.data))
+        self.assertEqual(code, a2a_mem.RECORD_EXIT_L3_SHAPE, err)
+        # Free prose on stdin is refused as a shape error, not stored.
+        with mock.patch("sys.stdin", io.StringIO("the value is 7443")):
+            code, _, _ = self.run_main(
+                "record", "--msg-id", "m1", "--data-class", "L3",
+                "--conclusion-file", "-", "--data-dir", str(self.data))
+        self.assertEqual(code, a2a_mem.RECORD_EXIT_L3_SHAPE)
+
     # -- acceptance 1 -----------------------------------------------------
 
     def test_three_turns_cite_the_first_answer(self):

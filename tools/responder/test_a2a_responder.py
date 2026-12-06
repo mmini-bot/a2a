@@ -1,7 +1,9 @@
 import argparse
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -13,7 +15,9 @@ if str(HERE.parent / "memory") not in sys.path:
     sys.path.insert(0, str(HERE.parent / "memory"))
 
 from a2a_mem import build_parser  # noqa: E402
-from a2a_responder import IO, Responder, config  # noqa: E402
+from a2a_responder import IO, Responder, child, config  # noqa: E402
+import l3doc  # noqa: E402
+import leakscan  # noqa: E402
 
 
 def real_subcommands():
@@ -37,12 +41,16 @@ class Fake:
 
     def __init__(self):
         self.claims, self.answers, self.completed = {}, {}, {}
+        self.completed_texts = {}
+        self.prompts = []
         self.turns = set()
         self.calls = []
         self.mem_calls = []
         self.context_lines: list = []
         self.context_result: tuple | None = None
         self.scan_result: tuple = (0, "")
+        self.inbound_scan_result: tuple = (0, "")
+        self.draft_scan_result: tuple = (0, "")
         self.scope = "agent:NODE_A/AGENT_A"
         self.enabled = False
         self.guard = (0, "")
@@ -89,6 +97,7 @@ class Fake:
             if msg in self.completed:
                 return {"status": 409, "code": "ALREADY_COMPLETED", "msg_id": msg}
             self.completed[msg] = outcome
+            self.completed_texts[msg] = args[args.index("--text") + 1]
             return {"status": 200}
         return {"status": 200}
 
@@ -114,7 +123,15 @@ class Fake:
                 return self.context_result
             return 0, "\n".join(self.context_lines)
         if command == "scan":
-            return self.scan_result
+            # The responder scans the inbound body before any write, the
+            # thread history before a prompt, and the draft before a send. The
+            # double keeps the three verdicts independent so a test can make
+            # one fail without changing the others.
+            if text == self.draft:
+                return self.draft_scan_result
+            if text and "[turn " in text:
+                return self.scan_result
+            return self.inbound_scan_result
         if command == "guard":
             return self.guard
         if command == "has":
@@ -125,6 +142,7 @@ class Fake:
         return 0, ""
 
     def brain(self, prompt):
+        self.prompts.append(prompt)
         self.entered.set()
         if self.block:
             self.block.wait(90)
@@ -144,6 +162,7 @@ class ResponderTests(unittest.TestCase):
                          "A2A_ROSTER_PATH": str(self.path), "A2A_BRAIN_CMD": "BRAIN_CMD",
                          "A2A_BRAIN_MODEL": "MODEL_A", "A2A_JOB_ID": "JOB_A",
                          "A2A_JOB_HOME": "JOB_HOME", "A2A_HEARTBEAT_INTERVAL": "1",
+                         "A2A_L3_PURPOSES": "retention_check",
                          "A2A_MEM_DB": str(data / "memory.sqlite3")})
         self.r = self.open()
         self.addCleanup(lambda: self.r.close())
@@ -161,6 +180,34 @@ class ResponderTests(unittest.TestCase):
     def intake(self, msg="m", sender="HUMAN_A", kind="text"):
         self.r.receive({"msg_id": msg, "from_agent": sender, "kind": kind, "text": "question"},
                        self.r.members())
+
+    def intake_item(self, item):
+        self.r.receive(item, self.r.members())
+
+    def l3ref(self, **changes):
+        document = {
+            "schema": "a2a.l3-ref/1",
+            "request_id": "ARCH-342",
+            "operation": "read",
+            "purpose": "retention_check",
+            "ref": "vault://keeper/items/01J8Z3K4T9",
+            "sha256": "9f2c" + "0" * 60,
+            "approval": {"id": "APR-77", "status": "pending"},
+        }
+        document.update(changes)
+        return json.dumps(document)
+
+    def audit_events(self):
+        path = self.c["state"] / "audit.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+    def mem_calls(self, command):
+        return [(args, text) for name, args, text in self.fake.mem_calls if name == command]
+
+    def send_calls(self):
+        return [call for call in self.fake.calls if call[0] == "send"]
 
     def row(self, msg="m"):
         return self.r.query("SELECT * FROM messages WHERE id=?", (msg,))[0]
@@ -515,7 +562,8 @@ class ResponderTests(unittest.TestCase):
         self.assertEqual(context[0][context[0].index("--data-dir") + 1],
                          self.c["A2A_DATA_DIR"])
         self.assertEqual(context[0][context[0].index("--db") + 1], self.c["A2A_MEM_DB"])
-        scan = [(args, text) for command, args, text in self.fake.mem_calls if command == "scan"]
+        scan = [(args, text) for command, args, text in self.fake.mem_calls
+                if command == "scan" and text and "[turn " in text]
         self.assertEqual(scan[0][0], ("--text-file", "-"))
         self.assertIsNotNone(scan[0][1])  # text arrives on stdin, not argv
         self.assertIn("earlier answer", scan[0][1])
@@ -547,8 +595,8 @@ class ResponderTests(unittest.TestCase):
         # output, or every first message pays for a scan that cannot matter.
         self.intake()
         self.step()
-        self.assertEqual([command for command, _, _ in self.fake.mem_calls
-                          if command == "scan"], [])
+        self.assertEqual([command for command, _, text in self.fake.mem_calls
+                          if command == "scan" and text and "[turn " in text], [])
 
     def test_history_is_scanned_before_it_is_clipped(self):
         # The prompt is clipped to 4000 characters; the scan must see the whole
@@ -556,7 +604,8 @@ class ResponderTests(unittest.TestCase):
         self.fake.context_lines = ["A" * 4500]
         self.intake()
         self.step()
-        scanned = [text for command, _, text in self.fake.mem_calls if command == "scan"]
+        scanned = [text for command, _, text in self.fake.mem_calls
+                   if command == "scan" and text and text != "question"]
         self.assertEqual([len(text) for text in scanned], [4500, 4000])
         self.assertIn("A" * 4000, self.row()["prompt"])
         self.assertNotIn("A" * 4001, self.row()["prompt"])
@@ -598,6 +647,257 @@ class ResponderTests(unittest.TestCase):
         self.assertEqual(self.row()["state"], "DRAFTED")
         self.assertEqual(self.row()["prompt"].count("MESSAGE:"), 1)
         self.assertEqual(self.r.last_error, "memory context failed")
+
+
+    # -- 342b: responder hygiene and tests 9-19 (design section 4.5/4.7) ----
+
+    def test_responder_inbound_secret_refused(self):
+        # 9. A secret shape is refused before any write. The wire text is
+        # empty: the audit event is the reason, not a string built from input.
+        self.fake.inbound_scan_result = (3, "anthropic_key")
+        self.intake_item({"msg_id": "secret", "from_agent": "HUMAN_A",
+                          "kind": "text", "text": "sk-ant-" + "x" * 24})
+        self.assertEqual(self.r.query("SELECT * FROM messages"), [])
+        self.assertEqual(self.fake.completed.get("secret"), "rejected")
+        self.assertEqual(self.fake.completed_texts.get("secret"), "")
+        self.assertIn("inbound_secret_refused",
+                      [event["event"] for event in self.audit_events()])
+        event = [item for item in self.audit_events()
+                 if item["event"] == "inbound_secret_refused"][0]
+        self.assertNotIn("sk-ant", json.dumps(event))
+        self.assertLessEqual(set(event), {"ts", "event", "id", "state", "reason",
+                                          "from_agent", "data_class", "request_id",
+                                          "operation", "approval_id", "approval_status",
+                                          "outcome", "kind", "guard_rule"})
+        self.assertEqual(self.fake.prompts, [])
+        self.assertEqual(self.r.last_error, "inbound_secret_refused")
+        # The same body from a non-human sender parks instead of completing,
+        # with an empty journal body and no ack or complete (section 4.5).
+        self.fake.completed.clear()
+        self.fake.inbound_scan_result = (3, "anthropic_key")
+        self.intake_item({"msg_id": "secret-agent", "from_agent": "responder",
+                          "kind": "text", "text": "sk-ant-" + "x" * 24})
+        row = self.row("secret-agent")
+        self.assertEqual(row["state"], "PARKED")
+        self.assertEqual(row["reason"], "scan_refused")
+        self.assertEqual(row["body"], "")
+        self.assertNotIn("secret-agent", self.fake.completed)
+        self.assertEqual(self.fake.claims.get("secret-agent"), None)
+
+    def test_responder_l3_body_is_reference_only(self):
+        # 10. The journal stores the canonical reference, not the wire
+        # spelling, and the answer is the outcome code, not prose.
+        self.intake_item({"msg_id": "ref", "from_agent": "HUMAN_A", "kind": "text",
+                          "content_type": l3doc.MEDIA_REF, "text": self.l3ref()})
+        self.r.step(self.row("ref"))
+        row = self.row("ref")
+        self.assertEqual(row["l3"], 1)
+        self.assertEqual(row["l3_kind"], "ref")
+        reference, canonical = l3doc.validate_reference(
+            self.l3ref(), self.c["L3_PURPOSES"])
+        self.assertEqual(row["body"], canonical.decode("ascii"))
+        self.assertNotIn("sk-ant", row["body"])
+        self.assertEqual(row["state"], "COMPLETED")
+        self.assertEqual(self.fake.completed.get("ref"), "done")
+        self.assertEqual(self.fake.completed_texts.get("ref"), "done")
+        self.assertEqual(self.fake.prompts, [])
+        self.assertEqual(self.send_calls(), [])
+        self.assertIn("l3_reference_accepted",
+                      [event["event"] for event in self.audit_events()])
+
+    def test_responder_l3_prompt_has_no_history(self):
+        # 11. An L3 prompt is built from the reference fields only. No
+        # context call, no thread body, no handle.
+        self.fake.context_lines = ["[turn 1, peer HUMAN_A, 26-12-05 14:22] SECRET-HISTORY"]
+        self.intake_item({"msg_id": "ref", "from_agent": "HUMAN_A", "kind": "text",
+                          "content_type": l3doc.MEDIA_REF, "text": self.l3ref()})
+        self.r.step(self.row("ref"))
+        row = self.row("ref")
+        self.assertIn("ARCH-342", row["prompt"])
+        self.assertNotIn("SECRET-HISTORY", row["prompt"])
+        self.assertNotIn("vault://", row["prompt"])
+        self.assertEqual(self.mem_calls("context"), [])
+
+    def test_responder_l3_memory_stores_reference_only(self):
+        # 12. The L3 turn stores {ref, operation, outcome}; no free text and
+        # no digest. The conclusion travels on stdin.
+        self.intake_item({"msg_id": "ref", "from_agent": "HUMAN_A", "kind": "text",
+                          "content_type": l3doc.MEDIA_REF, "text": self.l3ref()})
+        self.r.step(self.row("ref"))
+        records = self.mem_calls("record")
+        self.assertEqual(len(records), 1)
+        args, text = records[0]
+        self.assertEqual(args[args.index("--data-class") + 1], "L3")
+        self.assertEqual(args[args.index("--conclusion-file") + 1], "-")
+        value = json.loads(text)
+        self.assertEqual(set(value), {"ref", "operation", "outcome"})
+        self.assertEqual(value["outcome"], "done")
+        self.assertNotIn("sha256", value)
+        self.assertNotIn("sk-ant", text)
+
+    def test_l3_reference_answered_without_vault_read(self):
+        # 13. The responder answers a reference without the brain and without
+        # any call that could resolve the handle. A vault is out of process
+        # and is never asked: the completion is the pointer-level outcome.
+        self.intake_item({"msg_id": "ref", "from_agent": "HUMAN_A", "kind": "text",
+                          "content_type": l3doc.MEDIA_REF, "text": self.l3ref()})
+        self.r.step(self.row("ref"))
+        self.assertEqual(self.fake.prompts, [])
+        self.assertEqual(self.fake.entered.is_set(), False)
+        for command, args in self.fake.calls:
+            self.assertNotIn("vault", " ".join(str(arg) for arg in (command, *args)))
+        for args, _ in self.mem_calls("record") + self.mem_calls("scan"):
+            self.assertNotIn("vault://", " ".join(str(arg) for arg in args))
+        self.assertEqual(self.fake.completed.get("ref"), "done")
+
+    def test_l3_answer_has_no_handle_or_hash(self):
+        # 14. The pointer sentence is rendered from the code, never stored.
+        # No sentence carries a handle or a digest.
+        for code in l3doc.OUTCOME_CODES:
+            sentence = l3doc.pointer_sentence(code, "ARCH-342")
+            self.assertIn("ARCH-342", sentence)
+            self.assertNotIn("vault://", sentence)
+            self.assertNotIn("sha256", sentence)
+            self.assertIsNone(__import__("re").search(r"[0-9a-f]{64}", sentence))
+        self.intake_item({"msg_id": "ref", "from_agent": "HUMAN_A", "kind": "text",
+                          "content_type": l3doc.MEDIA_REF, "text": self.l3ref()})
+        self.r.step(self.row("ref"))
+        self.assertEqual(self.row("ref")["body"].count("sha256"), 1)
+        self.assertNotIn("sha256", self.fake.completed_texts.get("ref", ""))
+
+    def test_non_l3_unchanged(self):
+        # 16. An ordinary human message takes the old path: journal, history,
+        # brain, guard, send, one memory turn without the L3 flag.
+        self.fake.context_lines = ["[turn 1, peer HUMAN_A, 26-12-05 14:22] earlier answer"]
+        self.intake()
+        self.drain()
+        row = self.row()
+        self.assertEqual(row["state"], "COMPLETED")
+        self.assertEqual(row["body"], "question")
+        self.assertEqual(len(self.fake.prompts), 1)
+        self.assertIn("THREAD", self.fake.prompts[0])
+        self.assertIn("MESSAGE", self.fake.prompts[0])
+        self.assertEqual(len(self.send_calls()), 1)
+        records = self.mem_calls("record")
+        self.assertEqual(len(records), 1)
+        self.assertNotIn("--data-class", records[0][0])
+
+    def test_scan_unevaluable_refuses(self):
+        # 18. A scanner that cannot be read refuses, before any journal write.
+        self.fake.inbound_scan_result = (2, "")
+        self.intake_item({"msg_id": "un", "from_agent": "HUMAN_A",
+                          "kind": "text", "text": "question"})
+        self.assertEqual(self.r.query("SELECT * FROM messages"), [])
+        self.assertEqual(self.fake.completed.get("un"), "rejected")
+        self.assertEqual(self.fake.completed_texts.get("un"), "scan_unevaluable")
+        self.assertEqual(self.r.last_error, "scan_unevaluable")
+        self.assertIn("scan_unevaluable",
+                      [event["event"] for event in self.audit_events()])
+        # The draft path runs after receive and is asserted separately: a
+        # draft the scanner cannot evaluate is not sent.
+        self.fake.inbound_scan_result = (0, "")
+        self.fake.draft_scan_result = (2, "")
+        self.intake("draft")
+        self.r.step(self.row("draft"))
+        self.r.step(self.row("draft"))
+        self.assertEqual(self.row("draft")["state"], "COMPLETED")
+        self.assertEqual(self.fake.completed.get("draft"), "rejected")
+        self.assertEqual(self.send_calls(), [])
+
+
+class L3EvidenceTests(unittest.TestCase):
+    """Tests 15 and 17: the evidence detector and the rollback barrier."""
+
+    def test_l3_state_scan(self):
+        # 15. A canary seeded into each sink, in raw, base64, JSON-escaped and
+        # truncated form, must be detected. Each sink gets its own positive
+        # control: a clean file in the same sink must not report a hit.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        sinks = {
+            "journal": root / "responder.sqlite3",
+            "journal_wal": root / "responder.sqlite3-wal",
+            "memory": root / "memory.sqlite3",
+            "memory_wal": root / "memory.sqlite3-wal",
+            "audit": root / "audit.jsonl",
+            "inbox": root / "state" / "inbox" / "NODE_B" / "m.json",
+            "outbox": root / "state" / "outbox" / "m.json",
+            "blob": root / "blobs" / "aa" / "chunk",
+            "stderr": root / "captures" / "responder.stderr",
+            "evidence": root / "evidence" / "A6.jsonl",
+            "argv": root / "captures" / "child.argv",
+        }
+        canary = "CANARY-run7-7f3a"
+        for name, path in sinks.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            for encoding, needle in leakscan.variants(canary):
+                path.write_bytes(needle)
+                hits = leakscan.find_in(path, canary)
+                self.assertTrue(hits, "%s did not detect %s" % (name, encoding))
+            path.write_bytes(b"ordinary traffic")
+            self.assertEqual(leakscan.find_in(path, canary), [], name)
+        # The detector walks a tree too, which is how the evidence run uses it.
+        sink_root = root / "walk"
+        (sink_root / "a").mkdir(parents=True)
+        (sink_root / "a" / "file").write_text("x " + canary[:10], encoding="utf-8")
+        self.assertTrue(leakscan.scan(sink_root, canary))
+
+    def test_scan_unavailable_and_timeout_are_unevaluable(self):
+        # 18, the other two shapes of an unevaluable scanner. Both reach the
+        # responder as exit 2 and follow the same no-write refusal as a stub
+        # that exits 2; this test pins the IO translation itself.
+        io = IO({"A2A_MEM_CMD": "/nonexistent/a2a-mem-s7"})
+        self.assertEqual(io.mem("scan", "--text-file", "-", text="x")[0], 2)
+        rc, _ = child(["sleep", "5"], {"PATH": os.defpath}, 0.1, "")
+        self.assertEqual(rc, 2)
+
+    def test_rollback_drains_l3(self):
+        # 17. A queued reference and a queued outcome refuse to start the old
+        # responder; once both are final the barrier opens. Two nodes are held
+        # across the change in one invocation.
+        script = HERE.parents[1] / "scripts" / "rollback-l3-drain.sh"
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+
+        def node(name, marker):
+            data = root / name
+            outbox = data / "state" / "outbox"
+            outbox.mkdir(parents=True)
+            row = {"msg_id": "m-" + name, "state": "QUEUED",
+                   "envelope": {"payload": {"content_type": marker}}}
+            (outbox / "m.json").write_text(json.dumps(row), encoding="utf-8")
+            db = data / "responder.sqlite3"
+            conn = sqlite3.connect(str(db))
+            conn.execute("CREATE TABLE messages (id TEXT, state TEXT, l3 INTEGER)")
+            conn.execute("INSERT INTO messages VALUES ('m', 'SENDING', 1)")
+            conn.commit()
+            conn.close()
+            return data, db, outbox
+
+        one, db1, outbox1 = node("one", l3doc.MEDIA_REF)
+        two, db2, outbox2 = node("two", l3doc.MEDIA_OUTCOME)
+        command = ["sh", str(script), "--data-dir", str(one), "--data-dir", str(two),
+                   "--responder-db", str(db1), "--quiet-seconds", "0"]
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("pending outbox", combined)
+        self.assertIn("pending responder row", combined)
+
+        for outbox in (outbox1, outbox2):
+            row = json.loads((outbox / "m.json").read_text(encoding="utf-8"))
+            row["state"] = "DONE"
+            (outbox / "m.json").write_text(json.dumps(row), encoding="utf-8")
+        for db in (db1, db2):
+            conn = sqlite3.connect(str(db))
+            conn.execute("UPDATE messages SET state='COMPLETED'")
+            conn.commit()
+            conn.close()
+        result = subprocess.run(command[:-2] + ["--start", "true"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class FakeTransportRealMemory(Fake):
@@ -719,11 +1019,11 @@ class RealMemoryPathTests(unittest.TestCase):
         self.addCleanup(responder.close)
         responder.receive({"msg_id": "m1", "from": "NODE_B", "from_agent": "HUMAN_A",
                            "kind": "text", "text": "question"}, responder.members())
-        row = responder.query("SELECT * FROM messages WHERE id='m1'")[0]
-        responder.step(row)
-        prompt = responder.query("SELECT prompt FROM messages WHERE id='m1'")[0][0]
-        self.assertNotIn("TOKEN-7F3A", prompt)
-        self.assertEqual(responder.last_error, "scan unevaluable")
+        # The inbound scan runs before any write; an unavailable scanner is a
+        # refusal, so there is no journal row and no prompt to inspect.
+        self.assertEqual(responder.query("SELECT * FROM messages WHERE id='m1'"), [])
+        self.assertEqual(fake.completed.get("m1"), "rejected")
+        self.assertEqual(responder.last_error, "scan_unevaluable")
 
     def test_secret_in_history_is_journaled_with_the_pattern_name(self):
         # The scanner prints `secret: <name>`; the journal must not depend on

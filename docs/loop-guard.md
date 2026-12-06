@@ -29,7 +29,7 @@ keeping two rules for it meant the reason string differed for the same
 condition.
 
 The round cap is the backstop for the shape R1 cannot see: past `--max-turn`
-(default 4) hops the responder acknowledges and says nothing else, because a
+(default 3) hops the responder acknowledges and says nothing else, because a
 thread that long between agents is a loop even when every hop looked
 legitimate.
 

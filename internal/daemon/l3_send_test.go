@@ -811,3 +811,16 @@ func TestSendNonL3Unchanged(t *testing.T) {
 		t.Fatalf("%d rows queued, want 4", len(rows))
 	}
 }
+
+// 19 (direct-daemon half). A caller that skips MCP and posts to apiSend is
+// still validated: the guard is a client-side authorisation, not the boundary.
+// This is the half of test 19 that keeps the round trip from passing on the
+// responder alone.
+func TestS7DirectDaemonL3SendIsValidated(t *testing.T) {
+	a, _ := l3Cluster(t)
+	_, err := sendL3(t, a, localapi.SendRequest{
+		To: "b", Kind: "msg.text", DataClass: "L3", Text: "free prose in an L3 send",
+	})
+	wantRefusal(t, err, "L3_PAYLOAD_FORBIDDEN")
+	noRowQueued(t, a)
+}

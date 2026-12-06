@@ -258,6 +258,23 @@ class _GuardBase:  # helper mixin: collected only through GuardTest
             parent = msg
         self.assert_deny("A5", *self.guard("d3"))
 
+    def test_the_cap_answers_turns_one_to_three(self):
+        # Q1: the deployed cap is 3, so turns 1, 2 and 3 are answered and the
+        # fourth is silent. The chain includes the message under test.
+        parent = None
+        for i in range(4):
+            msg = "c%d" % i
+            self.inbox(msg, from_agent="operator", parent=parent, created=iso(10 - i))
+            parent = msg
+        code, out, _err = self.guard("c2", "--json")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["facts"]["thread_depth"], 3)
+        code, out, _err = self.guard("c3", "--json")
+        self.assertEqual(code, 3, out)
+        doc = json.loads(out)
+        self.assertEqual(doc["rule"], "A5")
+        self.assertEqual(doc["facts"]["thread_depth"], 4)
+
     # -- R6 ---------------------------------------------------------------
 
     def test_budget_at_the_cap_is_denied(self):
