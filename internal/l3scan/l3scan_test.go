@@ -91,6 +91,31 @@ func TestValidateReferenceRefuses(t *testing.T) {
 	}
 }
 
+// The member name of an unknown key is the sender's text. It is kept for
+// diagnosis and is absent from every string this package returns.
+func TestRefusalStringOmitsUnknownMember(t *testing.T) {
+	body := `{"schema":"a2a.l3-ref/1","zzcanary":"x","request_id":"ARCH-342","operation":"read",` +
+		`"purpose":"retention_check","ref":"vault://keeper/items/01J8Z3K4T9",` +
+		`"approval":{"id":"APR-77","status":"pending"}}`
+	_, _, err := ValidateReference([]byte(body), allowAll())
+	if err == nil {
+		t.Fatal("an unknown member was accepted")
+	}
+	var rf *Refusal
+	if !asRefusal(err, &rf) {
+		t.Fatalf("not a refusal: %v", err)
+	}
+	if rf.Reason != ReasonUnknownKey || rf.Member != "zzcanary" {
+		t.Fatalf("reason %q member %q, want %q/zzcanary", rf.Reason, rf.Member, ReasonUnknownKey)
+	}
+	if strings.Contains(err.Error(), "zzcanary") {
+		t.Fatalf("the error prints the member name: %v", err)
+	}
+	if rf.Field != "" {
+		t.Fatalf("Field %q holds the member name; it must hold only a schema constant", rf.Field)
+	}
+}
+
 func TestValidateOutcome(t *testing.T) {
 	good := `{"schema":"a2a.l3-outcome/1","request_id":"ARCH-342","outcome":"done"}`
 	o, canon, err := ValidateOutcome([]byte(good))

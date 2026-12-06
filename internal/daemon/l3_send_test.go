@@ -162,13 +162,8 @@ func TestSendL3AttachRefused(t *testing.T) {
 		t.Fatalf("refusal not audited as an attachment: %v", evs)
 	}
 	// kind=file without an attachment is refused earlier, by the existing
-	// check; with one, the L3 branch above is what refuses it.
-	if _, err := sendL3(t, a, localapi.SendRequest{
-		To: "b", Kind: "file", Attach: path, ContentType: l3scan.MediaRef,
-	}); err == nil {
-		t.Fatal("a marker message with an attachment was accepted")
-	}
-	// The same, with the code and the queue asserted.
+	// check; with one, the L3 no-bytes branch is what refuses it. The code and
+	// the queue are asserted here.
 	_, err = sendL3(t, a, localapi.SendRequest{
 		To: "b", Kind: "file", Attach: path, ContentType: l3scan.MediaRef,
 	})
@@ -636,7 +631,7 @@ func TestL3CompletionVocabulary(t *testing.T) {
 	wantRefusal(t, complete("m-l3-prose", "done", "all finished, thank you"), localapi.CodeL3PayloadForbidden)
 	// The refused completion left the row where it was, and the audit did not
 	// take the prose.
-	if r, ok := a.st.FindIn("m-l3-prose"); !ok || r.State == envelope.RxCompleted {
+	if r, ok := a.st.FindIn("m-l3-prose"); !ok || r.State != envelope.RxAvailable {
 		t.Fatalf("a refused completion changed the row: %+v", r)
 	}
 	if strings.Contains(auditText(t, a), "all finished") {

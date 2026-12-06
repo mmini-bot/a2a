@@ -38,7 +38,8 @@ type l3Policy struct {
 
 // l3Refuse is a send-path refusal with the local API code and the fixed audit
 // reason that must be written for it. Msg is a fixed sentence, never built from
-// the body's values.
+// the payload: the only interpolated value is the destination, which is a
+// roster id by the time a refusal can name it.
 type l3Refuse struct {
 	Code   string
 	Reason string

@@ -835,8 +835,10 @@ func (n *Node) apiComplete(r *http.Request) (any, error) {
 	if err := n.checkL3Completion(m, &req); err != nil {
 		var rf *l3Refuse
 		if errors.As(err, &rf) {
+			// The peer identifies the row; its from_agent is the remote
+			// peer's own text and is not repeated in this node's audit.
 			n.audit(map[string]any{"side": "receiver", "event": "l3_payload_forbidden",
-				"reason": rf.Reason, "peer": m.From, "from_agent": m.FromAgent})
+				"reason": rf.Reason, "peer": m.From})
 			return nil, rf.asAPI()
 		}
 		return nil, err
