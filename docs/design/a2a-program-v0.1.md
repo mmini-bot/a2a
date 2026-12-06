@@ -1,6 +1,6 @@
 # A2A program design v0.1 — MCP adapter, responder acceptance gate, L3 boundary
 
-Status: **revision 7**, design only. **No production code is changed by this document.**
+Status: **revision 8**, design only. **No production code is changed by this document.**
 Branch: `design/a2a-program-v0.1` · Baseline: `main` @ `322d4ef`
 Author: Mate (design host) · Decision owner: Captain · Final review: Grok
 Tickets: ARCH-340, ARCH-341, ARCH-342 (parents ARCH-306, ARCH-335)
@@ -8,7 +8,9 @@ Normative input: `docs/design/a2a-data-boundary.md` @ `322d4ef`; decisions 1A, 2
 
 Revision 7 incorporates review rounds 1–6 (Claude Code and Codex on the sandbox
 host; round 4 was Codex only, because the Claude dispatch was blocked by the
-return-scan gate and re-run in round 5). Round 2 found that revision 2 still over-claimed L3 containment and MCP
+return-scan gate and re-run in round 5). Round 6 was text-only on both sides;
+revision 7 fixed the cross-references; round 7 then split the last rejection rule
+(reject before any authorisation), which revision 8 states explicitly. Round 2 found that revision 2 still over-claimed L3 containment and MCP
 guard gating, and surfaced a live defect the design had missed: the responder calls
 two memory subcommands that do not exist (§0.5). Round 3 found that the fixes for
 those were themselves incomplete: no completion rule without a prior ALLOW, no
@@ -288,10 +290,12 @@ input is echoed.
 - `a2a_complete` with `outcome: rejected` is allowed without a draft ALLOW, but its
   `text` must be empty or one of the fixed lowercase reason codes
   (`ref_unavailable`, `approval_pending`, `approval_denied`, `out_of_scope`);
-  anything else is `GUARD_REQUIRED`. On an L3 thread the completion `text` must
-  equal the `outcome` code of the last authorised document, and the retained
-  `lastAllowedHash` also stores that code, so an ALLOW for an outcome reply
-  authorises its completion and nothing else.
+  anything else is `GUARD_REQUIRED`. On an L3 thread a **non-`rejected`**
+  completion's `text` must equal the `outcome` code of the last authorised
+  document, and `lastAllowedHash` also stores that code, so an ALLOW for an outcome
+  reply authorises its completion and nothing else. A `rejected` completion on an
+  L3 row is allowed **before or after** any authorisation, with empty text (or a
+  reason code): a receiver can reject a reference before any outcome exists.
 - A send without `in_reply_to` is a new message, not an answer; the guard's rules
   are about inbound messages and do not apply. This is stated in the tool text
   rather than pretended.
@@ -730,8 +734,10 @@ New codes:
 
 Completion: `apiComplete` checks the inbound row's `ContentType`; for a marker row
 `text` must be one of `done|ref_unavailable|approval_pending|approval_denied|out_of_scope`, else
-`L3_PAYLOAD_FORBIDDEN`. `outcome: rejected` is allowed with an empty text or one of
-the fixed reason codes (§2.6); free prose is refused on both paths.
+`L3_PAYLOAD_FORBIDDEN`. `outcome: rejected` is a separate branch: empty text or a
+fixed reason code (§2.6), allowed with or without a prior authorisation, including
+when the reference was refused before any outcome could exist. Free prose is refused
+on every branch.
 
 Reply body: for an L3 thread, `a2a_send` carries the outcome document (the `ref`
 argument holds either document, keyed by `schema`) and never prose; the responder
@@ -764,7 +770,8 @@ internally.
 **Inbound scan before any write.** `receive()` runs `scan` on the inbound text
 before the journal insert, for every message.
 - exit 3: no body stored, no prompt, audit `inbound_secret_refused`, complete
-  `rejected` A6, alert;
+  `rejected` with **empty text** (the reason is the audit event, not a wire string),
+  alert;
 - exit 4: journal the text, no answer, ack, state DONE (an ack is not a secret);
 - exit 0: normal path;
 - exit 2, missing helper or timeout: **refuse** — no journal write, no prompt,
@@ -1049,10 +1056,10 @@ Evidence index at `322d4ef`: `internal/mcp/mcp.go`, `internal/mcp/mcp_test.go`,
 
 ## 9. Review chain
 
-Rounds 1–5 complete. Rounds 1–3 and 5 had both reviewers (all CHANGES_REQUIRED,
+Rounds 1–6 complete. Rounds 1–3 and 5 had both reviewers (all CHANGES_REQUIRED,
 each with concrete new blockers); round 4 was Codex only, because the Claude
 dispatch was blocked by the return-scan gate and re-ran in round 5. Findings and
-dispositions are in `docs/design/a2a-program-v0.1-reviews.md`. Round 7 re-runs both
+dispositions are in `docs/design/a2a-program-v0.1-reviews.md`. Round 8 re-runs both
 on this revision; the design is not final until both are clean and Captain has sent
 it to Grok.
 
