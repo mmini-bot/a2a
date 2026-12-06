@@ -1,0 +1,163 @@
+{
+  "about": "Shared fixture corpus for the A2A secret-shape scanner. Read by the Go test (internal/l3scan) and, from S2, by the Python responder test (tools/responder). Every case is one string: expect=secret means a pattern must match and name it in `pattern`; expect=clean means no pattern may match. The `clean` cases are false-positive guards for values the L3 grammar allows (vault handle, digest, identifiers, purpose codes, timestamps, UUIDs).",
+  "cases": [
+    {
+      "name": "aws access key id",
+      "input": "AKIAIOSFODNN7EXAMPLE",
+      "expect": "secret",
+      "pattern": "aws_access_key_id"
+    },
+    {
+      "name": "aws access key id as a grammar-valid request id",
+      "input": "AKIAIOSFODNN7EXAMPLE",
+      "expect": "secret",
+      "pattern": "aws_access_key_id",
+      "note": "This string also matches the request_id grammar: the shape rule does not catch it, the scanner does."
+    },
+    {
+      "name": "github personal token",
+      "input": "ghp_16C7e42F292c6912E7710c838347Ae178B4a",
+      "expect": "secret",
+      "pattern": "github_token"
+    },
+    {
+      "name": "github fine-grained token",
+      "input": "github_pat_11ABCDEFG0abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP",
+      "expect": "secret",
+      "pattern": "github_fine_grained"
+    },
+    {
+      "name": "gitlab token",
+      "input": "glpat-abcdefghij1234567890",
+      "expect": "secret",
+      "pattern": "gitlab_token"
+    },
+    {
+      "name": "slack bot token",
+      "input": "xox\u0062-123456789012-123456789012-abcdefghijklmnopqrstuvwx",
+      "expect": "secret",
+      "pattern": "slack_token",
+      "note": "The 'b' is a JSON unicode escape so this fixture file is not itself a token-shaped blob for a host secret scanner. It decodes to the xoxb- form the scanner must catch."
+    },
+    {
+      "name": "openai key",
+      "input": "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789",
+      "expect": "secret",
+      "pattern": "openai_key"
+    },
+    {
+      "name": "anthropic key",
+      "input": "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789",
+      "expect": "secret",
+      "pattern": "openai_key"
+    },
+    {
+      "name": "google api key",
+      "input": "AIzaSyD-abcdefghijklmnopqrstuvwxyz012345",
+      "expect": "secret",
+      "pattern": "google_api_key"
+    },
+    {
+      "name": "stripe live secret",
+      "input": "sk_l\u0069ve_abcdefghijklmnopqrstuvwx",
+      "expect": "secret",
+      "pattern": "stripe_live_key",
+      "note": "The 'i' is a JSON unicode escape for the same reason as the slack case above; the decoded value is the sk_live_ shape."
+    },
+    {
+      "name": "hashicorp vault token",
+      "input": "hvs.CAESIJabcdefghijklmnopqrstuvwxyz0123456789",
+      "expect": "secret",
+      "pattern": "vault_token"
+    },
+    {
+      "name": "pem private key header",
+      "input": "-----BEGIN RSA PRIVATE KEY-----",
+      "expect": "secret",
+      "pattern": "private_key_block"
+    },
+    {
+      "name": "openssh private key header",
+      "input": "-----BEGIN OPENSSH PRIVATE KEY-----",
+      "expect": "secret",
+      "pattern": "private_key_block"
+    },
+    {
+      "name": "jwt",
+      "input": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+      "expect": "secret",
+      "pattern": "jwt"
+    },
+    {
+      "name": "secret inside a sentence",
+      "input": "the key is AKIAIOSFODNN7EXAMPLE and it should not travel",
+      "expect": "secret",
+      "pattern": "aws_access_key_id"
+    },
+    {
+      "name": "empty",
+      "input": "",
+      "expect": "clean"
+    },
+    {
+      "name": "vault reference handle",
+      "input": "vault://keeper/items/01J8Z3K4T9",
+      "expect": "clean"
+    },
+    {
+      "name": "sha256 digest",
+      "input": "9f2c000000000000000000000000000000000000000000000000000000000000",
+      "expect": "clean"
+    },
+    {
+      "name": "request id",
+      "input": "ARCH-342",
+      "expect": "clean"
+    },
+    {
+      "name": "grammar-valid random request id",
+      "input": "req-7f3a9c2e4b6d8f0a",
+      "expect": "clean"
+    },
+    {
+      "name": "purpose code",
+      "input": "retention_check",
+      "expect": "clean"
+    },
+    {
+      "name": "approval id",
+      "input": "APR-77",
+      "expect": "clean"
+    },
+    {
+      "name": "outcome code",
+      "input": "approval_pending",
+      "expect": "clean"
+    },
+    {
+      "name": "timestamp",
+      "input": "2026-12-06T17:21:31Z",
+      "expect": "clean"
+    },
+    {
+      "name": "uuid v7",
+      "input": "0192f3a4-1b2c-7d3e-8f40-123456789abc",
+      "expect": "clean"
+    },
+    {
+      "name": "node id",
+      "input": "mmini2",
+      "expect": "clean"
+    },
+    {
+      "name": "prose",
+      "input": "the reference was read and the retention window still holds",
+      "expect": "clean"
+    },
+    {
+      "name": "sk-shaped but too short",
+      "input": "sk-short",
+      "expect": "clean"
+    }
+  ]
+}

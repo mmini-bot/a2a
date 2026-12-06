@@ -34,6 +34,10 @@ const (
 	CodeNotFound   = "NOT_FOUND"
 	CodeConflict   = "CONFLICT"
 	CodeInternal   = "INTERNAL"
+	// The two L3 policy refusals (ARCH-342). Both answer HTTP 422 and CLI
+	// exit 8 POLICY_REFUSED; nothing is queued for either.
+	CodeL3PayloadForbidden   = "L3_PAYLOAD_FORBIDDEN"
+	CodeL3ReceiverUnverified = "L3_RECEIVER_UNVERIFIED"
 )
 
 // Error is the JSON error body.
@@ -65,6 +69,11 @@ type SendRequest struct {
 	// Attach is a local file path; the daemon stores it as a blob and the
 	// envelope references it (SPEC 6).
 	Attach string `json:"attach,omitempty"`
+	// DataClass is the sender's declared class of the payload (ARCH-342):
+	// empty (unclassified), L0, L1, L2 or L3. Anything else is BAD_REQUEST.
+	// L3 selects the reference-only branch; declared L0-L2 do not switch it
+	// off for a marker body or a reply in an L3 thread.
+	DataClass string `json:"data_class,omitempty"`
 }
 
 // GrantRequest is POST /local/v1/delegation/grant: the signed bytes of a Keeper

@@ -15,8 +15,9 @@ import (
 	"github.com/mmini-bot/a2a/internal/notimpl"
 )
 
-// Exit codes. 0-7 follow DESIGN-v2 2.3; 10 is "not built yet"; 78 is the
-// service contract's "configuration error, do not restart" (SPEC 9).
+// Exit codes. 0-7 follow DESIGN-v2 2.3; 8 is the policy refusal ARCH-342 adds
+// (SPEC 9: both L3 codes); 10 is "not built yet"; 78 is the service contract's
+// "configuration error, do not restart" (SPEC 9).
 const (
 	ExitOK             = 0
 	ExitError          = 1
@@ -26,6 +27,7 @@ const (
 	ExitDiskLow        = 5
 	ExitNoDaemon       = 6
 	ExitRejected       = 7
+	ExitPolicyRefused  = 8
 	ExitNotImplemented = 10
 	ExitConfig         = 78
 )
@@ -185,6 +187,11 @@ func codeFor(err error) int {
 			return ExitUsage
 		case localapi.CodeAgentScope:
 			return ExitUsage
+		case localapi.CodeL3PayloadForbidden, localapi.CodeL3ReceiverUnverified:
+			// Both L3 refusals are one policy answer (SPEC 9). There is no
+			// "else exit 1" branch: an adapter that branches on the number
+			// must not have to read stderr to tell policy from a fault.
+			return ExitPolicyRefused
 		}
 	}
 	return ExitError

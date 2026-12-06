@@ -20,6 +20,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/doctor"
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/l3scan"
 	"github.com/mmini-bot/a2a/internal/localapi"
 	"github.com/mmini-bot/a2a/internal/opview"
 	"github.com/mmini-bot/a2a/internal/pairmode"
@@ -297,18 +298,7 @@ func (n *Node) local(f apiFunc) http.HandlerFunc {
 			if !errors.As(err, &e) {
 				e = &localapi.Error{Code: localapi.CodeInternal, Message: err.Error()}
 			}
-			status := http.StatusBadRequest
-			switch e.Code {
-			case localapi.CodeAgentScope:
-				status = http.StatusForbidden
-			case localapi.CodeUnroutable, localapi.CodeNoCurrentPath, localapi.CodeConflict:
-				status = http.StatusConflict
-			case localapi.CodeNotFound, localapi.CodeUnknownPeer:
-				status = http.StatusNotFound
-			case localapi.CodeInternal:
-				status = http.StatusInternalServerError
-			}
-			writeJSON(w, status, e)
+			writeJSON(w, statusForCode(e.Code), e)
 			return
 		}
 		if a, ok := v.(accepted); ok {
@@ -336,6 +326,26 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func apiErr(code, format string, a ...any) error {
 	return &localapi.Error{Code: code, Message: fmt.Sprintf(format, a...)}
+}
+
+// statusForCode is the HTTP status that carries one local API error code.
+// Unknown codes keep the historical 400. The two L3 policy refusals are 422
+// (HTTP 422, design section 4.3), not 400: the request is understood and is
+// refused by policy, which an adapter can tell apart.
+func statusForCode(code string) int {
+	switch code {
+	case localapi.CodeAgentScope:
+		return http.StatusForbidden
+	case localapi.CodeUnroutable, localapi.CodeNoCurrentPath, localapi.CodeConflict:
+		return http.StatusConflict
+	case localapi.CodeNotFound, localapi.CodeUnknownPeer:
+		return http.StatusNotFound
+	case localapi.CodeInternal:
+		return http.StatusInternalServerError
+	case localapi.CodeL3PayloadForbidden, localapi.CodeL3ReceiverUnverified:
+		return http.StatusUnprocessableEntity
+	}
+	return http.StatusBadRequest
 }
 
 func decode(r *http.Request, v any) error {
@@ -368,8 +378,34 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 	case len(req.Text) > envelope.MaxInlinePayload:
 		return nil, apiErr(localapi.CodeTooLarge, "payload %d bytes exceeds the 256 KiB inline limit", len(req.Text))
 	}
+	// L3 classification and payload validation happen here, before anything is
+	// stored: no attachment is hashed, no blob written, no row queued for a
+	// message the policy refuses. A validated L3 body is replaced by its
+	// canonical bytes, and the marker type is forced.
+	ls, err := n.classifyL3(&req, kind)
+	if err != nil {
+		var rf *l3Refuse
+		if errors.As(err, &rf) {
+			n.auditL3Refusal(req.FromAgent, to, rf)
+			return nil, rf.asAPI()
+		}
+		return nil, err
+	}
+	if ls.effL3 {
+		req.Text = string(ls.body)
+		req.ContentType = ls.media
+	}
 	if _, ok := n.rosterNode(to); !ok || to == n.cfg.NodeID {
 		return nil, apiErr(localapi.CodeUnknownPeer, "%q is not a peer in roster seq %d", to, n.rs.Seq())
+	}
+	// Step 4: the receiver must be one this operator has asserted understands
+	// references. This is checked before routing: a policy refusal is not a
+	// path problem, and nothing may be queued while it waits for a path.
+	if ls.effL3 && !n.l3.receivers[to] {
+		rf := &l3Refuse{Code: localapi.CodeL3ReceiverUnverified, Reason: l3scan.ReasonReceiverUnverified,
+			Msg: fmt.Sprintf("%s is not on this node's L3 receiver allow-list (A2A_L3_RECEIVERS): this node has no evidence it understands references; nothing queued", to)}
+		n.auditL3Refusal(req.FromAgent, to, rf)
+		return nil, rf.asAPI()
 	}
 	mode := n.Mode(to)
 	if mode == pairmode.NoPathDeclared {
@@ -460,6 +496,11 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 		return nil, apiErr(localapi.CodeDiskLow, "outbox commit failed: %v", err)
 	}
 	n.log.Info("message queued", "msg_id", e.MsgID, "peer", to, "kind", string(kind), "state", string(o.State), "mode", string(mode))
+	if ls.effL3 {
+		// Fields only: no body, no digest. A retry that reused an existing row
+		// returned above and is not audited twice.
+		n.auditL3Accepted(ls, req.FromAgent, to, e.MsgID)
+	}
 	n.wakePeer(to)
 	return &localapi.SendResponse{MsgID: e.MsgID, State: string(o.State), Deadline: e.Deadline, Path: n.pathInfo(to)}, nil
 }
@@ -774,6 +815,17 @@ func (n *Node) apiComplete(r *http.Request) (any, error) {
 	}
 	m, err := n.findInbox(r, req.MsgID)
 	if err != nil {
+		return nil, err
+	}
+	// An inbound marker row completes with the outcome vocabulary, never with
+	// prose (ARCH-342 section 4.3). A row that is not a marker is unchanged.
+	if err := n.checkL3Completion(m, &req); err != nil {
+		var rf *l3Refuse
+		if errors.As(err, &rf) {
+			n.audit(map[string]any{"side": "receiver", "event": "l3_payload_forbidden",
+				"reason": rf.Reason, "peer": m.From, "from_agent": m.FromAgent})
+			return nil, rf.asAPI()
+		}
 		return nil, err
 	}
 	if req.ClaimID != "" {

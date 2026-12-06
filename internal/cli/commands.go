@@ -283,6 +283,7 @@ func runSend(args []string, stdout, stderr io.Writer) error {
 	fs.StringVar(&req.Delegation, "delegation", "", "re-delegation record id this message's data moves under")
 	fs.BoolVar(&req.RequirePath, "require-path", false, "fail (exit 3) instead of WAITING_PATH")
 	fs.StringVar(&req.Attach, "attach", "", "file to send as a blob (kind defaults to file)")
+	fs.StringVar(&req.DataClass, "data-class", "", "declared payload class: L0, L1, L2 or L3 (L3 sends a reference document only)")
 	deadline := fs.Duration("deadline", 24*time.Hour, "deadline, e.g. 60s, 2h")
 	if _, err := parse(fs, args); err != nil {
 		return err

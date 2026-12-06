@@ -1,0 +1,548 @@
+package daemon
+
+// Tests 1-8 of design v0.1 section 4.7 (ARCH-342 slice 342a), driven through
+// apiSend and apiComplete -- the real path -- not through the validators alone.
+//
+// The canary CANARY-342a-7f3a is the value that must never reach an audit line,
+// a stored row or an error: it is a secret shape, not a reference.
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mmini-bot/a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/blob"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/l3scan"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/store"
+)
+
+const l3Canary = "CANARY-342a-7f3a"
+
+// l3Cluster is a and b in one roster, with a's allow-lists set to accept b for
+// the purpose the fixture uses.
+func l3Cluster(t *testing.T) (*reachNode, *reachNode) {
+	t.Helper()
+	rs := newRosterSigner(t)
+	a := newReachNode(t, "a", rs.pub)
+	b := newReachNode(t, "b", rs.pub)
+	rs.publish([]roster.Node{
+		withListen(a.pub, "https://"+a.listen),
+		withListen(b.pub, "https://"+b.listen),
+	}, a, b)
+	a.l3 = allowL3("b")
+	return a, b
+}
+
+func allowL3(receivers ...string) l3Policy {
+	p := l3Policy{receivers: map[string]bool{}, purposes: map[string]bool{"retention_check": true}}
+	for _, r := range receivers {
+		p.receivers[r] = true
+	}
+	return p
+}
+
+// refBody builds a valid reference document. Edits are applied as literal
+// replacements so each test states exactly which member it breaks.
+func refBody(edits ...func(string) string) string {
+	body := `{"schema":"a2a.l3-ref/1","request_id":"ARCH-342","operation":"read",` +
+		`"purpose":"retention_check","ref":"vault://keeper/items/01J8Z3K4T9",` +
+		`"approval":{"id":"APR-77","status":"pending"}}`
+	for _, e := range edits {
+		body = e(body)
+	}
+	return body
+}
+
+func outcomeBody(requestID, outcome string) string {
+	return `{"schema":"a2a.l3-outcome/1","request_id":"` + requestID + `","outcome":"` + outcome + `"}`
+}
+
+func sendL3(t *testing.T, n *reachNode, req localapi.SendRequest) (*localapi.SendResponse, error) {
+	t.Helper()
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := n.apiSend(httptest.NewRequest(http.MethodPost, "/local/v1/send", bytes.NewReader(raw)))
+	if err != nil {
+		return nil, err
+	}
+	resp, ok := v.(*localapi.SendResponse)
+	if !ok {
+		t.Fatalf("send answered %T, want *localapi.SendResponse", v)
+	}
+	return resp, nil
+}
+
+func wantRefusal(t *testing.T, err error, code string) {
+	t.Helper()
+	var le *localapi.Error
+	if !errors.As(err, &le) {
+		t.Fatalf("refused with %v, want localapi.Error %s", err, code)
+	}
+	if le.Code != code {
+		t.Fatalf("refused with %s (%s), want %s", le.Code, le.Message, code)
+	}
+}
+
+func noRowQueued(t *testing.T, n *reachNode) {
+	t.Helper()
+	if rows := n.st.ListOut(nil); len(rows) != 0 {
+		t.Fatalf("%d row(s) were queued for a refused message", len(rows))
+	}
+}
+
+func auditText(t *testing.T, n *reachNode) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(n.dataDir, "log", "audit.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+// 1. TestSendL3InlineTextRefused.
+func TestSendL3InlineTextRefused(t *testing.T) {
+	a, _ := l3Cluster(t)
+	_, err := sendL3(t, a, localapi.SendRequest{
+		To: "b", Kind: "msg.text", DataClass: "L3",
+		Text: l3Canary + " read the vault item and tell me what it holds",
+	})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	noRowQueued(t, a)
+	evs := auditEvents(t, a.dataDir, "l3_payload_forbidden")
+	if len(evs) != 1 {
+		t.Fatalf("%d refusal events, want 1", len(evs))
+	}
+	if evs[0]["reason"] != l3scan.ReasonNotADocument {
+		t.Fatalf("reason %v, want %q", evs[0]["reason"], l3scan.ReasonNotADocument)
+	}
+	if logs := auditText(t, a); strings.Contains(logs, l3Canary) {
+		t.Fatalf("the audit log echoes the refused body: %s", logs)
+	}
+}
+
+// 2. TestSendL3AttachRefused: a path and bytes, both refused before any read
+// that would store them.
+func TestSendL3AttachRefused(t *testing.T) {
+	a, _ := l3Cluster(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "doc.txt")
+	if err := os.WriteFile(path, []byte(l3Canary+" raw document"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hash, _, err := blob.HashFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = sendL3(t, a, localapi.SendRequest{
+		To: "b", Kind: "file", Attach: path, DataClass: "L3", Text: refBody(),
+	})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	noRowQueued(t, a)
+	if blob.Has(a.dataDir, hash) {
+		t.Fatal("the attachment was stored for a refused L3 message")
+	}
+	// The body may be a valid reference; the attachment alone is the refusal.
+	evs := auditEvents(t, a.dataDir, "l3_payload_forbidden")
+	if len(evs) != 1 || evs[0]["reason"] != l3scan.ReasonAttachment {
+		t.Fatalf("refusal not audited as an attachment: %v", evs)
+	}
+	// kind=file without an attachment is refused earlier, by the existing
+	// check; with one, the L3 branch above is what refuses it.
+	if _, err := sendL3(t, a, localapi.SendRequest{
+		To: "b", Kind: "file", Attach: path, ContentType: l3scan.MediaRef,
+	}); err == nil {
+		t.Fatal("a marker message with an attachment was accepted")
+	}
+	// A reply inherits the class, and inherits the no-bytes rule with it.
+	if err := a.st.WithInbox(func(tx *store.InboxTx) error {
+		return tx.Put(&store.InRecord{From: "b", MsgID: "m-l3-parent", Kind: envelope.KindTask,
+			ContentType: l3scan.MediaRef, State: envelope.RxAvailable, Deadline: time.Now().Add(time.Hour)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: "m-l3-parent", Attach: path,
+		Text: outcomeBody("ARCH-342", "done")})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	if blob.Has(a.dataDir, hash) {
+		t.Fatal("an attachment on an L3 reply was stored")
+	}
+}
+
+// 3. TestSendL3FieldCanaries: every grammar rule, the strictness rule, the
+// scanner, and the residual.
+func TestSendL3FieldCanaries(t *testing.T) {
+	a, _ := l3Cluster(t)
+	cases := []struct{ name, body, reason string }{
+		{"schema", refBody(func(s string) string {
+			return strings.Replace(s, `"a2a.l3-ref/1"`, `"a2a.l3-ref/2"`, 1)
+		}), l3scan.ReasonBadSchema},
+		{"request id grammar", refBody(func(s string) string {
+			return strings.Replace(s, `"ARCH-342"`, `"-ARCH-342"`, 1)
+		}), l3scan.ReasonBadField},
+		{"request id shape the scanner knows", refBody(func(s string) string {
+			return strings.Replace(s, `"ARCH-342"`, `"AKIAIOSFODNN7EXAMPLE"`, 1)
+		}), l3scan.ReasonSecretShape},
+		{"operation", refBody(func(s string) string {
+			return strings.Replace(s, `"read"`, `"peek"`, 1)
+		}), l3scan.ReasonBadField},
+		{"purpose grammar", refBody(func(s string) string {
+			return strings.Replace(s, `"retention_check"`, `"Retention Check"`, 1)
+		}), l3scan.ReasonBadField},
+		{"ref", refBody(func(s string) string {
+			return strings.Replace(s, `vault://keeper/items/01J8Z3K4T9`, `vault://keeper/items/`, 1)
+		}), l3scan.ReasonBadField},
+		{"sha256", refBody(func(s string) string {
+			return strings.Replace(s, `"approval":`, `"sha256":"not-a-digest","approval":`, 1)
+		}), l3scan.ReasonBadField},
+		{"approval id", refBody(func(s string) string {
+			return strings.Replace(s, `"APR-77"`, `"APR 77"`, 1)
+		}), l3scan.ReasonBadApproval},
+		{"approval status", refBody(func(s string) string {
+			return strings.Replace(s, `"pending"`, `"maybe"`, 1)
+		}), l3scan.ReasonBadApproval},
+		{"one required key removed", refBody(func(s string) string {
+			return strings.Replace(s, `"operation":"read",`, ``, 1)
+		}), l3scan.ReasonMissingKey},
+		{"one unknown key added", refBody(func(s string) string {
+			return strings.Replace(s, `"schema":`, `"note":"x","schema":`, 1)
+		}), l3scan.ReasonUnknownKey},
+		{"one key removed inside approval", refBody(func(s string) string {
+			return strings.Replace(s, `,"status":"pending"`, ``, 1)
+		}), l3scan.ReasonMissingKey},
+		{"unknown key inside approval", refBody(func(s string) string {
+			return strings.Replace(s, `"status":"pending"`, `"status":"pending","by":"mark"`, 1)
+		}), l3scan.ReasonUnknownKey},
+	}
+	for _, tc := range cases {
+		_, err := sendL3(t, a, localapi.SendRequest{To: "b", DataClass: "L3", Text: tc.body})
+		if err == nil {
+			t.Fatalf("%s: accepted", tc.name)
+		}
+		var le *localapi.Error
+		if !errors.As(err, &le) || le.Code != localapi.CodeL3PayloadForbidden {
+			t.Fatalf("%s: %v, want %s", tc.name, err, localapi.CodeL3PayloadForbidden)
+		}
+		evs := auditEvents(t, a.dataDir, "l3_payload_forbidden")
+		if last := evs[len(evs)-1]; last["reason"] != tc.reason {
+			t.Fatalf("%s: reason %v, want %q", tc.name, last["reason"], tc.reason)
+		}
+		noRowQueued(t, a)
+	}
+	// A grammar-valid, scanner-clean random id is accepted. This is the
+	// residual named in section 4.8: the shape rules cannot prove an id is a
+	// reference, only that it is not a known secret shape.
+	body := refBody(func(s string) string {
+		return strings.Replace(s, `"ARCH-342"`, `"req-7f3a9c2e4b6d8f0a"`, 1)
+	})
+	if _, err := sendL3(t, a, localapi.SendRequest{To: "b", DataClass: "L3", Text: body}); err != nil {
+		t.Fatalf("a grammar-valid random request id was refused: %v", err)
+	}
+	// idem must match the identifier grammar on L3 traffic.
+	_, err := sendL3(t, a, localapi.SendRequest{To: "b", DataClass: "L3", Text: refBody(),
+		IdempotencyKey: "has spaces in it"})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+}
+
+// 4. TestSendL3PurposeNotInAllowList.
+func TestSendL3PurposeNotInAllowList(t *testing.T) {
+	a, _ := l3Cluster(t)
+	body := refBody(func(s string) string {
+		return strings.Replace(s, `"retention_check"`, `"another_purpose"`, 1)
+	})
+	_, err := sendL3(t, a, localapi.SendRequest{To: "b", DataClass: "L3", Text: body})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	noRowQueued(t, a)
+	evs := auditEvents(t, a.dataDir, "l3_payload_forbidden")
+	if len(evs) != 1 || evs[0]["reason"] != l3scan.ReasonPurposeNotAllowed {
+		t.Fatalf("refusal not audited as a purpose refusal: %v", evs)
+	}
+}
+
+// 5. TestSendL3ReferenceAccepted: marker type, audit, no body or digest in the
+// log, and the sha256-omitted body accepted.
+func TestSendL3ReferenceAccepted(t *testing.T) {
+	a, _ := l3Cluster(t)
+	resp, err := sendL3(t, a, localapi.SendRequest{To: "b", DataClass: "L3", Text: refBody()})
+	if err != nil {
+		t.Fatalf("a valid reference was refused: %v", err)
+	}
+	out, ok := a.st.GetOut(resp.MsgID)
+	if !ok {
+		t.Fatal("the accepted reference has no outbox row")
+	}
+	e, err := envelope.Parse(out.Envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.Payload == nil || e.Payload.ContentType != l3scan.MediaRef {
+		t.Fatalf("the marker type was not forced: %+v", e.Payload)
+	}
+	evs := auditEvents(t, a.dataDir, "l3_reference_accepted")
+	if len(evs) != 1 {
+		t.Fatalf("%d acceptance events, want 1", len(evs))
+	}
+	ev := evs[0]
+	if ev["request_id"] != "ARCH-342" || ev["operation"] != "read" || ev["approval_id"] != "APR-77" {
+		t.Fatalf("acceptance event is missing fields: %v", ev)
+	}
+	refID, _ := ev["ref_id"].(string)
+	if len(refID) != 64 {
+		t.Fatalf("ref_id %q is not an HMAC digest", refID)
+	}
+	logs := auditText(t, a)
+	for _, leaked := range []string{"vault://keeper/items/01J8Z3K4T9", l3scan.SchemaRef, "approval_pending"} {
+		if strings.Contains(logs, leaked) {
+			t.Fatalf("the audit log carries %q: %s", leaked, logs)
+		}
+	}
+	// The minimal accepted body omits sha256 and is still accepted.
+	minimal := `{"schema":"a2a.l3-ref/1","request_id":"ARCH-343","operation":"export",` +
+		`"purpose":"retention_check","ref":"vault://keeper/items/A1b2C3",` +
+		`"approval":{"id":"APR-78","status":"approved"}}`
+	if _, err := sendL3(t, a, localapi.SendRequest{To: "b", DataClass: "L3", Text: minimal}); err != nil {
+		t.Fatalf("the sha256-omitted document was refused: %v", err)
+	}
+}
+
+// 6. TestSendL3ReceiverUnverified, and accepted after the allow-list names it.
+func TestSendL3ReceiverUnverified(t *testing.T) {
+	a, _ := l3Cluster(t)
+	a.l3 = allowL3() // purposes valid, receivers empty
+	_, err := sendL3(t, a, localapi.SendRequest{To: "b", DataClass: "L3", Text: refBody()})
+	wantRefusal(t, err, localapi.CodeL3ReceiverUnverified)
+	noRowQueued(t, a)
+	evs := auditEvents(t, a.dataDir, "l3_receiver_unverified")
+	if len(evs) != 1 || evs[0]["reason"] != l3scan.ReasonReceiverUnverified {
+		t.Fatalf("refusal not audited as receiver-unverified: %v", evs)
+	}
+	a.l3 = allowL3("b")
+	if _, err := sendL3(t, a, localapi.SendRequest{To: "b", DataClass: "L3", Text: refBody()}); err != nil {
+		t.Fatalf("the allow-listed receiver was refused: %v", err)
+	}
+}
+
+// 7. TestSendL3MarkerForgedRefused: a sender who sets the marker without an L3
+// body gets no further than one who declares L3.
+func TestSendL3MarkerForgedRefused(t *testing.T) {
+	a, _ := l3Cluster(t)
+	// The marker, an unclassified header, and prose.
+	_, err := sendL3(t, a, localapi.SendRequest{
+		To: "b", ContentType: l3scan.MediaRef, Text: l3Canary + " this is not a reference",
+	})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	noRowQueued(t, a)
+	// An outcome marker on a new message is a role mismatch, not a reference.
+	_, err = sendL3(t, a, localapi.SendRequest{
+		To: "b", ContentType: l3scan.MediaOutcome, Text: outcomeBody("ARCH-342", "done"),
+	})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	evs := auditEvents(t, a.dataDir, "l3_payload_forbidden")
+	if last := evs[len(evs)-1]; last["reason"] != l3scan.ReasonReplyRole {
+		t.Fatalf("reason %v, want %q", last["reason"], l3scan.ReasonReplyRole)
+	}
+	// A near-miss marker (parameters) is refused too.
+	_, err = sendL3(t, a, localapi.SendRequest{
+		To: "b", ContentType: l3scan.MediaRef + "; charset=utf-8", DataClass: "L3", Text: refBody(),
+	})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+}
+
+// 8. TestReplyInheritsL3FromParent: a reply with no data_class to a marker row
+// is L3; prose is refused and a valid outcome document is accepted with the
+// outcome marker. The parent is planted in the inbox (received) and, in a
+// second node pair-free case, only in the outbox (sent).
+func TestReplyInheritsL3FromParent(t *testing.T) {
+	a, b := l3Cluster(t)
+	// Parent in the local inbox: b sent a reference and a accepted it.
+	_, raw, err := b.makeEnvelope("a", envelope.KindTask, []byte(refBody()), l3scan.MediaRef,
+		envOpts{Deadline: time.Now().Add(time.Hour), ToAgent: "responder"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ans := a.acceptInbound("b", envelope.Wrapper{Attempt: 1, SentAt: time.Now().UTC().Format(time.RFC3339), Envelope: raw}, "pull")
+	if ans.Status != store.AnswerAccepted {
+		t.Fatalf("the parent reference was not accepted: %+v", ans)
+	}
+	var inboxParent string
+	for _, r := range a.st.ListIn(nil) {
+		if r.ContentType == l3scan.MediaRef {
+			inboxParent = r.MsgID
+		}
+	}
+	if inboxParent == "" {
+		t.Fatal("no inbox parent was planted")
+	}
+	// Prose is refused.
+	_, err = sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: inboxParent, Text: "it went fine"})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	noRowQueued(t, a)
+	// A valid outcome document is accepted and carries the outcome marker.
+	resp, err := sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: inboxParent,
+		Text: outcomeBody("ARCH-342", "done")})
+	if err != nil {
+		t.Fatalf("a valid outcome reply was refused: %v", err)
+	}
+	out, _ := a.st.GetOut(resp.MsgID)
+	e, err := envelope.Parse(out.Envelope)
+	if err != nil || e.Payload == nil || e.Payload.ContentType != l3scan.MediaOutcome {
+		t.Fatalf("the outcome marker was not forced: %+v", e)
+	}
+	if got := auditEvents(t, a.dataDir, "l3_answer_sent"); len(got) != 1 || got[0]["outcome"] != "done" {
+		t.Fatalf("outcome acceptance not audited: %v", got)
+	}
+	// Parent only in the local outbox: a follow-up to a message a sent.
+	parent, err := sendL3(t, a, localapi.SendRequest{To: "b", DataClass: "L3", Text: refBody()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: parent.MsgID,
+		Text: outcomeBody("ARCH-342", "ref_unavailable")}); err != nil {
+		t.Fatalf("a follow-up to a sent reference did not inherit L3: %v", err)
+	}
+	// A parent in neither store is BAD_REQUEST, and nothing is queued. Count
+	// before and after: the two accepted sends above are the only rows.
+	before := len(a.st.ListOut(nil))
+	_, err = sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: "m-not-held", Text: outcomeBody("ARCH-342", "done")})
+	wantRefusal(t, err, localapi.CodeBadRequest)
+	if after := len(a.st.ListOut(nil)); after != before {
+		t.Fatalf("a row was queued for a reply whose parent is unknown: %d -> %d", before, after)
+	}
+}
+
+// The completion vocabulary on a marker row: prose refused, an outcome code
+// accepted, and a rejected completion takes empty text or a reason code.
+func TestL3CompletionVocabulary(t *testing.T) {
+	a, _ := l3Cluster(t)
+	plant := func(id string) {
+		if err := a.st.WithInbox(func(tx *store.InboxTx) error {
+			return tx.Put(&store.InRecord{From: "b", MsgID: id, Kind: envelope.KindTask,
+				ContentType: l3scan.MediaOutcome, State: envelope.RxAvailable,
+				Deadline: time.Now().Add(time.Hour)})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	complete := func(id, outcome, text string) error {
+		raw, _ := json.Marshal(localapi.CompleteRequest{MsgID: id, Outcome: outcome, Text: text})
+		_, err := a.apiComplete(httptest.NewRequest(http.MethodPost, "/local/v1/complete", bytes.NewReader(raw)))
+		return err
+	}
+	plant("m-l3-prose")
+	wantRefusal(t, complete("m-l3-prose", "done", "all finished, thank you"), localapi.CodeL3PayloadForbidden)
+	plant("m-l3-prose-reject")
+	wantRefusal(t, complete("m-l3-prose-reject", "rejected", "no"), localapi.CodeL3PayloadForbidden)
+	plant("m-l3-done")
+	if err := complete("m-l3-done", "done", "done"); err != nil {
+		t.Fatalf("the outcome code was refused: %v", err)
+	}
+	plant("m-l3-reject")
+	if err := complete("m-l3-reject", "rejected", "approval_pending"); err != nil {
+		t.Fatalf("a fixed reject reason was refused: %v", err)
+	}
+}
+
+func TestStatusForL3Codes(t *testing.T) {
+	for _, code := range []string{localapi.CodeL3PayloadForbidden, localapi.CodeL3ReceiverUnverified} {
+		if got := statusForCode(code); got != http.StatusUnprocessableEntity {
+			t.Fatalf("%s answers HTTP %d, want 422", code, got)
+		}
+	}
+	if got := statusForCode(localapi.CodeBadRequest); got != http.StatusBadRequest {
+		t.Fatalf("BAD_REQUEST answers %d, want 400", got)
+	}
+}
+
+// The refusal through the real HTTP wrapper: a request with a bearer the
+// daemon issued answers 422 and the JSON error carries the L3 code, which is
+// what the CLI turns into exit 8.
+func TestL3RefusalAnswers422(t *testing.T) {
+	a, _ := l3Cluster(t)
+	tokensFor(t, a.dataDir, "responder")
+	st, err := agenttok.Open(a.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.agents = st
+	tok := readTokenFile(t, filepath.Join(a.dataDir, "run", "agents", "responder.token"))
+	raw, _ := json.Marshal(localapi.SendRequest{To: "b", DataClass: "L3", Text: l3Canary + " not a document"})
+	req := httptest.NewRequest(http.MethodPost, "/local/v1/send", bytes.NewReader(raw))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	a.local(a.apiSend)(rec, req)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("HTTP %d, want 422 (body %s)", rec.Code, rec.Body.String())
+	}
+	var e localapi.Error
+	if err := json.Unmarshal(rec.Body.Bytes(), &e); err != nil {
+		t.Fatal(err)
+	}
+	if e.Code != localapi.CodeL3PayloadForbidden {
+		t.Fatalf("body code %q, want %q", e.Code, localapi.CodeL3PayloadForbidden)
+	}
+	if strings.Contains(rec.Body.String(), l3Canary) {
+		t.Fatal("the refusal body echoes the refused payload")
+	}
+}
+
+func TestLoadL3Policy(t *testing.T) {
+	env := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+	empty, err := loadL3Policy(env(nil))
+	if err != nil || len(empty.receivers) != 0 || len(empty.purposes) != 0 {
+		t.Fatalf("the default policy is not empty: %+v %v", empty, err)
+	}
+	p, err := loadL3Policy(env(map[string]string{
+		"A2A_L3_RECEIVERS": "b, c", "A2A_L3_PURPOSES": "retention_check, audit_read",
+	}))
+	if err != nil || !p.receivers["b"] || !p.receivers["c"] || !p.purposes["audit_read"] {
+		t.Fatalf("valid lists were not read: %+v %v", p, err)
+	}
+	bad, err := loadL3Policy(env(map[string]string{"A2A_L3_RECEIVERS": "b, Not A Node"}))
+	if err == nil {
+		t.Fatal("a malformed receiver id was accepted")
+	}
+	if len(bad.receivers) != 0 {
+		t.Fatal("a malformed list did not fail closed")
+	}
+	if strings.Contains(err.Error(), "Not A Node") {
+		t.Fatalf("the error echoes the entry: %v", err)
+	}
+	if _, err := loadL3Policy(env(map[string]string{"A2A_L3_PURPOSES": "Bad Purpose"})); err == nil {
+		t.Fatal("a malformed purpose was accepted")
+	}
+}
+
+// Non-L3 traffic is unchanged: a plain message with no class still queues, and
+// a plain reply to a message this node holds still works.
+func TestSendNonL3Unchanged(t *testing.T) {
+	a, _ := l3Cluster(t)
+	parent, err := sendL3(t, a, localapi.SendRequest{To: "b", Text: "ordinary question"})
+	if err != nil {
+		t.Fatalf("a plain send was refused: %v", err)
+	}
+	out, _ := a.st.GetOut(parent.MsgID)
+	e, _ := envelope.Parse(out.Envelope)
+	if e.Payload.ContentType != "text/plain; charset=utf-8" {
+		t.Fatalf("a plain send changed its content type: %q", e.Payload.ContentType)
+	}
+	if _, err := sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: parent.MsgID, Text: "ordinary answer"}); err != nil {
+		t.Fatalf("a plain reply was refused: %v", err)
+	}
+	if rows := a.st.ListOut(nil); len(rows) != 2 {
+		t.Fatalf("%d rows queued, want 2", len(rows))
+	}
+}

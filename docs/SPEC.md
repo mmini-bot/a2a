@@ -332,6 +332,7 @@ Exit codes. Adapters branch on these numbers, so they are normative:
 | 5 | `DISK_LOW`: an outbox commit failed; nothing queued |
 | 6 | No daemon, or its local API is not answering |
 | 7 | The peer rejected the message |
+| 8 | `POLICY_REFUSED`: the message is refused by a local policy; nothing is queued. Carries both L3 codes (`L3_PAYLOAD_FORBIDDEN`, `L3_RECEIVER_UNVERIFIED`) |
 | 10 | Not implemented in this slice |
 | 78 | Configuration error; the unit MUST NOT restart the daemon |
 
