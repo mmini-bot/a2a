@@ -649,3 +649,188 @@ evidence the implementer must re-verify, not a fact a reviewer confirmed.
 Revision 13 is written. No production code, node, configuration or data directory is
 touched. A round 13 re-run of both reviewers is required before any approval is
 recorded; §9 says exactly that.
+
+### Round 13 (revision 13) — both CHANGES_REQUIRED
+
+Round 13 sent revision 13 plus this disposition record to both lanes:
+Claude Code `93638aae5a1a`, Codex `4d5bc4df8cd0`. Both returned
+**CHANGES_REQUIRED**. Claude closed 6 of its 10 round-12 blockers and raised 8 new
+ones; Codex closed 2 of 8 and raised 4. Revision 14 answers all twelve.
+
+Claude's new blockers, and what revision 14 does:
+
+1. [B] The carrier test ignored the body, so media-type variants parked as
+   `receipt_shape_invalid` while step 2 said a near-miss is inert. **Accepted.** The
+   body form moved into the carrier (step 2): variants park as `non-human sender`,
+   and only a body that fails after the carrier matched is `receipt_shape_invalid`.
+   Cases 3 and 4 are now separate fixtures.
+2. [B] In `marker+literal`, an empty content type made every ordinary agent
+   `msg.text` a carrier, so `receipt_*` reasons would have meant "ordinary mail".
+   **Accepted** — the same fix: the literal is part of the carrier. Case 14 asserts
+   that ordinary text parks `non-human sender`.
+3. [B] The identity rule admitted a name in both roster lists, did not say which
+   field "sender" is, and compared a node peer with a sender name across namespaces.
+   **Accepted in part.** `sender` is `from_agent`, which is inside the signed
+   envelope and refused on the send path when it disagrees with the bearer
+   (`local.go:353-357`); `peer` is compared with `from`, which is the authenticated
+   sending node id, so both sides of the comparison are node ids. **Rejected:** the
+   demand to park the both-lists case by re-reading the raw roster. `roster()`
+   already resolves the overlap to agent (`humans - agents`, `a2a_mem.py:70-75`), the
+   responder treats that name as non-human today, and a second reading of the roster
+   file would be the D1 failure mode in another form. The design now states the
+   resolver's precedence, tests it (case 6), and names it as a residual (§3.6.10). A
+   raw-list overlap is an operator configuration error, visible in the roster itself.
+4. [B] `payload_refs` is vetoed but was not in the classifiable inbox field set.
+   **Accepted as a documentation defect, not a gap.** `blobs` is built by iterating
+   the record's `BlobRefs` one for one (`opview/inbox.go:25-27`), so a row with
+   `payload_refs` always has a `blobs` entry. §3.6.1 now cites that, and case 18
+   asserts the veto.
+5. [B] The L3-parent veto relied on S1's **sender-side** inheritance, which does not
+   stop a hostile or pre-S1 peer from sending a marker reply to our L3 request.
+   **Accepted, and this is the round's most important finding.** Revision 14 removes
+   the dependency instead of documenting it: the status projection gains one
+   read-only field, the parent's `content_type`, so D2 reads the **parent's** class
+   from our own outbox row and parks as `receipt_l3_parent`. S1 becomes a file
+   overlap on `StatusOf`, not a semantic precondition, and the "a node without S1 must
+   not enable D2" clause is gone.
+6. [B] The ack cutoff was not recorded locally: after the daemon ack and before the
+   local `ACKED`, a restart with `off` could park a row whose processed receipt had
+   already gone out. **Accepted.** Recovery now probes `ack --claim-only`
+   (`local.go:690-694`, which never takes an AVAILABLE row): 404/NOT_TAKEN means the
+   daemon never took it (park under `off`); 200 means it holds the row for our claim,
+   so the close completes regardless of the flag. The crash table has the window and
+   cases 11 and 16 assert it.
+7. [B] §4.5's scanner park contradicted "no journal write", and the body would have
+   been stored unscanned. **Accepted.** For a non-human sender the park writes the
+   row with an **empty body** and reason `scan_unevaluable`; §4.5 and case 9 say so.
+8. [B] (Bundle of M items) The repair pass was never exercised; a status failure was
+   not a named link case; the L3 case ended at send refusal and never tested the
+   receive veto; the guard-masking limit was missing from §3.6.10; the case-8 mapping
+   was ambiguous; §1.2 said "structurally"; "17 cases" contradicted "bench 1–16"; the
+   S9a wording was misleading; §4.6 did not extend the reason enum. **Accepted.** All
+   nine are applied; A11 is now 19 bench cases plus the Go invariant, with six crash
+   windows and an explicit expected outcome per fixture.
+
+Codex's new blockers:
+
+1. [B] Case 3 conflated media-type and body variants. **Accepted** — as Claude 1.
+2. [B] "marker + L3 content type" cannot exist, and the send-side refusal does not
+   exercise D2's receive veto. **Accepted.** Case 18 injects an inbound L3-typed row
+   (parks `non-human sender`) and a marker reply whose parent outbox row is L3
+   (parks `receipt_l3_parent`). The send-side refusal fixture is gone.
+3. [B] Attachment visibility rested on an assertion. **Accepted** — as Claude 4, with
+   the projection evidence.
+4. [B] The A11 gate summary said "every other row PARKED", contradicting literal-mode
+   successes, post-ack completion, the no-poll case and the no-delivery case.
+   **Accepted.** The summary now requires each fixture's own expected result and both
+   receipt counts for a close.
+
+Codex's still-open items: identity overlap (resolved as Claude 3), L3 parent (fixed
+as Claude 5), guard masking (now answered structurally plus the step-7 budget), the
+audit repair needing the decision's inputs (the row now stores `carrier`,
+`parent_msg_id`, `guard_rule`), and rollback reconciliation (claim-only).
+
+Reviewer limitation, repeated in round 13 by both lanes: **neither reviewer had the
+code tree**, so every file:line remains evidence for the implementer to re-verify.
+
+Revision 14 is written and committed. No production code, node, configuration or data
+directory is touched. A round 14 re-run is required before any approval is recorded.
+
+### Round 14 (revision 14) — both CHANGES_REQUIRED
+
+Round 14 sent revision 14 plus the record to the same lanes: Claude Code
+`09946b558249`, Codex `e88fbc35bb30`. **Both CHANGES_REQUIRED** (4 and 8 blockers).
+Revision 15 answers all twelve. Round 14 was the round where a reviewer's
+implementation-time check turned into a scope finding: Claude asked whether the outbox
+actually stores a content type, and it does not (`OutRecord` has no such field,
+`store.go:62-90`; only `InRecord` does, `store.go:134`). The projection-only field of
+revision 14 would have shipped a fail-open, so revision 15 adds the store field, a
+migration and a send-path write, and grows the estimate by 0.3 d.
+
+Claude's blockers:
+
+1. [B] `Status.ContentType` omitted when empty made "no class" and "empty class" the
+   same value, so a version-skewed or unfilled projection turned the L3 veto off.
+   **Accepted.** The projection always emits `content_type` **and** `content_type_known`;
+   a missing key, a wrong type or `known=false` parks as `receipt_link_unverified` /
+   `receipt_l3_parent`. Cases 5 and 22 assert it, and the outbox now stores the class
+   rather than inferring it.
+2. [B] Step 2's carrier column and §3.6.5's bullet 6 disagreed for the marker arm: one
+   said the body is part of the carrier, the other expected a bad body to reach
+   step 4. An implementer could read the inconsistency as "marker + `ACK` closes".
+   **Accepted.** The carrier is a **tagged variant**: `marker` (kind + media type, body
+   checked at step 4) or `literal` (kind + empty type + literal body). Case 4 asserts
+   that marker + `ACK` under `marker+literal` is `receipt_shape_invalid`.
+3. [B] The watch joined the receipt pair to the parent, but the pair acknowledges the
+   **closed** message. **Accepted.** The pair is keyed on the closed `msg_id`;
+   `parent_msg_id` is audit context only; the outbox row in the table now says our
+   outbox does not grow and the pair lands on the peer. Case 21 asserts two closes
+   sharing a parent.
+4. [B] The budget was "counted", not reserved, and its location, in-flight treatment
+   and restart behaviour were unstated. **Accepted.** The reservation is the durable
+   `ACKING` decision itself, in one transaction, counted over `ACKING`/`ACKED`/
+   `COMPLETING`/`COMPLETED` in `[now-60m, now]`; recovery completions bypass it; one
+   close per parent (step 6) removes the fresh-ID-per-parent case entirely. Case 19
+   runs 21 distinct parents with delayed completions and a restart.
+
+Claude's non-blocking items, all applied: msg-id grammar validated before the
+subprocess and passed after `--`; a case against the **real** guard for an agent and for
+`operator` (case 12); field-presence semantics defined; all six accepted states as
+positive fixtures (case 6) and case 1 run under both modes and unset; the `IN_FLIGHT`
+race named in §3.6.10; the export retried in `maintenance()`, not only at start-up; the
+watch table's "not a receipt" wording corrected to "not recognised as a receipt by the
+current mode"; the "authenticated" overstatement removed (the signature authenticates
+the node, and `A2A_AGENT_NODES` supplies the authority); byte equality taken on the raw
+payload before truncation; and one close per parent adopted as a tightening (step 6).
+
+Codex's blockers:
+
+1. [B] `from_agent` and `operator` have no receiver-side authority: a peer with a valid
+   key can assert any name. **Accepted.** Step 3 now requires a declared `(node, agent)`
+   pair in the operator-maintained `A2A_AGENT_NODES`, which ships **empty** so D2 closes
+   nothing until the operator enables it. Case 7 covers an undeclared pair, `operator`,
+   the roster overlap and an empty map.
+2. [B] The marker body predicate was undefined (same defect as Claude 2). **Accepted** —
+   tagged variant, as above.
+3. [B] Class and delivery evidence had to be affirmative, and the transition table had
+   to be checked. **Accepted.** `content_type_known` makes the class affirmative; the
+   state allow-list stays, and the six transitions are positive fixtures. Which
+   transitions produce `BLOB_WAITING` or `REJECTED` remains an implementation-time
+   verification item, named in §3.6.9 rather than assumed.
+4. [B] Non-human scanner exit 3 and L3 shape errors still reached `complete rejected`,
+   conflicting with the park rule. **Accepted.** §4.5 routes both to `PARKED`
+   `scan_refused`, empty body, zero ack, zero complete, audit and alert preserved; case
+   10 asserts both. This also closes the same hole for exit 4, which never acked a
+   non-human row.
+5. [B] Guard parsing and the budget were underspecified (duplicate keys, exit 3 with
+   ALLOW, pending decisions passing the cap). **Accepted.** Strict parse contract in
+   §3.6.4; exit 3 + ALLOW, exit 0 + DENY, duplicate keys, wrong types and trailing
+   garbage all park `receipt_guard_unevaluable`; the budget is reserved before ack and
+   survives a restart.
+6. [B] Recovery could not prove what the daemon committed: NOT_FOUND from expiry or
+   pruning would be read as "never acked". **Accepted.** Only affirmative evidence
+   completes (claim-only OK) or permits a park (NOT_TAKEN). NOT_FOUND, a conflict, a
+   timeout or five failed cycles park `receipt_recovery_ambiguous` with an alert, never
+   a completion. `ALREADY_COMPLETED` under our claim is treated as proof of our
+   committed `done`, subject to implementation-time verification. Case 14.
+7. [B] The audit could be lost between `COMPLETED` and the write, and a buffered append
+   could still vanish. **Accepted.** An `audit_intent` row is written in the same
+   transaction as the decision; export is retried by `maintenance()` until
+   `audited=1`; the guarantee is one **logical** event per `msg_id`, with the reader
+   de-duplicating raw lines. Case 13 exercises both losses and the reader.
+8. [B] The watch's correlation and the gate's wording. **Accepted** — as Claude 3, plus
+   per-fixture expectations in §3.3 and a human exit-4 fixture separated from the
+   brain-call fixtures (case 9).
+
+Codex's non-blocking items: the case cross-reference (now case 7), the §1.2 scope
+wording and explicit per-fixture modes with an unset assertion, and consistent
+file/test/watchdog locations (§3.6.9, §6.2a) — all applied. The watchdog lives in
+`deploy/responder-watchdog.md`; no new script is added, and the entry says so.
+
+Reviewer limitation, unchanged: neither lane had the code tree, so every file:line is
+evidence for the implementer to re-verify. Two of those checks have already paid off in
+this round — the missing outbox class and the scanner's `rejected` route.
+
+Revision 15 is written. Still design only: no production code, node, configuration or
+data directory is touched. A round 15 closure pass is the next step and no approval is
+recorded until it returns clean.
