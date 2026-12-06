@@ -46,9 +46,11 @@ behaviour it was meant to describe:
 - `complete` on a `COMPLETED` row answers an entitled caller 409
   `ALREADY_COMPLETED` without a rewrite and without a second receipt (S5b D2).
 
-`docs/design/responder-daemon.md` §5.2 still names `ALREADY_TAKEN`,
-`CLAIM_MISMATCH` and `taken_by`/`taken_claim` on ack refusals. Treat the code
-above as the contract; those names were the never-wired helper's vocabulary.
+`docs/design/responder-daemon.md` §5.2 and §4.4 used to name `ALREADY_TAKEN`,
+`CLAIM_MISMATCH` and `taken_by`/`taken_claim` on ack refusals. They now carry an
+as-built note recording the live `CONFLICT` answer (ARCH-341 S5d). The code
+above is still the contract; those names were the never-wired helper's
+vocabulary.
 
 ## responder_identity.go
 

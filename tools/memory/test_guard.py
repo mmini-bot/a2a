@@ -187,7 +187,7 @@ class _GuardBase:  # helper mixin: collected only through GuardTest
         self.assert_deny("R2", *self.guard("r1"))
 
     def test_body_that_is_only_an_ack_is_denied(self):
-        self.inbox("m1", from_agent="operator", text="收到！")
+        self.inbox("m1", from_agent="operator", text="\u6536\u5230\uff01")
         self.assert_deny("R2", *self.guard("m1"))
 
     def test_receipt_precedes_budget(self):
@@ -330,7 +330,7 @@ class _GuardBase:  # helper mixin: collected only through GuardTest
 
     def test_check_text_denies_a_chinese_acknowledgement(self):
         self.inbox("m1", from_agent="operator")
-        code, out, _err = self.guard("m1", "--check-text", "收到。")
+        code, out, _err = self.guard("m1", "--check-text", "\u6536\u5230\u3002")
         self.assertEqual(code, 3)
         self.assertIn("DENY R3:", out)
 
@@ -406,15 +406,19 @@ class _GuardBase:  # helper mixin: collected only through GuardTest
 
     # -- acknowledgement matching directly ---------------------------------
 
+    # The non-English strings below are the operators' own acknowledgements,
+    # kept verbatim as test data. They are written as \u escapes so every
+    # tracked file stays ASCII; the values are unchanged.
     def test_acknowledgement_normalisation(self):
-        for text in ("收到", "收到！", "  好的。 ", "明白", "已确认", "ack", "OK!",
-                     "understood.", "noted", "no action needed", "No Action Needed."):
+        for text in ("\u6536\u5230", "\u6536\u5230\uff01", "  \u597d\u7684\u3002 ",
+                     "\u660e\u767d", "\u5df2\u786e\u8ba4", "ack", "OK!", "understood.",
+                     "noted", "no action needed", "No Action Needed."):
             self.assertTrue(a2a_mem.is_acknowledgement(text), text)
         for text in (
             "Port 7443 is open.",
             "ok, port 7443 is open",
-            "收到，端口 7443 已开放",
-            "好的，我下午处理",
+            "\u6536\u5230\uff0c\u7aef\u53e3 7443 \u5df2\u5f00\u653e",
+            "\u597d\u7684\uff0c\u6211\u4e0b\u5348\u5904\u7406",
             "",
         ):
             self.assertFalse(a2a_mem.is_acknowledgement(text), text)
@@ -428,7 +432,8 @@ class GuardTest(_GuardBase, unittest.TestCase):
     def test_token_plan_key_in_draft_is_denied(self):
         self.inbox("s1", from_agent="operator")
         code, out, _ = self.guard(
-            "s1", "--check-text", "用这个就行 tp-cyc31d8oanswbj59nt0zz4nxdq0d2rxcgelh66u17slbk5hu"
+            "s1", "--check-text",
+            "\u7528\u8fd9\u4e2a\u5c31\u884c tp-cyc31d8oanswbj59nt0zz4nxdq0d2rxcgelh66u17slbk5hu",
         )
         self.assertEqual(code, 3, out)
         self.assertIn("DENY A6:", out)
@@ -451,7 +456,8 @@ class GuardTest(_GuardBase, unittest.TestCase):
         self.inbox("s3", from_agent="operator")
         code, out, _ = self.guard(
             "s3", "--json", "--check-text",
-            "已部署到 1978fb5b73b6ef2a2e1a1f7f7e98002a8b774398ca27f1c16ff449fc10241b99",
+            "\u5df2\u90e8\u7f72\u5230 "
+            "1978fb5b73b6ef2a2e1a1f7f7e98002a8b774398ca27f1c16ff449fc10241b99",
         )
         self.assertEqual(code, 0, out)
         self.assertEqual(json.loads(out)["facts"]["secret_verdict"], "clean")
@@ -459,7 +465,7 @@ class GuardTest(_GuardBase, unittest.TestCase):
     def test_a_leak_is_reported_ahead_of_the_acknowledgement_rule(self):
         self.inbox("s4", from_agent="operator")
         code, out, _ = self.guard(
-            "s4", "--check-text", "收到 tp-cyc31d8oanswbj59nt0zz4nxdq0d2rxcgelh66u17slbk5hu"
+            "s4", "--check-text", "\u6536\u5230 tp-cyc31d8oanswbj59nt0zz4nxdq0d2rxcgelh66u17slbk5hu"
         )
         self.assertEqual(code, 3, out)
         self.assertIn("DENY A6:", out)
@@ -467,7 +473,8 @@ class GuardTest(_GuardBase, unittest.TestCase):
     def test_allow_carries_a_clean_secret_verdict(self):
         self.inbox("s5", from_agent="operator")
         code, out, _ = self.guard(
-            "s5", "--json", "--check-text", "端口 7443 已开放，配置见 docs/operations.md"
+            "s5", "--json", "--check-text",
+            "\u7aef\u53e3 7443 \u5df2\u5f00\u653e\uff0c\u914d\u7f6e\u89c1 docs/operations.md",
         )
         self.assertEqual(code, 0, out)
         self.assertEqual(json.loads(out)["facts"]["secret_verdict"], "clean")

@@ -56,6 +56,14 @@ Everything else uses the standard library:
 
 The store is atomic JSON files, not SQLite.
 
+## Repository checks
+
+`scripts/check.sh` is the local gate: gofmt, vet, cross-build, the docs
+assertions and the tests. It also runs `scripts/check_english.py`, which fails
+if a tracked text file contains CJK characters; `vendor/`, binary files and the
+checker's own fixtures under `scripts/testdata/` are the documented exceptions.
+CI runs the same checker as the `english-only` job.
+
 ## Status by stage
 
 | Stage | Tests | State |

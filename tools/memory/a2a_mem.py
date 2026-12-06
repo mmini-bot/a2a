@@ -285,17 +285,21 @@ GUARD_EXIT_UNEVALUABLE = 2
 AGENT_MARKERS = ("agent", "bot", "responder")
 
 # R2/R3's whole-answer acknowledgements. Stored in normalised form (lowercase,
-# punctuation and whitespace removed) so "收到！" and "No action needed." match
-# without one regex per spelling. Only a body that is *nothing but* one of
-# these is denied; "ok, port 7443 is open" is a substantive answer.
+# punctuation and whitespace removed) so "Understood!" and "No action needed."
+# match without one regex per spelling. Only a body that is *nothing but* one
+# of these is denied; "ok, port 7443 is open" is a substantive answer.
+#
+# The seven entries written as \u escapes are the operators' own
+# acknowledgements, kept verbatim as data: they are matched, never displayed,
+# and the escapes keep every tracked file ASCII.
 ACK_PHRASES = (
-    "收到",
-    "好的",
-    "好",
-    "明白",
-    "明白了",
-    "已确认",
-    "确认",
+    "\u6536\u5230",
+    "\u597d\u7684",
+    "\u597d",
+    "\u660e\u767d",
+    "\u660e\u767d\u4e86",
+    "\u5df2\u786e\u8ba4",
+    "\u786e\u8ba4",
     "ack",
     "ok",
     "okay",
@@ -309,7 +313,11 @@ ACK_PHRASES = (
 )
 ACK_NORMS = frozenset("".join(phrase.split()) for phrase in ACK_PHRASES)
 PUNCTUATION = set(" \t\r\n.,!?;:'\"()[]{}<>/\\|`~@#$%^&*+=_-")
-PUNCTUATION.update("。，、！？；：（）【】《》〈〉「」『』…—～·")
+PUNCTUATION.update(
+    "\u3002\uff0c\u3001\uff01\uff1f\uff1b\uff1a\uff08\uff09\u3010"
+    "\u3011\u300a\u300b\u3008\u3009\u300c\u300d\u300e\u300f\u2026"
+    "\u2014\uff5e\u00b7"
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS turns (

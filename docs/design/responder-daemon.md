@@ -221,10 +221,18 @@ Rules:
 
 ### 4.4 Durable claim
 
+> **As built (S5d).** Two details below are design, not code: a losing claim is
+> refused with 409 `CONFLICT` and a message naming the holder (no
+> `taken_by`/`taken_claim` fields), and `complete --force --reason` was never
+> built. Section 5.2 carries the full reconciliation;
+> `docs/design/responder-go-wiring.md` records the live contract.
+
 - Each row gets a UUID `claim_id` before `ACKING`.
 - The local API stores `taken_by` (principal) and `taken_claim` (UUID). `ack` is idempotent for
-  the same claim; a different claim gets 409 `ALREADY_TAKEN` with the existing principal and
-  claim id. The current silent 200 is a behavior change, called out in 5.4.
+  the same claim; a different claim gets 409 `CONFLICT` naming the existing principal, with no
+  `taken_by`/`taken_claim` fields in the error body (as built; the design's `ALREADY_TAKEN`
+  code was never implemented — see 5.2). The old silent 200 was the behavior change called out
+  in 5.4.
 - `complete` accepts the same `claim_id` as the row; after a restart the responder uses the
   journal's claim id, not a process id.
 - Legacy ack without a claim id stores an empty `taken_claim`; the operator may complete it,
@@ -283,22 +291,37 @@ and CLI changes; the wire format is unchanged.
 
 ### 5.2 Claim on ack and complete
 
+> **Status: design intent, reconciled with the live behaviour (S5d).** The claim
+> decisions are implemented in `internal/daemon/local.go` (`takeClaim`/`take`
+> and `completeAnsweredFor`). The ack refusal differs from the plan below: it
+> is HTTP 409 `CONFLICT` with a message naming the holder, and the error body
+> carries no `taken_by` or `taken_claim` fields. The `ALREADY_TAKEN` and
+> `CLAIM_MISMATCH` codes named below were never implemented (they belonged to
+> a reference-only helper deleted in S5c), and the daemon has no `NOT_TAKEN`
+> code: a `--claim-only` ack on an `AVAILABLE` row answers 404 `NOT_FOUND`.
+> `complete` still answers an entitled retry 409
+> `ALREADY_COMPLETED`, and the `--force --reason` override described below was
+> never built. The live contract is the one recorded in
+> `docs/design/responder-go-wiring.md`; the bullets keep the original design
+> wording so the history stays readable.
+
 - `ack` request adds `claim_id` (UUID string, optional for legacy).
 - Store `taken_by` and `taken_claim` with the row. `ack` on `AVAILABLE` sets both; on `TAKEN`
-  with the same claim returns success; on a different claim returns 409 with
-  `code=ALREADY_TAKEN`, `taken_by`, `taken_claim`.
+  with the same claim returns success; on a different claim returns 409 `CONFLICT` naming the
+  holder (the design proposed `code=ALREADY_TAKEN` plus `taken_by`/`taken_claim`; neither was
+  built).
 - `complete` requires the same `claim_id` when one is stored. A missing or different claim is
-  409 `CLAIM_MISMATCH`; `ALREADY_TAKEN` from an ack is also a conflict. `ALREADY_COMPLETED` for
+  409 `CONFLICT` (the design proposed `CLAIM_MISMATCH`, which was never implemented).
+  `ALREADY_COMPLETED` for
   the same message is success: the daemon answers 409 with that code when the row is already
   COMPLETED and the presented claim (or the caller's ownership of the row) matches what the
   row records, without rewriting the row or queueing a second receipt. A foreign or wrong
-  claim still answers the existing CONFLICT. The legacy operator may override a conflict only
-  with `--force --reason`; an agent may not.
-- Complete error codes are fixed: `ALREADY_COMPLETED` = success, `CLAIM_MISMATCH` and
-  `ALREADY_TAKEN` = conflict, `NOT_TAKEN` = no claim to complete. A conflict leaves the row
-  TAKEN; it never becomes AVAILABLE.
-- Add tests for same-claim idempotency, foreign claim 409, operator force, and legacy no-claim
-  rows.
+  claim still answers the existing CONFLICT. The design gave the operator a `--force --reason`
+  override; the built CLI has no such flag.
+- Complete error codes as built: `ALREADY_COMPLETED` = success, `CONFLICT` = refusal. There is
+  no `NOT_TAKEN` code in the daemon (a claim-only ack on an `AVAILABLE` row answers 404
+  `NOT_FOUND`). A conflict leaves the row TAKEN; it never becomes AVAILABLE.
+- Add tests for same-claim idempotency, foreign claim 409, and legacy no-claim rows.
 - This changes the current silent-200 behavior. It is intentional and is the only way to make
   two consumers safe.
 

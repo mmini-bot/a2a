@@ -38,8 +38,9 @@ legitimate.
 the safer default is to ignore everything that is not `msg.text`.
 
 **R3 — No terminal sentences.** A responder MUST NOT send an answer whose body
-is nothing but an acknowledgement ("收到", "ack", "understood", "no action
-needed"). If there is nothing to say, complete the message and send nothing.
+is nothing but an acknowledgement ("received", "ack", "understood", "no action
+needed", and the operator-language equivalents the guard matches). If there is
+nothing to say, complete the message and send nothing.
 This is the rule that stops shape 2, and it is the one an operator is most
 tempted to break, because quiet looks like failure.
 
