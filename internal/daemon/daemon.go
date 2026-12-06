@@ -467,6 +467,14 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 			return cfgErr(err)
 		}
 	}
+	// The roster's peer records must exist before the address that lets a
+	// client reach this node is published. A send that arrives the instant the
+	// address appears is then answered from the roster; without this, a missing
+	// peer record made Mode() read "neither side has a listen address" and the
+	// caller was told UNROUTABLE about a peer the signed roster gives a
+	// listener. The CLI idem test exposed it under load (ARCH-341 S5c).
+	n.ensurePeers()
+
 	// The start record, the run files, the readiness signal and the restart
 	// marker are published together, after both binds and before either
 	// listener serves.
@@ -485,7 +493,6 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	logger.Info("daemon started", "node", cfg.NodeID, "version", version, "incarnation", n.incarnation,
 		"listen", cfg.Listen, "api", cfg.APIAddr, "roster_seq", r.Seq, "first_contact_in", time.Until(n.firstAt).Round(time.Millisecond).String())
 
-	n.ensurePeers()
 	n.goLoop(n.sweeper)
 	n.goLoop(n.housekeeping)
 	n.goLoop(n.blobLoop)
