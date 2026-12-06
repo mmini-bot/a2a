@@ -42,28 +42,13 @@ func TestResponderClaim(t *testing.T) {
 	}
 }
 
-func TestResponderStatusAndIdentity(t *testing.T) {
+// ResponderWhoami answers the caller's own identity. It is the reference shape
+// for GET /local/v1/whoami (the daemon answers it from apiWhoami). There is no
+// ResponderStatus: the live status surface is apiStatus, and the unrouted
+// handler that used to sit here was removed rather than wired (ARCH-341 O1).
+func TestResponderWhoami(t *testing.T) {
 	agent := ResponderIdentity{Scope: "agent:NODE_A/AGENT_A", Kind: "agent", Node: "NODE_A", Agent: "AGENT_A"}
 	auth := func(*http.Request) (ResponderIdentity, bool) { return agent, true }
-	lookup := func(_ *http.Request, _ ResponderIdentity, id, idem string) (ResponderStatusRow, error) {
-		switch {
-		case id == "OWN" || idem == "KEY_A":
-			return ResponderStatusRow{ID: "OWN", Sender: "AGENT_A", SenderNode: "NODE_A"}, nil
-		case id == "FOREIGN":
-			return ResponderStatusRow{ID: "FOREIGN", Sender: "AGENT_B", SenderNode: "NODE_A"}, nil
-		default:
-			return ResponderStatusRow{}, ErrResponderStatusMissing
-		}
-	}
-	status := ResponderStatus(auth, lookup)
-	for query, code := range map[string]int{"msg_id=OWN": 200, "idem=KEY_A": 200,
-		"msg_id=FOREIGN": 403, "msg_id=MISSING": 404, "msg_id=OWN&idem=KEY_A": 400} {
-		response := httptest.NewRecorder()
-		status(response, httptest.NewRequest("GET", "/?"+query, nil))
-		if response.Code != code {
-			t.Fatalf("status for %s: %d", query, response.Code)
-		}
-	}
 	response := httptest.NewRecorder()
 	ResponderWhoami(auth)(response, httptest.NewRequest("GET", "/", nil))
 	if response.Code != 200 {
