@@ -124,6 +124,45 @@ class SealTests(unittest.TestCase):
                          ["inbox", "--token-file", "<redacted>", "<redacted>"])
 
 
+class DoubleVocabularyTests(unittest.TestCase):
+    """The double must speak the deployed inbox vocabulary (design 3.1).
+
+    The daemon's inbox terminal state is COMPLETED (internal/envelope
+    RxCompleted); DONE is the *outbox* word.  A double that answered DONE sent
+    recovery down a branch the real daemon can never produce, so this test
+    pins both the row state and the ALREADY_COMPLETED sentence a restart sees.
+    """
+
+    def setUp(self):
+        from .clock import Clock
+        from .io import BenchIO
+        self.root = paths.new_root(run_id="vocab-" + os.urandom(4).hex())
+        self.io = BenchIO(self.root, Clock(1000))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_complete_leaves_the_row_in_COMPLETED(self):
+        self.io.add_receipt("c1", "parent-0001")
+        acked = self.io.api("ack", "--claim-id", "claim-1", "c1")
+        self.assertEqual(acked["status"], 200)
+        done = self.io.api("complete", "--claim-id", "claim-1",
+                           "--outcome", "done", "--text", "receipt_auto_closed", "c1")
+        self.assertEqual(done["status"], 200)
+        self.assertEqual(self.io.inbox["c1"]["state"], "COMPLETED")
+
+    def test_a_second_complete_says_ALREADY_COMPLETED_with_the_outcome(self):
+        self.io.add_receipt("c1", "parent-0001")
+        self.io.api("ack", "--claim-id", "claim-1", "c1")
+        self.io.api("complete", "--claim-id", "claim-1",
+                    "--outcome", "done", "--text", "receipt_auto_closed", "c1")
+        again = self.io.api("complete", "--claim-id", "claim-1",
+                            "--outcome", "done", "--text", "receipt_auto_closed", "c1")
+        self.assertEqual(again["code"], "ALREADY_COMPLETED")
+        self.assertIn("outcome done", again["message"])
+
+
 class ClockTests(unittest.TestCase):
     def test_the_clock_does_not_run_backwards(self):
         clock = Clock(1000)

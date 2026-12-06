@@ -229,7 +229,11 @@ class BenchIO:
         row = self.inbox.get(msg)
         if row is None:
             return {"status": 404, "code": "NOT_FOUND"}
-        if row["state"] == "DONE":
+        if row["state"] == "COMPLETED":
+            # The daemon's inbox vocabulary (internal/envelope: RxCompleted).
+            # The outbox word for the same thing is DONE; an inbox double that
+            # says DONE would send recovery down a path the real daemon never
+            # produces.
             if self.claims.get(msg) != claim:
                 return {"status": 409, "code": "CONFLICT"}
             done = self.done.get(msg, ("done", ""))[0]
@@ -243,7 +247,7 @@ class BenchIO:
             return {"status": 409, "code": "CONFLICT"}
         if self.claims.get(msg) != claim:
             return {"status": 409, "code": "CONFLICT"}
-        row["state"] = "DONE"
+        row["state"] = "COMPLETED"
         self.done[msg] = (outcome, text)
         self._peer("completed", msg_id=msg, outcome=outcome, text=text)
         return {"status": 200}

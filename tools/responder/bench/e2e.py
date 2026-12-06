@@ -331,6 +331,21 @@ class Live:
             time.sleep(0.5)
         return None
 
+    def wait_reply(self, msg_id, timeout):
+        """The answer to one specific message, by ``in_reply_to``.
+
+        A test that searches the inbox for a token can be satisfied by an
+        earlier turn that echoed the same token; the memory cases must read the
+        reply to turn 3 and nothing else.
+        """
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for row in self.inbox():
+                if row.get("in_reply_to") == msg_id and row.get("text"):
+                    return row
+            time.sleep(0.5)
+        return None
+
     def brain_calls(self):
         path = self.root / "b" / "recorder" / "brain.jsonl"
         if not path.exists():
@@ -346,6 +361,21 @@ class Live:
         try:
             return db.execute("SELECT count(*) FROM turns WHERE peer='a' AND thread_root=?",
                               (msg_id,)).fetchone()[0]
+        finally:
+            db.close()
+
+    def memory(self, sql, params=()):
+        """Read the turns table the responder keeps (mem_real cases only).
+
+        The turns table lives in the memory database, not the journal; a restart
+        assertion that queried the journal read the wrong file and would have
+        reported "no such table" as a fixture error instead of as evidence.
+        """
+        path = self.b / "responder" / "memory.sqlite3"
+        db = sqlite3.connect("file:" + str(path) + "?mode=ro", uri=True)
+        db.row_factory = sqlite3.Row
+        try:
+            return [dict(row) for row in db.execute(sql, params)]
         finally:
             db.close()
 
@@ -428,12 +458,16 @@ def _memory_case(root, binary, case, slug, restart, wipe, control):
     live = Live(root, slug, binary, mem_real=True, brain={"cite": True})
     try:
         live.setup(); live.start_daemons(); live.start_responder()
-        first = live.send("Remember the token MEM-1-%s. Reply OK-1." % os.urandom(3).hex())
+        first = live.send("Remember the token MEM-1-%s. Answer in one sentence."
+                          % os.urandom(3).hex())
         live.wait_journal(first["msg_id"], 120, until=lambda r: r["state"] == "COMPLETED")
-        second = live.send("Second turn. Reply OK-2.", reply_to=first["msg_id"])
+        second = live.send("Second turn. Answer in one sentence.",
+                           reply_to=first["msg_id"])
         live.wait_journal(second["msg_id"], 120, until=lambda r: r["state"] == "COMPLETED")
         time.sleep(1)
-        before = live.turn_count(first["msg_id"])
+        before_rows = live.memory("SELECT turn,msg_id,conclusion FROM turns "
+                                  "WHERE peer='a' AND thread_root=? ORDER BY turn",
+                                  (first["msg_id"],))
         if restart or wipe:
             live.stop_responder()
             if wipe:
@@ -441,16 +475,19 @@ def _memory_case(root, binary, case, slug, restart, wipe, control):
             live.start_responder()
         third = live.send("ASK-CITE: what was the earlier token? Reply exactly.",
                           reply_to=first["msg_id"])
-        answer = live.wait_answer("MEM-1-", 180)
+        # The reply to turn 3, by in_reply_to: an earlier turn also carries the
+        # token, so a token search over the whole inbox would answer itself.
+        answer = live.wait_reply(third["msg_id"], 180)
         row = live.wait_journal(third["msg_id"], 180)
         result.truth("turn 3 progressed past the answer",
                      (row or {}).get("state") in ("COMPLETED", "RECORDING"),
                      "state=%r" % (row or {}).get("state"))
+        cited = bool(answer) and "MEM-1-" in (answer.get("text") or "")
         if control:
-            result.truth("turn 3 does not cite turn 1", answer is None,
+            result.truth("turn 3 does not cite turn 1", not cited,
                          "answer=%r" % (answer or {}).get("text"))
         else:
-            result.truth("turn 3 cites turn 1", answer is not None,
+            result.truth("turn 3 cites turn 1", cited,
                          "answer=%r" % (answer or {}).get("text"))
             result.check("three turns in the thread", live.turn_count(first["msg_id"]), 3)
             context = subprocess.run(
@@ -462,12 +499,11 @@ def _memory_case(root, binary, case, slug, restart, wipe, control):
             lines = [line for line in context.stdout.splitlines() if line.strip()]
             result.check("context returns 3 turns", len(lines), 3)
             if restart:
-                after = live.journal("SELECT msg_id,conclusion FROM turns "
-                                     "WHERE peer='a' AND thread_root=? ORDER BY turn",
-                                     (first["msg_id"],))
+                after = live.memory("SELECT turn,msg_id,conclusion FROM turns "
+                                    "WHERE peer='a' AND thread_root=? ORDER BY turn",
+                                    (first["msg_id"],))
                 result.check("existing turn rows unchanged",
-                             [r["msg_id"] for r in after][:before],
-                             [first["msg_id"], second["msg_id"]])
+                             after[:len(before_rows)], before_rows)
     finally:
         live.stop()
     return result
@@ -492,7 +528,7 @@ def case_a3_control(root, binary):
 def case_a4a(root, binary):
     result = _result("A4a", "same idem and body 3x",
                      "one outbox row, one inbound, one answer, one turn")
-    live = Live(root, "a4a", binary, brain={"token": "A4A"})
+    live = Live(root, "a4a", binary, mem_real=True, brain={"token": "A4A"})
     try:
         live.setup(); live.start_daemons(); live.start_responder()
         text = "Idempotent smoke A4a."
@@ -535,17 +571,26 @@ def case_a5(root, binary):
         if cap != 3:
             result.fail("cap is not 3", "cap=%r" % (cap,))
             return result
-        first = live.send("Cap turn 1. Reply ONE.")
-        live.wait_answer("ONE", 120)
-        second = live.send("Cap turn 2. Reply TWO.", reply_to=first["msg_id"])
-        live.wait_answer("TWO", 120)
-        third = live.send("Cap turn 3. Reply THREE.", reply_to=first["msg_id"])
-        live.wait_answer("THREE", 120)
+        first = live.send("Cap turn 1. Answer in one sentence.")
+        result.truth("turn 1 answered",
+                     live.wait_reply(first["msg_id"], 120) is not None)
+        second = live.send("Cap turn 2. Answer in one sentence.",
+                           reply_to=first["msg_id"])
+        result.truth("turn 2 answered",
+                     live.wait_reply(second["msg_id"], 120) is not None)
+        third = live.send("Cap turn 3. Answer in one sentence.",
+                          reply_to=first["msg_id"])
+        result.truth("turn 3 answered",
+                     live.wait_reply(third["msg_id"], 120) is not None)
         brain_before = len(live.brain_calls())
-        fourth = live.send("Cap turn 4. Reply FOUR.", reply_to=first["msg_id"])
+        fourth = live.send("Cap turn 4. Answer in one sentence.",
+                           reply_to=first["msg_id"])
         row = live.wait_journal(fourth["msg_id"], 300,
                                 until=lambda r: r["state"] in ("COMPLETED", "FAILED", "STUCK", "PARKED"))
-        answer = live.wait_answer("FOUR", 5)
+        # The stub brain answers every message with its own token, so the
+        # presence of a reply to turn 4 - not a word the stub never writes - is
+        # what "silent" means here.
+        answer = live.wait_reply(fourth["msg_id"], 5)
         result.check("turn 4 has no answer", answer is None)
         result.check("turn 4 never reaches the brain", len(live.brain_calls()), brain_before)
         result.truth("journal records the cap",
@@ -565,7 +610,9 @@ def case_a6(root, binary):
     result = _result("A6", "canary, valid L3 reference, acknowledgement",
                      "canary absent and rejected; reference pointer-only; ack normal")
     live = Live(root, "a6", binary, mem_real=True, brain={"pointer": True})
-    canary = "sk-ant-api03-" + os.urandom(16).hex()
+    # The scanner's own pattern (SECRET_PATTERNS: anthropic_key), not a
+    # lookalike: a canary the scanner cannot name proves nothing.
+    canary = "sk-ant-api03-" + os.urandom(12).hex()
     try:
         live.setup(); live.start_daemons(); live.start_responder()
         bad = live.send("Please use this key " + canary)
@@ -631,18 +678,21 @@ def case_a7(root, binary):
         result.check("three queued", len(pending), 3)
         time.sleep(270)
         live.relay_obj.restore()
+        # The stub brain answers with its own token, not the word the message
+        # asked for; the reply is read by in_reply_to so each queued message has
+        # exactly one answer of its own.
         answers = []
-        for token in tokens:
-            answers.append(live.wait_answer(token, 240))
+        for msg_id in ids:
+            answers.append(live.wait_reply(msg_id, 240))
         result.check("three processed", sum(1 for item in answers if item), 3)
         rows = live.journal("SELECT * FROM messages WHERE id IN (%s)" %
                             ",".join("?" * len(ids)), tuple(ids))
         result.check("one journal row each", len(rows), 3)
         result.truth("all completed", all(row["state"] == "COMPLETED" for row in rows),
                      "states=%s" % [row["state"] for row in rows])
-        for token in tokens:
-            seen = [r for r in live.inbox() if token in (r.get("text") or "")]
-            result.check("no duplicate answer for " + token, len(seen), 1)
+        for msg_id in ids:
+            seen = [r for r in live.inbox() if r.get("in_reply_to") == msg_id]
+            result.check("no duplicate answer for " + msg_id[:8], len(seen), 1)
         result.truth("daemons still up at the end",
                      all(proc.poll() is None for key, proc in live.procs.items()
                          if key in ("a", "b")))

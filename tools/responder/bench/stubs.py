@@ -137,8 +137,15 @@ def main():
         if "ASK-CITE" in prompt:
             answer = ("The earlier token was %s." % prior[0] if prior
                       else "No earlier turns.")
+        elif prior:
+            # A bare "OK." is an acknowledgement, and the real guard refuses an
+            # acknowledgement-only draft (R3).  The token must be in turn 1's
+            # recorded conclusion, because turn 3 can only cite what memory
+            # kept; the harness reads turn 3's reply by in_reply_to, so an
+            # earlier echo cannot satisfy that check.
+            answer = ("Answering in full. The token on record is %s." % prior[0])
         else:
-            answer = "OK."
+            answer = "Answering in full; no earlier token was on record."
         sys.stdout.write(answer + "\n")
         return 0
     if ctl.get("pointer"):

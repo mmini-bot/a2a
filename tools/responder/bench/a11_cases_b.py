@@ -160,9 +160,9 @@ WINDOW_STATE = {
     "after-insert-before-ack": ("ACKING", "AVAILABLE"),
     "after-ack-before-local": ("ACKING", "TAKEN"),
     "after-ack-before-complete": ("COMPLETING", "TAKEN"),
-    "after-daemon-complete": ("COMPLETING", "DONE"),
-    "after-completed-before-event": ("COMPLETED", "DONE"),
-    "after-sync-before-flag": ("COMPLETED", "DONE"),
+    "after-daemon-complete": ("COMPLETING", "COMPLETED"),
+    "after-completed-before-event": ("COMPLETED", "COMPLETED"),
+    "after-sync-before-flag": ("COMPLETED", "COMPLETED"),
 }
 
 
@@ -228,7 +228,7 @@ def case_14b_already_done(ctx):
 def case_14c_already_rejected(ctx):
     ctx.parent("parent-0001")
     ctx.io.add_receipt("c1", "parent-0001")
-    ctx.io.inbox["c1"]["state"] = "DONE"
+    ctx.io.inbox["c1"]["state"] = "COMPLETED"
     ctx.io.done["c1"] = ("rejected", "no")
     ctx.node.r._insert({"msg_id": "c1", "from": "a", "from_agent": "op",
                         "kind": "msg.text", "content_type": MARKER_TYPE,
