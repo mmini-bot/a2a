@@ -733,6 +733,21 @@ func (s *Store) FindIn(id string) (*InRecord, bool) {
 	return nil, false
 }
 
+// FindInAll returns every inbox row with msg_id id. The inbox is keyed by
+// sender and id, so two peers can present the same id; a caller that must not
+// let one peer's row decide a property of the thread uses this, not FindIn.
+func (s *Store) FindInAll(id string) []*InRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*InRecord
+	for _, r := range s.in {
+		if r.MsgID == id {
+			out = append(out, cloneIn(r))
+		}
+	}
+	return out
+}
+
 // UpdateIn applies fn to an inbox row and persists it, keeping the claim index
 // in step with the row it is derived from.
 func (s *Store) UpdateIn(from, id string, fn func(r *InRecord) error) error {

@@ -8,6 +8,8 @@ package daemon
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -166,6 +168,14 @@ func TestSendL3AttachRefused(t *testing.T) {
 	}); err == nil {
 		t.Fatal("a marker message with an attachment was accepted")
 	}
+	// The same, with the code and the queue asserted.
+	_, err = sendL3(t, a, localapi.SendRequest{
+		To: "b", Kind: "file", Attach: path, ContentType: l3scan.MediaRef,
+	})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	if n := len(a.st.ListOut(nil)); n != 0 {
+		t.Fatalf("%d rows queued, want 0", n)
+	}
 	// A reply inherits the class, and inherits the no-bytes rule with it.
 	if err := a.st.WithInbox(func(tx *store.InboxTx) error {
 		return tx.Put(&store.InRecord{From: "b", MsgID: "m-l3-parent", Kind: envelope.KindTask,
@@ -294,6 +304,36 @@ func TestSendL3FieldCanaries(t *testing.T) {
 	}
 }
 
+// The member name of an unknown key is the sender's text. The document is
+// refused, but the name is not repeated in the API error, in the refusal
+// string or in the audit, at either level of the object.
+func TestUnknownMemberNotEchoed(t *testing.T) {
+	a, _ := l3Cluster(t)
+	key := "zz" + l3Canary
+	for _, body := range []string{
+		refBody(func(s string) string {
+			return strings.Replace(s, `"schema":`, `"`+key+`":"x","schema":`, 1)
+		}),
+		refBody(func(s string) string {
+			return strings.Replace(s, `"status":"pending"`, `"status":"pending","`+key+`":"x"`, 1)
+		}),
+	} {
+		_, err := sendL3(t, a, localapi.SendRequest{To: "b", DataClass: "L3", Text: body})
+		wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+		var le *localapi.Error
+		if errors.As(err, &le) && strings.Contains(le.Message, key) {
+			t.Fatalf("the error repeats the member name: %s", le.Message)
+		}
+		if strings.Contains(err.Error(), key) {
+			t.Fatalf("the refusal string repeats the member name: %v", err)
+		}
+		noRowQueued(t, a)
+	}
+	if strings.Contains(auditText(t, a), key) {
+		t.Fatal("the audit repeats the member name")
+	}
+}
+
 // 4. TestSendL3PurposeNotInAllowList.
 func TestSendL3PurposeNotInAllowList(t *testing.T) {
 	a, _ := l3Cluster(t)
@@ -312,7 +352,7 @@ func TestSendL3PurposeNotInAllowList(t *testing.T) {
 // 5. TestSendL3ReferenceAccepted: marker type, audit, no body or digest in the
 // log, and the sha256-omitted body accepted.
 func TestSendL3ReferenceAccepted(t *testing.T) {
-	a, _ := l3Cluster(t)
+	a, b := l3Cluster(t)
 	resp, err := sendL3(t, a, localapi.SendRequest{To: "b", DataClass: "L3", Text: refBody()})
 	if err != nil {
 		t.Fatalf("a valid reference was refused: %v", err)
@@ -339,6 +379,15 @@ func TestSendL3ReferenceAccepted(t *testing.T) {
 	refID, _ := ev["ref_id"].(string)
 	if len(refID) != 64 {
 		t.Fatalf("ref_id %q is not an HMAC digest", refID)
+	}
+	// Keyed, not a plain digest of the handle: a dictionary over vault ids
+	// must not reverse it, and a different node key must give a different id.
+	plain := sha256.Sum256([]byte("vault://keeper/items/01J8Z3K4T9"))
+	if refID == hex.EncodeToString(plain[:]) {
+		t.Fatal("ref_id is the unkeyed digest of the handle")
+	}
+	if b.l3AuditRefID("vault://keeper/items/01J8Z3K4T9") == refID {
+		t.Fatal("ref_id does not depend on the node's key")
 	}
 	// A digest in the document stays in the document: it is not an audit field.
 	digest := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -499,6 +548,43 @@ func TestReplyInheritsL3FromParent(t *testing.T) {
 	}
 	_, err = sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: parent.MsgID, Text: "just checking in"})
 	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	// Two peers can present the same msg_id (the inbox is keyed by sender and
+	// id). An ordinary row from one peer must not decide the class of another
+	// peer's L3 thread, so every row with that id is consulted.
+	shared := "m-shared-342a"
+	if err := a.st.WithInbox(func(tx *store.InboxTx) error {
+		if err := tx.Put(&store.InRecord{From: "c", MsgID: shared, Kind: envelope.KindTask,
+			ContentType: l3scan.MediaRef, State: envelope.RxAvailable,
+			Deadline: time.Now().Add(time.Hour)}); err != nil {
+			return err
+		}
+		for _, peer := range []string{"p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"} {
+			if err := tx.Put(&store.InRecord{From: peer, MsgID: shared, Kind: envelope.KindText,
+				ContentType: "text/plain; charset=utf-8", State: envelope.RxAvailable,
+				Deadline: time.Now().Add(time.Hour)}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("planting colliding rows: %v", err)
+	}
+	if got := len(a.st.FindInAll(shared)); got != 9 {
+		t.Fatalf("FindInAll returned %d rows, want 9", got)
+	}
+	_, err = sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: shared, Text: "just checking in"})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	// A stored marker variant is still L3: the class is not escapable by a
+	// spelling, whether this node wrote the row or a peer did.
+	if err := a.st.WithInbox(func(tx *store.InboxTx) error {
+		return tx.Put(&store.InRecord{From: "c", MsgID: "m-variant", Kind: envelope.KindTask,
+			ContentType: " " + l3scan.MediaOutcome, State: envelope.RxAvailable,
+			Deadline: time.Now().Add(time.Hour)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: "m-variant", Text: "just checking in"})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
 	// A parent in neither store is BAD_REQUEST, and nothing is queued. Count
 	// before and after: the two accepted sends above are the only rows.
 	before := len(a.st.ListOut(nil))
@@ -548,6 +634,14 @@ func TestL3CompletionVocabulary(t *testing.T) {
 	}
 	plant("m-l3-prose")
 	wantRefusal(t, complete("m-l3-prose", "done", "all finished, thank you"), localapi.CodeL3PayloadForbidden)
+	// The refused completion left the row where it was, and the audit did not
+	// take the prose.
+	if r, ok := a.st.FindIn("m-l3-prose"); !ok || r.State == envelope.RxCompleted {
+		t.Fatalf("a refused completion changed the row: %+v", r)
+	}
+	if strings.Contains(auditText(t, a), "all finished") {
+		t.Fatal("the completion audit carries the refused prose")
+	}
 	plant("m-l3-prose-reject")
 	wantRefusal(t, complete("m-l3-prose-reject", "rejected", "no"), localapi.CodeL3PayloadForbidden)
 	plant("m-l3-done")
@@ -558,6 +652,21 @@ func TestL3CompletionVocabulary(t *testing.T) {
 	if err := complete("m-l3-reject", "rejected", "approval_pending"); err != nil {
 		t.Fatalf("a fixed reject reason was refused: %v", err)
 	}
+	// A rejected completion may carry no text at all.
+	plant("m-l3-reject-empty")
+	if err := complete("m-l3-reject-empty", "rejected", ""); err != nil {
+		t.Fatalf("an empty rejected completion was refused: %v", err)
+	}
+	// A stored marker variant is treated as L3 for completion too: a peer
+	// cannot hand this node prose to complete by spelling the marker oddly.
+	if err := a.st.WithInbox(func(tx *store.InboxTx) error {
+		return tx.Put(&store.InRecord{From: "b", MsgID: "m-l3-variant", Kind: envelope.KindTask,
+			ContentType: " " + l3scan.MediaOutcome, State: envelope.RxAvailable,
+			Deadline: time.Now().Add(time.Hour)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wantRefusal(t, complete("m-l3-variant", "done", "all finished"), localapi.CodeL3PayloadForbidden)
 }
 
 func TestStatusForL3Codes(t *testing.T) {
@@ -648,7 +757,27 @@ func TestSendNonL3Unchanged(t *testing.T) {
 	if _, err := sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: parent.MsgID, Text: "ordinary answer"}); err != nil {
 		t.Fatalf("a plain reply was refused: %v", err)
 	}
-	if rows := a.st.ListOut(nil); len(rows) != 2 {
-		t.Fatalf("%d rows queued, want 2", len(rows))
+	// Two things the design makes BAD_REQUEST that main accepted: an
+	// unparsable content type, and a reply whose parent this node does not
+	// hold. Pinned here so a later relaxation is a deliberate change.
+	_, err = sendL3(t, a, localapi.SendRequest{To: "b", ContentType: "not a media type", Text: "x"})
+	wantRefusal(t, err, localapi.CodeBadRequest)
+	_, err = sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: "m-unknown-parent", Text: "x"})
+	wantRefusal(t, err, localapi.CodeBadRequest)
+	// A file thread stays non-L3: a reply to a sent file is not forced into
+	// the outcome vocabulary.
+	filePath := filepath.Join(t.TempDir(), "f.txt")
+	if err := os.WriteFile(filePath, []byte("ordinary file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := sendL3(t, a, localapi.SendRequest{To: "b", Kind: "file", Attach: filePath})
+	if err != nil {
+		t.Fatalf("a plain file send was refused: %v", err)
+	}
+	if _, err := sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: f.MsgID, Text: "thanks"}); err != nil {
+		t.Fatalf("a plain reply to a file was refused: %v", err)
+	}
+	if rows := a.st.ListOut(nil); len(rows) != 4 {
+		t.Fatalf("%d rows queued, want 4", len(rows))
 	}
 }

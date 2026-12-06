@@ -199,10 +199,10 @@ func asL3Refuse(err error, sentence string) error {
 	var rf *l3scan.Refusal
 	if errors.As(err, &rf) {
 		msg := sentence
-		// A field name from our own schema is a constant and safe to name. An
-		// unknown member's name is whatever the sender typed, so it is not
-		// repeated anywhere, not even back to the caller.
-		if rf.Field != "" && rf.Reason != l3scan.ReasonUnknownKey {
+		// Field names a member of our own schema, so it is a constant and
+		// safe to name. An unknown member's name lives in Member and is
+		// never rendered, here or anywhere else.
+		if rf.Field != "" {
 			msg += " (" + rf.Field + ")"
 		}
 		return &l3Refuse{Code: localapi.CodeL3PayloadForbidden, Reason: rf.Reason, Msg: msg}
@@ -212,23 +212,27 @@ func asL3Refuse(err error, sentence string) error {
 
 // replyParentIsL3 finds the message a reply answers in both local stores: the
 // inbox (a reply to a message this node received) and the outbox (a follow-up
-// to a message this node sent). Both rows are consulted even when the first
-// one hits: a peer can present a message id this node also used, and an
-// ordinary inbox row must not mask an L3 outbox row with the same id. The
-// outbox row's class is read from its stored envelope, whose payload content
-// type is the class the message went out with. A row that exists but cannot be
-// read is treated as L3, not as evidence of a non-L3 thread.
+// to a message this node sent). Every inbox row with that id is consulted, not
+// the first one: the inbox is keyed by sender and id, so two peers can present
+// the same id, and one peer's ordinary row must not decide the class of
+// another peer's thread. The same holds between the stores, so an ordinary
+// inbox row cannot mask an L3 outbox row. A stored row is classified by family,
+// not by exact match, because it was written by a peer and the class must not
+// be escapable by spelling it differently. A row that exists but cannot be read
+// is treated as L3, not as evidence of a non-L3 thread.
 func (n *Node) replyParentIsL3(msgID string) (isL3 bool, found bool) {
-	if in, ok := n.st.FindIn(msgID); ok {
+	for _, in := range n.st.FindInAll(msgID) {
 		found = true
-		isL3 = l3scan.IsMarker(in.ContentType)
+		if l3scan.StoredIsL3(in.ContentType) {
+			isL3 = true
+		}
 	}
 	if out, ok := n.st.GetOut(msgID); ok {
 		found = true
 		e, err := envelope.Parse(out.Envelope)
 		if err != nil || e.Payload == nil {
 			isL3 = true
-		} else if l3scan.IsMarker(e.Payload.ContentType) {
+		} else if l3scan.StoredIsL3(e.Payload.ContentType) {
 			isL3 = true
 		}
 	}
@@ -290,9 +294,10 @@ func (n *Node) auditL3Accepted(ls l3Send, fromAgent, to, msgID string) {
 // checkL3Completion applies the completion vocabulary to an inbound marker row
 // (section 4.3): a non-rejected completion's text is one of the five outcome
 // codes, and a rejected completion carries empty text or a fixed reason code.
-// Free prose is refused on every branch.
+// Free prose is refused on every branch. The row is classified by family, so a
+// peer that wrote a marker variant does not get prose completion either.
 func (n *Node) checkL3Completion(m *store.InRecord, req *localapi.CompleteRequest) error {
-	if !l3scan.IsMarker(m.ContentType) {
+	if !l3scan.StoredIsL3(m.ContentType) {
 		return nil
 	}
 	if req.Outcome == "rejected" {

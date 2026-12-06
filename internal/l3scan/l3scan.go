@@ -76,6 +76,11 @@ const (
 type Refusal struct {
 	Reason string
 	Field  string
+	// Member is the offending member name when the refusal is an unknown key.
+	// It is read by tests and by an operator looking at a struct, and is
+	// deliberately absent from Error(): that name is whatever the sender
+	// typed, so no string this program prints may carry it.
+	Member string
 	// Code is the local API error code the caller sees. It is empty for a
 	// shape check that is only used internally.
 	Code string
@@ -146,6 +151,16 @@ const (
 // IsMarker reports whether ct is exactly one of the two marker media types.
 func IsMarker(ct string) bool {
 	return ct == MediaRef || ct == MediaOutcome
+}
+
+// StoredIsL3 reports whether a stored content type belongs to the L3 family,
+// variants included. A stored row was written by a peer, so a near-miss is not
+// evidence of an ordinary message: the class must not be escapable by spelling
+// it differently. Exact matching (IsMarker) is kept for what this node accepts
+// into the outbox.
+func StoredIsL3(ct string) bool {
+	m, err := MarkerOf(ct)
+	return err != nil || m != MarkerNone
 }
 
 // MarkerOf classifies a content type. A marker with parameters, in another
@@ -224,7 +239,9 @@ func (m keySet) checkKeys(required []string, optional []string) error {
 	}
 	for k := range m {
 		if !allowed[k] {
-			return &Refusal{Reason: ReasonUnknownKey, Field: k}
+			// The member name is not Field: Field names a member of the
+			// schema, and that is a constant. This one is the sender's text.
+			return &Refusal{Reason: ReasonUnknownKey, Member: k}
 		}
 	}
 	return nil
@@ -270,7 +287,11 @@ func ValidateReference(raw []byte, purposes map[string]bool) (*Reference, []byte
 	if err := keySet(am).checkKeys([]string{"id", "status"}, nil); err != nil {
 		var rf *Refusal
 		if errors.As(err, &rf) {
-			rf.Field = "approval." + rf.Field
+			if rf.Reason == ReasonUnknownKey {
+				rf.Member = "approval." + rf.Member
+			} else if rf.Field != "" {
+				rf.Field = "approval." + rf.Field
+			}
 		}
 		return nil, nil, err
 	}
