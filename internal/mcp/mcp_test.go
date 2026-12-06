@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,20 +16,42 @@ import (
 	"github.com/mmini-bot/a2a/internal/localapi"
 )
 
-// fakeNode is the daemon the complete tests talk to: a real loopback HTTP
-// server with the route's refusal behaviour, so the client path under test is
-// the production one (run/api.addr + run/api.token, bearer token, status
-// codes).
+// fixturePrincipal is the agent the fixture bearer names. Its node part is the
+// data directory's node id only by convention; the fake daemon is the authority
+// on what whoami answers, which is the point of the start-up comparison.
+const fixturePrincipal = "agent:scratch/mcp"
+
+// fakeNode is the daemon the tests talk to: a real loopback HTTP server with
+// the production client path (run/api.addr, bearer token from the token file,
+// status codes). It answers whoami so a server can start, and records what each
+// tool asked it, so "scoped to the bearer" is observable rather than assumed.
 type fakeNode struct {
-	mu       sync.Mutex
-	messages map[string]*localapi.Message
-	last     *localapi.CompleteRequest
+	mu        sync.Mutex
+	messages  map[string]*localapi.Message
+	last      *localapi.CompleteRequest
+	lastSend  *localapi.SendRequest
+	lastInbox url.Values
+	inbox     []localapi.Message
+	who       localapi.Whoami
+	whoStatus int
+	foreign   map[string]bool
+	ackCalls  int
 }
 
-func newFakeNode(t *testing.T) (*fakeNode, string) {
+func newFakeNode(t *testing.T) (*fakeNode, Options) {
 	t.Helper()
-	f := &fakeNode{messages: map[string]*localapi.Message{}}
-	srv := httptest.NewServer(http.HandlerFunc(f.handleComplete))
+	f := &fakeNode{
+		messages: map[string]*localapi.Message{},
+		who:      localapi.Whoami{Scope: fixturePrincipal, Kind: "agent", Node: "scratch", Agent: "mcp"},
+		foreign:  map[string]bool{},
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/local/v1/complete", f.handleComplete)
+	mux.HandleFunc("/local/v1/ack", f.handleAck)
+	mux.HandleFunc("/local/v1/send", f.handleSend)
+	mux.HandleFunc("/local/v1/inbox", f.handleInbox)
+	mux.HandleFunc("/local/v1/whoami", f.handleWhoami)
+	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "run"), 0o700); err != nil {
@@ -37,25 +60,94 @@ func newFakeNode(t *testing.T) (*fakeNode, string) {
 	if err := os.WriteFile(filepath.Join(dir, "run", "api.addr"), []byte(srv.Listener.Addr().String()), 0o600); err != nil {
 		t.Fatalf("write api.addr: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "run", "api.token"), []byte("test-token"), 0o600); err != nil {
+	// The daemon has loaded this at start-up; the server under test must not
+	// be able to open it, which is the operator-token guard's whole point.
+	opToken := filepath.Join(dir, "run", "api.token")
+	if err := os.WriteFile(opToken, []byte("operator-token"), 0o600); err != nil {
 		t.Fatalf("write api.token: %v", err)
 	}
-	return f, dir
+	if err := os.Chmod(opToken, 0o000); err != nil {
+		t.Fatalf("chmod api.token: %v", err)
+	}
+	tokenPath := filepath.Join(dir, "mcp.token")
+	if err := os.WriteFile(tokenPath, []byte(fixturePrincipal+":"+strings.Repeat("a", 40)+"\n"), 0o600); err != nil {
+		t.Fatalf("write mcp token: %v", err)
+	}
+	return f, Options{DataDir: dir, TokenFile: tokenPath, Principal: fixturePrincipal, Version: "test"}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, localapi.Error{Code: code, Message: message})
+}
+
+func (f *fakeNode) handleWhoami(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.whoStatus != 0 {
+		writeErr(w, f.whoStatus, "UNAUTHORIZED", "bad or missing token")
+		return
+	}
+	writeJSON(w, http.StatusOK, f.who)
+}
+
+func (f *fakeNode) handleInbox(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastInbox = r.URL.Query()
+	rows := f.inbox
+	if rows == nil {
+		rows = []localapi.Message{}
+	}
+	writeJSON(w, http.StatusOK, rows)
+}
+
+func (f *fakeNode) handleSend(w http.ResponseWriter, r *http.Request) {
+	var req localapi.SendRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, localapi.CodeBadRequest, err.Error())
+		return
+	}
+	f.mu.Lock()
+	f.lastSend = &req
+	f.mu.Unlock()
+	writeJSON(w, http.StatusOK, localapi.SendResponse{MsgID: "m-sent"})
+}
+
+func (f *fakeNode) handleAck(w http.ResponseWriter, r *http.Request) {
+	var req localapi.AckRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, localapi.CodeBadRequest, err.Error())
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ackCalls++
+	if f.foreign[req.MsgID] {
+		writeErr(w, http.StatusForbidden, localapi.CodeAgentScope, "this bearer is scoped to agent \"mcp\" and cannot ack a message for another agent")
+		return
+	}
+	writeJSON(w, http.StatusOK, localapi.Message{MsgID: req.MsgID, State: "TAKEN"})
 }
 
 func (f *fakeNode) handleComplete(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/local/v1/complete" {
-		writeErr(w, http.StatusNotFound, "NOT_FOUND", "not this route")
-		return
-	}
 	var req localapi.CompleteRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", err.Error())
+		writeErr(w, http.StatusBadRequest, localapi.CodeBadRequest, err.Error())
 		return
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.last = &req
+	if f.foreign[req.MsgID] {
+		writeErr(w, http.StatusForbidden, localapi.CodeAgentScope, "this bearer is scoped to agent \"mcp\" and cannot complete a message for another agent")
+		return
+	}
 	m, ok := f.messages[req.MsgID]
 	if !ok {
 		writeErr(w, http.StatusNotFound, localapi.CodeNotFound, "no inbox message "+req.MsgID)
@@ -66,15 +158,7 @@ func (f *fakeNode) handleComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.State = "COMPLETED"
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(localapi.Message{MsgID: req.MsgID, State: "COMPLETED"})
-}
-
-func writeErr(w http.ResponseWriter, status int, code, message string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(localapi.Error{Code: code, Message: message})
+	writeJSON(w, http.StatusOK, localapi.Message{MsgID: req.MsgID, State: "COMPLETED"})
 }
 
 // toolCallFrame builds one tools/call request line.
@@ -95,11 +179,12 @@ func toolCallFrame(t *testing.T, id int, name string, args map[string]any) strin
 // runFrames feeds the frames through Serve and decodes every output line. A
 // line that is not a JSON object fails the test: that is exactly the stray
 // byte the frame stream may not carry.
-func runFrames(t *testing.T, dir string, frames ...string) ([]map[string]any, string) {
+func runFrames(t *testing.T, opts Options, frames ...string) ([]map[string]any, string) {
 	t.Helper()
 	in := strings.NewReader(strings.Join(frames, "\n") + "\n")
 	var out, stderr bytes.Buffer
-	if err := Serve(in, &out, Options{DataDir: dir, Version: "test", Stderr: &stderr}); err != nil {
+	opts.Stderr = &stderr
+	if err := Serve(in, &out, opts); err != nil {
 		t.Fatalf("serve: %v", err)
 	}
 	var decoded []map[string]any
@@ -134,10 +219,10 @@ func toolOutcome(t *testing.T, frame map[string]any) (isError bool, text string)
 }
 
 func TestCompleteSuccess(t *testing.T) {
-	f, dir := newFakeNode(t)
+	f, opts := newFakeNode(t)
 	f.messages["m-1"] = &localapi.Message{MsgID: "m-1", State: "TAKEN"}
 
-	frames, _ := runFrames(t, dir, toolCallFrame(t, 1, "a2a_complete", map[string]any{
+	frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_complete", map[string]any{
 		"msg_id": "m-1", "outcome": "done", "text": "all tests pass",
 	}))
 	if len(frames) != 1 {
@@ -162,7 +247,7 @@ func TestCompleteSuccess(t *testing.T) {
 	// Empty text is refused before the daemon is asked: a completion without
 	// a conclusion is a second ack, which is the bug this tool exists to end.
 	f.messages["m-2"] = &localapi.Message{MsgID: "m-2", State: "TAKEN"}
-	frames, _ = runFrames(t, dir, toolCallFrame(t, 2, "a2a_complete", map[string]any{
+	frames, _ = runFrames(t, opts, toolCallFrame(t, 2, "a2a_complete", map[string]any{
 		"msg_id": "m-2", "outcome": "done", "text": "   ",
 	}))
 	isErr, text = toolOutcome(t, frames[0])
@@ -175,8 +260,8 @@ func TestCompleteSuccess(t *testing.T) {
 }
 
 func TestCompleteUnknownID(t *testing.T) {
-	_, dir := newFakeNode(t)
-	frames, _ := runFrames(t, dir, toolCallFrame(t, 1, "a2a_complete", map[string]any{
+	_, opts := newFakeNode(t)
+	frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_complete", map[string]any{
 		"msg_id": "ghost-42", "outcome": "failed", "text": "nothing to close",
 	}))
 	isErr, text := toolOutcome(t, frames[0])
@@ -189,12 +274,12 @@ func TestCompleteUnknownID(t *testing.T) {
 }
 
 func TestCompleteTwice(t *testing.T) {
-	f, dir := newFakeNode(t)
+	f, opts := newFakeNode(t)
 	f.messages["m-1"] = &localapi.Message{MsgID: "m-1", State: "TAKEN"}
 	call := toolCallFrame(t, 1, "a2a_complete", map[string]any{
 		"msg_id": "m-1", "outcome": "done", "text": "finished",
 	})
-	frames, _ := runFrames(t, dir, call, strings.Replace(call, `"id":1`, `"id":2`, 1))
+	frames, _ := runFrames(t, opts, call, strings.Replace(call, `"id":1`, `"id":2`, 1))
 	if len(frames) != 2 {
 		t.Fatalf("got %d frames, want 2", len(frames))
 	}
@@ -228,7 +313,9 @@ func fakeHelper(t *testing.T, body string) string {
 
 func TestGuardVerdicts(t *testing.T) {
 	t.Run("allow", func(t *testing.T) {
-		dir := t.TempDir()
+		f, opts := newFakeNode(t)
+		f.inbox = []localapi.Message{{MsgID: "m-9", State: "AVAILABLE"}}
+		dir := opts.DataDir
 		argsFile := filepath.Join(t.TempDir(), "args")
 		script := fakeHelper(t, `printf '%s\n' "$@" > "$ARGS_FILE"
 echo ALLOW`)
@@ -236,7 +323,7 @@ echo ALLOW`)
 		t.Setenv("ARGS_FILE", argsFile)
 		t.Setenv("A2A_MEM_DB", "/tmp/guard-memory.db")
 
-		frames, _ := runFrames(t, dir, toolCallFrame(t, 1, "a2a_guard", map[string]any{
+		frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_guard", map[string]any{
 			"msg_id": "m-9", "check_text": "here is the answer",
 			"cap": 5, "window_minutes": 30, "max_turn": 2,
 		}))
@@ -262,10 +349,12 @@ echo ALLOW`)
 	})
 
 	t.Run("deny", func(t *testing.T) {
+		f, opts := newFakeNode(t)
+		f.inbox = []localapi.Message{{MsgID: "m-9", State: "AVAILABLE"}}
 		script := fakeHelper(t, `echo 'DENY R6: budget spent for thread t-3'
 exit 3`)
 		t.Setenv("A2A_GUARD_CMD", script)
-		frames, _ := runFrames(t, t.TempDir(), toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-9"}))
+		frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-9"}))
 		isErr, text := toolOutcome(t, frames[0])
 		if !isErr {
 			t.Fatalf("DENY came back as a success: %q", text)
@@ -276,10 +365,12 @@ exit 3`)
 	})
 
 	t.Run("unevaluable", func(t *testing.T) {
+		f, opts := newFakeNode(t)
+		f.inbox = []localapi.Message{{MsgID: "m-9", State: "AVAILABLE"}}
 		script := fakeHelper(t, `echo 'message store not found under /nope' >&2
 exit 2`)
 		t.Setenv("A2A_GUARD_CMD", script)
-		frames, _ := runFrames(t, t.TempDir(), toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-9"}))
+		frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-9"}))
 		isErr, text := toolOutcome(t, frames[0])
 		if !isErr {
 			t.Fatalf("exit 2 came back as permission: %q", text)
@@ -290,9 +381,11 @@ exit 2`)
 	})
 
 	t.Run("missing helper", func(t *testing.T) {
+		f, opts := newFakeNode(t)
+		f.inbox = []localapi.Message{{MsgID: "m-9", State: "AVAILABLE"}}
 		missing := filepath.Join(t.TempDir(), "no-such-a2a-mem")
 		t.Setenv("A2A_GUARD_CMD", missing)
-		frames, _ := runFrames(t, t.TempDir(), toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-9"}))
+		frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-9"}))
 		isErr, text := toolOutcome(t, frames[0])
 		if !isErr {
 			t.Fatalf("missing helper came back as permission: %q", text)
@@ -304,10 +397,12 @@ exit 2`)
 }
 
 func TestGuardDenyIsToolErrorNotTransportError(t *testing.T) {
+	f, opts := newFakeNode(t)
+	f.inbox = []localapi.Message{{MsgID: "m-9", State: "AVAILABLE"}}
 	script := fakeHelper(t, `echo 'DENY R4: two replies in the window'
 exit 3`)
 	t.Setenv("A2A_GUARD_CMD", script)
-	frames, _ := runFrames(t, t.TempDir(),
+	frames, _ := runFrames(t, opts,
 		toolCallFrame(t, 1, "a2a_guard", map[string]any{"msg_id": "m-9"}),
 		`{"jsonrpc":"2.0","id":2,"method":"no/such/method"}`,
 	)
@@ -335,11 +430,13 @@ exit 3`)
 }
 
 func TestStdoutStaysPureJSONRPC(t *testing.T) {
+	f, opts := newFakeNode(t)
+	f.inbox = []localapi.Message{{MsgID: "m-9", State: "AVAILABLE"}}
 	script := fakeHelper(t, `echo 'diagnostic: helper tracing this run' >&2
 echo 'a second stderr line' >&2
 echo ALLOW`)
 	t.Setenv("A2A_GUARD_CMD", script)
-	frames, stderr := runFrames(t, t.TempDir(),
+	frames, stderr := runFrames(t, opts,
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
 		toolCallFrame(t, 3, "a2a_guard", map[string]any{"msg_id": "m-9"}),
@@ -359,7 +456,7 @@ echo ALLOW`)
 		def, _ := raw.(map[string]any)
 		names = append(names, fmt.Sprint(def["name"]))
 	}
-	want := []string{"a2a_send", "a2a_inbox", "a2a_ack", "a2a_complete", "a2a_guard", "a2a_peers"}
+	want := []string{"a2a_send", "a2a_inbox", "a2a_ack", "a2a_complete", "a2a_guard", "a2a_peers", "a2a_whoami"}
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("tools/list = %v, want %v", names, want)
 	}

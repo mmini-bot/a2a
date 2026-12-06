@@ -8,12 +8,13 @@
 // the daemon and say so. Nothing here needs privileges the caller does not
 // already have.
 //
-// Six tools, no others: send, inbox, ack, complete, guard, peers. There is no
-// delete, no roster, no key and no service control. An adapter that can do
-// everything is an adapter nobody can reason about, and this one is reachable
-// by a model. Complete is what closes a message: ack alone leaves it TAKEN.
-// Guard is a wrapper around the memory helper's rules, not a second copy of
-// them - a safety rule with two implementations has one that is wrong.
+// Seven tools, no others: send, inbox, ack, complete, guard, peers, whoami.
+// There is no delete, no roster, no key and no service control. An adapter
+// that can do everything is an adapter nobody can reason about, and this one
+// is reachable by a model. Complete is what closes a message: ack alone
+// leaves it TAKEN. Guard is a wrapper around the memory helper's rules, not a
+// second copy of them - a safety rule with two implementations has one that is
+// wrong. Whoami reports the bearer's identity; no tool takes a sender name.
 package mcp
 
 import (
@@ -59,7 +60,15 @@ const maxFrameBytes = 8 << 20
 type Options struct {
 	// DataDir is the node this server reads and sends for. Required.
 	DataDir string
-	// Version is the a2a build version reported in initialize.
+	// TokenFile is the bearer this server speaks with. Required, and it must
+	// name the agent in Principal: identity is verified before a frame is
+	// read, never taken from a tool argument.
+	TokenFile string
+	// Principal is the identity the bearer must name, agent:<node>/<name>.
+	// Required. It is the independent expected value: the token cannot
+	// silently select another identity.
+	Principal string
+	// Version is the a2a build version reported in initialize and whoami.
 	Version string
 	// Stderr receives human-readable notes. Never stdout.
 	Stderr io.Writer
@@ -74,8 +83,17 @@ const (
 )
 
 // Serve runs the server on the given streams until the input closes.
+//
+// Identity is verified before the first frame is read: a missing flag, a token
+// file another principal could read, a readable operator bearer, a daemon that
+// refuses the bearer, or a bearer scoped to a different principal all end the
+// process with an error and no stdout at all.
 func Serve(in io.Reader, out io.Writer, opts Options) error {
-	s := &server{dir: opts.DataDir, version: opts.Version, log: opts.Stderr}
+	scope, err := VerifyIdentity(opts.DataDir, opts.TokenFile, opts.Principal)
+	if err != nil {
+		return err
+	}
+	s := &server{dir: opts.DataDir, tokenFile: opts.TokenFile, scope: scope, version: opts.Version, log: opts.Stderr}
 	if s.log == nil {
 		s.log = io.Discard
 	}
@@ -108,9 +126,20 @@ func Serve(in io.Reader, out io.Writer, opts Options) error {
 }
 
 type server struct {
-	dir     string
+	dir       string
+	tokenFile string
+	// scope is the identity the bearer named at start-up and the identity
+	// every tool call is made as. from_agent is never an argument.
+	scope   agenttok.Scope
 	version string
 	log     io.Writer
+}
+
+// client talks to the daemon as the verified bearer. Every tool uses this
+// door: the operator token (run/api.token) is never read by this process, so
+// a model driving the tools cannot borrow the wider scope even by accident.
+func (s *server) client() (*localapi.Client, error) {
+	return localapi.NewClientWithToken(s.dir, s.tokenFile)
 }
 
 type request struct {
@@ -238,6 +267,8 @@ func (s *server) callTool(raw json.RawMessage) toolResult {
 		return s.toolGuard(p.Arguments)
 	case "a2a_peers":
 		return s.toolPeers(p.Arguments)
+	case "a2a_whoami":
+		return s.toolWhoami(p.Arguments)
 	case "":
 		return toolFailure("tools/call names no tool")
 	}
@@ -272,9 +303,16 @@ func (s *server) toolSend(raw json.RawMessage) toolResult {
 		Text   string `json:"text"`
 		Attach string `json:"attach"`
 		Idem   string `json:"idem"`
+		// FromAgent is not an argument. It is read only to refuse it: the
+		// sender is the bearer's agent, and a caller that can type a name
+		// must not be able to type someone else's.
+		FromAgent json.RawMessage `json:"from_agent"`
 	}
 	if err := decodeArguments(raw, &a); err != nil {
 		return toolFailure(tool + ": " + err.Error())
+	}
+	if len(a.FromAgent) > 0 {
+		return toolFailure(tool + ": AGENT_SCOPE: from_agent comes from the bearer and cannot be set by the caller")
 	}
 	if strings.TrimSpace(a.To) == "" {
 		return toolFailure(tool + `: "to" is required`)
@@ -294,7 +332,7 @@ func (s *server) toolSend(raw json.RawMessage) toolResult {
 		req.Attach = abs
 		req.Kind = "file"
 	}
-	c, err := localapi.NewClient(s.dir)
+	c, err := s.client()
 	if err != nil {
 		// A write cannot be served from the files: the daemon is the writer,
 		// and a second writer is not an answer.
@@ -321,7 +359,7 @@ func (s *server) toolAck(raw json.RawMessage) toolResult {
 	if strings.TrimSpace(a.MsgID) == "" {
 		return toolFailure(tool + `: "msg_id" is required`)
 	}
-	c, err := localapi.NewClient(s.dir)
+	c, err := s.client()
 	if err != nil {
 		return toolFailure(fmt.Sprintf("%s: no daemon is serving %s (%v): start the service and try again", tool, s.dir, err))
 	}
@@ -355,7 +393,7 @@ func (s *server) toolComplete(raw json.RawMessage) toolResult {
 	if strings.TrimSpace(a.Text) == "" {
 		return toolFailure(tool + `: "text" is required: a completion carries the conclusion, not just a state`)
 	}
-	c, err := localapi.NewClient(s.dir)
+	c, err := s.client()
 	if err != nil {
 		return toolFailure(fmt.Sprintf("%s: no daemon is serving %s (%v): start the service and try again", tool, s.dir, err))
 	}
@@ -396,6 +434,9 @@ func (s *server) toolGuard(raw json.RawMessage) toolResult {
 	}
 	if strings.TrimSpace(a.MsgID) == "" {
 		return toolFailure(tool + `: "msg_id" is required`)
+	}
+	if err := s.confirmOwn(a.MsgID); err != nil {
+		return toolFailure(tool + ": " + err.Error())
 	}
 	helper, err := guardHelper()
 	if err != nil {
@@ -504,10 +545,19 @@ func (s *server) toolInbox(raw json.RawMessage) toolResult {
 	if err := decodeArguments(raw, &a); err != nil {
 		return toolFailure(tool + ": " + err.Error())
 	}
-	if c, err := localapi.NewClient(s.dir); err == nil {
+	agent := strings.TrimSpace(a.Agent)
+	// One bearer, one queue. Naming another agent is refused before the call,
+	// and naming none is not a filter: the daemon scopes the answer to the
+	// bearer, including all and stale. The two tests behind this rule are the
+	// bypasses it closes - an explicit foreign agent, and an empty filter
+	// that used to mean "everyone" to a file reader.
+	if agent != "" && agent != s.scope.Actor() {
+		return toolFailure(tool + ": AGENT_SCOPE: this bearer may read only its own queue")
+	}
+	if c, err := s.client(); err == nil {
 		q := url.Values{}
-		if a.Agent != "" {
-			q.Set("agent", a.Agent)
+		if agent != "" {
+			q.Set("agent", agent)
 		}
 		switch {
 		case a.Stale:
@@ -524,7 +574,7 @@ func (s *server) toolInbox(raw json.RawMessage) toolResult {
 			return s.failed(tool, err)
 		}
 	}
-	rows, err := s.inboxFromFiles(a.Stale, a.All, a.Agent)
+	rows, err := s.inboxFromFiles(a.Stale, a.All)
 	if err != nil {
 		return toolFailure(tool + ": " + err.Error())
 	}
@@ -536,7 +586,7 @@ func (s *server) toolPeers(raw json.RawMessage) toolResult {
 	if err := decodeArguments(raw, nil); err != nil {
 		return toolFailure(tool + ": " + err.Error())
 	}
-	if c, err := localapi.NewClient(s.dir); err == nil {
+	if c, err := s.client(); err == nil {
 		var rows []localapi.PathInfo
 		if err := c.Do("GET", "/local/v1/peers", nil, &rows); err == nil {
 			return s.encodeRows(tool, rows)
@@ -549,6 +599,28 @@ func (s *server) toolPeers(raw json.RawMessage) toolResult {
 		return toolFailure(tool + ": " + err.Error())
 	}
 	return s.encodeRows(tool, rows)
+}
+
+// toolWhoami reports the identity the bearer named at start-up. It is the
+// answer the start-up check already proved - the bearer's scope - and it never
+// consults a caller-supplied name.
+func (s *server) toolWhoami(raw json.RawMessage) toolResult {
+	const tool = "a2a_whoami"
+	if err := decodeArguments(raw, nil); err != nil {
+		return toolFailure(tool + ": " + err.Error())
+	}
+	who := struct {
+		Scope   string `json:"scope"`
+		Kind    string `json:"kind"`
+		Node    string `json:"node"`
+		Agent   string `json:"agent"`
+		Version string `json:"version"`
+	}{s.scope.Principal(), string(agenttok.KindAgent), s.scope.Node(), s.scope.Actor(), s.version}
+	b, err := json.MarshalIndent(who, "", "  ")
+	if err != nil {
+		return toolFailure(tool + ": " + err.Error())
+	}
+	return toolText(string(b))
 }
 
 // encodeRows writes the rows exactly as `--json` prints them. The objects are
@@ -582,13 +654,40 @@ func noAnswer(err error) bool {
 	return errors.Is(err, localapi.ErrNoDaemon) || errors.Is(err, localapi.ErrNotServed)
 }
 
-// inboxFromFiles answers the inbox from the store, for a caller whose node has
-// no daemon. The scope rules are the daemon's: a caller that named no agent
-// reads for the operator.
-func (s *server) inboxFromFiles(stale, all bool, agent string) ([]localapi.Message, error) {
-	if agent == "" {
-		agent = agenttok.OperatorAgent
+// confirmOwn refuses a msg_id that is not in this bearer's inbox. The guard
+// helper judges any message in the store, so without this check an agent-scoped
+// server could ask about another agent's mail and learn from the verdict. The
+// question is asked of the daemon, whose inbox query is already scoped to the
+// bearer; if no daemon answers there is no way to prove the message is ours,
+// and a verdict nobody can bound is not permission to run the helper.
+func (s *server) confirmOwn(msgID string) error {
+	c, err := s.client()
+	if err != nil {
+		return fmt.Errorf("NO_DAEMON: cannot confirm the message belongs to this bearer (%v)", err)
 	}
+	var rows []localapi.Message
+	if err := c.Do("GET", "/local/v1/inbox?all=1", nil, &rows); err != nil {
+		var le *localapi.Error
+		if errors.As(err, &le) {
+			return fmt.Errorf("%s: cannot confirm the message belongs to this bearer", le.Code)
+		}
+		return fmt.Errorf("NO_DAEMON: cannot confirm the message belongs to this bearer (%v)", err)
+	}
+	for _, m := range rows {
+		if m.MsgID == msgID {
+			return nil
+		}
+	}
+	return errors.New("AGENT_SCOPE: msg_id is not in this bearer's inbox")
+}
+
+// inboxFromFiles answers the inbox from the store, for a caller whose node has
+// no daemon. The scope rules are the daemon's: the bearer's agent sees its own
+// queue plus node-wide messages, never another agent's. The operator fallback
+// that used to live here is gone: an agent bearer must not become the operator
+// just because the daemon stopped.
+func (s *server) inboxFromFiles(stale, all bool) ([]localapi.Message, error) {
+	agent := s.scope.Actor()
 	// A directory with no config.json is not a node, and an empty inbox is the
 	// wrong answer for it: the store opens empty rather than failing, so the
 	// "is this a node" question is asked first.
@@ -630,8 +729,8 @@ func readFailure(dir string, err error) error {
 	return fmt.Errorf("cannot read the data directory %s: %v", dir, err)
 }
 
-// toolDefs is the tool surface. Six tools, no others: send, inbox, ack,
-// complete, guard, peers.
+// toolDefs is the tool surface. Seven tools, no others: send, inbox, ack,
+// complete, guard, peers, whoami.
 func toolDefs() []map[string]any {
 	return []map[string]any{
 		{
@@ -702,6 +801,14 @@ func toolDefs() []map[string]any {
 		{
 			"name":        "a2a_peers",
 			"description": "List this node's peers as the same JSON rows `a2a peers --json` prints.",
+			"inputSchema": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
+		{
+			"name":        "a2a_whoami",
+			"description": "Report the identity this server speaks with: the bearer's scope, kind, node, agent and the a2a version. There is no argument: the identity comes from the bearer, never from the caller.",
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},

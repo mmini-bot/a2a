@@ -64,9 +64,13 @@ type Host struct {
 	Advertised string
 	API        string
 	Env        []string
-	cmd        *exec.Cmd
-	done       chan struct{}
-	logFile    *os.File
+	// MCPToken and MCPPrincipal are the agent bearer the MCP tests start the
+	// server with (PairOptions.MCPAgent). Empty unless that option is set.
+	MCPToken     string
+	MCPPrincipal string
+	cmd          *exec.Cmd
+	done         chan struct{}
+	logFile      *os.File
 }
 
 // Run executes the a2a CLI against this host's data directory.
@@ -87,6 +91,29 @@ func (h *Host) Run(args ...string) (string, string, int) {
 		}
 	}
 	return so.String(), se.String(), code
+}
+
+// MintAgentBearer mints the bearer that names one agent on this host and
+// returns its path and canonical principal. It uses the CLI's own mint, so the
+// roster check and the file mode are the production ones.
+func (h *Host) MintAgentBearer(t *testing.T, agent string) (tokenFile, principal string) {
+	t.Helper()
+	principal = "agent:" + h.Name + "/" + agent
+	so, se, code := h.Run("agent", "token", "--scope", principal, "--json")
+	if code != 0 {
+		t.Fatalf("%s: mint %s: exit %d: %s", h.Name, principal, code, se)
+	}
+	var out struct {
+		Principal string `json:"principal"`
+		Path      string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(so), &out); err != nil {
+		t.Fatalf("%s: mint %s: unreadable output %q: %v", h.Name, principal, so, err)
+	}
+	if out.Principal != principal || out.Path == "" {
+		t.Fatalf("%s: mint %s returned %+v", h.Name, principal, out)
+	}
+	return out.Path, out.Principal
 }
 
 // MustJSON runs a CLI command with --json and decodes stdout into v.
@@ -204,6 +231,11 @@ type PairOptions struct {
 	// node's store rather than install on it; nothing does today, and the
 	// flag is kept for the transition work rather than for ordinary tests.
 	V1 bool
+	// MCPAgent gives each node one roster-named agent ("<node>-mcp") and
+	// mints its bearer, so an `a2a mcp` server can start under the identity
+	// contract (design 2.2). Off by default: most benches do not need a
+	// second principal, and the roster stays exactly what those tests expect.
+	MCPAgent bool
 }
 
 var (
@@ -299,6 +331,18 @@ func NewLocalBench(t *testing.T, o PairOptions) *Bench {
 	var nodes []json.RawMessage
 	for _, n := range []string{"a", "b"} {
 		e, _ := os.ReadFile(filepath.Join(dir, n+".entry.json"))
+		if o.MCPAgent {
+			// The agent must be in the signed roster before a bearer can be
+			// minted for it (a2a agent token checks the installed roster).
+			var entry map[string]any
+			if err := json.Unmarshal(e, &entry); err != nil {
+				t.Fatalf("read entry for %s: %v", n, err)
+			}
+			entry["agents"] = []string{n + "-mcp"}
+			if e, err = json.Marshal(entry); err != nil {
+				t.Fatalf("add agent to entry for %s: %v", n, err)
+			}
+		}
 		nodes = append(nodes, json.RawMessage(e))
 	}
 	unsigned, _ := json.Marshal(map[string]any{"nodes": nodes})
@@ -312,6 +356,9 @@ func NewLocalBench(t *testing.T, o PairOptions) *Bench {
 	for _, h := range []*Host{b.A, b.B} {
 		if _, se, code := h.Run("roster", "install", signed); code != 0 {
 			t.Fatalf("roster install on %s: %s", h.Name, se)
+		}
+		if o.MCPAgent {
+			h.MCPToken, h.MCPPrincipal = h.MintAgentBearer(t, h.Name+"-mcp")
 		}
 	}
 	b.A.StartDaemon()

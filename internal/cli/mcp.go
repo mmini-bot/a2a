@@ -1,16 +1,25 @@
 package cli
 
 // a2a mcp: the stdio MCP adapter. Any runtime with an MCP client registers
-// this one command and gets send / inbox / ack / peers as tools.
+// this one command and gets send / inbox / ack / complete / guard / peers /
+// whoami as tools.
 //
 // stdout is the frame stream and nothing else. Notes, warnings and the
 // instance-resolution line go to stderr, the same rule `--json` follows: a
 // single stray sentence on stdout breaks every client.
+//
+// Identity is mandatory. --token-file names the bearer the server speaks with
+// and --principal names the agent it must be; a missing flag, a bearer scoped
+// to a different principal, or a token file another principal could read ends
+// the process with one line on stderr and nothing on stdout. A model reaching
+// these tools is one agent, not the node.
 
 import (
+	"errors"
 	"flag"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/mmini-bot/a2a/internal/config"
 	"github.com/mmini-bot/a2a/internal/mcp"
@@ -24,8 +33,22 @@ func runMcp(args []string, stdout, stderr io.Writer) error {
 		def = config.Current()
 	}
 	dd := fs.String("data-dir", def, "data directory")
+	tokenFile := fs.String("token-file", os.Getenv("A2A_MCP_TOKEN_FILE"), "bearer token file naming the agent this server speaks for (required)")
+	principal := fs.String("principal", "", "the principal the bearer must name: agent:<node>/<name> (required)")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
-	return mcp.Serve(os.Stdin, stdout, mcp.Options{DataDir: *dd, Version: Version, Stderr: stderr})
+	if strings.TrimSpace(*tokenFile) == "" {
+		return errors.New("--token-file is required (or A2A_MCP_TOKEN_FILE): the server speaks as the agent the bearer names")
+	}
+	if strings.TrimSpace(*principal) == "" {
+		return errors.New("--principal is required: the bearer must name agent:<node>/<name>, and the server refuses to start when it does not")
+	}
+	return mcp.Serve(os.Stdin, stdout, mcp.Options{
+		DataDir:   *dd,
+		TokenFile: strings.TrimSpace(*tokenFile),
+		Principal: strings.TrimSpace(*principal),
+		Version:   Version,
+		Stderr:    stderr,
+	})
 }
