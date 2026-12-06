@@ -4,6 +4,8 @@ The Go wiring is reference material for a reviewer to apply against the
 real tree. Only the new files apply mechanically. The proposal identifies
 the operations in Section 5. The earlier review cites localapi.go:381-383
 and local.go:699. Those positions and package paths need tree verification.
+The claim half below is already applied, and its reference file was deleted
+in S5c; the remaining sections are still proposal text.
 
 ## responder_token.go
 
@@ -16,36 +18,37 @@ Keep bearer selection out of diagnostics and preserve response JSON on HTTP
 errors. Map status --idem KEY and status MSG to Section 5.3. Map whoami to
 GET /local/v1/whoami. Preserve stdin via --text-file - for send.
 
-## responder_claim.go
+## Claim handling (applied; live in internal/daemon/local.go)
 
-At localapi.go:381-383, replace the TAKEN fast path and the AVAILABLE update
-with the following inside the existing ack store transaction.
+Applied, and the reference helper is gone. `ack` and `complete` decide claims
+inline in `internal/daemon/local.go` — `takeClaim` (with `take` for the
+claim-less ack) and `completeAnsweredFor` — inside the same durable write that
+moves the row. `internal/localapi/responder_claim.go` had no production caller:
+it was reference-only, so it and its unit test were deleted rather than wired
+(ARCH-341 S5c, the follow-up to O1), along with its gofmt drift. The live
+behaviour it was meant to describe:
 
-```go
-if fault := ResponderAck(&claimRow, caller, request.ClaimID, request.ClaimOnly); fault != nil {
-    return fault
-}
-```
+- `ack` with `claim_id` on a `TAKEN` row is idempotent for the same owner and
+  claim; any other caller or claim answers 409 `CONFLICT` (the ack path names
+  no `ALREADY_TAKEN` code, contrary to §5.2 of the daemon design). A `TAKEN`
+  row whose owner is empty — the pre-claim migration form — is not seizable by
+  ack at all: `takeClaim` compares the caller, so an empty owner never matches.
+- `ack` takes `AVAILABLE -> TAKEN` and records `taken_by`, `taken_claim` and
+  `taken_at` in one write. `claim_only` never takes: it answers 404
+  `NOT_FOUND` on an `AVAILABLE` row, and without a claim id it refuses before
+  the store is consulted.
+- `complete` with `claim_id` requires `TAKEN`, refuses a foreign owner or a
+  different claim with 409 `CONFLICT`, and admits the pre-claim migration row
+  (empty owner and claim) for the first caller that presents a claim — that
+  branch is the only reason rows taken before claims are not stranded, and is
+  pinned by `TestCompletePreClaimTakenRow` and the migration-row negative test
+  in `TestPreClaimTakenRowIsNotSeizableByAForeignClaim`.
+- `complete` on a `COMPLETED` row answers an entitled caller 409
+  `ALREADY_COMPLETED` without a rewrite and without a second receipt (S5b D2).
 
-Hydrate claimRow under a row lock or equivalent serialized write and save
-its three changed fields atomically with ack. Add nullable taken_by and
-taken_claim columns and adapt legacy nulls to empty strings. Decode claim_id
-and claim_only from JSON. Wire CLI --claim-id and --claim-only to them.
-Claim-only performs the ACKING TTL ownership check without acquiring a row.
-
-In the existing complete transaction before changing TAKEN, insert
-
-```go
-if fault, err := ResponderComplete(claimRow, caller, request.ClaimID,
-    request.Force, request.Reason, appendForceAudit); fault != nil || err != nil {
-    return fault, err
-}
-```
-
-Adapt the transaction return signature to the store. Encode fault with its
-HTTP status and JSON fields. Place the force audit in the same commit as the
-terminal update, using the existing transactional audit mechanism. Decode
-claim_id, force, and reason, and wire CLI --claim-id, --force and --reason.
+`docs/design/responder-daemon.md` §5.2 still names `ALREADY_TAKEN`,
+`CLAIM_MISMATCH` and `taken_by`/`taken_claim` on ack refusals. Treat the code
+above as the contract; those names were the never-wired helper's vocabulary.
 
 ## responder_identity.go
 
