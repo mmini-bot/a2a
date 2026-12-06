@@ -260,6 +260,15 @@ Rejected again on three test-strength points; all adopted.
   key-lookup regression would also produce. It now requires `bad_signature`
   alone; production answers `bad_signature`, so no new defect.
 
+### Round 5
+
+- **Claude — APPROVE.**
+- **Codex — REJECT on two points.** G1's baseline: fixed, acceptance must queue
+  zero receipts before the ack, which the test now asserts (it passes, so
+  ingress does not pre-queue one). G4a's three live rows: not fixed; that is O1,
+  the unrouted handler, and it needs a decision rather than a test that either
+  pins the live route's different rules or invents a route that does not exist.
+
 ## 7. Limits of this slice
 
 - No S6 (gap 7), no D2 work, no bench harness, no A1–A11, no merge, no deploy.

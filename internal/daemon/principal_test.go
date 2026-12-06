@@ -209,6 +209,12 @@ func TestHumanPrincipalSignatureMatrix(t *testing.T) {
 				if got := peerMsgsRx(b, a.cfg.NodeID); got != 1 {
 					t.Fatalf("msgs_rx = %d after an accepted envelope, want 1", got)
 				}
+				// Acceptance itself owes no receipt: the processed receipt is
+				// the acknowledgment's, so a baseline taken here is zero and
+				// ingress cannot pre-queue one behind the ack's back.
+				if got := totalReceiptRows(b); got != 0 {
+					t.Fatalf("accepted envelope queued %d receipts before ack, want 0", got)
+				}
 				// Acknowledge as the node's operator: the row must then owe the
 				// sender one processed receipt, and only one, counted across the
 				// whole queue so a receipt under another id still fails.
