@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mmini-bot/a2a/internal/attach"
@@ -199,5 +200,24 @@ func TestSendAttachDataAtMaxBytesIsAccepted(t *testing.T) {
 	}
 	if out, ok := a.st.GetOut(resp.MsgID); !ok || len(out.BlobHashes) != 1 || out.BlobHashes[0] != blob.HashBytes(data) {
 		t.Fatalf("max-size attachment was not stored as one blob")
+	}
+}
+
+// A maximum attachment may travel beside a maximum text field, even when every
+// text byte JSON-escapes to six.
+func TestSendMaxAttachWithMaxEscapedText(t *testing.T) {
+	a, _ := l3Cluster(t)
+	data := make([]byte, attach.MaxBytes)
+	text := strings.Repeat("\x01", 256<<10)
+	resp, err := sendL3(t, a, localapi.SendRequest{
+		To: "b", Kind: "file", Text: text,
+		AttachData: base64.StdEncoding.EncodeToString(data),
+		AttachName: "max.bin",
+	})
+	if err != nil {
+		t.Fatalf("max attachment with max escaped text: %v", err)
+	}
+	if resp == nil {
+		t.Fatal("no response")
 	}
 }

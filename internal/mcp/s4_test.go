@@ -796,3 +796,20 @@ func TestReplyLookupFailureFailsClosed(t *testing.T) {
 		t.Fatal("the send reached the daemon")
 	}
 }
+
+// A failed inbox request that happens to carry AGENT_SCOPE is still a failed
+// lookup, not an absent parent: the send fails closed.
+func TestReplyScopeErrorFailsClosed(t *testing.T) {
+	f, opts := newFakeNode(t)
+	f.inboxStatus = 403
+	f.inboxCode = "AGENT_SCOPE"
+	frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_send", map[string]any{
+		"to": "b", "in_reply_to": "m-1", "text": "a prose answer",
+	}))
+	if isErr, text := toolOutcome(t, frames[0]); !isErr {
+		t.Fatalf("send with a failed scope lookup was accepted: %q", text)
+	}
+	if f.lastSend != nil {
+		t.Fatal("the send reached the daemon")
+	}
+}

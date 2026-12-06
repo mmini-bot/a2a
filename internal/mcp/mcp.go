@@ -446,7 +446,7 @@ func (s *server) toolSend(raw json.RawMessage) toolResult {
 	if a.InReplyTo != "" {
 		if m, rerr := s.ownMessage(a.InReplyTo); rerr == nil {
 			replyL3 = l3scan.StoredIsL3(m.ContentType)
-		} else if !strings.HasPrefix(rerr.Error(), "AGENT_SCOPE:") {
+		} else if !errors.Is(rerr, errNotInInbox) {
 			// The row could not be read for a reason other than absence: do not
 			// guess the class and fall through to the prose path.
 			return toolFailure(tool + ": " + rerr.Error())
@@ -1041,6 +1041,11 @@ func (s *server) confirmOwn(msgID string) error {
 	return err
 }
 
+// errNotInInbox is the one lookup outcome that means "looked, and this bearer
+// does not hold the message". Every other error means the lookup itself failed,
+// and the class of the thread is unknown.
+var errNotInInbox = errors.New("AGENT_SCOPE: msg_id is not in this bearer's inbox")
+
 // ownMessage returns the inbox row this bearer holds for msgID. The guard
 // helper judges any message in the store, so without this check an agent-scoped
 // server could ask about another agent's mail and learn from the verdict; the
@@ -1060,7 +1065,7 @@ func (s *server) ownMessage(msgID string) (*localapi.Message, error) {
 					return &rows[i], nil
 				}
 			}
-			return nil, errors.New("AGENT_SCOPE: msg_id is not in this bearer's inbox")
+			return nil, errNotInInbox
 		}
 		if !noAnswer(err) {
 			var le *localapi.Error
@@ -1079,7 +1084,7 @@ func (s *server) ownMessage(msgID string) (*localapi.Message, error) {
 			return &rows[i], nil
 		}
 	}
-	return nil, errors.New("AGENT_SCOPE: msg_id is not in this bearer's inbox")
+	return nil, errNotInInbox
 }
 
 // inboxFromFiles answers the inbox from the store, for a caller whose node has

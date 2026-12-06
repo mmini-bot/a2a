@@ -36,6 +36,7 @@ type fakeNode struct {
 	who         localapi.Whoami
 	whoStatus   int
 	inboxStatus int
+	inboxCode   string
 	foreign     map[string]bool
 	ackCalls    int
 	sendCalls   int
@@ -163,7 +164,11 @@ func (f *fakeNode) handleInbox(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	f.lastInbox = r.URL.Query()
 	if f.inboxStatus != 0 {
-		writeErr(w, f.inboxStatus, "INTERNAL", "inbox is broken")
+		code := f.inboxCode
+		if code == "" {
+			code = "INTERNAL"
+		}
+		writeErr(w, f.inboxStatus, code, "inbox is broken")
 		return
 	}
 	rows := f.inbox

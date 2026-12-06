@@ -375,9 +375,10 @@ func decodeLimit(r *http.Request, v any, limit int64) error {
 func (n *Node) apiSend(r *http.Request) (any, error) {
 	var req localapi.SendRequest
 	// attach_data is up to 8 MiB of bytes, which is roughly 10.7 MiB once
-	// base64-encoded. The body bound must cover that before JSON decoding
-	// reads it; every other endpoint keeps the inline limit.
-	if err := decodeLimit(r, &req, int64(attach.MaxBytes)*4/3+2*envelope.MaxInlinePayload+(64<<10)); err != nil {
+	// base64-encoded; the text field may sit beside it and JSON can expand one
+	// byte to six (\u0000), so the body bound must cover both before JSON
+	// decoding reads it. Every other endpoint keeps the inline limit.
+	if err := decodeLimit(r, &req, int64(attach.MaxBytes)*4/3+6*envelope.MaxInlinePayload+(64<<10)); err != nil {
 		return nil, err
 	}
 	if req.FromAgent != "" && req.FromAgent != agentOf(r) {
