@@ -165,11 +165,15 @@ func TestSendL3AttachRefused(t *testing.T) {
 	// check; with one, the L3 no-bytes branch is what refuses it. The code and
 	// the queue are asserted here.
 	_, err = sendL3(t, a, localapi.SendRequest{
-		To: "b", Kind: "file", Attach: path, ContentType: l3scan.MediaRef,
+		To: "b", Kind: "file", Attach: path, ContentType: l3scan.MediaRef, Text: refBody(),
 	})
 	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
 	if n := len(a.st.ListOut(nil)); n != 0 {
 		t.Fatalf("%d rows queued, want 0", n)
+	}
+	evs = auditEvents(t, a.dataDir, "l3_payload_forbidden")
+	if len(evs) != 2 || evs[1]["reason"] != l3scan.ReasonAttachment {
+		t.Fatalf("the marker-with-attachment refusal was not an attachment refusal: %v", evs)
 	}
 	// A reply inherits the class, and inherits the no-bytes rule with it.
 	if err := a.st.WithInbox(func(tx *store.InboxTx) error {
@@ -629,10 +633,19 @@ func TestL3CompletionVocabulary(t *testing.T) {
 	}
 	plant("m-l3-prose")
 	wantRefusal(t, complete("m-l3-prose", "done", "all finished, thank you"), localapi.CodeL3PayloadForbidden)
-	// The refused completion left the row where it was, and the audit did not
-	// take the prose.
+	// The refused completion left the row where it was, the refusal was
+	// audited on the receiver side with a fixed reason, and the audit took
+	// neither the prose nor the remote peer's from_agent text.
 	if r, ok := a.st.FindIn("m-l3-prose"); !ok || r.State != envelope.RxAvailable {
 		t.Fatalf("a refused completion changed the row: %+v", r)
+	}
+	evs := auditEvents(t, a.dataDir, "l3_payload_forbidden")
+	if len(evs) != 1 || evs[0]["side"] != "receiver" || evs[0]["peer"] != "b" ||
+		evs[0]["reason"] != l3scan.ReasonCompletionNotCode {
+		t.Fatalf("the completion refusal was not audited as a receiver refusal: %v", evs)
+	}
+	if _, has := evs[0]["from_agent"]; has {
+		t.Fatalf("the receiver refusal audit carries the remote from_agent: %v", evs[0])
 	}
 	if strings.Contains(auditText(t, a), "all finished") {
 		t.Fatal("the completion audit carries the refused prose")
