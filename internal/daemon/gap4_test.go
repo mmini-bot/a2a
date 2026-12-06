@@ -289,3 +289,69 @@ func TestMalformedEnvelopeCorpus(t *testing.T) {
 		})
 	}
 }
+
+// D3 pinned exactly at the boundary: one byte over `envelope.MaxInlinePayload`
+// is refused with `payload_too_large`, exactly the limit is accepted, and the
+// refusal is the payload cap rather than the HTTP body limit or a decode
+// accident. The corpus above builds its oversized fixture at `limit+1` too, but
+// it accepts a set of reasons; this test names the one it must be.
+func TestInlinePayloadOverLimitByOneIsRefused(t *testing.T) {
+	a, b, _, _ := newWirePair(t)
+
+	// Build the pair from one plaintext size to the next, so "exactly one byte
+	// over" is a property of the fixture and not of a constant quoted twice.
+	atLimit := make([]byte, envelope.MaxInlinePayload)
+	overLimit := make([]byte, envelope.MaxInlinePayload+1)
+
+	for _, tc := range []struct {
+		name   string
+		plain  []byte
+		want   string
+		reason string
+	}{
+		{"at-limit", atLimit, string(store.AnswerAccepted), ""},
+		{"limit-plus-one", overLimit, string(store.AnswerRejected), "payload_too_large"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := fakeSignedPlain(t, a, b, "", a.keys.Sign, tc.plain)
+			// The fixture is structurally sound and carries exactly the
+			// advertised plaintext length; otherwise the refusal could be
+			// about a broken envelope.
+			e, err := envelope.Parse(raw)
+			if err != nil {
+				t.Fatalf("the fixture does not parse: %v", err)
+			}
+			plain, err := envelope.Open(e.Payload, b.keys.Enc)
+			if err != nil {
+				t.Fatalf("the fixture does not open: %v", err)
+			}
+			if len(plain) != len(tc.plain) {
+				t.Fatalf("fixture plaintext is %d bytes, want %d", len(plain), len(tc.plain))
+			}
+
+			beforeReadable := countNonRejectedRows(b)
+			beforeReceipts := totalReceiptRows(b)
+			beforeRx := peerMsgsRx(b, a.cfg.NodeID)
+
+			ans := b.acceptInbound(a.cfg.NodeID, envelope.Wrapper{Attempt: 1, Envelope: raw}, pathPushedByPeer)
+			if ans.Status != tc.want {
+				t.Fatalf("%d-byte payload answered %q reason %q, want %q",
+					len(tc.plain), ans.Status, ans.Reason, tc.want)
+			}
+			if tc.reason != "" && ans.Reason != tc.reason {
+				t.Fatalf("%d-byte payload refused for %q, want %q", len(tc.plain), ans.Reason, tc.reason)
+			}
+			if tc.want == string(store.AnswerRejected) {
+				if got := countNonRejectedRows(b); got != beforeReadable {
+					t.Fatalf("the refusal stored %d new readable rows, want none", got-beforeReadable)
+				}
+				if got := totalReceiptRows(b); got != beforeReceipts {
+					t.Fatalf("the refusal queued %d receipts, want none", got-beforeReceipts)
+				}
+				if got := peerMsgsRx(b, a.cfg.NodeID); got != beforeRx {
+					t.Fatalf("the refusal moved msgs_rx from %d to %d", beforeRx, got)
+				}
+			}
+		})
+	}
+}

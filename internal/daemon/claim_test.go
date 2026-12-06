@@ -34,9 +34,17 @@ func claimGapNode(t *testing.T) (a, b *reachNode, tok string) {
 
 func putTakenRow(t *testing.T, b *reachNode, id, takenBy, takenClaim string) {
 	t.Helper()
+	putTakenRowTo(t, b, id, "responder", takenBy, takenClaim)
+}
+
+// putTakenRowTo writes a TAKEN row addressed to a named agent, or to no agent
+// at all. The empty recipient is the pre-claim form any agent's bearer may
+// read, which is how a caller other than the responder can reach the same row.
+func putTakenRowTo(t *testing.T, b *reachNode, id, toAgent, takenBy, takenClaim string) {
+	t.Helper()
 	if err := b.st.WithInbox(func(tx *store.InboxTx) error {
 		return tx.Put(&store.InRecord{From: "a", MsgID: id, Kind: envelope.KindText,
-			ToAgent: "responder", State: envelope.RxTaken, TakenAt: "2026-01-01T00:00:00Z",
+			ToAgent: toAgent, State: envelope.RxTaken, TakenAt: "2026-01-01T00:00:00Z",
 			TakenBy: takenBy, TakenClaim: takenClaim, Deadline: time.Now().Add(time.Hour)})
 	}); err != nil {
 		t.Fatal(err)
@@ -239,6 +247,106 @@ func TestCompletePreClaimTakenRow(t *testing.T) {
 		row, _ := b.st.FindIn("m-done-noclaim")
 		if row == nil || row.State != envelope.RxCompleted || row.Outcome != "done" {
 			t.Fatalf("the owner retry changed the row: %+v", row)
+		}
+	})
+}
+
+// A pre-claim TAKEN row — empty owner, empty claim — is the migration form. The
+// first caller that presents a claim may finish it, because otherwise every row
+// taken before claims existed is stranded. That branch must not become a way to
+// seize a row: an ack may not adopt it, and once it is finished a second,
+// different claim may not finish it again or rewrite the answer. This is the
+// negative case for S5b D2: the migration path is a one-way door for a row
+// whose recipient is empty, not a standing entitlement for any caller.
+func TestPreClaimTakenRowIsNotSeizableByAForeignClaim(t *testing.T) {
+	_, b, tok := claimGapNode(t)
+	tokensFor(t, b.dataDir, "other-agent")
+	st, err := agenttok.Open(b.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.agents = st
+	otherTok := readTokenFile(t, b.dataDir+"/run/agents/other-agent.token")
+
+	const first = "00000000-0000-4000-a000-000000000601"
+	const foreign = "00000000-0000-4000-a000-000000000602"
+	const id = "m-migrate-negative"
+	putTakenRowTo(t, b, id, "", "", "")
+
+	t.Run("ack-cannot-adopt-the-migration-row", func(t *testing.T) {
+		for _, body := range []string{
+			`{"msg_id":"` + id + `","claim_id":"` + foreign + `"}`,
+			`{"msg_id":"` + id + `","claim_id":"` + foreign + `","claim_only":true}`,
+		} {
+			rec := claimTestPost(t, b, otherTok, "/local/v1/ack", body)
+			if rec.Code != http.StatusConflict {
+				t.Fatalf("ack on an ownerless TAKEN row: HTTP %d (%s), want 409", rec.Code, rec.Body.String())
+			}
+			row, _ := b.st.FindIn(id)
+			if row == nil || row.State != envelope.RxTaken || row.TakenBy != "" || row.TakenClaim != "" {
+				t.Fatalf("ack adopted the migration row: %+v", row)
+			}
+		}
+	})
+
+	t.Run("first-caller-completes-without-inventing-an-owner", func(t *testing.T) {
+		beforeReceipts := totalReceipts(b)
+		rec := claimTestPost(t, b, otherTok, "/local/v1/complete",
+			`{"msg_id":"`+id+`","outcome":"done","text":"migrated","claim_id":"`+first+`"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("first caller on a migration row: HTTP %d (%s), want 200", rec.Code, rec.Body.String())
+		}
+		if got := totalReceipts(b); got != beforeReceipts+1 {
+			t.Fatalf("migration completion queued %d receipts, want exactly 1", got-beforeReceipts)
+		}
+		row, _ := b.st.FindIn(id)
+		if row == nil || row.State != envelope.RxCompleted || row.Outcome != "done" ||
+			row.OutcomeDetail != "migrated" {
+			t.Fatalf("migration completion did not finish the row: %+v", row)
+		}
+		// The row is not retro-assigned. It carries no claim columns from the
+		// era before claims, and completion does not invent them: that is what
+		// makes the next call the idempotent answer rather than a CONFLICT.
+		// An intentional change to record the completer must update this row
+		// and the ALREADY_COMPLETED rule together.
+		if row.TakenBy != "" || row.TakenClaim != "" {
+			t.Fatalf("the migration completion wrote an owner or claim: taken_by %q taken_claim %q",
+				row.TakenBy, row.TakenClaim)
+		}
+	})
+
+	t.Run("second-different-claim-cannot-complete-it-again", func(t *testing.T) {
+		before := totalReceipts(b)
+		firstRow, _ := b.st.FindIn(id)
+		rec := claimTestPost(t, b, tok, "/local/v1/complete",
+			`{"msg_id":"`+id+`","outcome":"failed","text":"a second answer","claim_id":"`+foreign+`"}`)
+		if rec.Code != http.StatusConflict || claimTestCode(t, rec) != "ALREADY_COMPLETED" {
+			t.Fatalf("second claim on a completed migration row: HTTP %d code %q (%s), want 409 ALREADY_COMPLETED",
+				rec.Code, claimTestCode(t, rec), rec.Body.String())
+		}
+		if got := totalReceipts(b); got != before {
+			t.Fatalf("the second claim queued %d receipts, want 0", got-before)
+		}
+		row, _ := b.st.FindIn(id)
+		if row == nil || row.State != envelope.RxCompleted || row.Outcome != firstRow.Outcome ||
+			row.OutcomeDetail != firstRow.OutcomeDetail || row.OutcomeAt != firstRow.OutcomeAt {
+			t.Fatalf("the second claim changed the row:\n first %+v\n then  %+v", firstRow, row)
+		}
+	})
+
+	t.Run("unrelated-agent-cannot-reach-a-row-addressed-to-another", func(t *testing.T) {
+		// The migration branch is not a scope bypass: the recipient check runs
+		// before it, so a named row stays that agent's row.
+		putTakenRow(t, b, "m-migrate-scoped", "", "")
+		rec := claimTestPost(t, b, otherTok, "/local/v1/complete",
+			`{"msg_id":"m-migrate-scoped","outcome":"done","claim_id":"`+foreign+`"}`)
+		if rec.Code != http.StatusForbidden || claimTestCode(t, rec) != "AGENT_SCOPE" {
+			t.Fatalf("foreign recipient: HTTP %d code %q (%s), want 403 AGENT_SCOPE",
+				rec.Code, claimTestCode(t, rec), rec.Body.String())
+		}
+		row, _ := b.st.FindIn("m-migrate-scoped")
+		if row == nil || row.State != envelope.RxTaken || row.Outcome != "" {
+			t.Fatalf("a refused out-of-scope complete changed the row: %+v", row)
 		}
 	})
 }
