@@ -76,7 +76,7 @@ def main(argv=None):
                 roster_ok = True
             except (OSError, ValueError, TypeError, AttributeError, KeyError):
                 roster_ok = False
-            inbox = io.api("inbox")
+            inbox = io.api("inbox", "--wait", "1ms")
             rows = inbox.get("rows", []) if inbox.get("status") == 200 else []
             ownerless = [row.get("msg_id") for row in rows
                          if row.get("state") == "TAKEN" and not row.get("taken_claim")]
