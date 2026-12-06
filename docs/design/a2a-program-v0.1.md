@@ -1064,14 +1064,12 @@ Evidence index at `322d4ef`: `internal/mcp/mcp.go`, `internal/mcp/mcp_test.go`,
 
 ## 9. Review chain
 
-Rounds 1–9 complete. Rounds 1–3 and 5–9 had both reviewers; round 4 was Codex only,
-because the Claude dispatch was blocked by the return-scan gate and re-ran in round
-5. Every round until round 8 returned CHANGES_REQUIRED from at least one reviewer;
-Codex was clean in rounds 8 and 9. Round 10 confirms the last text fix (a test
-reference), which Claude said it would approve without another design round. Findings and
-dispositions are in `docs/design/a2a-program-v0.1-reviews.md`. Round 9 re-runs both
-on this revision; the design is not final until both are clean and Captain has sent
-it to Grok.
+Rounds 1–10 complete. Rounds 1–3 and 5–10 had both reviewers; round 4 was Codex
+only, because the Claude dispatch was blocked by the return-scan gate and re-ran in
+round 5. Every round until round 8 returned CHANGES_REQUIRED from at least one
+reviewer; Codex was clean in rounds 8 and 9, and both were clean in round 10.
+Findings and dispositions are in `docs/design/a2a-program-v0.1-reviews.md`. The
+design is final pending Captain's acceptance and Grok's review.
 
 Rules unchanged: sandbox gates only; inputs are this document plus the ticket
 brief; every finding is accepted, rejected with reason, or deferred with an owner;

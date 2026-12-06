@@ -428,3 +428,35 @@ stale-record note).
 Round 8 verdicts: _Codex APPROVE; Claude one test gap; revision 9 written
 2026-12-06T09:34Z._
 
+## 10. Round 9
+
+Dispatched 2026-12-06T09:35Z; completed 2026-12-06T09:37Z. Reviewers: Claude Code
+(`e4be892f0b49`), Codex (`67d5a80c2eac`). **Codex: APPROVE. Claude:
+CHANGES_REQUIRED** — one defect: test 37 said "Test 9", which in the MCP list is the
+notification test, not the inbound-secret test in section 4.7, so the empty-text
+assertion had no home.
+
+**Accepted** — section 4.7 test 9 now asserts empty completion text; test 37 points
+to "Test 4.7-9"; section 9 updated. Revision 10.
+
+Claude's note: it would approve without another design round after that edit.
+
+## 11. Round 10 (confirmation)
+
+Dispatched 2026-12-06T09:38Z; completed 2026-12-06T09:39Z. Reviewers: Claude Code
+(`4a2a5039918c`), Codex (`16f1e9206d2c`).
+
+**Both APPROVE, no new blockers.**
+
+- Claude: test 37 pointer and the section 4.7 test 9 assertion CLOSED; no blockers;
+  one non-blocking note that section 9 still said "Round 9 re-runs both". That line
+  was corrected in the same pass, together with the round count; it is review-history
+  text, not design text, and both reviewers had already identified it as the only
+  remaining item.
+- Codex: both items CLOSED; no blockers.
+
+**Final verdict: clean on both lanes.** Residual, accepted by both reviewers: L3
+identifier provenance (vault-issued signed handles) is deferred post-gate with
+Captain as owner; the threat model is the MCP tool surface plus daemon rules, not a
+model with a shell in the same account.
+
