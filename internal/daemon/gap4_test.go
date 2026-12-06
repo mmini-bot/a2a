@@ -15,6 +15,7 @@ package daemon
 // leaves msgs_rx alone.
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
 	"net/http"
@@ -109,14 +110,18 @@ func TestStatusIdemIsScopedToTheBearer(t *testing.T) {
 	}
 	status := localapi.ResponderStatus(auth, daemonIdemLookup(b))
 
-	call := func(tok, query string) (int, map[string]string) {
+	rawCall := func(tok, query string) (int, []byte) {
 		req := httptest.NewRequest(http.MethodGet, "/status?"+query, nil)
 		req.Header.Set("Authorization", "Bearer "+tok)
 		rec := httptest.NewRecorder()
 		status(rec, req)
+		return rec.Code, rec.Body.Bytes()
+	}
+	call := func(tok, query string) (int, map[string]string) {
+		code, raw := rawCall(tok, query)
 		var body map[string]string
-		_ = json.Unmarshal(rec.Body.Bytes(), &body)
-		return rec.Code, body
+		_ = json.Unmarshal(raw, &body)
+		return code, body
 	}
 
 	cases := []struct {
@@ -129,7 +134,6 @@ func TestStatusIdemIsScopedToTheBearer(t *testing.T) {
 		{"operator-own-idem", opTok, "idem=key-op", 200, "in-out-op"},
 		{"agent-own-idem", alpha, "idem=key-alpha", 200, "in-out-alpha"},
 		{"agent-beta-own-idem", beta, "idem=key-beta", 200, "in-out-beta"},
-		{"agent-foreign-idem", alpha, "idem=key-beta", 404, ""},
 		{"human-bearer", human, "idem=key-op", 403, ""},
 		{"both-selectors", opTok, "msg_id=out-op&idem=key-op", 400, ""},
 		{"neither-selector", opTok, "", 400, ""},
@@ -150,8 +154,27 @@ func TestStatusIdemIsScopedToTheBearer(t *testing.T) {
 		})
 	}
 
+	// A key the caller may not see and a key that does not exist must be the
+	// same answer, byte for byte; otherwise the surface tells an unauthorized
+	// caller that the key exists. The lookup hides the foreign row, so this is
+	// the propagation check on top of the handler's own 403 below.
+	t.Run("no-existence-oracle", func(t *testing.T) {
+		fc, foreign := rawCall(alpha, "idem=key-beta")
+		uc, unknown := rawCall(opTok, "idem=key-unknown")
+		if fc != uc || !bytes.Equal(foreign, unknown) {
+			t.Fatalf("foreign key answers %d %s, unknown answers %d %s", fc, foreign, uc, unknown)
+		}
+	})
+
 	// The same rules through the real local API door: the CLI and the responder
 	// resolve these keys with GET /local/v1/status, not with the handler above.
+	localCall := func(tok, key string) (int, []byte) {
+		req := httptest.NewRequest(http.MethodGet, "/local/v1/status?idem="+key, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		b.local(b.apiStatus)(rec, req)
+		return rec.Code, rec.Body.Bytes()
+	}
 	for _, tc := range []struct {
 		name, token, key string
 		want             int
@@ -163,19 +186,16 @@ func TestStatusIdemIsScopedToTheBearer(t *testing.T) {
 		{"unknown", opTok, "key-unknown", 404, "", ""},
 	} {
 		t.Run("daemon-"+tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/local/v1/status?idem="+tc.key, nil)
-			req.Header.Set("Authorization", "Bearer "+tc.token)
-			rec := httptest.NewRecorder()
-			b.local(b.apiStatus)(rec, req)
-			if rec.Code != http.StatusOK {
-				t.Fatalf("local status %s: HTTP %d (%s)", tc.name, rec.Code, rec.Body.String())
+			code, raw := localCall(tc.token, tc.key)
+			if code != http.StatusOK {
+				t.Fatalf("local status %s: HTTP %d (%s)", tc.name, code, raw)
 			}
 			var got localapi.IdemStatus
-			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			if err := json.Unmarshal(raw, &got); err != nil {
 				t.Fatal(err)
 			}
 			if got.Status != tc.want {
-				t.Fatalf("local status %s = %d (%s), want %d", tc.name, got.Status, rec.Body.String(), tc.want)
+				t.Fatalf("local status %s = %d (%s), want %d", tc.name, got.Status, raw, tc.want)
 			}
 			// found() depends on these two fields: without reply_to the
 			// responder cannot prove the row answers this message.
@@ -185,6 +205,14 @@ func TestStatusIdemIsScopedToTheBearer(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("daemon-no-existence-oracle", func(t *testing.T) {
+		fc, foreign := localCall(alpha, "key-beta")
+		uc, unknown := localCall(opTok, "key-unknown")
+		if fc != uc || !bytes.Equal(foreign, unknown) {
+			t.Fatalf("foreign key answers %d %s, unknown answers %d %s", fc, foreign, uc, unknown)
+		}
+	})
 
 	// The handler's own scope check is a second line behind the lookup: a row
 	// that reaches it from another sender is refused 403, never echoed. The
@@ -231,6 +259,19 @@ func fakeSignedPlain(t *testing.T, from, to *wireNode, fromAgent string, key ed2
 		t.Fatal(err)
 	}
 	return raw
+}
+
+// countNonRejectedRows counts every stored inbound row a consumer could see,
+// including rows the inbox projection would show for another peer. A refusal
+// that merely hides a row instead of rejecting it still fails this.
+func countNonRejectedRows(n *wireNode) int {
+	count := 0
+	for _, r := range n.st.ListIn(opview.InboxFilter("", true, time.Now())) {
+		if !r.Rejected {
+			count++
+		}
+	}
+	return count
 }
 
 func TestMalformedEnvelopeCorpus(t *testing.T) {
@@ -299,9 +340,19 @@ func TestMalformedEnvelopeCorpus(t *testing.T) {
 		t.Fatalf("positive control moved msgs_rx to %d, want %d", got, beforeRx+1)
 	}
 
+	// The boundary control: exactly MaxInlinePayload is still accepted, so a
+	// refusal of the +1 fixture is the payload cap, not the HTTP body limit
+	// (32 MiB) and not a decode accident in the fixture.
+	atLimit := fakeSignedPlain(t, a, b, "", a.keys.Sign, make([]byte, envelope.MaxInlinePayload))
+	if ans := b.acceptInbound(a.cfg.NodeID, envelope.Wrapper{Attempt: 1, Envelope: atLimit}, pathPushedByPeer); ans.Status != store.AnswerAccepted {
+		t.Fatalf("at-limit payload (%d bytes) answered %q %q, want accepted",
+			envelope.MaxInlinePayload, ans.Status, ans.Reason)
+	}
+
 	for _, f := range fixtures {
 		t.Run(f.name, func(t *testing.T) {
 			beforeVisible := len(b.st.ListIn(opview.InboxFilter("", true, time.Now())))
+			beforeReadable := countNonRejectedRows(b)
 			beforeRx := peerMsgsRx(b, a.cfg.NodeID)
 			beforeReceipts := totalReceiptRows(b)
 
@@ -319,6 +370,10 @@ func TestMalformedEnvelopeCorpus(t *testing.T) {
 			}
 			if got := len(b.st.ListIn(opview.InboxFilter("", true, time.Now()))); got != beforeVisible {
 				t.Fatalf("%s left %d readable rows, want %d (none new)", f.name, got, beforeVisible)
+			}
+			if got := countNonRejectedRows(b); got != beforeReadable {
+				t.Fatalf("%s left %d stored, non-rejected rows, want %d: a refusal may not hide a row instead of rejecting it",
+					f.name, got, beforeReadable)
 			}
 			if id := ans.MsgID; id != "" {
 				if row, ok := b.st.FindIn(id); ok && !row.Rejected {

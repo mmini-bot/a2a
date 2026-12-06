@@ -277,6 +277,9 @@ func TestAmbiguousPrincipalIsAudited(t *testing.T) {
 	if got := visibleRows(b, e.MsgID); got != 0 {
 		t.Fatalf("the ambiguous envelope is readable in the inbox (%d rows)", got)
 	}
+	if row, ok := b.st.FindIn(e.MsgID); ok && !row.Rejected {
+		t.Fatalf("the ambiguous envelope is stored as a deliverable row: %+v", row)
+	}
 
 	rawAudit, err := os.ReadFile(filepath.Join(b.dir, "log", "audit.log"))
 	if err != nil {

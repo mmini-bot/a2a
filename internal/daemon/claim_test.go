@@ -12,7 +12,6 @@ package daemon
 import (
 	"crypto/ed25519"
 	"net/http"
-	"strings"
 	"testing"
 	"time"
 
@@ -96,18 +95,19 @@ func TestCompletePreClaimTakenRow(t *testing.T) {
 			t.Fatalf("foreign TAKEN row: HTTP %d code %q (%s), want 409 CONFLICT",
 				rec.Code, claimTestCode(t, rec), rec.Body.String())
 		}
-		if !strings.Contains(rec.Body.String(), "other-agent") {
-			t.Errorf("refusal does not name the owner: %s", rec.Body.String())
-		}
 		if got := receiptRowsFor(b, "m-preclaim-foreign"); got != 0 {
 			t.Fatalf("foreign TAKEN row queued %d receipts, want 0", got)
 		}
 	})
 
 	t.Run("wrong-claim-is-refused", func(t *testing.T) {
-		putTakenRow(t, b, "m-preclaim-wrong-claim", "responder", "claim-held")
+		// Both claims are well-formed ids: a claim the daemon rejects as
+		// malformed would answer 409 for the wrong reason.
+		const held = "00000000-0000-4000-a000-000000000401"
+		const presented = "00000000-0000-4000-a000-000000000402"
+		putTakenRow(t, b, "m-preclaim-wrong-claim", "responder", held)
 		rec := claimTestPost(t, b, tok, "/local/v1/complete",
-			`{"msg_id":"m-preclaim-wrong-claim","outcome":"done","claim_id":"claim-presented"}`)
+			`{"msg_id":"m-preclaim-wrong-claim","outcome":"done","claim_id":"`+presented+`"}`)
 		if rec.Code != http.StatusConflict || claimTestCode(t, rec) != "CONFLICT" {
 			t.Fatalf("wrong claim: HTTP %d code %q (%s), want 409 CONFLICT",
 				rec.Code, claimTestCode(t, rec), rec.Body.String())

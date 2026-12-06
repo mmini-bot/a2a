@@ -75,7 +75,7 @@ class DoctorCLITests(unittest.TestCase):
         stamp = time.time() if fresh else time.time() - 400000
         os.utime(path, (stamp, stamp))
 
-    def doctor(self, **override):
+    def cli_env(self, **override):
         env = dict(os.environ)
         env.update({
             "A2A_DATA_DIR": str(self.data), "A2A_SCOPE": SCOPE,
@@ -87,8 +87,14 @@ class DoctorCLITests(unittest.TestCase):
             "A2A_STUB_SCOPE": SCOPE, "A2A_STUB_KIND": "agent",
         })
         env.update({k: str(v) for k, v in override.items()})
-        proc = subprocess.run([sys.executable, str(CLI), "doctor"], env=env,
+        return env
+
+    def run_cli(self, **override):
+        return subprocess.run([sys.executable, str(CLI), "doctor"], env=self.cli_env(**override),
                               capture_output=True, text=True, timeout=60)
+
+    def doctor(self, **override):
+        proc = self.run_cli(**override)
         try:
             body = json.loads(proc.stdout)
         except ValueError:
@@ -101,7 +107,15 @@ class DoctorCLITests(unittest.TestCase):
             ("all-good", {}, 0, good),
             ("scope-mismatch", {"A2A_STUB_SCOPE": "agent:other/nobody"}, 1,
              dict(good, identity="mismatch")),
-            ("operator-kind", {"A2A_STUB_KIND": "operator"}, 1,
+            # A real operator bearer copied into the responder's token file:
+            # whoami reports scope "operator", so the scope comparison already
+            # refuses it. (A whoami that reports kind=operator while echoing an
+            # agent scope is not producible: the operator's scope string is
+            # "operator", and config() refuses a non-agent A2A_SCOPE outright.
+            # The reachable operator case is pinned here and by
+            # operator-scope-cannot-start below.)
+            ("operator-token", {"A2A_STUB_SCOPE": "operator",
+                                "A2A_STUB_KIND": "operator"}, 1,
              dict(good, identity="mismatch")),
             ("inbox-down", {"A2A_STUB_INBOX": "down"}, 1,
              dict(good, inbox="unavailable")),
@@ -140,6 +154,23 @@ class DoctorCLITests(unittest.TestCase):
             job = self.job_home / "jobs.json"
             job.chmod(0)
             self.addCleanup(job.chmod, 0o600)
+            code, body = self.doctor()
+            self.assertEqual(code, 1, body)
+            self.assertIs(body.get("cron_disabled"), False, body)
+
+        with self.subTest("operator-scope-cannot-start"):
+            # The operator credential is refused before doctor can even run:
+            # config() accepts only "agent:<node>/<name>". This is the reachable
+            # form of the design's operator-kind row.
+            proc = self.run_cli(A2A_SCOPE="operator", A2A_STUB_SCOPE="operator",
+                                A2A_STUB_KIND="operator")
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("invalid agent scope", proc.stderr, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "", proc.stdout)
+
+        with self.subTest("job-invalid-json"):
+            job.chmod(0o600)
+            job.write_text("{not json", encoding="utf-8")
             code, body = self.doctor()
             self.assertEqual(code, 1, body)
             self.assertIs(body.get("cron_disabled"), False, body)
