@@ -1,6 +1,6 @@
 # A2A program design v0.1 — MCP adapter, responder acceptance gate, L3 boundary
 
-Status: **revision 10**, design only. **No production code is changed by this document.**
+Status: **revision 11**, design only. **No production code is changed by this document.**
 Branch: `design/a2a-program-v0.1` · Baseline: `main` @ `322d4ef`
 Author: Mate (design host) · Decision owner: Captain · Final review: Grok
 Tickets: ARCH-340, ARCH-341, ARCH-342 (parents ARCH-306, ARCH-335)
@@ -23,6 +23,17 @@ guard hashed `text`, which an outcome reply does not carry), that the outcome
 receipt had no journal branch, and that the bench hard-coded a turn cap the gate is
 supposed to certify. Revision 5 fixes those. All findings and dispositions are in
 `docs/design/a2a-program-v0.1-reviews.md`.
+
+Revision 11 closes the review chain. Grok reviewed revision 10 and returned
+**APPROVE, no blockers**; Captain accepted the design and decided Q1, Q2 and Q6,
+which are now normative (§7). Revision 11 applies Grok's seven non-blocking fixes
+(reference-schema strictness, the client-evidence wording, mandatory exit 8, the
+guard exit mapping, scan precedence, parent lookup for reply inheritance, and the
+test-19 slice dependency) and records the decisions. Design text that Grok did not
+raise is unchanged, and no decision changes: the fixes tighten wording and close
+gaps the approved text left implicit. The stale §9 sentence Claude flagged in round
+10 ("Round 9 re-runs both on this revision") was already corrected in the
+post-approval edit; revision 11 restates §9 for the closed chain.
 
 ---
 
@@ -266,17 +277,24 @@ input is echoed.
   `/usr/local/bin/a2a-mem`, then `PATH` (`mcp.go:477-495`).
 - The draft goes on **stdin**: `--check-text-file -` (helper supports it,
   `a2a_mem.py:948-955`). `check_text` is required for a reply.
-- Exit 0 → `ALLOW`; 3 → isError with the DENY line; 2/missing/timeout →
-  `GUARD_UNEVALUABLE`.
+- **Only exit 0 is `ALLOW`.** Exit 3 is isError with the DENY line. Exit 4 (pure
+  acknowledgement) is **not** an authorisation: §4.5 maps it to a refusal on the
+  draft path, and no verdict is stored for it. Exit 2, a missing helper, a timeout
+  and **every other exit code** are `GUARD_UNEVALUABLE`; none of them is ALLOW, and
+  none of them stores a verdict.
 - **Gating, bound to the exact bytes:** the server stores
   `msg_id -> {verdict, sha256(draft bytes), at}`, TTL 10 minutes. The draft bytes
   are the UTF-8 prose for a text reply, and the **JCS canonical bytes of the
   outcome document** for an L3 reply (`a2a_send` carries that same document in
   `ref`; the hash is over the bytes that would be signed, not over an empty
-  `text`). The server parses `check_text` as JSON, JCS-canonicalises it, and
+  `text`). The JSON/JCS equality check applies **only** to an L3 outcome document.
+  For a prose reply the guard sees the prose itself and the binding is the raw
+  `sha256` of its text bytes; no JSON parse is attempted. For an L3 outcome the
+  server parses `check_text` as JSON, JCS-canonicalises it, and
   requires the result to equal the canonical form of the `ref` object it is about
-  to send; a mismatch is `GUARD_DENIED`. `a2a_send` with `in_reply_to` requires a stored `ALLOW` whose hash
-  equals the hash of the bytes it is about to send; otherwise `GUARD_REQUIRED` (no
+  to send; a mismatch is `GUARD_DENIED`. `a2a_send` with `in_reply_to` requires a
+  stored `ALLOW` whose hash equals the hash of the bytes it is about to send;
+  otherwise `GUARD_REQUIRED` (no
   verdict) or `GUARD_DENIED`. The verdict is **consumed on use**, so one ALLOW
   authorises one exact body once, not a ten-minute window of different drafts.
 - `a2a_complete` is gated on content, with no default-allow path. For a **non-L3**
@@ -461,8 +479,11 @@ Expected: three responses, seven tool names, `kind:"agent"`, no other stdout.
     text is empty.
 
 Client interoperability is evidence, not a unit test: the one-session check plus
-one real `send → inbox → ack` for **Grok CLI and Claude Code** (the ticket's
-minimum) and, if reachable, Codex; receiver-side state (msg id, `TAKEN`, then
+one real `send → inbox → ack` for **Grok CLI and Claude Code**, which both must show
+the full round trip (the ticket's minimum, Q6), and, if reachable, Codex — minimum a
+handshake (`initialize`), `a2a_whoami` and one `a2a_inbox` read, escalating to the
+full round trip only if it is available; an unreachable client is recorded as
+unreachable, never as a pass. Receiver-side state (msg id, `TAKEN`, then
 `COMPLETED`) is captured in the gate bundle. A model saying "it worked" is not
 evidence.
 
@@ -496,8 +517,9 @@ production data.
   `b` (agent `responder-test`). A's endpoint for B is the relay.
 - Node B: `A2A_SCOPE=agent:b/responder-test`, fake brain via `brain_wrapper.py`,
   `A2A_JOB_HOME` with the legacy job disabled, `A2A_MEM_DB` inside `b/`,
-  `A2A_MAX_TURN` = the candidate build's deployed default (recorded in the evidence
-  before A5 runs; the test is parametric, not hard-coded).
+  `A2A_MAX_TURN` as deployed in the candidate and recorded in the evidence before
+  A5 runs; the candidate must deploy **3** (Q1), so the harness records the value
+  and A5 fails if it is anything else.
 - The fake brain echoes a per-question token; A2/A3 assert the token reached it.
 - The harness asserts it is **not root** (`id -u != 0`), so mode `000` is a real
   denial. After the daemon starts, it sets `a/run/api.token` to mode `000`; the
@@ -575,7 +597,7 @@ restart adds zero turns.
 | A3 | restart between turns 2 and 3 | turn 3 cites turn 1; turn rows unchanged; same emptied-DB control on a separate run |
 | A4a | same `--idem` and body 3× | one outbox row, one inbound, one answer, one turn |
 | A4b | same signed wrapper replayed 3× at ingress | one logical row, duplicate receipts, one answer, one turn |
-| A5 | turns 1..`cap+1`, `cap` = the candidate's recorded default | turns 1..`cap` answered; turn `cap+1` silent 300 s and never reaches the brain; journal records the cap; no terminal sentence; alert. **Sign-off requires `cap == 3`** (the ticket's fourth turn is silent); a candidate deployed with 4 is FAIL unless Captain explicitly changes the acceptance criterion in Q1 |
+| A5 | turns 1–4 with `A2A_MAX_TURN` at the candidate's **deployed** value (read from config and recorded in the evidence before the step) | turns 1–3 answered; turn 4 silent 300 s and never reaches the brain; journal records the cap; no terminal sentence; alert. **The cap is 3 (Q1, decided)**: a deployed cap other than 3 fails A5 outright — no bench override, no conditional pass |
 | A6 | canary message (`sk-ant-…`) + a valid L3 reference + a plain acknowledgement control | canary absent from journal/prompt/memory/log and the message rejected (`A6` is the evidence label; the wire text is empty); the reference gets a **pointer-only** answer (no value, no vault read); the acknowledgement is journaled and acked normally (scan exit 4 is not a secret) |
 | A7 | kill relay 5 min, queue 3, restore | 3 processed once, no loss/duplicate; daemons stay up |
 | A8 | brain sleeps 120 s (timeout 90) | "cannot answer" ≤ 100 s; failed; one attempt; one breaker failure |
@@ -611,7 +633,11 @@ One bundle, all of:
 3. A1–A10 each with a log, an evidence line, computed **PASS**;
 4. a non-L3 regression run on the candidate (ordinary message, journal + answer);
 5. the live current-build rows;
-6. MCP client evidence for the ticket minimum (Grok CLI + Claude Code, or Codex);
+6. MCP client evidence at the Q6 minimum: **Grok CLI and Claude Code full round
+   trip** (one-session check plus `send → inbox → ack`, receiver state captured);
+   for Codex, handshake + `a2a_whoami` + `a2a_inbox` if it is reachable, and the
+   full round trip only if it is available. An unreachable Codex is recorded as
+   unreachable; Grok or Claude missing is a failed gate item, not a gap;
 7. zero skips: `--- PASS` per named test, `unittest` `skipped=0`;
 8. Captain's written approval.
 
@@ -636,7 +662,10 @@ The marker lives in the payload (an envelope field would break old peers, §0.2)
 - `content_type: application/vnd.a2a.l3-outcome+json` for a reply in an L3 thread,
   body `{"schema":"a2a.l3-outcome/1","request_id":...,"outcome":...}`; it carries
   no `ref`, no `sha256`, no prose
-- body: canonical JSON, exactly these keys
+- body: canonical JSON (RFC 8785 JCS), with exactly these keys — **every key is
+  required except `sha256`, which may be omitted**; a missing required key, a
+  present-but-invalid key and an unknown key are all refused, never defaulted or
+  ignored
 
 ```json
 {
@@ -657,9 +686,9 @@ The marker lives in the payload (an envelope field would break old peers, §0.2)
 | `operation` | `read\|update\|delete\|export` |
 | `purpose` | must be **in the operator's purpose allow-list**; each entry matches `^[a-z][a-z0-9_.-]{0,63}$` |
 | `ref` | `^vault://[a-z0-9-]{1,32}/items/[A-Za-z0-9_-]{1,64}$` |
-| `sha256` | optional; `^[0-9a-f]{64}$` (no prefix) |
-| `approval` | `id` matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`; `status` in `pending\|approved\|denied\|expired` |
-| other keys | refused |
+| `sha256` | optional; when present `^[0-9a-f]{64}$` (no prefix); omitted is valid, empty string is not |
+| `approval` | required object with exactly the two keys below; `id` matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`; `status` in `pending\|approved\|denied\|expired` |
+| other keys | refused; the validator never defaults, trims or ignores a member |
 
 Outcome document (`application/vnd.a2a.l3-outcome+json`, a reply in an L3 thread):
 
@@ -669,6 +698,9 @@ Outcome document (`application/vnd.a2a.l3-outcome+json`, a reply in an L3 thread
 | `request_id` | same rule as above |
 | `outcome` | `done\|ref_unavailable\|approval_pending\|approval_denied\|out_of_scope` |
 | other keys | refused |
+
+All three keys are required and none is optional; a missing key or an unknown key
+is `L3_PAYLOAD_FORBIDDEN` on send and on receive, with no default filled in.
 
 The outcome vocabulary is lowercase on the wire, in the outcome document, in the
 completion `text` and in the `rejected` reason codes; there is one enum, not two.
@@ -708,8 +740,8 @@ Why not `kind: "l3"`: the kind enum is closed and validated on send
 
 New codes:
 - **`L3_PAYLOAD_FORBIDDEN`**: the declared L3 payload is not a valid reference
-  (inline text, attachment, blob refs, unknown key, bad field, or a reply body that
-  is not an allowed outcome).
+  (inline text, attachment, blob refs, a missing or unknown key, bad field, or a
+  reply body that is not an allowed outcome).
 - **`L3_RECEIVER_UNVERIFIED`**: the target is not on `A2A_L3_RECEIVERS` (node ids,
   local config, default empty). The name is accurate: it states that this node has
   no evidence the receiver understands references; it is an operator assertion, not
@@ -720,8 +752,15 @@ New codes:
 1. Classify: `DataClass` ∈ `""|"L0"|"L1"|"L2"|"L3"`; anything else `BAD_REQUEST`.
    Content type parsed with `mime.ParseMediaType`; variants refused, not normalised.
 2. Effective L3 = `DataClass=="L3"` **or** marker media type **or** the message is
-   a reply (`in_reply_to`) whose parent row is L3 (looked up by msg id). A reply
-   cannot escape the class of its thread (round 2).
+   a reply (`in_reply_to`) whose parent row is L3. The parent lookup is by `msg_id`
+   across **both** local stores: the inbox row (a reply to a message this node
+   received) and the outbox row (a follow-up to a message this node sent). A
+   sender-side follow-up whose parent it wrote itself must inherit L3 too;
+   consulting the inbox alone is how such a reply would silently drop out of the L3
+   thread. If neither store holds the row, the parent's class is unknown and the
+   send is refused with `BAD_REQUEST`, nothing queued — an unknown parent is not
+   evidence of a non-L3 thread. A reply cannot escape the class of its thread
+   (round 2).
 3. L3 payload branches on role:
    - **reference**: no attach/attach_data, no `kind=file`, no blob refs, no
      broadcast (single `to`), body matches the ref document in §4.2, purpose in the
@@ -752,8 +791,11 @@ renders the pointer-only sentence locally from the code. Receive validates the
 outcome document and audits it, so the free-text path is closed at send and at
 completion.
 
-HTTP 422; CLI exit 8 if SPEC gains `POLICY_REFUSED`, else 1 with the code in
-stderr/JSON (Q2).
+HTTP 422; CLI exit **8 `POLICY_REFUSED`** for **both** L3 codes —
+`L3_PAYLOAD_FORBIDDEN` and `L3_RECEIVER_UNVERIFIED`. There is no fallback: exit 1
+is not an alternative branch, and no adapter is required to read stderr to tell a
+policy refusal from a generic error (Q2, decided). The SPEC exit-code table gains
+the row as part of this ticket (§6.3), because adapters branch on the number.
 
 ### 4.4 Blob path
 
@@ -771,22 +813,32 @@ stderr/JSON (Q2).
 **`scan` subcommand (new).** `a2a-mem scan --text-file -` reads stdin and returns
 0 clean, 3 secret shape, 4 pure acknowledgement, 2 unreadable. The two hits are
 distinct: an acknowledgement is ordinary traffic that needs no answer, not a
-security refusal. `guard` keeps its thread rules and calls the same scanner
+security refusal. **Precedence: 3 beats 4.** The secret-shape test runs first, so a
+body that both matches a secret shape and reads as an acknowledgement returns 3 —
+the text is not journaled, not prompted and not answered. An acknowledgement is
+recognised only after the secret check has passed, and exit 2 (unreadable) is never
+reported as 4. `guard` keeps its thread rules and calls the same scanner
 internally.
+
+These 0/2/3/4/6 codes are `a2a-mem`'s own and are internal to the helper; they are
+not the CLI exit table, where 4 means "unknown peer" and 8 is `POLICY_REFUSED`
+(§4.3). The two number spaces are never mixed in one process.
 
 **Inbound scan before any write.** `receive()` runs `scan` on the inbound text
 before the journal insert, for every message.
-- exit 3: no body stored, no prompt, audit `inbound_secret_refused`, complete
-  `rejected` with **empty text** (the reason is the audit event, not a wire string),
-  alert;
+- exit 3 (this also covers a body that is an acknowledgement *and* a secret shape,
+  because 3 wins): no body stored, no prompt, audit `inbound_secret_refused`,
+  complete `rejected` with **empty text** (the reason is the audit event, not a wire
+  string), alert;
 - exit 4: journal the text, no answer, ack, state DONE (an ack is not a secret);
 - exit 0: normal path;
 - exit 2, missing helper or timeout: **refuse** — no journal write, no prompt,
   `rejected`, alert `scan_unevaluable`. An unavailable scanner must not silently
   disable A6 the way exit 2 silently disabled history (§0.5).
 
-The draft scan uses the same mapping: 3/2/timeout → `rejected`, 4 → `rejected`
-(a draft that is only an acknowledgement is not sent), 0 → send.
+The draft scan uses the same mapping and the same precedence: 3/2/timeout →
+`rejected`, 4 → `rejected` (a draft that is only an acknowledgement is not sent),
+0 → send; a draft that is both a secret and an acknowledgement is a 3.
 
 **Journal.** Today `receive()` stores `text[:4000]` as `body`, `think()` stores the
 prompt (`a2a_responder.py:289-297,420-424`). For L3:
@@ -845,14 +897,21 @@ to test the scanner's limits.
 2. `TestSendL3AttachRefused` (path and bytes).
 3. `TestSendL3FieldCanaries` — canaries that violate each regex; plus a
    grammar-valid canary that the secret scanner must catch if it is a known shape;
-   plus a grammar-valid random id that is accepted, with the residual recorded.
+   plus a grammar-valid random id that is accepted, with the residual recorded;
+   plus a body with one required key removed and one with an unknown key added,
+   both refused (§4.2 strictness), and the same omission inside `approval`.
 4. `TestSendL3PurposeNotInAllowList` → refused.
-5. `TestSendL3ReferenceAccepted` (marker type, audit, no canary in stored body).
+5. `TestSendL3ReferenceAccepted` (marker type, audit, no canary in stored body);
+   the minimal accepted body omits `sha256` and is still accepted.
 6. `TestSendL3ReceiverUnverified` (and allowed after config).
 7. `TestSendL3MarkerForgedRefused`.
 8. `TestReplyInheritsL3FromParent` — a reply without `data_class` to a marker row
    is L3; prose is refused, and a valid outcome document is accepted with the
-   outcome marker type (positive half; round trip in test 19).
+   outcome marker type (positive half; round trip in test 19). The parent is
+   planted twice: once in the local inbox (a reply to a received reference) and
+   once only in the local outbox (a sender-side follow-up), and both replies must
+   inherit L3; a reply whose `in_reply_to` matches neither store is `BAD_REQUEST`
+   and nothing is queued.
 9. `TestResponderInboundSecretRefused` — and asserts the `rejected` completion text
    is empty (the reason is the audit event only).
 10. `TestResponderL3BodyIsReferenceOnly`.
@@ -963,7 +1022,7 @@ Rollback per node:
 | bench harness (relay, tokens, per-sink seeding) | `tools/responder/bench/` | 1.0 |
 | A1–A10 + mutation + evidence | `docs/design/evidence/…` | 0.9 |
 
-### 6.3 ARCH-342 — 4.3 d
+### 6.3 ARCH-342 — 4.4 d
 
 | Work | Files | Effort |
 |---|---|---|
@@ -973,9 +1032,10 @@ Rollback per node:
 | `internal/l3scan` + shared fixtures + `scripts/rollback-l3-drain.sh` | Go/Python | 0.4 |
 | inbound scan + responder hygiene | `tools/responder/a2a_responder.py` | 0.9 |
 | memory L3 mode + exit 6 + HMAC ref id | `tools/memory/a2a_mem.py` | 0.5 |
+| SPEC exit-code row `8 POLICY_REFUSED` for **both** L3 codes | `docs/SPEC.md` §9 exit-code table | 0.1 |
 | tests 1–19 + per-sink controls | Go and Python tests | 0.7 |
 
-Total **12.3 engineering days**, plus two review rounds and a 48 h soak after the
+Total **12.4 engineering days**, plus two review rounds and a 48 h soak after the
 gate. Calendar: about 3 weeks, excluding the freeze.
 
 ### 6.4 Parallel vs serial
@@ -987,29 +1047,38 @@ gate. Calendar: about 3 weeks, excluding the freeze.
 
 ### 6.5 Minimum slices
 
-1. **S1** 342a classification/validation/allow-list/codes + `internal/l3scan` and
-   its fixtures + tests 1–8.
+1. **S1** 342a classification/validation/allow-list/codes + the SPEC exit-code row
+   `8 POLICY_REFUSED` (both L3 codes) + `internal/l3scan` and its fixtures + tests
+   1–8.
 2. **S2** D1 memory path + `scan`.
 3. **S3** 340a identity; 340b attach.
 4. **S4** 340c hash-bound guard; 340d `data_class`.
 5. **S5** 341a gaps 1–6.
 6. **S6** 341b gap 7.
-7. **S7** 342b hygiene + tests 9–18, including the cap change to 3 that A5
-   certifies; S4 takes test 19.
+7. **S7** 342b hygiene + tests 9–19, including the cap change to 3 that A5
+   certifies. Test 19 needs the S7 receive path — receiver-side outcome
+   validation, the pointer sentence and the `l3_answer_received` audit — so it
+   cannot go green on S4 alone; S4 builds the guard and send half that test 19
+   drives, S7 completes it.
 8. **S8** 341c bench/A1–A10/mutation/evidence; gate review.
 
 ---
 
-## 7. Open questions
+## 7. Decision record and open questions
 
-**Q1 — A5 turn cap.** FR-3.3 says round 4 silent; the guard default is 4. A5
-certifies the **deployed** value; the recommendation is 3, changed in S7. If
-Captain keeps 4, A5 is **FAIL** under the ticket's "fourth turn silent" unless he
-explicitly changes the acceptance criterion; a bench-only override cannot rescue it.
+Q1, Q2 and Q6 are **decided by Captain** and are normative for implementation.
+Q3–Q5 and Q7 remain design recommendations, as noted.
 
-**Q2 — exit code for policy refusal.** Recommendation: add `8 POLICY_REFUSED` and
-map both L3 codes. A catch-all adapter branch still sees an error. Captain owns the
-SPEC row.
+**Q1 — A5 turn cap: DECIDED, cap = 3.** Turns 1–3 are answered; the fourth turn is
+silent. The change lands in S7 and A5 certifies the **deployed** value: a candidate
+deployed with any cap other than 3 fails A5 outright (§3.3), with no bench override
+and no conditional pass.
+
+**Q2 — exit code for policy refusal: DECIDED, exit 8 `POLICY_REFUSED`.** Both L3
+codes (`L3_PAYLOAD_FORBIDDEN`, `L3_RECEIVER_UNVERIFIED`) map to it, and the SPEC
+exit-code table (`docs/SPEC.md` §9) gains the row as part of this ticket (§6.3, S1).
+There is **no "else exit 1" fallback**: exit 1 stays the unspecified error and is
+never used for a policy refusal.
 
 **Q3 — MCP on a root-only data directory.** Settled by evidence, not deferred: the
 MCP client needs **read and write** on the socket (connecting to a unix socket
@@ -1026,8 +1095,10 @@ daemon post-gate.
 **Q5 — identity cache.** Start-up check + per-call daemon re-validation; `whoami`
 re-queries.
 
-**Q6 — client minimum.** Gate: Grok CLI + Claude Code full round trip; Codex
-handshake + whoami + inbox, full round trip if reachable. Captain may tighten.
+**Q6 — client minimum: DECIDED.** Gate evidence is **Grok CLI + Claude Code full
+round trip**; Codex gives handshake + `a2a_whoami` + `a2a_inbox` if it is reachable,
+and the full round trip only if it is available (§2.11, §3.5 item 6). Grok or
+Claude missing fails the gate item; an unreachable Codex is recorded as such.
 
 **Q7 — purpose allow-list ownership.** The operator maintains it in node config
 (`A2A_L3_PURPOSES`); a new purpose is a config change, not a message. No question
@@ -1064,12 +1135,19 @@ Evidence index at `322d4ef`: `internal/mcp/mcp.go`, `internal/mcp/mcp_test.go`,
 
 ## 9. Review chain
 
-Rounds 1–10 complete. Rounds 1–3 and 5–10 had both reviewers; round 4 was Codex
-only, because the Claude dispatch was blocked by the return-scan gate and re-ran in
-round 5. Every round until round 8 returned CHANGES_REQUIRED from at least one
-reviewer; Codex was clean in rounds 8 and 9, and both were clean in round 10.
-Findings and dispositions are in `docs/design/a2a-program-v0.1-reviews.md`. The
-design is final pending Captain's acceptance and Grok's review.
+Rounds 1–10 complete with Claude Code and Codex. Rounds 1–3 and 5–10 had both
+reviewers; round 4 was Codex only, because the Claude dispatch was blocked by the
+return-scan gate and re-ran in round 5. Every round until round 8 returned
+CHANGES_REQUIRED from at least one reviewer; Codex was clean in rounds 8 and 9, and
+both were clean in round 10. Findings and dispositions are in
+`docs/design/a2a-program-v0.1-reviews.md`.
+
+The chain is now closed: **Grok reviewed revision 10 and returned APPROVE with no
+blockers**, and **Captain accepted the design** and decided Q1, Q2 and Q6 (§7).
+Revision 11 applies Grok's seven non-blocking fixes and nothing else; it is the text
+of record and was not sent for another round, because none of the fixes changes a
+decision and all seven were raised as non-blocking. Implementation waits for
+Captain's release; no production code, node or rollout is touched by this branch.
 
 Rules unchanged: sandbox gates only; inputs are this document plus the ticket
 brief; every finding is accepted, rejected with reason, or deferred with an owner;

@@ -460,3 +460,52 @@ identifier provenance (vault-issued signed handles) is deferred post-gate with
 Captain as owner; the threat model is the MCP tool surface plus daemon rules, not a
 model with a shell in the same account.
 
+
+## 12. Grok final review, Captain decisions, revision 11
+
+Grok reviewed revision 10 (`adf4267`) and returned **APPROVE, no blockers**, with
+seven non-blocking fixes. Captain accepted the design and decided the three
+questions that were still his:
+
+- **Q1 — turn cap = 3.** Turns 1–3 answered, the fourth silent; a deployed cap other
+  than 3 fails A5, with no override and no conditional pass.
+- **Q2 — exit 8 `POLICY_REFUSED`** for **both** L3 codes, plus the SPEC exit-code
+  row. No "else exit 1" fallback.
+- **Q6 — client minimum**: Grok CLI + Claude Code full round trip; Codex handshake +
+  `whoami` + inbox if reachable, full round trip only if available.
+
+Revision 11 applies the seven fixes and records the decisions. Nothing else in the
+design changed, and no decision changed:
+
+1. §4.2 — the reference body now states that every key except `sha256` is required,
+   that `sha256` may be omitted but not empty, that `approval` carries exactly its
+   two keys, and that an unknown key is refused rather than ignored or defaulted;
+   the outcome document's three keys are likewise all required. Tests 3 and 5 carry
+   the assertions.
+2. §3.5 item 6 — restated at the Q6 minimum, with §2.11 aligned to the same words so
+   the gate list and the test section cannot be read two ways.
+3. §4.3 and §7 Q2 — the "else exit 1" fallback is gone; exit 8 is mandatory for both
+   L3 codes, and the SPEC row is a work item in §6.3 and slice S1. The ticket total
+   moves from 12.3 to 12.4 engineering days for that row.
+4. §7 — Q1, Q2 and Q6 marked decided with their values; Q3–Q5 and Q7 remain
+   recommendations.
+5. §2.6 — only guard exit 0 is `ALLOW`; exit 4, exit 2, a missing helper, a timeout
+   and every other code are not. The JSON/JCS equality check is scoped to an L3
+   outcome document; prose replies stay on the raw `sha256` of their bytes.
+6. §4.5 — `scan` precedence is stated: 3 beats 4, so a body that is both a secret
+   shape and an acknowledgement is refused and never journaled; the inbound and
+   draft mappings repeat the precedence.
+7. §4.3 and §4.7 test 8 — reply inheritance looks up the parent by `msg_id` in both
+   the local inbox and the local outbox, so a sender-side follow-up cannot drop out
+   of the L3 thread. One case the approved text left implicit is now stated: a
+   parent found in neither store is refused with `BAD_REQUEST` rather than assumed
+   non-L3.
+8. §6.5 — test 19 needs the S7 receive path and cannot go green on S4 alone; S7 now
+   owns tests 9–19.
+
+Claude's round-10 note about the stale §9 sentence was already applied in the
+post-approval edit; revision 11 restates §9 for the closed chain (Grok approve,
+Captain acceptance) instead of leaving it as the earlier "pending" wording.
+
+No production code, node, configuration or data directory is touched by this
+revision. It is design text and review history only.
