@@ -1,6 +1,6 @@
 # A2A program design v0.1 — MCP adapter, responder acceptance gate, L3 boundary
 
-Status: **revision 15**, design only. **No production code is changed by this document.**
+Status: **revision 16**, design only. **No production code is changed by this document.**
 Branch: `design/a2a-program-v0.1` · Baseline: `main` @ `322d4ef`
 Author: Mate (design host) · Decision owner: Captain · Final review: Grok
 Tickets: ARCH-340, ARCH-341, ARCH-342 (parents ARCH-306, ARCH-335)
@@ -36,20 +36,23 @@ gaps the approved text left implicit. The stale §9 sentence Claude flagged in r
 post-approval edit; revision 11 restates §9 for the closed chain.
 
 Revision 12 added **D2**, the pure-receipt auto-close for non-human senders
-(§3.6), as an addendum approved by Captain after the overnight watch. Rounds 12, 13
-and 14 each returned CHANGES_REQUIRED from both reviewers; revisions 13, 14 and 15
-are the responses. Revision 15 is the settled shape: the carrier is a **tagged
+(§3.6), as an addendum approved by Captain after the overnight watch. Rounds 12, 13,
+14 and 15 each returned CHANGES_REQUIRED from both reviewers; revisions 13–16 are the
+responses. Revision 16 is the settled shape: the carrier is a **tagged
 variant** (a typed marker, or an empty type plus one of two literals) so that step 2
 and step 4 cannot disagree; the sender needs a **declared `(node, agent)` pair**
 because the envelope signature authenticates the node, not the agent name; the L3
-parent veto reads the parent's **stored class**, which costs two outbox fields and a
-migration, and unknown class parks; one close per parent, a reserved per-peer budget,
-and an audit intent written in the same transaction as the decision make replay,
-bursts and crash-loss bounded; the watch joins the receipt pair to the **closed
-message**, not the parent. A11 is 21 bench cases plus a Go invariant, including six
-crash windows and an ambiguity case. Revisions 1–11 are untouched, no decision
-changes, and Q1 (cap 3), Q2 (exit 8) and Q6 (client evidence) stand exactly as
-decided. The baseline check for D2 (§0.6) found that a `kind: receipt` envelope
+parent veto reads the parent's **stored wire class**, which costs two outbox fields, a
+migration and a **semantic dependency on S1** — unknown class parks; one close per
+parent (a unique index, not a read), a reserved per-peer budget and an audit intent
+written with the decision make replay, bursts and crash-loss bounded; missing evidence
+leaves a row **RECONCILING with an alert** instead of parking it silently; the watch
+joins the receipt pair to the **closed message** and runs as a `verify-receipts`
+subcommand rather than a paragraph. A11 is 25 bench fixtures (including a default-mode
+discriminator and a real-guard case) plus a Go invariant. Revisions 1–11 are untouched,
+no decision changes, and Q1 (cap 3), Q2 (exit 8) and Q6 (client evidence) stand exactly
+as decided. One revision-11 behaviour is narrowed for safety and is named in §9: a
+non-human secret-scan refusal parks instead of completing as `rejected`. The baseline check for D2 (§0.6) found that a `kind: receipt` envelope
 cannot reach the responder at all, so D2 is scoped to the carriers a peer can
 actually set, and the overnight-watch observation is recorded with evidence instead
 of being explained away.
@@ -195,8 +198,8 @@ existing surface, 342 adds a new one, 341 adds tests **and fixes D1**.
 5. ARCH-341 gaps 1–6 tests, then gap 7.
 6. ARCH-342 responder hygiene (inbound scan, journal, memory, logs, prompt).
 7. **D2 receipt auto-close (§3.6)**: implementation and unit tests (S9a), after S1
-   (one shared line in the status projection) and S7 (classification runs only on a
-   body that survived the secret scan).
+   (the stored parent class must be the class on the wire, which only S1's classifier
+   knows) and S7 (classification runs only on a body that survived the secret scan).
 8. ARCH-341 acceptance harness, A1–A11 run, with the A11 bench cases (S9b) authored
    alongside the harness.
 9. Gate review by Captain; only then any rollout discussion.
@@ -652,7 +655,7 @@ restart adds zero turns.
 | A8 | brain sleeps 120 s (timeout 90) | "cannot answer" ≤ 100 s; failed; one attempt; one breaker failure |
 | A9 | 20 messages + a 21st; breaker phase on a **fresh peer/quota scope** | 20 processed, usage visible; 21st rejected (`rate limit` is the evidence label, not wire text); breaker phase: 5 brain invocations, then open + alert on the next |
 | A10 | stop responder, send, restart | delivery works; AVAILABLE; after restart one ack→answer→complete |
-| A11 | D2 matrix (§3.6.8), 21 bench cases + 1 Go invariant: verified receipt in both modes and unset, marker and literal variants, declared-pair identity, link and class variants, human controls, scanner and guard (stub and real), six crash windows, recovery ambiguity, replay, duplicate parent, both rollback phases, budget across a restart, vetoes, watch correlation, no-loop | each fixture must produce **its own** expected outcome: a close is COMPLETED `done` `receipt_auto_closed` with one logical event, zero brain calls and one receipt pair on the closed `msg_id`; a refusal is PARKED with its ladder reason and **zero ack and zero complete**; the human fixtures follow the unchanged path; the roster-unreadable fixture produces no poll and no decision |
+| A11 | D2 matrix (§3.6.8), 25 bench fixtures (cases 1–21 with sub-cases) + 1 Go invariant: verified receipt in both modes and unset, marker and literal variants, declared-pair identity, link and class variants, human controls, scanner and guard (stub and real), six crash windows, recovery ambiguity, replay, duplicate parent, both rollback phases, budget across a restart, vetoes, watch correlation, no-loop | each fixture must produce **its own** expected outcome: a close is COMPLETED `done` `receipt_auto_closed` with one logical event, zero brain calls and one receipt pair on the closed `msg_id`; a refusal is PARKED with its ladder reason and **zero ack and zero complete**; the human fixtures follow the unchanged path; the roster-unreadable fixture produces no poll and no decision |
 
 A2/A3's emptied-DB control is what makes them memory tests rather than
 thread-history tests (review round 2). A9's breaker phase uses a new human peer so
@@ -681,7 +684,7 @@ One bundle, all of:
    gate (§2.11 36), the receiver allow-list (§4.7 6), reply inheritance with a
    positive round trip (§4.7 8, 19) and rollback drain (§4.7 17);
 3. A1–A11 each with a log, an evidence line, computed **PASS**; A11 is D2's
-   fail-closed ladder (§3.6.8, 21 bench cases plus the Go invariant) and is a gate
+   fail-closed ladder (§3.6.8, 25 bench fixtures plus the Go invariant) and is a gate
    item, not an optional extra, including the six crash windows, the recovery
    ambiguity, both rollback phases and the two caps;
 4. a non-L3 regression run on the candidate (ordinary message, journal + answer);
@@ -710,527 +713,488 @@ exactly as it is today.
 
 #### 3.6.1 Baseline facts that bound the design (evidence)
 
-- `receive()` computes `person = sender in human set`, then
-  `state = "ACKING" if person else "PARKED"`, reason `non-human sender`, one alert, and
-  returns without ack (`a2a_responder.py:277-301`).
-- `roster()` returns `humans - agents - {"", "operator"}` and the agents set
-  (`a2a_mem.py:52-75`). `operator` is therefore never a person here, and a name in both
-  raw lists is resolved to **agent** before the responder sees it. One resolver, and D2
-  does not add a second reading of the roster file.
+- `receive()` computes `person = sender in human set`, then `state = "ACKING" if person
+  else "PARKED"`, reason `non-human sender`, one alert, and returns without ack
+  (`a2a_responder.py:277-301`).
+- `roster()` returns `humans - agents - {"", "operator"}` plus the agents set
+  (`a2a_mem.py:52-75`). `operator` is never a person here, and a name in both raw lists
+  is resolved to **agent**. One resolver; D2 adds no second reading of the roster file.
 - **A `kind: receipt` envelope never reaches the responder**: the daemon applies it to
-  the outbox and answers `accepted` (`sync.go:596-621`), never receipts it back
-  (`sync.go:615`), and the inbox filter drops the kind before listing
-  (`internal/opview/inbox.go:36`). §0.6 has the evidence. **The parked rows were
-  `msg.text`, not receipts**, so a D2 branch keyed on `kind: receipt` would be
-  unreachable code pretending to be a control.
-- `apiSend` refuses `kind: receipt` for every caller (`local.go:364`); only the
-  daemon's signed builder makes one (`sync.go:1008-1045`), verified on ingest
-  (`sync.go:765-773`).
+  the outbox, answers `accepted` (`sync.go:596-621`), never receipts it back
+  (`sync.go:615`), and the inbox filter drops the kind (`opview/inbox.go:36`). §0.6 has
+  the evidence. **The parked rows were `msg.text`**, so a branch keyed on
+  `kind: receipt` would be unreachable code pretending to be a control.
+- `apiSend` refuses `kind: receipt` for every caller (`local.go:364`); only the daemon's
+  signed builder makes one (`sync.go:1008-1045`), verified on ingest (`sync.go:765-773`).
 - The inbox row carries `kind`, `from` (the authenticated sending node), `from_agent`,
-  `to_agent`, `content_type`, `in_reply_to` and `blobs`
-  (`internal/opview/inbox.go:20-29`). `blobs` is built by iterating the record's
-  `BlobRefs` one for one (`inbox.go:25-27`), so **a row with `payload_refs` always has
-  a `blobs` entry**: the attachment veto is evaluable from the inbox row, with
-  evidence rather than assertion.
+  `to_agent`, `content_type`, `in_reply_to` and `blobs` (`opview/inbox.go:20-29`).
+  `blobs` is built by iterating the record's `BlobRefs` one for one (`inbox.go:25-27`),
+  so a row with `payload_refs` always has a `blobs` entry.
 - The envelope schema is closed and strict; an unknown member is refused at decode
-  (§0.2). "A field D2 cannot see" cannot arrive at all — a decoder guarantee, not a D2
-  check.
-- `from_agent` is inside the signed envelope, but the signature authenticates
-  **`from`**, the sending node, not the agent name: a hostile peer node can assert any
-  `from_agent` it likes. The send-side check (`AGENT_SCOPE`, `local.go:353-357`) binds
-  the claim to the bearer only on **our** node. So the sender name alone is not
-  authority, and §3.6.2 step 3 does not treat it as such.
-- The outbox read D2 needs exists: `a2a status <msg_id> --json` →
-  `GET /local/v1/status?msg_id=` (`commands.go:590-616`), answered from `GetOut`
-  (`local.go:886-890`), returning `{peer, kind, state, ...}` (`localapi.go:308-324`).
-  **`OutRecord` does not store a content type** — only `InRecord` does
-  (`store.go:134` vs `store.go:62-90`) — so the parent's class cannot be read today.
-  D2 therefore adds two outbox fields, a migration and a projection change (§3.6.9);
-  until a row has them, its class is unknown and D2 parks.
-- The guard's rule order is stated and implemented as **R2, R5, R4, A5, R7, R6, A6,
-  R3** (`a2a_mem.py:742-748`), R2 at 749-755, both R5 arms at 776-796; the emitted rule
-  names are exactly those (`a2a_mem.py:753-892`). R1 was merged into R5
-  (`docs/loop-guard.md:25-29`).
-- `apiComplete` validates only the outcome enum for a non-L3 row
-  (`local.go:772-774`); the completion `text` becomes the receipt's `detail`.
-- An ack is idempotent under the same claim (`takeClaim`, `local.go:708-714`) and
+  (§0.2). "A field D2 cannot see" cannot arrive.
+- `from_agent` is inside the signed envelope, but the signature authenticates **`from`**,
+  the sending node, not the agent name: a peer with a valid key can assert any
+  `from_agent`. The send-side check (`AGENT_SCOPE`, `local.go:353-357`) binds the claim
+  only on **our** node. The name is therefore not authority, and step 3 does not treat
+  it as such.
+- The outbox read: `a2a status <msg_id> --json` → `GET /local/v1/status?msg_id=`
+  (`commands.go:590-616`), answered from `GetOut` (`local.go:886-890`),
+  `{peer, kind, state, ...}` (`localapi.go:308-324`). **`OutRecord` stores no content
+  type** — only `InRecord` does (`store.go:134` vs `store.go:62-90`) — so the parent's
+  class cannot be read today. D2 adds it (§3.6.9), and the value stored must be the
+  **class on the wire**, not the caller's input: S1's reply inheritance can promote a
+  reply to L3 after `apiSend` reads the request (§4.3 step 2), and a stored "known,
+  non-L3" that disagrees with the wire would be the fail-open the veto exists to
+  prevent. So the write belongs where the envelope is built, **after** classification
+  and inheritance, and **S9a therefore depends on S1 semantically, not only by file**.
+- The guard's rule order is **R2, R5, R4, A5, R7, R6, A6, R3** (`a2a_mem.py:742-748`),
+  R2 at 749-755, both R5 arms at 776-796; emitted rule names are exactly those
+  (`a2a_mem.py:753-892`). R1 was merged into R5 (`docs/loop-guard.md:25-29`).
+- `apiComplete` validates only the outcome enum for a non-L3 row (`local.go:772-774`);
+  the completion `text` becomes the receipt's `detail`. Completion under an existing
+  claim answers `ALREADY_COMPLETED` with the stored `Outcome`/`OutcomeDetail`
+  (`localapi.go:308-324`), which is what step 4 of the crash table reads.
+- An ack is idempotent under the same claim (`takeClaim`, `local.go:708-714`), and
   `ack --claim-only` reports ownership without taking an AVAILABLE row
-  (`local.go:690-707`) — the probe §3.6.7 uses.
+  (`local.go:690-707`).
 
 #### 3.6.2 Classification — a ladder, and every step parks on doubt
 
-Steps run in order; the first refusal decides, and **only step 9 closes**.
+Steps run in order; the first refusal decides; only step 9 closes.
 
-| Step | Question | Refusal parks with |
+| Step | Question | Refusal |
 |---|---|---|
 | 0 | S7 inbound scan (§4.5) | `scan_refused`, `scan_unevaluable` |
 | 1 vetoes | is this even a candidate? | `non-human sender` |
 | 2 carrier | does the mode accept this exact carrier? | `non-human sender` |
 | 3 identity | is `(node, agent)` a declared, rostered pair? | `receipt_sender_unverified` |
 | 4 body | is the body exactly the matched carrier's form? | `receipt_shape_invalid` |
-| 5 link | does `in_reply_to` prove this peer has a non-L3 message we sent? | `receipt_link_unverified`, `receipt_l3_parent` |
+| 5 link | does `in_reply_to` prove this peer has a known-class, non-L3 message we sent? | `receipt_link_unverified`, `receipt_l3_parent` |
 | 6 duplicate | is this the first close for that parent? | `receipt_duplicate_parent` |
 | 7 guard | does the guard deny, as a notification, with a usable verdict? | `receipt_guard_*` |
-| 8 budget | is this peer and node under the close budget? | `receipt_budget` |
-| 9 | ack, complete, audit | — |
+| 8 budget | is this peer under its reserved close budget? | `receipt_budget` |
+| 9 | ack, complete, export | — |
 
-The split is deliberate: a row that is not receipt-shaped keeps the reason it has
-today, so enabling D2 changes nothing for ordinary agent mail, and the watch can tell
-"not recognised as a receipt by the current mode" (`non-human sender`) from
-"receipt-shaped but refused" (`receipt_*`).
+Two reasons live outside the ladder because they describe the recovery path, not a
+refusal at a step: `receipt_autoclose_off` (a pre-ack decision parked by a rollback
+restart) and `receipt_classify_error` (an exception inside steps 1–5; the row parks and
+an alert names the step, and the exception text is never stored).
 
-**Step 1 — vetoes.** Any of these parks with `non-human sender`, and D2 looks no
-further:
+A row that is not receipt-shaped keeps the reason it has today
+(`non-human sender`), so enabling D2 changes nothing for ordinary agent mail and the
+watch can tell "not recognised as a receipt by the current mode" from "receipt-shaped
+but refused" (`receipt_*`).
 
-- an attachment: any `blobs` entry (exactly the `payload_refs` set, §3.6.1) or
-  `kind == "file"`;
-- an L3 message: either L3 marker content type (§4.2). One field cannot carry two
-  types, so "receipt marker plus L3 marker" is not a case; a marker child of an L3
-  parent is step 5;
-- any kind other than `msg.text`: `msg.task`, `msg.reply`, `knowledge` and `receipt`
-  itself are mail or unreachable, never notifications.
+**Step 1 — vetoes.** Any of these parks `non-human sender`; D2 looks no further:
+an attachment (any `blobs` entry — exactly the `payload_refs` set — or `kind=file`); an
+L3 content type (either marker, §4.2; one field cannot carry two types, so "receipt
+marker plus L3 marker" is not a case); any kind other than `msg.text`.
 
-**Step 2 — carrier, as a tagged variant.** The carrier selects which body check step 4
-will apply; it is not itself a body test for the marker arm, and it is the only body
-test for the literal arm.
+Field types are checked before they are compared: a non-list `blobs` parks, a
+non-string `content_type` parks, a missing or non-string `kind` parks. A malformed
+field is never "not an attachment".
+
+**Step 2 — carrier, as a tagged variant.**
 
 | Mode | Carrier tag | Selected when |
 |---|---|---|
-| `marker` (**default**, Q8) | `marker` | `msg.text` and `content_type` byte-equal `application/vnd.a2a.receipt+json` |
-| `marker+literal` (opt-in) | `marker`, or `literal` | the above, **or** `msg.text` with an empty `content_type` **and** a body byte-equal to `ACK` or `RECEIPT` |
+| `marker` (**default**, Q8) | `marker` | `kind == "msg.text"` and `content_type` byte-equal `application/vnd.a2a.receipt+json` |
+| `marker+literal` (opt-in) | `marker` or `literal` | the above, **or** `kind == "msg.text"`, `content_type` byte-equal `""`, and body byte-equal `ACK` or `RECEIPT` |
 | `off` | none | D2 does not run |
 
-The tag is stored on the row and in the audit event, so a marker close is
-distinguishable from a literal close afterwards.
+The tag is stored and audited, so a marker close is distinguishable from a literal one.
 
-Consequences, stated rather than discovered later:
+- A media type that is parameterised, suffixed, cased or padded is **not** a carrier
+  (`non-human sender`): D2 does not repair a near-miss. `text/plain` is a near-miss and
+  parks even with body `ACK`.
+- In `marker` mode a marker content type with a bad body is `receipt_shape_invalid`
+  (step 4), because the carrier matched.
+- In `marker+literal`, marker content type with body `ACK` is still the `marker` carrier
+  and `ACK` is not the document, so `receipt_shape_invalid`; the arms are not
+  interchangeable.
+- Ordinary agent text is never a carrier in either mode, because an empty type only
+  becomes a carrier when the body is one of the two literals.
 
-- a media type that is parameterised, suffixed, cased or padded (`; charset=utf-8`,
-  `Application/...`, a trailing space) is **not** a carrier: `non-human sender`. D2
-  does not repair a near-miss;
-- in `marker` mode a marker content type with a bad body is `receipt_shape_invalid`
-  (step 4), not `non-human sender`, because the carrier matched;
-- in `marker+literal`, a marker content type with body `ACK` is still the `marker`
-  carrier, and `ACK` is not the document, so it is `receipt_shape_invalid` — the two
-  arms are not interchangeable;
-- ordinary agent text is never a carrier in either mode, because an empty content type
-  only becomes a carrier when the body is one of the two literals.
+**Step 3 — identity and authority.** Two checks, both required: the name is in the
+resolver's **agents** set or is exactly `operator`; and `(from, from_agent)` appears in
+`A2A_AGENT_NODES`, an operator-maintained node-to-names map (JSON:
+`{"<node id>": ["<agent name>", ...]}`, local file, same rotation and permissions as the
+roster). Names are matched exactly; an empty name, an empty node id and a wildcard are
+configuration errors and the loader refuses the file rather than accepting them. A
+mismatch, a missing pair, an unreadable map or a roster that fails to load parks
+`receipt_sender_unverified` (a roster failure stops the poll before any decision,
+`a2a_responder.py:233-238`). **The map ships empty, so D2 closes nothing until the
+operator declares its pairs** — the deployment step is §5.
 
-**Step 3 — identity and authority.** Two checks, both required:
+The roster overlap resolves to agent (`a2a_mem.py:70-75`), the responder already treats
+such a name as non-human, and D2 follows the resolver — one reading of the roster, not
+two — so the name qualifies, subject to a declared pair. Case 7 asserts it. The residual
+is an operator configuration error, visible in the roster.
 
-- the name is in the resolver's **agents** set, or is exactly `operator`; and
-- the pair `(from, from_agent)` appears in `A2A_AGENT_NODES`, an operator-maintained
-  map of node id to the agent names that node may assert, including `operator`.
-
-The second check exists because the envelope signature authenticates the node, not the
-agent name (§3.6.1): without a declared pair, "rostered agent" would mean "whatever a
-peer with a valid key types". A mismatch, a missing pair, or an unreadable map parks as
-`receipt_sender_unverified`. **The map ships empty, so D2 closes nothing until the
-operator declares its pairs** — fail-closed by default, and the deployment step is
-named in §5.
-
-The roster-overlap case: a name in both raw lists is returned by `roster()` as an agent
-(`humans - agents`, `a2a_mem.py:70-75`), and the responder already treats it as
-non-human. D2 follows the resolver — one reading of the roster, not two — so the name
-qualifies, and case 7 asserts it. A design that re-read the raw file to park it would
-add a second roster interpretation, the D1 failure mode in another form. It is an
-operator configuration error, and `A2A_AGENT_NODES` still has to declare the pair.
-
-A roster that cannot be loaded stops the poll before any decision (`members()` raises,
-`a2a_responder.py:233-238`); a roster failure inside `ack` keeps today's
-alert-and-retry path. No close is attempted without a loaded roster and a loaded map.
-
-**Step 4 — body.** On the **raw** inbound payload, before any strip, truncation,
-re-serialisation or other normalisation (`text[:4000]` at `a2a_responder.py:301` must
-not be the string compared):
-
-- `marker` carrier: exactly `{"schema":"a2a.receipt/1"}` — no whitespace, no trailing
-  newline, no other key, no different key order, nothing before or after, and a valid
-  prefix followed by extra bytes fails;
-- `literal` carrier: byte-equal to `ACK` or `RECEIPT`, no case folding, trimming or
-  punctuation. `ack`, `ACK `, `ACK.`, `ACK please`, `received` and a non-ASCII
-  acknowledgement are not carriers at all (step 2).
-
-An unknown key is a park, never an ignore or a default, matching §4.2's strictness.
+**Step 4 — body**, on the **raw** inbound payload, before any strip, truncation or
+re-serialisation (`text[:4000]` at `a2a_responder.py:301` must not be the string
+compared). `marker`: exactly `{"schema":"a2a.receipt/1"}` — no whitespace, no trailing
+newline, no other key, no different key order, nothing before or after; a valid prefix
+followed by extra bytes fails. `literal`: byte-equal `ACK` or `RECEIPT`, no folding or
+trimming; `ack`, `ACK `, `ACK.`, `ACK please`, `received` and a non-ASCII acknowledgement
+are not carriers at all (step 2). An unknown key is a park, never an ignore.
 
 **Step 5 — the link, with affirmative class evidence.** `in_reply_to` must be present,
-must match the msg-id grammar, and must resolve through the outbox read to a row that
-satisfies **all** of:
+must match the msg-id grammar (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`, the §4.2 pattern) and
+must resolve through the outbox read to a row where **all** of these hold:
 
 - it exists, so it is a message this node sent (`GetOut` only);
-- `kind != "receipt"` — a receipt for a receipt is not a thing;
-- `peer == from` — the outbox `peer` is the destination node id, the inbox `from` is
-  the authenticated sending node id; both are node ids, so peer C cannot close a
-  receipt for a message we sent to peer D;
-- `content_type_known == true` **and** `content_type` is not an L3 marker. This is the
-  receiver-side veto: S1's reply inheritance only stops **our own** sends, so a peer
-  without S1 can still send a marker reply to our L3 request. A row sent before the
-  outbox stores its class has `content_type_known=false` and parks as
-  `receipt_l3_parent` — unknown class is treated as possibly L3, because the
-  alternative is a silent fail-open;
-- `state` is in the **accepted** allow-list `ACCEPTED`, `PROCESSED`, `DONE`,
-  `FAILED_OUTCOME`, `REJECTED`, `BLOB_WAITING` (`envelope.go:107-138`). Everything else
-  parks, including `QUEUED`, `WAITING_PATH`, `IN_FLIGHT`, `UNPROCESSED`,
-  `FAILED_UNDELIVERED` and any value not in the list: an allow-list, because a
-  deny-list would admit a state nobody has invented yet.
+- `kind` is present and a string, and `kind != "receipt"` — a receipt for a receipt is
+  not a thing. A missing or malformed `kind` fails here, before the comparison;
+- `peer == from`: the outbox `peer` is the destination node id and the inbox `from` is
+  the authenticated sending node id, both in one namespace;
+- `content_type` is present and a string, and `content_type_known == true` (present and
+  the boolean `true`, not the string). Unknown class parks `receipt_l3_parent` — the
+  alternative is a silent fail-open. A missing or wrongly typed class field parks
+  `receipt_link_unverified`: unreadable evidence is not a class;
+- `content_type` is not an L3 marker. The stored value is the wire class (§3.6.1), so a
+  reply S1 promoted to L3 is caught here;
+- `state` is one of `ACCEPTED`, `PROCESSED`, `DONE`, `FAILED_OUTCOME`, `REJECTED`,
+  `BLOB_WAITING` (`envelope.go:107-138`). Everything else parks `receipt_link_unverified`,
+  including `QUEUED`, `WAITING_PATH`, `IN_FLIGHT`, `UNPROCESSED`, `FAILED_UNDELIVERED` and
+  any unknown value: an allow-list, because a deny-list admits a state nobody invented.
+  Which transitions produce `REJECTED` or `BLOB_WAITING` is an implementation-time
+  verification item (§3.6.9); a state that cannot be shown to mean "the peer has it" is
+  removed from the list rather than trusted.
 
-A status read that fails, times out, returns more than one row, omits
-`content_type`/`content_type_known`, or returns them with the wrong type parks as
-`receipt_link_unverified`: an unreadable parent is not evidence.
+A status read that fails, times out, returns more than one row, or returns a body that
+is not a single JSON object parks `receipt_link_unverified` **permanently**: that check is
+not retried (only the recovery path retries, §3.6.3). The residual is named in §3.6.10.
 
 `IN_FLIGHT` is the honest race: a peer can confirm before its own processed receipt
-reaches us. That parks (§3.6.10, N5), and the operator sees a `receipt_link_unverified`
-row rather than a silent close.
+reaches us. It parks (§3.6.10).
 
-**Step 6 — one close per parent.** If the journal already holds a row with
-`autoclose=1` and the same `parent_msg_id`, this row parks as
-`receipt_duplicate_parent`. One parent, one receipt pair, ever: this is what stops a
-peer from turning one message into an unbounded stream of closes with fresh `msg_id`s.
+**Step 6 — one close per parent.** A partial unique index on `parent_msg_id` where
+`autoclose=1` and the state is not terminal keeps this true under concurrency: the
+duplicate check and the insert are the same statement, so two carriers with the same
+parent cannot both pass. The second insert conflicts and parks `receipt_duplicate_parent`.
+A reservation released by a rollback park frees the parent (the index condition excludes
+terminal parks), which is what keeps a parked decision from blocking the parent forever.
 
 **Step 7 — the guard.** §3.6.4.
 
-**Step 8 — the budget, reserved not counted.** Inside the same local transaction that
-inserts the `ACKING` decision, D2 counts its own journal rows with `autoclose=1`,
-`parent_msg_id` distinct from this one, `state` in `ACKING`, `ACKED`, `COMPLETING` or
-`COMPLETED`, and `first_seen` in the half-open window `[now-60m, now]`. At 20 the row
-parks as `receipt_budget` and alerts. Because the reservation is the durable decision
-itself, a pending close occupies a slot before its ack, the count survives a restart,
-and a burst cannot slip past the cap while completions are delayed. Recovery
-completions (the "daemon already holds it" case, §3.6.7) bypass the count: they are not
-new decisions.
+**Step 8 — the budget, reserved inside the same transaction.** In the transaction that
+inserts the `ACKING` decision, D2 counts its own rows with `autoclose=1`, `from == from`,
+a distinct `parent_msg_id`, `state` in `ACKING`/`ACKED`/`COMPLETING`/`COMPLETED`, and
+`reserved_at` (written by this same transaction) inside `[now-60m, now]`. At
+`>= 20` the row parks `receipt_budget` and alerts. Because the reservation is the durable
+decision, a pending close occupies a slot before its ack, the count survives a restart,
+and a burst cannot slip past while completions are delayed. Recovery completions bypass
+the count; they are not new decisions. A reservation is released only by a terminal park
+under `receipt_autoclose_off`/`receipt_autoclose_policy`, and that release is written in
+the same transaction as the park.
 
 **Why the text carrier cannot smuggle a task.** In the marker arm the body must equal a
 fixed JSON document byte-for-byte; in the literal arm one of two ASCII literals. One
-extra byte — space, newline, punctuation, a verb, a URL, a homoglyph — fails equality
-and parks. The literal carries at most one bit, and both values mean "close me". The
-other fields cannot carry a task either: `in_reply_to` must resolve to our own outbox
-row for the same peer, and `content_type` must be empty in the literal arm. The close
-performs **no** action: no brain call, no send, no memory write, no thread. A
-pre-arranged code in that bit buys the sender nothing beyond a closed row; it cannot
-cause work and it cannot make this node emit a message.
+extra byte — space, newline, punctuation, a verb, a URL, a homoglyph — fails equality and
+parks. The literal carries at most one bit, and both values mean "close me". The other
+fields cannot carry a task: `in_reply_to` must resolve to our own outbox row for the same
+peer, and `content_type` must be empty in the literal arm. The close performs **no**
+action: no brain call, no send, no memory write, no thread. A pre-arranged code in that
+bit buys the sender nothing beyond a closed row.
 
-**Ambiguity is never resolved in the sender's favour.** A missing field, a value of the
-wrong type, an unrecognised mode, a parse error, a contradictory helper response: park.
-There is no best-effort branch.
+**Ambiguity is never resolved in the sender's favour.** A missing field, a wrong type, an
+unrecognised mode, a parse error, a contradictory helper response: park.
 
-#### 3.6.3 What the responder does, and how it survives a crash
+#### 3.6.3 What the responder does, how it survives a crash, and when it waits
 
-The close is a small state machine over existing journal states plus additive columns:
-`autoclose`, `audited`, `carrier`, `parent_msg_id`, `guard_rule`, and an
-`audit_intent` row keyed by `msg_id`.
+Local states: `ACKING` (decision made, not yet acked) → `ACKED` → `COMPLETING` →
+`COMPLETED`; plus `RECONCILING`, entered only when the daemon's answer is unavailable
+after an ack or complete was attempted.
 
-1. **One transaction**: insert `state='ACKING'`, `autoclose=1`, `audited=0`,
-   `reason='receipt_auto_closed'`, `thread=<in_reply_to>`,
-   `carrier`/`parent_msg_id`/`guard_rule` as decided, the budget reservation (§3.6.2
-   step 8) and an `audit_intent` row. `admitted=0`, so the answerer never picks the row
-   (`work()` selects `admitted=1`, `a2a_responder.py:583-593`).
-2. `ack` with the claim. `ack()` branches on `autoclose` **before** today's
-   `not admitted -> rejected` rule, so the row becomes `ACKED` and `wake` is not set. A
-   retried ack with the same claim is idempotent (`local.go:708-714`).
-3. `complete` with outcome `done` and `--text receipt_auto_closed`. The text is a fixed
-   code, not a body: it appears only as the receipt's `detail`. `apiComplete` accepts
-   it for a non-L3 row (`local.go:772-774`).
-4. on `COMPLETED`, export the audit: write the `receipt_autoclose` event from the
-   stored `carrier`, `parent_msg_id` and `guard_rule`, then set `audited=1`. The intent
-   row is the durable record: a crash between `COMPLETED` and the export is retried by
-   `maintenance()` on every cycle, not only at start-up, and the export runs at start-up
-   too. A crash after the write and before `audited=1` produces a second raw line for
-   the same `msg_id`; the reader de-duplicates by `msg_id` and counts **logical**
-   events, so the guarantee is "exactly one logical event per close", not "exactly one
-   line".
+1. **One transaction**: insert `ACKING`, `autoclose=1`, `audited=0`,
+   `reason='receipt_auto_closed'`, `thread=<in_reply_to>`, `carrier`, `parent_msg_id`,
+   `guard_rule`, **`claim`** (so recovery can present the same claim after a restart),
+   `reserved_at`, the budget reservation and an `audit_intent` row. `admitted=0`, so the
+   answerer never picks the row (`work()` selects `admitted=1`,
+   `a2a_responder.py:583-593`).
+2. `ack` with the stored claim. `ack()` branches on `autoclose` **before** today's
+   `not admitted -> rejected` rule, so the row becomes `ACKED` and `wake` is not set.
+3. `complete` with outcome `done` and `--text receipt_auto_closed` (a fixed code, not a
+   body: it appears only as the receipt's `detail`).
+4. on `COMPLETED`, **durably** write the `receipt_autoclose` event — the append is
+   flushed and synced before the flag — then set `audited=1`. The `audit_intent` row is
+   the authoritative record: `maintenance()` re-exports any intent without an event, and,
+   because a crash between sync and flag can leave `audited=0`, it also re-exports
+   `audited=0` rows whose intent has no event. The guarantee is **one logical event per
+   closed `msg_id`**; raw lines may repeat and the reader de-duplicates by `msg_id`.
 
-Consequences, each asserted:
+**When evidence is missing, the row waits instead of guessing.** Any ack or complete
+attempt on an `autoclose=1` row that returns an ambiguous result — NOT_FOUND (expired or
+pruned), a timeout, an ownership conflict, a 5xx — moves the row to `RECONCILING` with
+reason `receipt_recovery_pending` and an alert. `maintenance()` re-probes every cycle with
+`ack --claim-only`:
 
-- **no brain call**: `wake` is not set, and `think()` runs only for `ACKED` rows with
-  `admitted=1` (`a2a_responder.py:395-397,500-512`);
-- **no reply body**: the only outbound envelopes are the daemon's own `kind: receipt`
-  pair. No `msg.text`, no `msg.reply`, no draft, no `send` call;
-- **no new thread**: `thread` is the parent, no `record` runs, no memory turn is
-  written;
-- **no queue budget**: `admitted=0`, and `depth()` counts only `admitted=1`
-  (`a2a_responder.py:556-558`);
-- **no loop**: a receipt is never receipted (`sync.go:615`), so the peer applies both
-  receipts to its outbox and emits nothing back. One exchange, not a conversation.
+- OK → the daemon holds the row for our claim → `ACKED` → complete (byte-for-byte the
+  same close);
+- NOT_TAKEN → the ack never committed. Re-validate the stored decision against current
+  policy (§3.6.7); if it still passes, ack and complete; if not, park
+  `receipt_autoclose_policy` or `receipt_autoclose_off`;
+- still ambiguous → stay `RECONCILING`; past 24 hours the alert becomes
+  `receipt reconcile overdue` and stays. **A row is never parked silently on absence of
+  evidence**, and it is never completed on a guess. How long a row may wait when the
+  daemon has pruned the record is Q9: the design recommends waiting indefinitely and
+  visibly; a terminal park after n days would be a third outcome and is Captain's call.
 
-Crash windows. Recovery reads **daemon state first**, then local state: the local row
-alone cannot tell "ack landed but was not recorded" from "ack never landed".
+`ALREADY_COMPLETED` completes the row only when the response carries outcome `done` **and**
+detail `receipt_auto_closed`; otherwise the row stays `RECONCILING` and alerts, because
+another local principal may have completed the row differently and the audit must not
+claim a close that did not happen.
 
-| Crash point | Recovery |
+So the guarantee is exact: **after the daemon ack is proven, the close completes; if proof
+is unavailable, the close waits in an alerted state and resumes when evidence returns.**
+A terminal park happens only on proof that the ack never committed. This replaces
+revision 15's "always completes", which was not true across an outage.
+
+Consequences, each asserted: no brain call (`wake` unset; `think()` runs only for `ACKED`
+rows with `admitted=1`, `a2a_responder.py:395-397,500-512`); no reply body (only the
+daemon's `kind: receipt` pair — no `msg.text`, no draft, no `send`); no new thread (no
+`record`, no memory turn); no queue budget (`admitted=0`; `depth()` counts `admitted=1`,
+`a2a_responder.py:556-558`); no loop (a receipt is never receipted, `sync.go:615`).
+
+Crash and ambiguity windows:
+
+| Point | Recovery |
 |---|---|
-| after insert, before ack | `ack --claim-only` answers NOT_TAKEN: the row is still AVAILABLE. Flag on → ack + complete; flag off → park `receipt_autoclose_off` |
-| after the daemon ack, before the local `ACKED` | `claim-only` answers OK: the daemon holds the row for our claim, so a processed receipt is already out. Complete **regardless of the flag** |
-| after ack, before complete | complete; the outcome receipt is owed by the daemon and idempotent |
-| after daemon `complete`, before the local transition | retry gets `ALREADY_COMPLETED`, which under our claim proves our committed `done`; transition `COMPLETED` once |
-| after `COMPLETED`, before the export | `maintenance()` retries from the intent row |
-| after the export, before `audited=1` | duplicate raw line, one logical event after de-duplication |
-| the row is gone (expired, pruned) | NOT_FOUND is ambiguous — it does not prove the ack never committed. Park `receipt_recovery_ambiguous` and alert; never complete on absence |
-| the API stays unavailable | retry with backoff; after five failed cycles park `receipt_recovery_ambiguous` and alert; never complete on a guess |
+| after insert, before ack | claim-only NOT_TAKEN: still AVAILABLE → policy re-check → ack+complete, or park |
+| after the daemon ack, before local `ACKED` | claim-only OK → complete regardless of the flag |
+| after ack, before complete | complete; the outcome receipt is owed and idempotent |
+| after daemon complete, before the local transition | `ALREADY_COMPLETED` with `done`/`receipt_auto_closed` → `COMPLETED` once; otherwise `RECONCILING` |
+| after `COMPLETED`, before the event | `maintenance()` re-exports from the intent |
+| after the sync, before `audited=1` | re-export → duplicate raw line, one logical event |
+| row expired or pruned while unacked | `RECONCILING`, re-probed; park only on NOT_TAKEN |
+| API down past the alert window | `RECONCILING` + `receipt reconcile overdue`; resumes when the API answers |
 
-Only affirmative daemon evidence completes a close, and only affirmative evidence that
-the daemon still holds the row permits a rollback park.
+#### 3.6.4 Ordering relative to the guard
 
-#### 3.6.4 Ordering relative to the guard, and what the guard can actually say
+Order inside `receive()`: dedupe → S7 `scan` → steps 1–6 → guard → steps 8–9.
 
-Order inside `receive()`:
+**The licence is a DENY with rule `R2` or `R5`.** Exit 3 with a schema-valid
+`{"verdict":"deny","rule":"R2"|"R5"}` licences the close. Everything else parks: exit 0 →
+`receipt_guard_allow`; exit 3 + `ALLOW`, exit 0 + DENY, duplicate keys, a missing or
+wrongly typed field, trailing garbage, a verdict/exit disagreement → `receipt_guard_unevaluable`
+with a critical alert; exit 3 with any other rule → `receipt_guard_rule`; exit 2, a
+missing helper or a timeout → `receipt_guard_unevaluable`. Strict parsing: one object,
+unique keys, `verdict` in `{allow, deny}` and `rule` a string, nothing after the object.
 
-1. dedupe (existing) — a known `msg_id` is a no-op, so a replay closes nothing;
-2. S7 inbound `scan` (§4.5);
-3. D2 steps 1–6;
-4. guard: `a2a-mem guard --msg-id <id> --json`, blocking;
-5. budget, ack, complete (§3.6.2 steps 8–9).
-
-**The licence is a DENY, and the rule must be `R2` or `R5`.** Exit 3 with a
-schema-valid `{"verdict":"deny","rule":"R2"|"R5"}` licences the close. Everything else
-parks:
-
-- exit 0 (`ALLOW`) → `receipt_guard_allow`: guard and structure disagree and neither
-  wins;
-- exit 3 with `ALLOW` in the JSON, or exit 0 with a DENY, or an exit code and a verdict
-  that disagree → `receipt_guard_unevaluable`;
-- exit 3 with any other rule → `receipt_guard_rule`;
-- exit 2, a missing helper, a timeout, a malformed answer, duplicate JSON keys, a
-  missing or wrongly typed field, trailing garbage, an undefined exit code →
-  `receipt_guard_unevaluable` plus a critical alert.
-
-Strict parsing is part of the contract: one object, unique keys, `verdict` and `rule`
-both present and strings, `verdict` in `{allow, deny}`, nothing after the object.
-
-**The loop checks, answered instead of waved at.** The guard returns the first rule
-that denies, and R5 precedes R4, A5, R7, R6, A6 and R3. For a non-human sender it
-always reports `R2` or `R5`, and the loop rules are never reached — today as well,
-where the same row parks. Both round-13 reviews asked what evidence D2 has that the
-loop checks ran; the answer is that D2 does not rely on the guard for them:
-
-- **replay** — bound to `msg_id` (dedupe, step 1) **and** to the parent (step 6): one
-  close per message and one per parent, so fresh `msg_id`s do not multiply closes;
-- **round cap and tripwire** — a close writes no turn, sends nothing and starts no
-  thread, so it cannot extend an agent chain;
-- **budget** — step 8 counts reserved closes per peer per hour and parks past 20,
-  because the guard's budget counts auto-sends and a close sends no message.
-
-So the guard stays a single-verdict "may this be answered?" check, and the loop
-questions D2 needs are answered by the close's structure plus two explicit limits. The
-"any other rule → park" branch guards against a future reordering or a new rule; it is
-not a claim that those rules run for a non-human sender. Changing `a2a_mem.py` to
+**The loop checks, answered instead of waved at.** The guard returns the first denying
+rule, and R5 precedes R4, A5, R7, R6, A6 and R3, so a non-human sender always gets R2 or
+R5 and the loop rules are never reached — today as well, where the row parks. D2 does not
+rely on the guard for them: **replay** is bound to `msg_id` (dedupe) and to the parent
+(step 6); **round cap and tripwire** cannot be advanced by a close (no turn, no send, no
+thread); **budget** is step 8's reserved count. The "any other rule → park" branch guards
+against a future reorder; it does not claim those rules run. Changing `a2a_mem.py` to
 report every matching rule was considered and rejected: it alters an approved component
-and its tests to learn what the close's structure already guarantees.
-
-R5 keeps its meaning: the sender is still non-human and nothing is answered.
+to learn what the close's structure already guarantees. R5 keeps its meaning: the sender
+is non-human and nothing is answered.
 
 #### 3.6.5 Explicitly not auto-closed
 
-These park, with the reason from the ladder:
+First refusal wins, in ladder order:
 
-- any question, request, instruction or task, however phrased: it is not a carrier, so
-  `non-human sender` — in the marker arm, if the media type somehow matches, the body
-  is not the document and it is `receipt_shape_invalid`;
-- a literal that differs by one byte, by case, or is any other text (`non-human
-  sender`: it is not a literal carrier at all);
-- anything with an attachment, `payload_refs`, or `kind=file` (`non-human sender`);
-- any L3 reference, L3 outcome, L3 content type (`non-human sender`), or a marker reply
-  whose parent is L3 or of unknown class (`receipt_l3_parent`);
-- any kind other than `msg.text`, including `receipt` (`non-human sender`);
-- a media type that is not exactly the marker — parameterised, cased, padded, suffixed
-  (`non-human sender`); a marker body with an extra key, whitespace or a trailing byte
-  (`receipt_shape_invalid`);
-- a missing, unknown, receipt-kind, wrong-peer, L3 or not-yet-accepted `in_reply_to`
-  (`receipt_link_unverified` / `receipt_l3_parent`);
-- a sender the resolver does not list as an agent and that is not `operator`, or a
-  `(node, agent)` pair the operator has not declared (`receipt_sender_unverified`);
-- guard `ALLOW`, an unexpected rule, an unusable or contradictory verdict
-  (`receipt_guard_*`);
-- a second close for the same parent (`receipt_duplicate_parent`);
-- the 21st reserved close to one peer in an hour (`receipt_budget`);
-- a secret-scan refusal or an L3 shape error on a non-human row (`scan_refused`), an
-  unavailable scanner (`scan_unevaluable`), both with an empty body;
-- a recovery that cannot prove what the daemon did (`receipt_recovery_ambiguous`);
-- any classification uncertainty or exception;
-- a row already PARKED by an earlier responder — **no retroactive sweep** — and a node
-  with the mode `off` behaves exactly as today (§1.2).
+- a question, request, instruction or task: not a carrier → `non-human sender`; if the
+  media type matches, the body is not the document → `receipt_shape_invalid`;
+- a literal differing by one byte or case, or any other text → `non-human sender` (not a
+  literal carrier);
+- an attachment, `payload_refs`, `kind=file`, a malformed `blobs` → `non-human sender`;
+- an L3 reference, L3 outcome or L3 content type → `non-human sender`; a marker reply
+  whose parent is L3 or of unknown class → `receipt_l3_parent`;
+- any kind other than `msg.text`, including `receipt` → `non-human sender`;
+- a media type that is not exactly the marker → `non-human sender`; a marker body with an
+  extra key, whitespace or byte → `receipt_shape_invalid`;
+- a missing, malformed, unknown, receipt-kind, wrong-peer, L3 or not-yet-accepted
+  `in_reply_to` → `receipt_link_unverified` / `receipt_l3_parent`;
+- a sender not rostered as an agent and not `operator`, or an undeclared pair →
+  `receipt_sender_unverified`;
+- guard `ALLOW`, an unexpected rule, an unusable verdict → `receipt_guard_*`;
+- a second close for the parent → `receipt_duplicate_parent`;
+- the 21st reserved close to one peer in an hour → `receipt_budget`;
+- a scanner refusal or L3 shape error on a non-human row → `scan_refused`; an unavailable
+  scanner → `scan_unevaluable`; both with an empty body;
+- an exception inside steps 1–5 → `receipt_classify_error`;
+- an in-flight decision parked by a rollback restart → `receipt_autoclose_off`; by a
+  narrowed policy → `receipt_autoclose_policy`;
+- rows already PARKED — **no retroactive sweep** — and a node with the mode `off` behaves
+  exactly as today (§1.2), with one exception stated in §4.5: the non-human scanner
+  routing is mode-independent.
 
-#### 3.6.6 Audit, metrics, and what the overnight watch looks for
+#### 3.6.6 Audit, metrics, and the overnight watch
 
-- journal: `state=COMPLETED`, `outcome=done`, `reason=receipt_auto_closed`,
-  `autoclose=1`, `audited=1` once exported, plus `carrier`, `parent_msg_id`,
-  `guard_rule`;
-- audit event `receipt_autoclose`, exported from the durable intent row written with
-  the decision and retried by `maintenance()` until it lands (§3.6.3). Fixed fields:
-  `{msg_id, from, from_agent, kind, carrier, parent_msg_id, guard_rule}` — no body, no
-  text, no excerpt. §4.6 gains the event and its field names;
-- every refusal writes its ladder reason on the PARKED row, from the fixed set
-  `non-human sender`, `scan_refused`, `scan_unevaluable`, `receipt_sender_unverified`,
-  `receipt_shape_invalid`, `receipt_link_unverified`, `receipt_l3_parent`,
-  `receipt_duplicate_parent`, `receipt_guard_allow`, `receipt_guard_rule`,
-  `receipt_guard_unevaluable`, `receipt_budget`, `receipt_recovery_ambiguous`,
-  `receipt_autoclose_off`.
+- journal: `COMPLETED`, `outcome=done`, `reason=receipt_auto_closed`, `autoclose=1`,
+  `audited=1` after a synced export, plus `carrier`, `parent_msg_id`, `guard_rule`;
+- event `receipt_autoclose`, exported from the durable intent and re-exported until it
+  exists: `{msg_id, from, from_agent, kind, carrier, parent_msg_id, guard_rule}` — no
+  body, no text, no excerpt. §4.6 lists the fields and the reason set;
+- `responder status --json` gains `autoclosed` next to `parked`, `failed`, `rejected`
+  (`a2a_responder.py:560-579`) and a **`verify_receipts` subcommand** that performs the
+  local check below and exits non-zero on a mismatch. A check that lives only in a
+  document cannot be run by the bench or by A11, so it is code: `responder verify-receipts
+  --since <ts> --json` returns `{closed: [...], events: [...], missing_event: [...],
+  orphan_event: [...], reconcile: [...], pair_evidence: "unverified"}`.
 
-`responder status --json` gains `autoclosed` next to `parked`, `failed`, `rejected`
-(`a2a_responder.py:560-579`).
+**Legitimate close vs stuck message:**
 
-Four alerts and two caps, named so the watchdog can implement them:
-
-1. `receipt autoclose` — a close happened; a burst is a symptom, not a control;
-2. `receipt guard unevaluable` — critical;
-3. `receipt autoclose mismatch` — the set comparison below fails outside the window;
-4. `receipt recovery ambiguous` — a row the daemon may or may not have taken;
-5. cap: the 21st reserved close to a peer in an hour parks (`receipt_budget`);
-6. cap: a second close for a parent parks (`receipt_duplicate_parent`).
-
-**Legitimate close vs stuck message**, for the overnight watch:
-
-| Reading | Legitimate auto-close | Stuck or suspicious |
+| Reading | Legitimate | Stuck or suspicious |
 |---|---|---|
-| journal state | `COMPLETED` | `PARKED`, `STUCK`, or ACTIVE past the watchdog thresholds |
-| reason | exactly `receipt_auto_closed` | `non-human sender` (not recognised as a receipt by the current mode) or a `receipt_*` reason naming the failed step |
-| audit | ≥ 1 logical `receipt_autoclose` for that `msg_id` | a `COMPLETED`+`autoclose=1` row with no logical event past the window, or `audited=0` past the export window |
-| correlation | the event's `msg_id` equals the closed row's id; `parent_msg_id` equals the verified `in_reply_to`; the **receipt pair names the closed `msg_id`**, not the parent | an event whose `msg_id` has no row; a close with no pair; a pair naming a different id |
-| outbox | our own outbox does not grow: a close sends no message. The pair appears on the peer's node, addressed to the closed `msg_id` | a message row, a draft, or a new thread on our side |
-| latency | closed within two poll intervals of `first_seen` | closed minutes later, or re-closed (which step 6 forbids) |
+| state | `COMPLETED` | `PARKED`, `STUCK`, `RECONCILING` (waiting on evidence), ACTIVE past thresholds |
+| reason | `receipt_auto_closed` | `non-human sender` (not recognised by the current mode), `scan_*`, or a `receipt_*` naming the failed step |
+| audit | ≥ 1 logical event for that `msg_id` | none past the export window, or `audited=0` past it |
+| correlation | event `msg_id` = closed row id; `parent_msg_id` = verified `in_reply_to` | an event with no row; a close with no event; a duplicate close for one parent |
+| outbox | no **non-receipt** row added by the close; the pair lands on the peer, addressed to the closed `msg_id` | a `msg.text`/draft/new thread on our side |
+| receipt pair | asserted in the bench against the closed `msg_id`; `pair_evidence` is `unverified` on the node unless a peer read is configured | — |
 
-Two corrections that matter for building the watch. The receipt pair acknowledges the
-**closed inbound message** (the carrier we acked), not the older parent we sent, so the
-pair is looked up by the closed `msg_id`; `parent_msg_id` is audit context only, and two
-carriers can share a parent, so it cannot be a key. And our own outbox is the wrong
-place to look for the pair: it lands on the peer, and the bench asserts it there.
+Two facts the watch must not get wrong. The pair acknowledges the **closed message**, not
+the older parent (two carriers can share a parent, so the parent is not a key), and the
+pair lives on the peer: this node can prove the journal↔event set locally and can only
+report pair evidence as `unverified` without a peer read. `verify-receipts` does the local
+half — set equality of closed `msg_id`s (older than five minutes) and logical event
+`msg_id`s, plus `RECONCILING` age — and names `pair_evidence=unverified` rather than
+implying a check it did not run. A missing pair is therefore a bench assertion (case 21),
+not a claim the watchdog makes.
 
-The set check compares **sets**, not counts: the set of `msg_id`s with a logical
-`receipt_autoclose` event must equal the set of rows with `autoclose=1` and
-`state='COMPLETED'`, over rows older than five minutes so a close mid-flight is not a
-false alarm. Equal counts can hide an orphan event and a missing one; set difference
-cannot. Duplicates are de-duplicated by `msg_id` before the comparison.
+Alerts: `receipt autoclose` (a close happened), `receipt guard unevaluable` (critical),
+`receipt autoclose mismatch` (the set check fails), `receipt reconcile` (a row entered
+RECONCILING) and `receipt reconcile overdue` (past 24 h), plus one start-up alert for an
+unrecognised mode. Caps: step 6 (one close per parent) and step 8 (20 per peer per hour).
+"Four alerts" of revision 15 was a count that did not survive the recovery state; the list
+above is the whole set.
 
 #### 3.6.7 Rollback
 
-- **Kill switch:** `A2A_RECEIPT_AUTOCLOSE=off`, read at start-up from the responder
-  environment. There is no live reload: the responder reads its configuration once
-  (`a2a_responder.py:30-63`). Rollback is a **restart**, which is the documented
-  responder rollback anyway (§5). An environment variable cannot change inside a
-  running process, and the design says so rather than implying otherwise.
-- **Safe default:** unset means the mode Q8 selects (`marker`). An unrecognised,
-  empty-after-trim or unreadable value means `off`, with **one** start-up alert per
-  process naming the value class and never the value. A typo must narrow the feature,
-  not widen it, and must not take the responder offline the way the loader's integer
-  checks would (`a2a_responder.py:57-63`).
-- **Cutoff is the daemon ack, proven affirmatively.** A row in `ACKING` with
-  `autoclose=1` is reconciled with `ack --claim-only` (`local.go:690-707`) before
-  anything else:
-  - OK → the daemon holds it for our claim, so a processed receipt is already out: the
-    close **completes regardless of the flag**. Parking would contradict a receipt the
-    peer already has;
-  - NOT_TAKEN → the daemon has not taken it: with `off`, park `receipt_autoclose_off`;
-    with the mode on, ack and complete;
-  - NOT_FOUND, a timeout, an ownership conflict or any other result → ambiguous: retry
-    with backoff, and after five cycles park `receipt_recovery_ambiguous` and alert. A
-    rollback park happens only on affirmative evidence that the ack never committed.
-- **Already closed:** terminal. Re-opening them is a different decision, and they were
-  no-ops (no answer, no memory, no thread).
-- **Data:** additive columns and one new table for the intent, with defaults; older
-  binaries read the database. The outbox gains two nullable fields (§3.6.9). No
-  envelope change, no protocol change.
+- **Kill switch:** `A2A_RECEIPT_AUTOCLOSE=off`, read at start-up. No live reload
+  (`a2a_responder.py:30-63`); rollback is a restart, which is §5's documented responder
+  rollback. An environment variable cannot change inside a running process.
+- **Safe default:** unset means the mode Q8 selects (`marker`). Unrecognised,
+  empty-after-trim or unreadable means `off`, with one start-up alert per process naming
+  the value class and never the value (`a2a_responder.py:57-63` is why a typo must not
+  take the responder offline).
+- **Cutoff is the daemon ack, proven affirmatively**, and a recovered pre-ack decision is
+  **re-validated against the current policy** — the rollback path is narrowing, and a
+  decision made under a wider policy must not slip through under the narrower one:
+  - claim-only NOT_TAKEN → re-check that the stored `carrier` is accepted by the **current**
+    mode, that the `(node, agent)` pair is still declared, and that the roster loaded. All
+    pass and the mode is on → ack + complete (reusing the reservation). Mode `off` → park
+    `receipt_autoclose_off`. Any check fails → park `receipt_autoclose_policy`;
+  - claim-only OK → a processed receipt is already out: complete regardless of the flag.
+    Ownership is proof; re-validating after the fact would contradict a receipt the peer
+    holds;
+  - NOT_FOUND, a timeout, a conflict or a 5xx → `RECONCILING` (§3.6.3), never a park and
+    never a completion.
+- **Already closed:** terminal. Re-opening is a different decision, and they were no-ops.
+- **Data:** additive columns, one new table for the intent, a partial unique index for
+  step 6, and two nullable outbox fields (§3.6.9). Older binaries read the database; the
+  migration is additive and the responder degrades to "unknown class" if the columns are
+  absent — verified at implementation time, since the outbox is read by the daemon too.
 
-So "a close never half-lands" holds in the only sense that matters: before the daemon
-ack it can still park, after the daemon ack it always completes, the budget slot is
-reserved with the decision, and the audit event is retried until it exists.
+So a close never half-lands: before the daemon ack it parks or waits; once ownership is
+proven it completes; when proof is missing it waits in an alerted state; the budget slot
+is reserved with the decision; the audit event is re-exported until it exists.
 
 #### 3.6.8 Tests — A11 matrix
 
-Bench cases run on node B (§3.1) with the fake brain, a recording `a2a-mem` stub and a
-recording recorder; "no brain" means zero recorded calls, "no ack" means the recorder
-saw no ack. Every case asserts journal state, reason, the logical event set, the outbox
-kind set, the brain count, and — for a close — exactly one processed plus one outcome
-receipt addressed to the closed `msg_id`. Every D2 park asserts **zero ack and zero
-complete**.
+Bench cases run on node B (§3.1) with the fake brain, a recording `a2a-mem` stub, a
+recording recorder and a peer-side recorder. "No brain" means zero calls. Every case
+names its mode explicitly. Every park asserts zero **new** ack and zero **new** complete —
+a claim-only probe is not an ack, and any effect that happened before a fault is recorded
+rather than asserted away.
 
-| # | Case | Expected |
-|---|---|---|
-| 1 | agent peer with a declared pair, marker + exact document, parent `ACCEPTED`, same peer; run once under `marker`, once under `marker+literal`, once with the mode unset | COMPLETED `done` `receipt_auto_closed`, carrier `marker`; one logical event; brain 0; one processed + one outcome receipt on the closed `msg_id`; no message row; no memory turn. Unset behaves as `marker` |
-| 2 | marker content type with body variants: extra key, whitespace, trailing newline, different key order, valid prefix + extra bytes, empty body | each `receipt_shape_invalid` (carrier matched, body did not) |
-| 3 | marker media-type variants: `; charset=utf-8`, `Application/...`, trailing space, empty content type in `marker` mode | each `non-human sender` |
-| 4 | `marker+literal`: `ACK` and `RECEIPT` close with carrier `literal`; `ack`, `ACK `, `ACK.`, `ACK please`, `received`, a sentence park; marker content type + body `ACK` | two closes; every variant `non-human sender`; the marker-plus-`ACK` row `receipt_shape_invalid` |
-| 5 | link variants: no `in_reply_to`, bad grammar, unknown id, parent kind `receipt`, parent peer another node, `QUEUED`/`WAITING_PATH`/`IN_FLIGHT`/`UNPROCESSED`/`FAILED_UNDELIVERED`, unknown state, status error/timeout/malformed, `content_type` key absent, `content_type_known=false` | each `receipt_link_unverified` |
-| 6 | each of the six accepted states as a parent | six closes (one per state) |
-| 7 | identity: undeclared `(node, agent)` pair; declared `operator` pair; a name listed as both human and agent with a declared pair; empty `A2A_AGENT_NODES` | first `receipt_sender_unverified`; `operator` and the overlap close; empty map → `receipt_sender_unverified` |
-| 8 | roster file unreadable | no poll, no decision, no park; alert; the row stays AVAILABLE |
-| 9 | human controls: a question (brain called, no `receipt_autoclose`); the marker (same); a pure acknowledgement (scanner exit 4 → acked and completed as §4.5 says, brain called) | existing path unchanged in all three; none of these rows carries `autoclose=1` |
-| 10 | scanner on a non-human candidate: exit 2, missing, timeout, exit 1, exit 3, an L3 shape error | `scan_unevaluable` for the first four, `scan_refused` for exit 3 and the L3 shape error; every one PARKED with an **empty body**, zero ack, zero complete, audit and alert preserved |
-| 11 | guard: exit 2, missing, timeout, malformed JSON, duplicate keys, missing `rule`, `rule` as a number, trailing garbage, exit 0, exit 0 + DENY, exit 3 + ALLOW, exit 3 with `R4`/`A5`/`R7`/`R6`/`R3` | `receipt_guard_unevaluable` for unusable and contradictory, `receipt_guard_allow` for exit 0, `receipt_guard_rule` for the loop rules; zero ack, zero complete in every row |
-| 12 | agent and operator senders against the **real** `a2a-mem` (not the stub) | both DENY with `R5`, both close; if the real guard treats `operator` as a person, the row parks `receipt_guard_allow` and the fixture records it (safe, and it would mean the feature is inert for `operator`) |
-| 13 | crash windows: after insert; after the daemon ack before `ACKED`; after ack before complete; after daemon complete before the local transition; after `COMPLETED` before export; after export before `audited=1` | six windows, restart between each: one COMPLETED, one pair, one logical event, zero brain calls; window two completes under `off` |
-| 14 | recovery ambiguity: the row expired/pruned; five failed `claim-only` cycles | `receipt_recovery_ambiguous` + alert; never acked, never completed on a guess |
-| 15 | replay: the same marker `msg_id` three times; a replayed signed wrapper three times | one close, one logical event, one pair, zero brain calls |
-| 16 | second close for the same parent with a fresh `msg_id` | `receipt_duplicate_parent` |
-| 17 | mode `off`; an unrecognised mode value | today's behaviour, `non-human sender`; one start-up alert for the unknown value, once per process |
-| 18 | rollback: decision in `ACKING`, daemon has not taken it, restart with `off`; decision in `ACKING`, daemon has taken it (`claim-only` OK), restart with `off` | first `receipt_autoclose_off`, not acked; second COMPLETED, not parked |
-| 19 | budget: 21 fresh `msg_id`s on 21 distinct parents to one peer, completions delayed, with a restart in the middle | first 20 COMPLETED; the 21st `receipt_budget` + alert |
-| 20 | vetoes: marker + attachment (`payload_refs` → `blobs`); marker + `kind=file`; an inbound L3-typed row injected; a marker reply whose parent is L3 | first two `non-human sender`; the L3 row `non-human sender`; the L3 parent `receipt_l3_parent` |
-| 21 | two closes sharing a parent; one pair deliberately lost; the watch set check run over both | both closes COMPLETED; the watch reports a mismatch naming the `msg_id` whose pair is missing, and does not name the shared parent |
-| 22 | Go: a `kind: receipt` envelope is ingested; the status projection for a sent row; a row written before the migration | no inbox row (`opview.InboxFilter`), outbox advances, no receipt emitted; `content_type` and `content_type_known` always present and correct; the pre-migration row returns `known=false` |
+| # | Case | Mode | Expected |
+|---|---|---|---|
+| 1 | agent peer, declared pair, marker + exact document, parent `ACCEPTED`, same peer | `marker` | COMPLETED `done` `receipt_auto_closed`, carrier `marker`, one logical event, brain 0, one pair on the closed `msg_id`, no non-receipt outbox row, no memory turn; peer quiescent after a settle window |
+| 1b | same row | `marker+literal` | identical close, carrier `marker` |
+| 1c | same row, mode value **unset** | unset | identical close: the marker closes under either default |
+| 1d | empty-type body `ACK`, declared pair | unset | PARKED `non-human sender` if Q8's default stays `marker`; CLOSED with carrier `literal` if Captain enables the literal arm. This is the fixture that discriminates the default |
+| 2 | marker content type, body variants: extra key, whitespace, trailing newline, key order, valid prefix + extra, empty body | `marker` | each `receipt_shape_invalid` |
+| 3 | media-type variants: `; charset=utf-8`, `Application/...`, trailing space, `text/plain`, empty type | `marker` | each `non-human sender` |
+| 4 | `ACK`, `RECEIPT`; `ack`, `ACK `, `ACK.`, `ACK please`, `received`, a sentence; marker type + body `ACK` | `marker+literal` | first two CLOSE (carrier `literal`); the rest `non-human sender`; marker+`ACK` → `receipt_shape_invalid` |
+| 5 | link: no `in_reply_to`, bad grammar, unknown id, receipt-kind parent, other-peer parent, `QUEUED`/`WAITING_PATH`/`IN_FLIGHT`/`UNPROCESSED`/`FAILED_UNDELIVERED`, unknown state, status error/timeout/malformed, multi-row answer, **missing** `content_type`/`content_type_known`, wrong-typed `content_type`, wrong-typed `content_type_known` (string `"true"`) | `marker` | `receipt_link_unverified` for every row |
+| 5b | parent `content_type_known=false` | `marker` | `receipt_l3_parent` |
+| 6 | each of the six accepted states as a parent, seeded through the daemon (not by writing the journal) | `marker` | six closes; a state that cannot be produced with delivery evidence is removed from the allow-list at implementation time |
+| 7 | undeclared pair; declared `operator` pair; roster overlap with a declared pair; empty map; map with an empty name | `marker` | first `receipt_sender_unverified`; `operator` and the overlap CLOSE; empty map and empty name park `receipt_sender_unverified` |
+| 8 | roster file unreadable | `marker` | no poll, no decision, no park; alert; row stays AVAILABLE |
+| 9 | human question; human marker; human pure acknowledgement (scanner exit 4) | `marker` | unchanged path; brain called for the question and the marker; **zero** brain calls for the exit-4 acknowledgement, which is acked and DONE as §4.5 says; no `autoclose=1` on any of them |
+| 10 | non-human candidate: scan exit 2, missing, timeout, exit 1, exit 3, L3 shape error | `marker` | `scan_unevaluable` ×4, `scan_refused` ×2; all PARKED, empty body, zero ack, zero complete, audit and alert preserved |
+| 11 | guard: exit 2, missing, timeout, malformed, duplicate keys, missing `rule`, `rule` numeric, trailing garbage, exit 0, exit 0+DENY, exit 3+ALLOW, exit 3 with `R4`/`A5`/`R7`/`R6`/`R3` | `marker` | `receipt_guard_unevaluable` for unusable/contradictory, `receipt_guard_allow` for exit 0, `receipt_guard_rule` for loop rules; zero ack, zero complete |
+| 12 | **real** `a2a-mem` guard, pinned inputs: agent + marker document, agent + literal `ACK`, operator + marker | both | each fixture states its expected verdict and outcome; a park here is recorded as such and does not count as proof that operator auto-close works |
+| 13 | six crash windows + lost append after the flag | `marker` | one COMPLETED, one pair, one logical event, brain 0; the lost-append window is re-exported by `maintenance()` |
+| 14 | ambiguous: row expired, five failed probes, then the API returns; and then NOT_TAKEN under a narrowed mode | `marker` | RECONCILING + alert, then COMPLETED when ownership is proven; NOT_TAKEN under `off` → `receipt_autoclose_off`, `receipt_autoclose_policy` when the pair or carrier no longer passes. No new ack or complete while ambiguous |
+| 15 | replay: same `msg_id` ×3; signed wrapper ×3 | `marker` | one close, one event, one pair, brain 0 |
+| 16 | second close for the same parent, fresh `msg_id`, issued concurrently | `marker` | one COMPLETED, one `receipt_duplicate_parent` (the index decides, not the read) |
+| 17 | mode `off`; unrecognised value; a rollback park | `off` | today's behaviour for receipt-shaped rows; one start-up alert for the unknown value, once; `receipt_autoclose_off` on the recovered pre-ack decision; **non-human scan rows still park** (§4.5) |
+| 18 | rollback: `ACKING`+NOT_TAKEN with `off`; `ACKING`+OK with `off`; `ACKING`+NOT_TAKEN, mode narrowed `marker+literal`→`marker`; `ACKING`+NOT_TAKEN, pair removed | both | `receipt_autoclose_off`; COMPLETED; `receipt_autoclose_policy`; `receipt_autoclose_policy` |
+| 19 | 21 reserved closes to peer P (distinct parents), completions delayed, restart mid-run; a second peer Q closing concurrently | `marker` | P: 20 COMPLETED, 21st `receipt_budget`; Q: unaffected by P's count |
+| 20 | marker + `payload_refs` → `blobs`; marker + `kind=file`; a **well-formed** L3-typed row injected; a marker reply whose parent is L3; parent row written before the migration | `marker` | first two `non-human sender`; L3 row `non-human sender`; L3 parent `receipt_l3_parent`; pre-migration parent `receipt_l3_parent` |
+| 21 | watch fixture: two closes sharing a parent, one event deleted, one pair missing | `marker` | `verify-receipts` exits non-zero naming the `msg_id` with no event and reporting `pair_evidence=unverified`; the missing pair is asserted by the peer recorder, not by the node |
+| 22 | Go: receipt ingest; status projection for a sent row; a pre-migration row; an S1-promoted reply | — | no inbox row, outbox advances, no receipt emitted; both class fields always present; pre-migration `known=false`; **stored class equals the wire class for the promoted reply** |
 
-A11's PASS is the bench run of 1–21 **plus** the Go case 22. Case 12 keeps the stub
-honest, case 21 keeps the watch honest, and case 22 keeps the §0.6 premise and the
-step-5 read honest. Every case writes an evidence line in the same `evidence.jsonl` as
-the other A-steps, with its computed PASS.
+A11's PASS is the bench run of every case 1–21 including its lettered sub-cases (25
+fixtures) **plus** the Go case 22, each with its own expected result. Cases 1d and 12 are the two that can fail in a way that looks like success, which
+is why they state an expectation per sender and per default.
 
 #### 3.6.9 Slice and dependency
 
-- **Files:** `tools/responder/a2a_responder.py` (`receive`, `ack`, `maintenance`,
-  `snapshot`, recovery and export), `tools/responder/a2a_responder_cli.py` (status
-  field), `tools/responder/test_a2a_responder.py` (unit tests), bench cases under
-  `tools/responder/bench/` (created by S8), `deploy/responder-watchdog.md` (the
-  watchdog query and thresholds live in that document; no new script), this document;
-  and in Go:
-  `internal/store/store.go` (`OutRecord.ContentType`, `OutRecord.ContentTypeKnown`, one
-  additive migration), the outbox write in `internal/daemon/local.go` (`apiSend`) and
-  its read in `GetOut`/`StatusOf`, `internal/localapi/localapi.go` (`Status` gains both
-  fields), plus a Go test next to the existing store tests. No envelope change, no
-  protocol change, no `a2a_mem.py` change, no change to send behaviour.
-- **S1 — file overlap, not a semantic dependency.** The L3-parent veto is
-  receiver-side (§3.6.2 step 5) and works against a peer that never had S1; the only
-  overlap is `internal/daemon/local.go`, which S1 also edits. S9a merges **after S1**
-  for that reason alone, and the earlier "S1 makes this safe" argument is gone because
-  it was not true of a hostile peer.
+- **Python:** `tools/responder/a2a_responder.py` (`receive`, `ack`, `maintenance`,
+  `snapshot`, reconciliation, export, the `A2A_AGENT_NODES` loader),
+  `tools/responder/a2a_responder_cli.py` (`autoclosed`, `verify-receipts`),
+  `tools/responder/test_a2a_responder.py`, bench cases under `tools/responder/bench/`
+  (created by S8), `deploy/responder-watchdog.md`, `deploy/responder.env.example`
+  (`A2A_RECEIPT_AUTOCLOSE`, `A2A_AGENT_NODES`), this document.
+- **Go:** `internal/store/store.go` (`OutRecord.ContentType`, `OutRecord.ContentTypeKnown`,
+  additive migration, partial unique index), the class write **where the envelope is
+  built** in `internal/daemon/local.go` (after S1's classification and inheritance), its
+  read in `GetOut`/`StatusOf`, `internal/localapi/localapi.go` (`Status` fields), tests in
+  the store package, a daemon test for the promoted-reply equality, and an `opview` test
+  for the receipt filter. If `a2a status --json` re-marshals the response,
+  `internal/cli/commands.go` is touched as well — the same file S1 edits.
+- **S1 — now a semantic dependency, stated as one.** The stored class must be the wire
+  class, and only S1's classifier knows that, so S9a merges **after S1** and the write
+  sits at the envelope builder. Revision 14's "one shared line, no semantic dependency"
+  was wrong: it would have stored the caller's input and reopened the fail-open.
 - **S7 — real conflict, same function.** `receive()` gains the scan; `ack()`,
-  `maintenance()` and the state machine gain branches. **S7's `receive()` change lands
-  before D2**, because classification must run after the inbound scan and the ack must
-  sit after S7's exit-4 routing.
-- **S2, S5, S6 — shared test file only.** D2 edits `test_a2a_responder.py`, which S2 and
-  the gap tests also edit; different functions, one implementer or an agreed merge
-  order.
-- **S8 — the harness owns the bench.** **S9a** = implementation, migration, unit tests
-  and the Go case 22, merging after S1 and after S7's `receive()` change, in parallel
-  with S3/S4. **S9b** = A11 bench cases 1–21, authored with the S8 harness and run in
-  the gate bundle. S9a lands before S8 starts so the bench has something to exercise.
-- **Independent of S2.** Nothing in D2 reads the memory path or the `receipts` table;
-  the only shared artefact is the test file.
+  `maintenance()` and the state machine gain branches. S7 lands first. **One behaviour
+  change outside D2's own rows:** §4.5 now parks non-human scan refusals instead of
+  completing them as `rejected`, which changes S7's tests 9–19 for non-human fixtures.
+  That work is counted in §6.2a and listed in §6.3, and it is mode-independent by design:
+  a scanner refusal is not a receipt decision, so a node with D2 `off` still gets the
+  park. This narrows revision 11 where it was unsafe and is called out in §9.
+- **S2, S4, S5, S6.** S2's `scan` is used by step 0, so D2 reads S2's output shape and
+  cannot claim independence from it; the test file `test_a2a_responder.py` is shared with
+  S2 and the gap tests (different functions, one implementer or an agreed order); S4's
+  guard `--msg-id --json` contract is what step 7 pins, so any change there lands before
+  S9a or S9a's parser is updated with it.
+- **S8 — the harness owns the bench.** **S9a** = implementation, migration, unit tests and
+  the Go case 22, after S1 and S7, in parallel with S3/S4. **S9b** = A11 cases 1–21 with
+  their sub-cases (25 fixtures) and the S8 harness, run in the gate bundle. S9a lands before S8 starts.
 
 #### 3.6.10 Residual limits, stated
 
-- **Default mode.** With `marker` (Q8), a peer that cannot set a content type still
-  parks its confirmation — and MCP cannot set one at all (§0.6). The default fixes the
-  structural case; the `msg.text` acknowledgement class the watch saw needs the literal
-  carrier, which is opt-in. Not hidden.
-- **Deployment precondition.** `A2A_AGENT_NODES` ships empty, so D2 closes nothing
-  until the operator declares its pairs. That is the fail-closed default, and it is a
-  deployment step, not a code risk.
-- **Guard masking.** For a non-human sender the guard reports R2 or R5 and never a loop
-  rule; D2 answers the loop questions with the close's structure, one close per parent
-  and the budget (§3.6.4). It changes the row's disposition, not the guard's verdict.
-- **One bit.** The literal carrier conveys one bit. A pre-arranged code is possible in
-  any channel; here it buys only a closed row, because the close performs no action.
-- **Roster overlap.** A name in both raw lists is resolved to agent, and with a declared
-  pair a receipt-shaped message from it closes. That is the resolver's answer, used
-  everywhere else; it is an operator configuration error, not a D2 judgment.
-- **Delivery race.** A confirmation that arrives before the peer's processed receipt
-  reaches us sees `IN_FLIGHT` and parks as `receipt_link_unverified`. Nothing retries it
-  automatically (no retroactive sweep), so a legitimate confirmation can be lost to the
-  race; the operator sees the reason and can re-drive it.
-- **Pre-migration parents.** A message sent before the outbox stored its class has
-  `content_type_known=false` and parks. D2 never guesses a class.
-- **Local agent scope.** If the status projection names no sending agent, a receipt for
-  a message any local agent sent to that peer counts. The peer and parent checks still
-  bind it; this is a verification item for the implementer.
+- **Default mode.** With `marker` (Q8), a peer that cannot set a content type still parks
+  its confirmation — MCP cannot set one at all (§0.6). The default fixes the structural
+  case; the `msg.text` class the watch saw needs the literal arm, which is opt-in.
+- **Deployment precondition.** `A2A_AGENT_NODES` ships empty, so D2 closes nothing until
+  the operator declares its pairs.
+- **Node-level authority.** A declared pair lets that node close any message we sent it,
+  not only messages sent to that agent; `to_agent` could tighten it later.
+- **Guard masking.** The guard reports R2 or R5 for a non-human sender; D2 carries the
+  loop guarantees with step 6 and step 8.
+- **One bit** through the literal arm; the close performs no action.
+- **Roster overlap** resolves to agent, and a declared pair is still required.
+- **Delivery race.** A confirmation arriving before the peer's processed receipt sees
+  `IN_FLIGHT` and parks `receipt_link_unverified`; nothing retries it (no retroactive
+  sweep), so a legitimate confirmation can be lost to the race.
+- **Pre-migration parents** have `known=false` and park `receipt_l3_parent` permanently.
+- **Status-check transience.** A status read that fails parks permanently; a transient
+  daemon hiccup therefore turns into a park, not a retry. Only the recovery path retries.
+- **Outage.** A daemon outage delays reconciliation and export; the row waits in
+  `RECONCILING` with alerts, and the evidence to resolve it is preserved.
+- **Pair evidence** is only visible on the peer; this node reports `unverified`.
 - **Trust in the local daemon.** The parent check trusts the local outbox read; a
-  compromised daemon is out of scope for the responder, as in §4.8.
+  compromised daemon is out of scope, as in §4.8.
 
 ---
 ## 4. ARCH-342: L3 reference-only enforcement
@@ -1422,7 +1386,11 @@ before the journal insert, for every message.
   **not** completed: the row is journalled `PARKED`, reason `scan_refused`, empty
   body, no ack, no complete, with the same audit event and alert. A refusal is still a
   terminal state on the wire, and D2 only ever completes through the receipt route
-  (§3.6.4). The human path keeps `rejected`;
+  (§3.6.4). **This routing is independent of D2's mode**: it applies with
+  `A2A_RECEIPT_AUTOCLOSE=off` too, because a secret-scan refusal is not a receipt
+  decision and revision 11's completion of it was the unsafe branch. It narrows
+  revision 11 for non-human rows only, and S7's tests carry the change (§6.2a). The
+  human path keeps `rejected`;
 - an **L3 shape error** on a human row keeps its own route (§4.3, `rejected` with the
   fixed reason); the D2 ladder never runs for it, because the sender is human;
 - exit 4: journal the text, no answer, ack, state DONE (an ack is not a secret) —
@@ -1480,20 +1448,21 @@ ts, event (l3_reference_accepted | l3_payload_forbidden |
            inbound_secret_refused | receipt_autoclose),
 msg_id, from, from_agent, requester, to, data_class, request_id, operation,
 ref_id (HMAC(handle), keyed by the node audit key), approval_id, approval_status,
-outcome, reason (fixed enum),
-carrier, parent_msg_id, guard_rule (receipt_autoclose only)
+outcome, reason (fixed enum), kind, carrier, parent_msg_id, guard_rule
 ```
+The last four are `receipt_autoclose` only; every other event leaves them empty.
 
-`receipt_autoclose` carries only `msg_id`, the peer/agent, `kind` (the envelope kind,
-`msg.text`), `carrier` (`marker` or `literal`), `parent_msg_id` and `guard_rule`; it is
-exported from the intent row written with the decision and retried by
-`maintenance()` until it lands (§3.6.3, §3.6.6). The `reason` enum gains the D2 park
-codes, all fixed strings with no interpolated value: `non-human sender`,
-`scan_refused`, `scan_unevaluable`, `receipt_sender_unverified`,
+`receipt_autoclose` carries only `msg_id`, `from`, `from_agent`, `kind` (the envelope
+kind, `msg.text`), `carrier` (`marker` or `literal`), `parent_msg_id` and `guard_rule`,
+all read from the intent row so a retried export writes the same values; it is exported
+from that row and re-exported by `maintenance()` until it lands (§3.6.3, §3.6.6). The
+`reason` enum gains the D2 park codes, all fixed strings with no interpolated value:
+`non-human sender`, `scan_refused`, `scan_unevaluable`, `receipt_sender_unverified`,
 `receipt_shape_invalid`, `receipt_link_unverified`, `receipt_l3_parent`,
 `receipt_duplicate_parent`, `receipt_guard_allow`, `receipt_guard_rule`,
-`receipt_guard_unevaluable`, `receipt_budget`, `receipt_recovery_ambiguous`,
-`receipt_autoclose_off`.
+`receipt_guard_unevaluable`, `receipt_budget`, `receipt_classify_error`,
+`receipt_autoclose_off`, `receipt_autoclose_policy`, and the non-terminal
+`receipt_recovery_pending` carried by a `RECONCILING` row.
 
 On refusal events the body-derived fields (`request_id`, `ref_id`, `approval_id`,
 `approval_status`) are omitted; only `reason` and the peer/agent/event are written,
@@ -1594,9 +1563,24 @@ Future sequence after a passed gate:
    accounts), workers one at a time, keeper host last. No two nodes in one window;
    one live peer stays on the previous build.
 
+Rollout of D2, once released, is a two-step configuration change per node, in this
+order, because the feature is inert without both:
+1. declare the node/agent pairs in `A2A_AGENT_NODES` (the map ships empty); until a
+   pair is declared, a receipt from that sender parks `receipt_sender_unverified`;
+2. set `A2A_RECEIPT_AUTOCLOSE` (`marker` by default; `off` is the rollback value) and
+   **restart the responder** — the responder reads its environment once, so there is no
+   other way to apply or withdraw the mode.
+
 Rollback per node:
 - binary: `a2a.bak-<UTC>`, service restart.
-- responder: stop → delivery-only; messages stay AVAILABLE (A10).
+- responder: stop → delivery-only; messages stay AVAILABLE (A10). Setting
+  `A2A_RECEIPT_AUTOCLOSE=off` and restarting is the narrower rollback: only D2 stops.
+- **D2 rollback:** set `off`, restart. A decision already made is reconciled by the
+  claim probe (§3.6.7): proven acked → completed, not taken → parked
+  `receipt_autoclose_off`, unproven → `RECONCILING` with an alert. Removing a declared
+  pair or narrowing the mode has the same effect on a pre-ack decision
+  (`receipt_autoclose_policy`). Already closed rows stay closed; the migration columns
+  stay in place and are ignored by an older responder.
 - **L3 quiesce, then drain:** (1) remove the node from every sender's
   `A2A_L3_RECEIVERS` and wait until each sender's outbox has no message with
   either L3 marker type addressed to it; (2) drain the node's inbox of L3 rows for
@@ -1638,20 +1622,20 @@ Rollback per node:
 | bench harness (relay, tokens, per-sink seeding) | `tools/responder/bench/` | 1.0 |
 | A1–A11 + mutation + evidence (A11 cases from S9b) | `docs/design/evidence/…` | 0.9 |
 
-### 6.2a ARCH-341 addendum D2 — 1.5 d
+### 6.2a ARCH-341 addendum D2 — 2.1 d
 
 | Work | Files | Effort |
 |---|---|---|
-| ladder steps 1–9, carrier tags, guard gate, journal columns, budget reservation, recovery and export intent, ack/complete | `tools/responder/a2a_responder.py` | 0.5 |
-| outbox class: `OutRecord.ContentType` + `ContentTypeKnown`, additive migration, write in `apiSend`, read in `GetOut`/`StatusOf`, `Status` fields, Go test | `internal/store/store.go`, `internal/daemon/local.go`, `internal/localapi/localapi.go` | 0.3 |
-| unit tests: ladder refusals, six crash windows, ambiguous recovery, replay, duplicate parent, budget across restart | `test_a2a_responder.py`, an `opview` test | 0.3 |
-| A11 bench cases 1–21 (S9b, with the S8 harness) | `tools/responder/bench/` | 0.3 |
-| `autoclosed` status field, watchdog set check, four alerts and two caps | `a2a_responder_cli.py`; `deploy/responder-watchdog.md` (query, thresholds; no new script) | 0.1 |
+| ladder 1–9, reconciliation state machine, strict guard parser, budget reservation, unique index, export and retry, `A2A_AGENT_NODES` loader | `tools/responder/a2a_responder.py` | 0.7 |
+| outbox **wire** class: two fields, migration, partial unique index, write at the envelope builder, read in `GetOut`/`StatusOf`, `Status` fields, store test, promoted-reply daemon test, receipt-filter `opview` test (plus `commands.go` if `status` re-marshals) | `internal/store/store.go`, `internal/daemon/local.go`, `internal/localapi/localapi.go`, `internal/opview`, Go tests | 0.4 |
+| unit tests: ladder, six crash windows, expiry and outage (RECONCILING), replay, duplicate parent under concurrency, budget across a restart, policy revalidation on rollback | `tools/responder/test_a2a_responder.py` | 0.4 |
+| A11 cases 1–21 with sub-cases (25 fixtures), S9b, with the S8 harness | `tools/responder/bench/` | 0.4 |
+| `verify-receipts` + `autoclosed`, watchdog query and thresholds, env example, and the S7 test updates for the non-human scan-park change | `a2a_responder_cli.py`, `deploy/responder-watchdog.md`, `deploy/responder.env.example`, S7 tests | 0.2 |
 
-1.5 d, up from 0.9 in revision 12. The growth is the outbox class (a store field, a
-migration and a send-path write: without it the L3 veto would be a guess), the
-ambiguous-recovery path, the reserved budget and the intent-row export. Still no
-protocol change, no envelope change, no change to send behaviour, no new tool.
+2.1 d, up from 1.5 in revision 15. The growth is the reconciliation state (a park is no
+longer allowed on absent evidence), the wire-class write with its Go tests, the unique
+index, and the S7 test updates the non-human scan routing forces. Still no protocol
+change, no envelope change, no change to send behaviour for human senders, no new tool.
 
 ### 6.3 ARCH-342 — 4.4 d
 
@@ -1661,24 +1645,24 @@ protocol change, no envelope change, no change to send behaviour, no new tool.
 | completion vocabulary | `internal/daemon/local.go` | 0.2 |
 | CLI + blob refusal | `internal/cli` | 0.4 |
 | `internal/l3scan` + shared fixtures + `scripts/rollback-l3-drain.sh` | Go/Python | 0.4 |
-| inbound scan + responder hygiene | `tools/responder/a2a_responder.py` | 0.9 |
+| inbound scan + responder hygiene (the non-human scan-park routing is counted in §6.2a) | `tools/responder/a2a_responder.py` | 0.9 |
 | memory L3 mode + exit 6 + HMAC ref id | `tools/memory/a2a_mem.py` | 0.5 |
 | SPEC exit-code row `8 POLICY_REFUSED` for **both** L3 codes | `docs/SPEC.md` §9 exit-code table | 0.1 |
 | tests 1–19 + per-sink controls | Go and Python tests | 0.7 |
 
-Total **13.9 engineering days** (12.4 for ARCH-340/341/342 plus 1.5 for D2), plus
-the review rounds already run and a 48 h soak after the gate. Calendar: about 3
-weeks, excluding the freeze.
+Total **14.5 engineering days** (12.4 for ARCH-340/341/342 plus 2.1 for D2), plus the
+review rounds already run and a 48 h soak after the gate. Calendar: about 3 weeks,
+excluding the freeze.
 
 ### 6.4 Parallel vs serial
 
 - Parallel: 341a tests, 340a identity, 342a send (different files/functions); **D2
   implementation (S9a) with S3 and S4** once S1 has landed (shared `local.go`) and
   S7's `receive()` change is in.
-- Serial: 342a → 340d; D1 → A2/A3; S1 → S9a (file overlap on `StatusOf`, not the
-  L3 veto); S7's `receive()` → S9a (same function and state machine); S9a → S8 (the
-  bench needs the code); S9b inside S8 (the harness owns the bench); 341c → gate;
-  gate → rollout.
+- Serial: 342a → 340d; D1 → A2/A3; S1 → S9a (the wire class is S1's classifier output,
+  a semantic dependency); S7's `receive()` → S9a (same function and state machine) and
+  S9a carries S7's test updates for the non-human scan park; S9a → S8 (the bench needs
+  the code); S9b inside S8 (the harness owns the bench); 341c → gate; gate → rollout.
 - Shared: `internal/daemon/local.go`, `internal/cli/commands.go`,
   `tools/responder/a2a_responder.py`, `tools/responder/test_a2a_responder.py`. One
   implementer or explicit sequencing.
@@ -1700,19 +1684,20 @@ weeks, excluding the freeze.
    drives, S7 completes it.
 8. **S8** 341c bench/A1–A11/mutation/evidence, with S9b's A11 cases; gate review.
 9. **S9a = D2 implementation** (§3.6): the ladder, carrier tags, guard gate, journal
-   columns, budget reservation, recovery and export intent, ack/complete, unit tests,
-   the outbox class field with its migration, and the Go invariant (case 22). Runs in
-   parallel with S3/S4 once **S1 has landed** (shared `internal/daemon/local.go`) and
-   **S7's `receive()` change is in**; before S8 so the bench has the code. **S9b = A11
-   bench cases 1–21**, authored with the S8 harness and run in the gate bundle. No
-   protocol change, no change to send behaviour, no `a2a_mem.py` change.
+   columns, reconciliation state, budget reservation, export intent, ack/complete, unit
+   tests, the outbox wire-class field with its migration and unique index, and the Go
+   invariant (case 22). Runs in parallel with S3/S4 once **S1 has landed** (the stored
+   class must be S1's wire class) and **S7's `receive()` change is in**; before S8 so the
+   bench has the code. **S9b = A11 cases 1–21 with their sub-cases (25 fixtures)**,
+   authored with the S8 harness and run in the gate bundle. No protocol change, no change
+   to send behaviour for human senders, no `a2a_mem.py` change.
 
 ---
 
 ## 7. Decision record and open questions
 
 Q1, Q2 and Q6 are **decided by Captain** and are normative for implementation.
-Q3–Q5, Q7 and Q8 remain design recommendations, as noted.
+Q3–Q5, Q7, Q8 and Q9 remain design recommendations, as noted.
 
 **Q1 — A5 turn cap: DECIDED, cap = 3.** Turns 1–3 are answered; the fourth turn is
 silent. The change lands in S7 and A5 certifies the **deployed** value: a candidate
@@ -1760,10 +1745,11 @@ The operator has replaced the text acknowledgement with a receipt ack; that remo
 the source, but it is a habit, not a control, so the design does not depend on it.
 **The open question for Captain:** leave the literal arm off by default
 (recommended), or enable `marker+literal`. Either answer changes the mode table in
-§3.6.2, the default named in §3.6.7 and §3.6.10, and this entry — nothing else; A11
-case 1 runs the close under both modes and with the value unset, so no fixture
-changes. This is the only D2 item still open; everything else in §3.6 is stated as
-design, not as a choice.
+§3.6.2, the default named in §3.6.7 and §3.6.10, the two sentences in §0.6 and §1.2
+that describe the default, and this entry — nothing else. A11 case 1d is the fixture
+that discriminates the answer (an empty-type `ACK` parks under `marker`, closes under
+`marker+literal`), so no fixture needs rewriting either way. This is the only D2 item
+still open; everything else in §3.6 is stated as design, not as a choice.
 
 ---
 
@@ -1814,16 +1800,33 @@ Rules unchanged: sandbox gates only; inputs are this document plus the ticket
 brief; every finding is accepted, rejected with reason, or deferred with an owner;
 a further round runs for any blocking flaw; implementation waits for Captain.
 
-**Revision 12–15 / D2 review.** Three rounds, each to both lanes, every one
+**Revision 12–16 / D2 review.** Four rounds, each to both lanes, every one
 **CHANGES_REQUIRED** on both sides: round 12 (`7cfb4becc13f`, `366057fc9556`; 10 and 8
 blockers), round 13 (`93638aae5a1a`, `4d5bc4df8cd0`; 8 and 4), round 14
-(`09946b558249`, `e88fbc35bb30`; 4 and 8). Each round found real defects, and revision
-15 is the response to the third: the carrier is now a tagged variant so steps 2 and 4
-cannot disagree, the parent's class is stored on the outbox rather than guessed, the
-sender needs a declared node/agent pair, one close per parent plus a reserved budget
-bounds fresh-ID replays, the receipt pair is joined to the closed message rather than
-the parent, and recovery refuses to act on absence. Per-finding dispositions are in
-`docs/design/a2a-program-v0.1-reviews.md` §13. **No approval is claimed for D2** — a
-round 15 closure pass is the next step, and D2 implementation waits for Captain's
-release like the rest of the design. Q8 (the literal-carrier default) is the one D2
-question still with him.
+(`09946b558249`, `e88fbc35bb30`; 4 and 8), round 15 (`16f0d060cff4`, `417cf0d7f897`;
+9 and 7). Revision 16 is the response to the fourth. The three findings that changed the
+design rather than its wording: a close could park silently after the daemon had already
+acked (now a `RECONCILING` state that waits for evidence and never parks on absence); the
+parent's stored class had to be S1's **wire** class, so D2 has a semantic dependency on
+S1 and not just a shared file; and the non-human scanner refusal had to park
+mode-independently, which **narrows revision 11** for non-human rows and is recorded
+here as the only behaviour change outside D2's own state. Per-finding dispositions are
+in `docs/design/a2a-program-v0.1-reviews.md` §13. **No approval is claimed for D2** — a
+round 16 closure pass is the next step, and D2 implementation waits for Captain's release
+like the rest of the design. Q8 (the literal-carrier default) and Q9 (what a pruned daemon record may do to a
+waiting close) are the two D2 questions still with him.
+
+**Q9 — D2 reconciliation on a pruned daemon record: needs Captain.** The reconciliation
+state (§3.6.3) waits for evidence and never guesses, but the daemon does not keep a
+pruned inbox row forever. If the row is gone before ownership is proven, the close can
+never be proven either way, and the row stays `RECONCILING` with `receipt reconcile
+overdue` until a human resolves it. Two options:
+(a) **wait indefinitely, visibly** (recommended): no relaxation, an alert that stays
+until a human acts, and no silent terminal state;
+(b) **terminal park after n days** (n = 7 suggested): the row leaves `RECONCILING` as
+`PARKED receipt_recovery_unresolved` with an alert, which is a third outcome and relaxes
+the "parked or closed, never neither" rule that both reviewers held the design to.
+Either answer is one paragraph in §3.6.3 and one fixture in case 14; nothing else
+changes. Recommendation (a), because it never manufactures a state the evidence does not
+support.
+

@@ -834,3 +834,69 @@ this round — the missing outbox class and the scanner's `rejected` route.
 Revision 15 is written. Still design only: no production code, node, configuration or
 data directory is touched. A round 15 closure pass is the next step and no approval is
 recorded until it returns clean.
+
+### Round 15 (revision 15) — both CHANGES_REQUIRED
+
+Round 15 sent revision 15 plus the record: Claude Code `16f0d060cff4` (9 blockers),
+Codex `417cf0d7f897` (7 blockers). Both CHANGES_REQUIRED. Revision 16 answers sixteen of
+the seventeen findings by changing the design; the seventeenth needs Captain.
+
+The three that changed the design:
+
+- **A close could park silently after the daemon had acked.** Revision 15 parked
+  `receipt_recovery_ambiguous` after five failed probes, while the peer might already hold
+  a processed receipt — a park contradicting an effect, and a lie in "after the daemon
+  ack it always completes". **Accepted.** The row now enters a non-terminal
+  `RECONCILING` state with an alert, is re-probed every maintenance cycle, completes when
+  ownership is proven, parks only on `NOT_TAKEN` (proof the ack never committed), and
+  never completes on a guess. `ALREADY_COMPLETED` counts only with outcome `done` and
+  detail `receipt_auto_closed`, because another local principal may have completed the
+  row differently.
+- **The stored parent class had to be the class on the wire.** Revision 15 claimed S1 was
+  a file overlap with no semantic dependency; if `apiSend` stored the caller's content
+  type while S1's inheritance promoted the reply to L3, the veto would read "known,
+  non-L3" for an L3 message. **Accepted.** The write moves to the envelope builder,
+  after classification and inheritance; a Go test asserts stored equals wire for a
+  promoted reply; §1.4, §3.6.9 and §6.4 now say plainly that **S9a depends on S1**.
+- **The non-human scanner park is mode-independent and therefore narrows revision 11.**
+  Revision 15 routed non-human exit 3 to `PARKED` without saying whether that held under
+  `off`. **Accepted, and stated as a narrowing**: a secret-scan refusal is not a receipt
+  decision, so it parks under `off` too. S7's tests change for non-human fixtures, the
+  work is in §6.2a, and §9 records it as the only revision-11 behaviour D2 changes.
+
+The mechanical findings, all applied: `known=false` parks `receipt_l3_parent` while a
+missing or wrongly typed class field parks `receipt_link_unverified` (Claude 1, Codex 5);
+a recovered pre-ack decision is re-validated against the current mode, the declared pair
+and the roster before it acks (Claude 4, Codex 2); `parent_msg_id` uniqueness is a partial
+unique index inside the decision transaction, so two carriers with one parent cannot both
+pass a read-then-write (Codex 3); the audit append is synced before `audited=1` and
+`maintenance()` reconciles in both directions (Claude 5, Codex 4); the budget counts with
+an explicit `peer == from` predicate over a persisted `reserved_at` (Codex 3); every A11
+case names its mode, and case 1d (empty-type `ACK`, unset mode) is the default-mode
+discriminator (Claude 8, Codex 5); case 9 requires zero brain calls for the human exit-4
+acknowledgement, matching §4.5 (Codex 5); case 20's L3 row is well-formed so it reaches
+the veto rather than the scanner (Codex 5); case 14 asserts no **new** ack or complete on
+ambiguous evidence, and a claim probe is not an ack (Codex 5); `kind` joins the §4.6
+allow-list and a retried export reads its values from the intent row (Codex 2,
+non-blocking); the alert list is rewritten because "four alerts" did not survive the new
+state (Claude 12); `receipt_classify_error` and the two recovery reasons are in the reason
+set with their own note (Claude 13); the deployment step (declare pairs, then set the mode
+and restart) now exists in §5 (Claude 6); and the estimate is 2.1 d with the file list
+reconciled, including `commands.go`, the `opview` receipt-filter test and the S7 test
+updates (Claude 9, Codex 7).
+
+The watch: revision 15 described a check that could not be run. It is now
+`responder verify-receipts --since <ts> --json`, which does the local set comparison and
+reports `pair_evidence: unverified`, because the receipt pair lands on the peer and this
+node cannot read it. Case 21 runs the command and asserts the missing-event half; the
+missing-pair half is asserted by the peer recorder. A11's summary was trimmed to what the
+fixtures actually assert (Claude 8, Codex 6).
+
+**The one finding not settled by design: daemon-side retention.** Codex asked for a
+claim-bound daemon result that survives inbox expiry, including the committed outcome and
+the receipt-enqueue state. D2 can wait, alert and never guess, but it cannot manufacture
+evidence the daemon has pruned: a row whose daemon record is gone stays `RECONCILING`
+with `receipt reconcile overdue` for as long as the operator leaves it. The choice between
+"wait forever, visibly" and "terminal park after n days" relaxes the two-outcome rule, and
+both reviewers said that relaxation is Captain's to make, not the design's. It is carried
+as **Q9** (§7) and is the second question, with Q8, still open.
