@@ -291,6 +291,9 @@ func TestAmbiguousPrincipalIsAudited(t *testing.T) {
 	if got := totalReceiptRows(b); got != 0 {
 		t.Fatalf("the ambiguous envelope queued %d receipts, want 0", got)
 	}
+	if got := peerMsgsRx(b, a.cfg.NodeID); got != 0 {
+		t.Fatalf("msgs_rx moved to %d after an ambiguous refusal, want 0", got)
+	}
 
 	rawAudit, err := os.ReadFile(filepath.Join(b.dir, "log", "audit.log"))
 	if err != nil {

@@ -147,13 +147,14 @@ class DoctorCLITests(unittest.TestCase):
             self.assertIs(body.get("cron_disabled"), False, body)
 
         with self.subTest("job-unreadable"):
-            # Start from a job that is known disabled, then make the file
-            # unreadable. Deleting the file the previous case left enabled
-            # would let a cached "enabled" answer pass for a read failure.
+            # Start from a job that is known disabled, then make the read fail
+            # for any user, root included: a directory where the file was
+            # makes open() raise EISDIR, which chmod(0) does not do for root.
             self.write_job(False)
             job = self.job_home / "jobs.json"
-            job.chmod(0)
-            self.addCleanup(job.chmod, 0o600)
+            job.unlink()
+            job.mkdir()
+            self.addCleanup(lambda: job.rmdir() if job.is_dir() else None)
             code, body = self.doctor()
             self.assertEqual(code, 1, body)
             self.assertIs(body.get("cron_disabled"), False, body)
@@ -169,7 +170,8 @@ class DoctorCLITests(unittest.TestCase):
             self.assertEqual(proc.stdout.strip(), "", proc.stdout)
 
         with self.subTest("job-invalid-json"):
-            job.chmod(0o600)
+            if job.is_dir():
+                job.rmdir()
             job.write_text("{not json", encoding="utf-8")
             code, body = self.doctor()
             self.assertEqual(code, 1, body)

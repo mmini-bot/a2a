@@ -160,11 +160,15 @@ func TestStatusIdemIsScopedToTheBearer(t *testing.T) {
 	// the propagation check on top of the handler's own 403 below.
 	t.Run("no-existence-oracle", func(t *testing.T) {
 		// Same bearer on both sides: a non-operator must not be able to tell
-		// "exists but not yours" from "does not exist".
+		// "exists but not yours" from "does not exist". Both must be missing,
+		// not forbidden, and the answers must match byte for byte.
 		fc, foreign := rawCall(alpha, "idem=key-beta")
 		uc, unknown := rawCall(alpha, "idem=key-nobody-sent")
-		if fc != uc || !bytes.Equal(foreign, unknown) {
-			t.Fatalf("foreign key answers %d %s, unknown answers %d %s", fc, foreign, uc, unknown)
+		if fc != http.StatusNotFound || uc != http.StatusNotFound {
+			t.Fatalf("foreign key answers %d, unknown answers %d, want 404 both", fc, uc)
+		}
+		if !bytes.Equal(foreign, unknown) {
+			t.Fatalf("foreign key answers %s, unknown answers %s", foreign, unknown)
 		}
 	})
 
@@ -211,8 +215,38 @@ func TestStatusIdemIsScopedToTheBearer(t *testing.T) {
 	t.Run("daemon-no-existence-oracle", func(t *testing.T) {
 		fc, foreign := localCall(alpha, "key-beta")
 		uc, unknown := localCall(alpha, "key-nobody-sent")
-		if fc != uc || !bytes.Equal(foreign, unknown) {
-			t.Fatalf("foreign key answers %d %s, unknown answers %d %s", fc, foreign, uc, unknown)
+		if fc != http.StatusOK || uc != http.StatusOK {
+			t.Fatalf("local status answered HTTP %d and %d, want 200 both", fc, uc)
+		}
+		var f, u localapi.IdemStatus
+		if err := json.Unmarshal(foreign, &f); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(unknown, &u); err != nil {
+			t.Fatal(err)
+		}
+		if f.Status != http.StatusNotFound || u.Status != http.StatusNotFound {
+			t.Fatalf("local status: foreign %d, unknown %d, want 404 both", f.Status, u.Status)
+		}
+		if !bytes.Equal(foreign, unknown) {
+			t.Fatalf("foreign key answers %s, unknown answers %s", foreign, unknown)
+		}
+	})
+
+	// A human bearer is refused as a matter of kind, not ownership: the
+	// handler must refuse even a row the human "sent", or a handler that only
+	// checked ownership would pass this surface.
+	t.Run("human-cannot-read-an-own-row", func(t *testing.T) {
+		own := func(*http.Request, localapi.ResponderIdentity, string, string) (localapi.ResponderStatusRow, error) {
+			return localapi.ResponderStatusRow{ID: "out-mark", Sender: "mark",
+				SenderNode: b.cfg.NodeID, ReplyTo: "in-out-mark"}, nil
+		}
+		req := httptest.NewRequest(http.MethodGet, "/status?idem=key-mark", nil)
+		req.Header.Set("Authorization", "Bearer "+human)
+		rec := httptest.NewRecorder()
+		localapi.ResponderStatus(auth, own)(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("a human bearer on its own row: HTTP %d (%s), want 403", rec.Code, rec.Body.String())
 		}
 	})
 

@@ -43,6 +43,15 @@ func putTakenRow(t *testing.T, b *reachNode, id, takenBy, takenClaim string) {
 	}
 }
 
+// totalReceipts counts every queued receipt, whichever message it names.
+func totalReceipts(n *reachNode) int {
+	count := 0
+	for range n.st.ListOut(func(o *store.OutRecord) bool { return o.IsReceipt }) {
+		count++
+	}
+	return count
+}
+
 func receiptRowsFor(n *reachNode, msgID string) int {
 	count := 0
 	for range n.st.ListOut(func(o *store.OutRecord) bool {
@@ -89,17 +98,19 @@ func TestCompletePreClaimTakenRow(t *testing.T) {
 
 	t.Run("foreign-owner-is-refused", func(t *testing.T) {
 		putTakenRow(t, b, "m-preclaim-foreign", "other-agent", "")
+		beforeReceipts := totalReceipts(b)
 		rec := claimTestPost(t, b, tok, "/local/v1/complete",
 			`{"msg_id":"m-preclaim-foreign","outcome":"done","claim_id":"`+claim+`"}`)
 		if rec.Code != http.StatusConflict || claimTestCode(t, rec) != "CONFLICT" {
 			t.Fatalf("foreign TAKEN row: HTTP %d code %q (%s), want 409 CONFLICT",
 				rec.Code, claimTestCode(t, rec), rec.Body.String())
 		}
-		if got := receiptRowsFor(b, "m-preclaim-foreign"); got != 0 {
-			t.Fatalf("foreign TAKEN row queued %d receipts, want 0", got)
+		if got := totalReceipts(b); got != beforeReceipts {
+			t.Fatalf("foreign TAKEN row queued %d receipts, want 0", got-beforeReceipts)
 		}
 		row, _ := b.st.FindIn("m-preclaim-foreign")
-		if row == nil || row.State != envelope.RxTaken || row.TakenBy != "other-agent" || row.Outcome != "" {
+		if row == nil || row.State != envelope.RxTaken || row.TakenBy != "other-agent" ||
+			row.TakenClaim != "" || row.Outcome != "" {
 			t.Fatalf("a refused complete changed the foreign row: %+v", row)
 		}
 	})
@@ -110,14 +121,15 @@ func TestCompletePreClaimTakenRow(t *testing.T) {
 		const held = "00000000-0000-4000-a000-000000000401"
 		const presented = "00000000-0000-4000-a000-000000000402"
 		putTakenRow(t, b, "m-preclaim-wrong-claim", "responder", held)
+		beforeReceipts := totalReceipts(b)
 		rec := claimTestPost(t, b, tok, "/local/v1/complete",
 			`{"msg_id":"m-preclaim-wrong-claim","outcome":"done","claim_id":"`+presented+`"}`)
 		if rec.Code != http.StatusConflict || claimTestCode(t, rec) != "CONFLICT" {
 			t.Fatalf("wrong claim: HTTP %d code %q (%s), want 409 CONFLICT",
 				rec.Code, claimTestCode(t, rec), rec.Body.String())
 		}
-		if got := receiptRowsFor(b, "m-preclaim-wrong-claim"); got != 0 {
-			t.Fatalf("wrong claim queued %d receipts, want 0", got)
+		if got := totalReceipts(b); got != beforeReceipts {
+			t.Fatalf("wrong claim queued %d receipts, want 0", got-beforeReceipts)
 		}
 		row, _ := b.st.FindIn("m-preclaim-wrong-claim")
 		if row == nil || row.State != envelope.RxTaken || row.TakenBy != "responder" ||
@@ -127,19 +139,26 @@ func TestCompletePreClaimTakenRow(t *testing.T) {
 	})
 
 	t.Run("second-complete-is-idempotent", func(t *testing.T) {
-		before := receiptRowsFor(b, id)
+		before := totalReceipts(b)
+		first, _ := b.st.FindIn(id)
+		if first == nil {
+			t.Fatal("the first complete left no row")
+		}
 		rec := claimTestPost(t, b, tok, "/local/v1/complete",
-			`{"msg_id":"`+id+`","outcome":"done","text":"answered","claim_id":"`+claim+`"}`)
+			`{"msg_id":"`+id+`","outcome":"failed","text":"a different answer","claim_id":"`+claim+`"}`)
 		if rec.Code != http.StatusConflict || claimTestCode(t, rec) != "ALREADY_COMPLETED" {
 			t.Fatalf("second complete: HTTP %d code %q (%s), want 409 ALREADY_COMPLETED",
 				rec.Code, claimTestCode(t, rec), rec.Body.String())
 		}
-		if got := receiptRowsFor(b, id); got != before {
+		if got := totalReceipts(b); got != before {
 			t.Fatalf("second complete queued another receipt (%d -> %d)", before, got)
 		}
+		// Not just the state: a retry that rewrote the answer would also have
+		// changed what the sender was told.
 		row, _ := b.st.FindIn(id)
-		if row == nil || row.State != envelope.RxCompleted {
-			t.Fatalf("second complete changed the row: %+v", row)
+		if row == nil || row.State != envelope.RxCompleted || row.Outcome != first.Outcome ||
+			row.OutcomeDetail != first.OutcomeDetail || row.OutcomeAt != first.OutcomeAt {
+			t.Fatalf("second complete changed the row:\n first %+v\n then  %+v", first, row)
 		}
 	})
 }

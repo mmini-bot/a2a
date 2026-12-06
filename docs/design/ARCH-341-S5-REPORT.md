@@ -86,7 +86,7 @@ rather than hidden.
 ## 3. Production defects exposed (not fixed, not weakened)
 
 ### D1 — G2: the refusal audit omits the key id
-Test: `TestAmbiguousPrincipalIsAudited` (`principal_test.go:304`).
+Test: `TestAmbiguousPrincipalIsAudited` (`principal_test.go:322`).
 Expected (design §3.2 G2): audit record with peer, key id, reason.
 Actual: `{"side":"receiver","event":"rejected","msg_id":…,"peer":"a","reason":"ambiguous_principal"}`.
 `sync.go:586-590` adds `key_id` only for the undeliverable case (`v.keyID`),
@@ -98,7 +98,7 @@ verdict for signature refusals. Not applied.
 
 ### D2 — G3: a second complete answers CONFLICT, not ALREADY_COMPLETED
 Test: `TestCompletePreClaimTakenRow/second-complete-is-idempotent`
-(`claim_test.go:124`).
+(`claim_test.go:150`).
 Expected (design §3.2 G3): 409 `ALREADY_COMPLETED`, no second receipt.
 Actual: 409 `CONFLICT` `"message … is COMPLETED, not TAKEN"` (`local.go:912-915`).
 Impact: `a2a_responder.py:350-356` completes on `ALREADY_COMPLETED` and parks any
@@ -109,7 +109,7 @@ Suggested fix: answer `ALREADY_COMPLETED` when the row is already COMPLETED and
 the presented claim matches (or the row is the caller's). Not applied.
 
 ### D3 — G4b: the receive path accepts an oversized inline payload
-Test: `TestMalformedEnvelopeCorpus/oversized-body` (`gap4_test.go:362`).
+Test: `TestMalformedEnvelopeCorpus/oversized-body` (`gap4_test.go:404`).
 Expected (design §3.2 G4b): `malformed_envelope` or a size refusal.
 Actual: `accepted`. `MaxInlinePayload` (256 KiB, SPEC §5) is enforced on send
 (`local.go:403`) and the sync body limit is 32 MiB, but `validateInbound` never
@@ -220,6 +220,28 @@ Both reviewers rejected again, with mostly new points; all were adopted.
   G2 row says "no row"; requiring the dedupe row would assert the opposite. The
   test requires any stored row to be `Rejected` and the store to hold no
   non-rejected row, which is the strongest reading consistent with the design.
+
+### Round 3
+
+Again both rejected, converging on the same small set; all adopted.
+
+- **Claude 1 / Codex 1**: the oracle equality did not require 404, so a handler
+  answering 403 or 200 to every miss of a non-operator would pass. Fixed: both
+  alpha answers must be 404 on both surfaces, and byte-identical.
+- **Claude 2**: the human row asked for the operator's row, which an
+  ownership-only check would also deny. Fixed: a separate subtest hands the
+  handler a row the human sent and still requires 403.
+- **Claude 3**: G3 receipt checks filtered on `ReceiptFor`. Fixed: every check
+  uses the whole queue as a delta, the retry compares outcome, detail and
+  timestamp against the pre-retry row, and the foreign refusal requires
+  `TakenClaim` to stay empty.
+- **Claude 4**: G2 had no receive-counter assertion. Fixed: `msgs_rx` must not
+  move on the ambiguous refusal.
+- **Claude 5 / Codex non-blocker**: `chmod(0)` does not stop root reading the
+  job file. Fixed: a directory is placed at `jobs.json`, so `open()` raises
+  `EISDIR` for any user.
+- **Claude non-blocker**: the report's file:line references were stale; they now
+  point at the current lines.
 
 ## 7. Limits of this slice
 
