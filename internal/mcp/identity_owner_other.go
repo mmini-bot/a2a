@@ -12,3 +12,6 @@ import (
 func ownedByCurrentUser(path string, info os.FileInfo) error {
 	return fmt.Errorf("token file %s: this platform cannot report a file owner, so a bearer's ownership cannot be verified", path)
 }
+
+// openNonBlock is a Unix flag; this platform has no equivalent.
+const openNonBlock = 0

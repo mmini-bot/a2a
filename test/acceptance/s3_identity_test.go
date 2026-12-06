@@ -21,6 +21,9 @@ import (
 
 func TestBenchOperatorTokenGate(t *testing.T) {
 	if os.Geteuid() == 0 {
+		if os.Getenv("A2A_REQUIRE_MCP_ACCEPTANCE") != "" {
+			t.Fatal("the operator-token gate is a non-root check, and A2A_REQUIRE_MCP_ACCEPTANCE is set")
+		}
 		t.Skip("the operator-token gate is a non-root check: root can open the file whatever its mode")
 	}
 	bench := NewLocalBench(t, PairOptions{MCPAgent: true})
@@ -76,6 +79,9 @@ func TestBenchOperatorTokenGate(t *testing.T) {
 // rather than inferred.
 func TestBenchStartupRefusals(t *testing.T) {
 	if os.Geteuid() == 0 {
+		if os.Getenv("A2A_REQUIRE_MCP_ACCEPTANCE") != "" {
+			t.Fatal("the operator-token gate is a non-root check, and A2A_REQUIRE_MCP_ACCEPTANCE is set")
+		}
 		t.Skip("the operator-token gate is a non-root check: root can open the file whatever its mode")
 	}
 	bench := NewLocalBench(t, PairOptions{MCPAgent: true})

@@ -45,6 +45,16 @@ type fakeNode struct {
 	lastAuth string
 }
 
+// requireOrSkip skips a property this host cannot exercise - unless the runner
+// says it must, in which case the gap is a failure, not a green build.
+func requireOrSkip(t *testing.T, why string) {
+	t.Helper()
+	if os.Getenv("A2A_REQUIRE_MCP_ACCEPTANCE") != "" {
+		t.Fatalf("%s (A2A_REQUIRE_MCP_ACCEPTANCE is set)", why)
+	}
+	t.Skip(why)
+}
+
 func newFakeNode(t *testing.T) (*fakeNode, Options) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -52,7 +62,7 @@ func newFakeNode(t *testing.T) (*fakeNode, Options) {
 		// bearer, and a mode-000 operator token this account cannot open.
 		// os.Chmod on Windows sets none of those, so these tests would be
 		// asserting on a mode the platform does not have.
-		t.Skip("the identity tests use POSIX file modes; run them on Unix")
+		requireOrSkip(t, "the identity tests use POSIX file modes; run them on Unix")
 	}
 	token := fixturePrincipal + ":" + strings.Repeat("a", 40)
 	f := &fakeNode{
@@ -90,7 +100,7 @@ func newFakeNode(t *testing.T) (*fakeNode, Options) {
 	// test there; say so instead of failing every start-up.
 	if fh, err := os.Open(opToken); err == nil {
 		fh.Close()
-		t.Skip("this account can read mode 000 (running as root?): the operator-token gate is a non-root check")
+		requireOrSkip(t, "this account can read mode 000 (root?): the operator-token gate is a non-root check")
 	}
 	tokenPath := filepath.Join(dir, "mcp.token")
 	if err := os.WriteFile(tokenPath, []byte(token+"\n"), 0o600); err != nil {

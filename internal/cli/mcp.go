@@ -57,10 +57,19 @@ func runMcp(args []string, stdout, stderr io.Writer) error {
 	return oneLine(err)
 }
 
-// oneLine folds a message onto one line.
+// oneLine folds a message onto one line. It keeps the original error for
+// errors.Is/As: the CLI decides the exit code from the error, not the text.
 func oneLine(err error) error {
 	if err == nil {
 		return nil
 	}
-	return errors.New(strings.Join(strings.Fields(strings.ReplaceAll(err.Error(), "\n", " ")), " "))
+	return oneLineError{msg: strings.Join(strings.Fields(err.Error()), " "), err: err}
 }
+
+type oneLineError struct {
+	msg string
+	err error
+}
+
+func (e oneLineError) Error() string { return e.msg }
+func (e oneLineError) Unwrap() error { return e.err }

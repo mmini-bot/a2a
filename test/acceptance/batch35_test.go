@@ -75,6 +75,9 @@ func startMCP(t *testing.T, name string, h *Host) *mcpServer {
 	// instead of failing every MCP test on such a host.
 	if fh, err := os.Open(filepath.Join(h.Dir, "run", "api.token")); err == nil {
 		fh.Close()
+		if os.Getenv("A2A_REQUIRE_MCP_ACCEPTANCE") != "" {
+			t.Fatalf("this account can read mode 000: the MCP identity tests need a non-root bench, and A2A_REQUIRE_MCP_ACCEPTANCE is set")
+		}
 		t.Skip("this account can read mode 000 (root?): the MCP identity tests need a non-root bench")
 	}
 	cmd := exec.Command(binPath, "mcp", "--data-dir", h.Dir, "--token-file", h.MCPToken, "--principal", h.MCPPrincipal)

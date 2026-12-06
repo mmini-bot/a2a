@@ -100,10 +100,21 @@ func readTokenFile(path string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", errors.New("--token-file is required: it names the bearer this server speaks with")
 	}
-	f, err := os.Open(path)
+	// O_NONBLOCK so a FIFO or a device at this path is refused by the type
+	// check below instead of blocking start-up until a writer appears.
+	f, err := os.OpenFile(path, os.O_RDONLY|openNonBlock, 0)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", fmt.Errorf("token file %s does not exist", path)
+		}
+		if errors.Is(err, fs.ErrPermission) {
+			// A mode the account cannot open is still a mode the operator can
+			// be told about; the stat is only for the message.
+			if st, serr := os.Stat(path); serr == nil && st.Mode().IsRegular() {
+				if m := st.Mode().Perm(); m != 0o400 && m != 0o600 {
+					return "", fmt.Errorf("token file %s has mode %04o: a bearer must be mode 0400 or 0600, so group and other cannot read it", path, m)
+				}
+			}
 		}
 		return "", fmt.Errorf("token file %s: %v", path, err)
 	}
@@ -128,7 +139,8 @@ func readTokenFile(path string) (string, error) {
 	} else if mode != 0o400 && mode != 0o600 {
 		return "", fmt.Errorf("token file %s has mode %04o: a bearer must be mode 0400 or 0600, so group and other cannot read it", path, mode)
 	}
-	b, err := io.ReadAll(f)
+	// A bearer is one short line; anything larger is not a bearer file.
+	b, err := io.ReadAll(io.LimitReader(f, 8<<10))
 	if err != nil {
 		return "", fmt.Errorf("token file %s cannot be read: %v", path, err)
 	}

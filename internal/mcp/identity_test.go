@@ -39,15 +39,29 @@ import (
 func startError(t *testing.T, opts Options) (string, error) {
 	t.Helper()
 	var out bytes.Buffer
-	// The input is a frame that would draw an answer if it were read. A
-	// refusal that leaves stdout empty is evidence the server never read
-	// stdin, not merely evidence that EOF produced nothing.
-	frame := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` + "\n"
-	err := Serve(strings.NewReader(frame), &out, opts)
+	// The input is a frame that would draw an answer if it were read, and the
+	// reader counts. Empty stdout alone cannot tell "refused before reading"
+	// from "read, then refused": zero reads can.
+	in := &countingReader{r: strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}` + "\n")}
+	err := Serve(in, &out, opts)
 	if err == nil {
 		t.Fatalf("the server started; want a start-up refusal")
 	}
+	if in.n != 0 {
+		t.Fatalf("the refused start-up read %d time(s) from stdin; identity is checked before the first frame", in.n)
+	}
 	return out.String(), err
+}
+
+// countingReader records how often the server touched its input.
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	c.n++
+	return c.r.Read(p)
 }
 
 func TestStartupFailsWithoutTokenOrPrincipal(t *testing.T) {
@@ -240,6 +254,19 @@ func TestStartupFailsWhenOperatorTokenReadable(t *testing.T) {
 func TestTokenFilePermissionsRefused(t *testing.T) {
 	_, opts := newFakeNode(t)
 
+	// A FIFO at the bearer path must be refused, not opened: a blocking open
+	// of a fifo with no writer is how a start-up hangs instead of failing.
+	fifo := filepath.Join(t.TempDir(), "fifo.token")
+	if err := unixMkfifo(fifo, 0o600); err != nil {
+		t.Skipf("fifos are not available here: %v", err)
+	}
+	if err := os.Chmod(fifo, 0o600); err != nil {
+		t.Fatalf("chmod fifo: %v", err)
+	}
+	if _, err := readTokenFile(fifo); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("a fifo bearer produced %v, want a refusal naming the file type", err)
+	}
+
 	// 0400 is the other accepted mode, and it is accepted: a check that
 	// refused everything but 0600 would pass a test written only against
 	// 0644 and still be wrong.
@@ -405,6 +432,9 @@ func TestInboxDefaultAndAllAndStaleAreScoped(t *testing.T) {
 	if isErr, text := toolOutcome(t, frames[0]); isErr {
 		t.Fatalf("a2a_inbox for the bearer's own agent failed: %s", text)
 	}
+	if f.lastInbox == nil {
+		t.Fatal("a2a_inbox with the bearer's own agent never reached the daemon")
+	}
 	if _, present := f.lastInbox["agent"]; present {
 		t.Fatalf("inbox agent=mcp sent %v, want no agent filter key: the daemon scopes to the bearer", f.lastInbox)
 	}
@@ -479,6 +509,17 @@ func TestForeignMsgIDRefusedForAckCompleteGuard(t *testing.T) {
 			t.Fatalf("guard when the inbox call fails = (isError=%v, %q), want a refusal", isErr, text)
 		}
 	})
+	t.Run("store unreadable", func(t *testing.T) {
+		// No config.json: the fallback itself fails, and "cannot confirm"
+		// stays a refusal rather than becoming ALLOW.
+		s := &server{dir: t.TempDir(), token: "held", scope: agenttok.Scope{Kind: agenttok.KindAgent, ID: "scratch/mcp"}, version: "test"}
+		script := fakeHelper(t, "echo ALLOW")
+		t.Setenv("A2A_GUARD_CMD", script)
+		frame := resultFrame(t, s.toolGuard(json.RawMessage(`{"msg_id":"m-anything"}`)))
+		if isErr, text := toolOutcome(t, frame); !isErr || !strings.Contains(text, "NO_DAEMON") {
+			t.Fatalf("guard with the store unreadable = (isError=%v, %q), want NO_DAEMON", isErr, text)
+		}
+	})
 	t.Run("no daemon falls back to the store, still scoped", func(t *testing.T) {
 		// Serve is not used here: it would refuse start-up without a daemon.
 		// The server under test is the one that was running when the daemon
@@ -493,7 +534,21 @@ func TestForeignMsgIDRefusedForAckCompleteGuard(t *testing.T) {
 			t.Fatalf("store.Open: %v", err)
 		}
 		if err := st.WithInbox(func(tx *store.InboxTx) error {
-			return tx.Put(&store.InRecord{From: "a", MsgID: "m-mine", Kind: envelope.KindText, ToAgent: "mcp", State: envelope.RxAvailable, Deadline: time.Now().Add(time.Hour), CreatedAt: ids.Now()})
+			rows := []*store.InRecord{
+				{From: "a", MsgID: "m-mine", Kind: envelope.KindText, ToAgent: "mcp", State: envelope.RxAvailable, Deadline: time.Now().Add(time.Hour), CreatedAt: ids.Now()},
+				// Another agent's row: if the fallback were unscoped, the
+				// guard would run for it. This row is the assertion.
+				{From: "a", MsgID: "m-theirs", Kind: envelope.KindText, ToAgent: "other", State: envelope.RxAvailable, Deadline: time.Now().Add(time.Hour), CreatedAt: ids.Now()},
+				// Own row past ack, only visible with all=1: pins the flag
+				// order of inboxFromFiles(stale, all).
+				{From: "a", MsgID: "m-mine-taken", Kind: envelope.KindText, ToAgent: "mcp", State: envelope.RxTaken, Deadline: time.Now().Add(time.Hour), CreatedAt: ids.Now()},
+			}
+			for _, r := range rows {
+				if err := tx.Put(r); err != nil {
+					return err
+				}
+			}
+			return nil
 		}); err != nil {
 			t.Fatalf("seed inbox: %v", err)
 		}
@@ -503,9 +558,22 @@ func TestForeignMsgIDRefusedForAckCompleteGuard(t *testing.T) {
 		if isErr, text := toolOutcome(t, frame); isErr || text != "ALLOW" {
 			t.Fatalf("guard without a daemon on the bearer's own row = (isError=%v, %q), want ALLOW from the store", isErr, text)
 		}
-		frame = resultFrame(t, s.toolGuard(json.RawMessage(`{"msg_id":"m-other"}`)))
+		// all=1 must include a TAKEN row of the bearer's own; a flipped
+		// flag order would hide it and refuse here.
+		frame = resultFrame(t, s.toolGuard(json.RawMessage(`{"msg_id":"m-mine-taken"}`)))
+		if isErr, text := toolOutcome(t, frame); isErr || text != "ALLOW" {
+			t.Fatalf("guard on the bearer's taken row = (isError=%v, %q), want ALLOW: the ownership query is all=1", isErr, text)
+		}
+		// Another agent's row: the store is not scoped by itself, so this is
+		// the check that the fallback scopes it.
+		frame = resultFrame(t, s.toolGuard(json.RawMessage(`{"msg_id":"m-theirs"}`)))
 		if isErr, text := toolOutcome(t, frame); !isErr || !strings.Contains(text, "AGENT_SCOPE") {
-			t.Fatalf("guard without a daemon on an unknown row = (isError=%v, %q), want AGENT_SCOPE", isErr, text)
+			t.Fatalf("guard on another agent's row without a daemon = (isError=%v, %q), want AGENT_SCOPE", isErr, text)
+		}
+		// An id nobody has, and a store that cannot be read at all.
+		frame = resultFrame(t, s.toolGuard(json.RawMessage(`{"msg_id":"m-absent"}`)))
+		if isErr, text := toolOutcome(t, frame); !isErr || !strings.Contains(text, "AGENT_SCOPE") {
+			t.Fatalf("guard on an absent id = (isError=%v, %q), want AGENT_SCOPE", isErr, text)
 		}
 	})
 }
@@ -551,17 +619,23 @@ type session struct {
 	t      *testing.T
 	in     *io.PipeWriter
 	frames chan map[string]any
+	done   chan struct{}
 }
 
 func startSession(t *testing.T, opts Options) *session {
 	t.Helper()
 	pr, pw := io.Pipe()
 	outR, outW := io.Pipe()
+	s := &session{t: t, in: pw, frames: make(chan map[string]any, 8), done: make(chan struct{})}
 	go func() {
+		defer close(s.done)
 		err := Serve(pr, outW, opts)
 		outW.CloseWithError(err)
+		// Unblock any writer still waiting on stdin: Serve has stopped
+		// reading, and a blocked Write would hang the test instead of
+		// failing it.
+		pr.CloseWithError(err)
 	}()
-	s := &session{t: t, in: pw, frames: make(chan map[string]any, 8)}
 	go func() {
 		dec := json.NewDecoder(outR)
 		for {
@@ -576,8 +650,8 @@ func startSession(t *testing.T, opts Options) *session {
 	t.Cleanup(func() {
 		pw.Close()
 		pr.Close()
+		<-s.done
 	})
-	// initialize, as a client does before any tool.
 	s.call(0, "", nil)
 	return s
 }
@@ -595,14 +669,19 @@ func (s *session) call(id int, name string, args map[string]any) (isErr bool, te
 	if _, err := io.WriteString(s.in, frame+"\n"); err != nil {
 		s.t.Fatalf("write frame: %v", err)
 	}
-	f, ok := <-s.frames
-	if !ok {
-		s.t.Fatal("the server stopped answering")
-	}
-	if name == "" {
+	select {
+	case f, ok := <-s.frames:
+		if !ok {
+			s.t.Fatal("the server stopped answering")
+		}
+		if name == "" {
+			return false, ""
+		}
+		return toolOutcome(s.t, f)
+	case <-time.After(10 * time.Second):
+		s.t.Fatalf("no answer to %q within 10s", name)
 		return false, ""
 	}
-	return toolOutcome(s.t, f)
 }
 
 // resultFrame turns a toolResult into the frame shape toolOutcome reads, so a
