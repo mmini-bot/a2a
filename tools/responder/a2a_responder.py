@@ -392,6 +392,56 @@ class Responder:
         if failures == 3:
             self.alert("brain failures")
 
+    def memory_history(self, row):
+        """The thread's last turns, through the memory CLI's real subcommands.
+
+        `context` returns this thread's recorded turns; `scan` classifies the
+        joined text before it is put into a prompt. The old code called
+        `history`/`check-text`, which the memory CLI never had: both exited 2 and
+        the responder silently answered without memory (D1). Silence is the
+        defect, so a memory read that fails now alerts instead of degrading into
+        an empty thread. Classification (3 secret, 4 acknowledgement) is traffic,
+        not a fault: the history is simply not used. In practice `context`
+        prefixes every line with `[turn N, peer, date]`, so a stored
+        acknowledgement reads as clean and 4 is rare here; the branch stays
+        because 4 is still a legal verdict from the scanner.
+        """
+        args = ["--msg-id", row["id"], "--limit", "6", "--data-dir", self.c["A2A_DATA_DIR"]]
+        if self.c.get("A2A_MEM_DB"):
+            args += ["--db", self.c["A2A_MEM_DB"]]
+        rc, output = self.io.mem("context", *args)
+        if rc != 0:
+            self.alert("memory context failed", row["id"])
+            return ""
+        if not output.strip():
+            return ""
+        # The prompt carries the tail of what context returned, clipped at 4000
+        # characters. The scan sees that same string, and the whole output when
+        # the clip drops anything: a shape cut by the clip must not survive, and
+        # a shape cut by a line-based split must not either, so the text is never
+        # re-split and re-joined.
+        text = output[-4000:]
+        rc, detail = self.io.mem("scan", "--text-file", "-", text=output)
+        if rc == 0 and text != output:
+            rc, detail = self.io.mem("scan", "--text-file", "-", text=text)
+        if rc == 0:
+            return text
+        if rc not in (3, 4):
+            self.alert("scan unevaluable", row["id"])
+        else:
+            # Not a fault, but not invisible either: a stored turn carries a
+            # credential shape (3) or the whole history reads as an
+            # acknowledgement (4). The thread answers without memory until the
+            # turn ages out; the journal names the pattern where there is one,
+            # with the CLI's `secret: <name>` prefix stripped so the entry does
+            # not depend on how the scanner words its output.
+            detail = detail.strip()
+            if detail.startswith("secret:"):
+                detail = detail[len("secret:"):].strip()
+            self.audit("history_dropped", row["id"],
+                       (detail or ("secret" if rc == 3 else "acknowledgement"))[:80])
+        return ""
+
     def think(self, row):
         if not row["admitted"]:
             return self.finish(row, "rejected", row["reason"], alert=True)
@@ -407,16 +457,7 @@ class Responder:
             return self.finish(row, "failed", "brain breaker open", alert=True)
         if not self.guard(row, row["body"]):
             return
-        rc, output = self.io.mem("history", "--thread", row["thread"], "--sender", row["sender"])
-        try:
-            turns = json.loads(output) if not rc else []
-            history = "\n".join(turns[-3:])[-4000:]
-        except (ValueError, TypeError):
-            history = ""
-        rc, _ = self.io.mem("check-text", "--text-file", "-", "--sender", row["sender"],
-                            "--json", text=history)
-        if rc:
-            history = ""
+        history = self.memory_history(row)
         prompt = (f"SYSTEM: {POLICY}\nUSER: {row['sender']}\nTHREAD (most recent last):\n"
                   f"{history}\nMESSAGE:\n{row['body']}")
         if not self.guard(row, prompt):

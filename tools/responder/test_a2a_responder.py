@@ -1,18 +1,48 @@
+import argparse
 import json
 import os
+import sqlite3
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 
-from a2a_responder import Responder, config
+HERE = Path(__file__).resolve().parent
+if str(HERE.parent / "memory") not in sys.path:
+    sys.path.insert(0, str(HERE.parent / "memory"))
+
+from a2a_mem import build_parser  # noqa: E402
+from a2a_responder import IO, Responder, config  # noqa: E402
+
+
+def real_subcommands():
+    """The subcommands the memory CLI actually defines.
+
+    The responder's tests are only worth anything if the double answers the same
+    interface the deployed tool has. D1 hid for a week because a fake implemented
+    `history` and `check-text`, which a2a_mem never had; this function is what
+    makes that impossible to repeat.
+    """
+    for action in build_parser()._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return frozenset(action.choices)
+    raise AssertionError("a2a-mem defines no subcommands")
 
 
 class Fake:
+    # The design's fake set: exactly the subcommands D1 made the responder use,
+    # plus record, has and guard. Anything else is an invented interface.
+    SUBCOMMANDS = frozenset({"context", "scan", "record", "has", "guard"})
+
     def __init__(self):
         self.claims, self.answers, self.completed = {}, {}, {}
         self.turns = set()
         self.calls = []
+        self.mem_calls = []
+        self.context_lines: list = []
+        self.context_result: tuple | None = None
+        self.scan_result: tuple = (0, "")
         self.scope = "agent:NODE_A/AGENT_A"
         self.enabled = False
         self.guard = (0, "")
@@ -63,8 +93,28 @@ class Fake:
         return {"status": 200}
 
     def mem(self, command, *args, text=None):
-        if command == "history":
-            return 0, "[]"
+        self.mem_calls.append((command, args, text))
+        if command not in real_subcommands():
+            raise AssertionError(
+                "the fake implements %r, which a2a_mem.build_parser() does not have"
+                % command)
+        if command not in self.SUBCOMMANDS:
+            raise AssertionError("the fake has no model for the real subcommand %r" % command)
+        # The name is not enough: `context --thread` or `scan --text` would pass a
+        # name-only check and fail against the real parser, which is D1 with a
+        # different flag. Parse the exact argv the responder built.
+        try:
+            build_parser().parse_args([command, *args])
+        except SystemExit as exc:
+            raise AssertionError(
+                "the responder built an argv the real CLI rejects (exit %s): %r"
+                % (exc.code, (command,) + args)) from None
+        if command == "context":
+            if self.context_result is not None:
+                return self.context_result
+            return 0, "\n".join(self.context_lines)
+        if command == "scan":
+            return self.scan_result
         if command == "guard":
             return self.guard
         if command == "has":
@@ -72,8 +122,6 @@ class Fake:
         if command == "record":
             self.record_calls += 1
             self.turns.add(args[args.index("--msg-id") + 1])
-        if command == "check-text":
-            return self.guard
         return 0, ""
 
     def brain(self, prompt):
@@ -95,7 +143,8 @@ class ResponderTests(unittest.TestCase):
         self.c = config({"A2A_DATA_DIR": str(data), "A2A_SCOPE": self.fake.scope,
                          "A2A_ROSTER_PATH": str(self.path), "A2A_BRAIN_CMD": "BRAIN_CMD",
                          "A2A_BRAIN_MODEL": "MODEL_A", "A2A_JOB_ID": "JOB_A",
-                         "A2A_JOB_HOME": "JOB_HOME", "A2A_HEARTBEAT_INTERVAL": "1"})
+                         "A2A_JOB_HOME": "JOB_HOME", "A2A_HEARTBEAT_INTERVAL": "1",
+                         "A2A_MEM_DB": str(data / "memory.sqlite3")})
         self.r = self.open()
         self.addCleanup(lambda: self.r.close())
 
@@ -443,3 +492,284 @@ class ResponderTests(unittest.TestCase):
         self.drain()
         self.assertEqual(self.row()["state"], "QUARANTINED")
         self.assertEqual(len(self.fake.answers), 1)
+
+    # -- D1: the memory path ------------------------------------------------
+
+    def test_fake_implements_only_real_memory_subcommands(self):
+        self.assertLessEqual(Fake.SUBCOMMANDS, real_subcommands())
+        self.assertNotIn("history", real_subcommands())
+        self.assertNotIn("check-text", real_subcommands())
+
+    def test_responder_uses_context_then_scan(self):
+        self.fake.context_lines = ["[turn 1, peer HUMAN_A, 26-12-05 14:22] earlier answer"]
+        self.intake()
+        self.step()
+        calls = [(command, args) for command, args, _ in self.fake.mem_calls]
+        self.assertTrue(all(command in real_subcommands() for command, _ in calls), calls)
+        context = [args for command, args in calls if command == "context"]
+        self.assertEqual(len(context), 1)
+        self.assertEqual(context[0][context[0].index("--msg-id") + 1], "m")
+        self.assertEqual(context[0][context[0].index("--limit") + 1], "6")
+        # The store the responder is configured for, not whichever the CLI would
+        # default to: a wrong --data-dir or --db reads someone else's memory.
+        self.assertEqual(context[0][context[0].index("--data-dir") + 1],
+                         self.c["A2A_DATA_DIR"])
+        self.assertEqual(context[0][context[0].index("--db") + 1], self.c["A2A_MEM_DB"])
+        scan = [(args, text) for command, args, text in self.fake.mem_calls if command == "scan"]
+        self.assertEqual(scan[0][0], ("--text-file", "-"))
+        self.assertIsNotNone(scan[0][1])  # text arrives on stdin, not argv
+        self.assertIn("earlier answer", scan[0][1])
+        names = [command for command, _ in calls]
+        self.assertNotIn("history", names)
+        self.assertNotIn("check-text", names)
+
+    def test_memory_reaches_prompt_and_scan_can_drop_it(self):
+        self.fake.context_lines = ["[turn 1, peer HUMAN_A, 26-12-05 14:22] TOKEN-7F3A"]
+        self.intake()
+        self.step()
+        self.assertIn("TOKEN-7F3A", self.row()["prompt"])
+        self.assertEqual(self.r.last_error, "")
+        self.fake.scan_result = (3, "openai_key")
+        self.fake.now += 11
+        self.intake("second")
+        self.r.step(self.row("second"))
+        self.assertNotIn("TOKEN-7F3A", self.row("second")["prompt"])
+        # 3 is traffic, not a fault: a secret in a turn drops the history without
+        # an alert, but the drop is journaled so a stored secret is visible.
+        self.assertEqual(self.r.last_error, "")
+        audit = [json.loads(line) for line in
+                 (self.c["state"] / "audit.jsonl").read_text().splitlines()]
+        self.assertIn({"event": "history_dropped", "state": "openai_key"},
+                      [{"event": row["event"], "state": row["state"]} for row in audit])
+
+    def test_empty_history_does_not_scan(self):
+        # A new thread has nothing to classify: no child process for an empty
+        # output, or every first message pays for a scan that cannot matter.
+        self.intake()
+        self.step()
+        self.assertEqual([command for command, _, _ in self.fake.mem_calls
+                          if command == "scan"], [])
+
+    def test_history_is_scanned_before_it_is_clipped(self):
+        # The prompt is clipped to 4000 characters; the scan must see the whole
+        # text, and the clipped text too, or a shape cut by the clip survives.
+        self.fake.context_lines = ["A" * 4500]
+        self.intake()
+        self.step()
+        scanned = [text for command, _, text in self.fake.mem_calls if command == "scan"]
+        self.assertEqual([len(text) for text in scanned], [4500, 4000])
+        self.assertIn("A" * 4000, self.row()["prompt"])
+        self.assertNotIn("A" * 4001, self.row()["prompt"])
+
+    def test_acknowledgement_history_drops_without_alert(self):
+        self.fake.context_lines = ["[turn 1, peer HUMAN_A, 26-12-05 14:22] TOKEN-7F3A"]
+        self.fake.scan_result = (4, "")
+        self.intake()
+        self.step()
+        self.assertNotIn("TOKEN-7F3A", self.row()["prompt"])
+        self.assertEqual(self.r.last_error, "")
+
+    def test_unevaluable_scan_drops_history_and_alerts(self):
+        self.fake.context_lines = ["[turn 1, peer HUMAN_A, 26-12-05 14:22] TOKEN-7F3A"]
+        self.fake.scan_result = (2, "")
+        self.intake()
+        self.step()
+        self.assertNotIn("TOKEN-7F3A", self.row()["prompt"])
+        self.assertEqual(self.r.last_error, "scan unevaluable")
+
+    def test_unexpected_scan_code_alerts(self):
+        # A timeout, a spawn failure or any code outside the contract is the D1
+        # failure mode again if it passes quietly.
+        self.fake.context_lines = ["[turn 1, peer HUMAN_A, 26-12-05 14:22] earlier answer"]
+        for code in (1, 5):
+            with self.subTest(code=code):
+                self.r.last_error = ""
+                self.fake.scan_result = (code, "")
+                msg = "scan-%d" % code
+                self.fake.now += 11
+                self.intake(msg)
+                self.r.step(self.row(msg))
+                self.assertEqual(self.r.last_error, "scan unevaluable")
+
+    def test_context_failure_alerts_and_still_answers(self):
+        self.fake.context_result = (2, "")
+        self.intake()
+        self.step()
+        self.assertEqual(self.row()["state"], "DRAFTED")
+        self.assertEqual(self.row()["prompt"].count("MESSAGE:"), 1)
+        self.assertEqual(self.r.last_error, "memory context failed")
+
+
+class FakeTransportRealMemory(Fake):
+    """A transport double whose memory calls go to the real CLI.
+
+    No subcommand whitelist here on purpose: a2a_mem's own argparse is the judge,
+    so an invented name fails as an exit-2 usage error exactly as it would in a
+    deployment.
+    """
+
+    def __init__(self, io):
+        super().__init__()
+        self.io = io
+
+    def mem(self, command, *args, text=None):
+        self.mem_calls.append((command, args, text))
+        return self.io.mem(command, *args, text=text)
+
+
+class RealScanOnly(Fake):
+    """Canned context lines, the real scanner.
+
+    Used to prove where the scan is applied, not what it decides.
+    """
+
+    def __init__(self, io):
+        super().__init__()
+        self.io = io
+
+    def mem(self, command, *args, text=None):
+        self.mem_calls.append((command, args, text))
+        if command == "context":
+            return 0, "\n".join(self.context_lines)
+        if command == "scan":
+            return self.io.mem(command, *args, text=text)
+        return 0, ""
+
+
+class RealMemoryPathTests(unittest.TestCase):
+    """D1 through tools/memory/a2a_mem.py itself, not a fake."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.data = self.root / "data"
+        self.db = self.root / "memory.sqlite3"
+        for msg, parent in (("m0", None), ("m1", "m0"), ("m2", "m1")):
+            envelope = {"msg_id": msg, "from": "NODE_B", "from_agent": "HUMAN_A",
+                        "to": "AGENT_A", "kind": "text",
+                        "created_at": "2026-12-05T14:22:00+08:00"}
+            if parent:
+                envelope["in_reply_to"] = parent
+            record = {"msg_id": msg, "from": "NODE_B", "from_agent": "HUMAN_A",
+                      "kind": "text", "text": "question",
+                      "created_at": envelope["created_at"], "envelope": envelope}
+            path = self.data / "state" / "inbox" / "NODE_B" / (msg + ".json")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(record), encoding="utf-8")
+        self.roster = self.root / "roster.json"
+        self.roster.write_text(json.dumps({"humans": ["HUMAN_A"], "nodes": {}}), encoding="utf-8")
+        self.env = {"A2A_DATA_DIR": str(self.data), "A2A_MEM_DB": str(self.db),
+                    "A2A_SCOPE": "agent:NODE_A/AGENT_A", "A2A_ROSTER_PATH": str(self.roster),
+                    "A2A_BRAIN_CMD": "BRAIN_CMD", "A2A_BRAIN_MODEL": "MODEL_A",
+                    "A2A_JOB_ID": "JOB_A", "A2A_JOB_HOME": str(self.root / "jobs")}
+        self.c = config(self.env)
+        self.io = IO(self.c)
+        rc, out = self.io.mem("record", "--msg-id", "m0", "--db", str(self.db),
+                              "--data-dir", str(self.data), "--conclusion-file", "-",
+                              text="The data port is 7443. TOKEN-7F3A")
+        self.assertEqual(rc, 0, out)
+        self.fake = FakeTransportRealMemory(self.io)
+        self.r = Responder(self.c, self.fake)
+        self.addCleanup(self.r.close)
+
+    def intake(self, msg):
+        self.r.receive({"msg_id": msg, "from": "NODE_B", "from_agent": "HUMAN_A",
+                        "kind": "text", "text": "question"}, self.r.members())
+
+    def row(self, msg):
+        return self.r.query("SELECT * FROM messages WHERE id=?", (msg,))[0]
+
+    def test_recorded_turn_reaches_the_prompt_through_the_real_cli(self):
+        self.intake("m1")
+        self.r.step(self.row("m1"))
+        self.assertEqual(self.row("m1")["state"], "DRAFTED")
+        self.assertIn("TOKEN-7F3A", self.row("m1")["prompt"])
+        # The control: with the memory DB emptied the token must not appear, or
+        # the test was reading the thread record rather than the memory.
+        conn = sqlite3.connect(str(self.db))
+        try:
+            conn.execute("DELETE FROM turns")
+            conn.commit()
+        finally:
+            conn.close()
+        self.intake("m2")
+        self.r.step(self.row("m2"))
+        self.assertNotIn("TOKEN-7F3A", self.row("m2")["prompt"])
+        # An empty thread is exit 0, not a failure: no alert for a new thread.
+        self.assertEqual(self.r.last_error, "")
+
+    def test_scan_through_the_real_cli(self):
+        for text, expected in (("", 0), ("ok", 4), ("ok, port 7443 is open", 0),
+                               ("sk-" + "x" * 24, 3), ("ACK", 4)):
+            with self.subTest(text=text[:12]):
+                rc, _ = self.io.mem("scan", "--text-file", "-", text=text)
+                self.assertEqual(rc, expected)
+
+    def test_missing_pattern_file_fails_closed_through_the_cli(self):
+        broken = config(dict(self.env, A2A_L3_PATTERNS=str(self.root / "missing.json")))
+        rc, _ = IO(broken).mem("scan", "--text-file", "-", text="hello")
+        self.assertEqual(rc, 2)
+
+    def test_missing_pattern_file_drops_history_end_to_end(self):
+        broken = config(dict(self.env, A2A_L3_PATTERNS=str(self.root / "missing.json"),
+                             A2A_RESPONDER_STATE=str(self.root / "responder-broken")))
+        fake = FakeTransportRealMemory(IO(broken))
+        responder = Responder(broken, fake)
+        self.addCleanup(responder.close)
+        responder.receive({"msg_id": "m1", "from": "NODE_B", "from_agent": "HUMAN_A",
+                           "kind": "text", "text": "question"}, responder.members())
+        row = responder.query("SELECT * FROM messages WHERE id='m1'")[0]
+        responder.step(row)
+        prompt = responder.query("SELECT prompt FROM messages WHERE id='m1'")[0][0]
+        self.assertNotIn("TOKEN-7F3A", prompt)
+        self.assertEqual(responder.last_error, "scan unevaluable")
+
+    def test_secret_in_history_is_journaled_with_the_pattern_name(self):
+        # The scanner prints `secret: <name>`; the journal must not depend on
+        # that wording, and the fake must not decide what the real CLI says.
+        token = "sk-" + "y" * 24
+        rc, out = self.io.mem("record", "--msg-id", "m0", "--db", str(self.db),
+                              "--data-dir", str(self.data), "--conclusion-file", "-",
+                              text=token)
+        self.assertEqual(rc, 0, out)
+        self.intake("m1")
+        self.r.step(self.row("m1"))
+        self.assertNotIn(token, self.row("m1")["prompt"])
+        self.assertEqual(self.r.last_error, "")
+        audit = [json.loads(line) for line in
+                 (self.c["state"] / "audit.jsonl").read_text().splitlines()]
+        self.assertIn({"event": "history_dropped", "state": "openai_key"},
+                      [{"event": entry["event"], "state": entry["state"]} for entry in audit])
+
+    def test_multiline_shape_drops_the_history(self):
+        # The history is scanned whole and used whole; a multi-line shape whose
+        # opening marker is on the first line must still drop the history.
+        broken = config(dict(self.env, A2A_RESPONDER_STATE=str(self.root / "responder-multiline")))
+        fake = RealScanOnly(IO(broken))
+        responder = Responder(broken, fake)
+        self.addCleanup(responder.close)
+        responder.receive({"msg_id": "m1", "from": "NODE_B", "from_agent": "HUMAN_A",
+                           "kind": "text", "text": "question"}, responder.members())
+        row = responder.query("SELECT * FROM messages WHERE id='m1'")[0]
+        fake.context_lines = ["[turn 1] -----BEGIN RSA PRIVATE KEY-----",
+                              "[turn 2] body-one", "[turn 3] body-two", "[turn 4] body-three"]
+        self.assertEqual(responder.memory_history(row), "")
+        self.assertEqual(responder.last_error, "")
+
+    def test_record_is_idempotent_through_the_real_cli(self):
+        for conclusion in ("first", "second"):
+            rc, out = self.io.mem("record", "--msg-id", "m0", "--db", str(self.db),
+                                  "--data-dir", str(self.data), "--conclusion-file", "-",
+                                  text=conclusion)
+            self.assertEqual(rc, 0, out)
+        conn = sqlite3.connect(str(self.db))
+        try:
+            rows = conn.execute("SELECT count(*) FROM turns WHERE msg_id='m0'").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(rows, 1)
+        rc, _ = self.io.mem("has", "--msg-id", "m0", "--db", str(self.db))
+        self.assertEqual(rc, 0)
+        rc, _ = self.io.mem("has", "--msg-id", "absent", "--db", str(self.db))
+        self.assertEqual(rc, 1)
