@@ -900,3 +900,70 @@ with `receipt reconcile overdue` for as long as the operator leaves it. The choi
 "wait forever, visibly" and "terminal park after n days" relaxes the two-outcome rule, and
 both reviewers said that relaxation is Captain's to make, not the design's. It is carried
 as **Q9** (§7) and is the second question, with Q8, still open.
+
+### Round 16 (revision 16) — CHANGES_REQUIRED from Claude; Codex re-dispatched
+
+Round 16 sent revision 16 plus the record. Claude Code returned `d783e0e8e9c5` with 7
+blockers. The Codex lane never reviewed: its sandbox return-scan gate stopped the run with
+`REWRITE_REQUIRED` — "replace the single occurrence of 'Captain' with 'the lead reviewer'"
+— because the new task file contained that role name once. That is a gate on the input
+text, not a finding, and the lane was re-dispatched with the codename removed. It is
+recorded here so the round's asymmetry is visible rather than implied.
+
+Claude's blockers, and what revision 17 does:
+
+1. [B] The step-6 index said "state is not terminal", so `COMPLETED` (terminal) did not
+   block a second carrier for the same parent; only the concurrent case was covered.
+   **Accepted.** The predicate is now `autoclose=1 AND state <> 'PARKED'`, which keeps
+   `COMPLETED` and `RECONCILING` rows occupying their parent and releases it only on a
+   park. Case 17 covers both the concurrent and the sequential order.
+2. [B] The budget counted `ACKING/ACKED/COMPLETING/COMPLETED`, so a `RECONCILING` row left
+   the count while its ack may already have landed; twenty reconciling rows freed twenty
+   slots. **Accepted.** `RECONCILING` is counted, and case 20 includes a reconciling row.
+3. [B] A claim conflict was routed to `RECONCILING` even though another claim is
+   affirmative evidence that we do **not** own the row. **Accepted.** A foreign claim —
+   and any 4xx other than NOT_FOUND — parks `receipt_claim_conflict` with an alert; only
+   absence, expiry and 5xx keep waiting.
+4. [B] `NOT_TAKEN` was treated as proof the ack never committed, but the code answers
+   `NOT_FOUND` both for "AVAILABLE" (`takeClaim`, `local.go:697-700`) and for "missing,
+   receipt-kind or rejected" (`findInbox`, `local.go:665-668`). **Accepted, and verified:
+   the probe cannot carry the claim.** Recovery now reads the inbox row, the projection
+   gains `taken_by`/`taken_claim`, and the design says plainly why claim-only is unusable
+   instead of citing it as evidence (§3.6.1, §3.6.3).
+5. [B] Nothing stopped `maintenance()` from reconciling a row whose original `ack()` was
+   merely slow, so a late ack could land after a park and contradict a processed receipt.
+   **Accepted.** Every transition is a compare-and-swap and recovery waits for an age gate
+   of the ack timeout plus a margin; a park is only allowed on a read taken after the gate.
+   Case 14(h) delays the ack past the gate.
+6. [B] Case 12 stated no expectation, so a park would have counted as a pass, and case 1d's
+   expectation depended on Q8. **Accepted.** Case 12 pins the expected verdict and outcome
+   for three senders and says a park is a **FAIL**; 1d and 1e are explicit `marker` and
+   `marker+literal` fixtures whose expectations do not depend on Q8.
+7. [B] The revision-11 narrowing covered four non-human routes (exit 3, L3 shape error,
+   unavailable scanner, exit 4's ack) and §9/§3.6.9 named one. **Accepted.** All four are
+   enumerated in §4.5, §3.6.9 and §9; S7's tests change for each; A6 is scoped to a human
+   sender, with the non-human variant pointing at A11 case 10.
+
+Claude's non-blocking items, all applied: the guard-vs-duplicate precedence and the
+index-vs-budget order inside the transaction; `receipt_classify_error` extended to every
+step after the carrier match, including the transaction, with the failed-park behaviour
+stated; a responder **downgrade now requires draining** `ACKING`/`RECONCILING` autoclose
+rows, because an older `ack()` would reject-complete them; the alert list is a table with
+cadences, including the budget, classify-error and scan alerts, and
+`receipt reconcile overdue` re-fires every six hours; the fixture set gains
+`ALREADY_COMPLETED` matching and non-matching, the overdue alert with an injected clock, a
+conflict, and the operator verb, and the stale "five failed probes" line is gone, with the
+`verify-receipts` exit code for an overdue row stated; the partial unique index moved from
+the Go store row to the responder's own journal; the estimate is 2.5 d and says S8 must
+supply clock and kill-point injection; the raw-payload requirement now names the
+`opview`/CLI JSON path as a verification item.
+
+**Q9:** Claude accepts recommendation (a), waiting indefinitely and visibly, subject to
+four conditions, all adopted — a re-firing alert and visibility in `responder status`;
+an operator verb (`responder reconcile --msg-id <id> --park <reason>`) with an audit
+event, because "until a human acts" must not mean editing the database; the statement
+that the population is wider than pruning, since the 20-hour inbox TTL is below the
+24-hour alert; and the index and budget occupancy fixes from blockers 1 and 2.
+
+Still design only. No production code, node, configuration or data directory is touched.
+Revision 17 is committed and round 17 re-runs both lanes.
