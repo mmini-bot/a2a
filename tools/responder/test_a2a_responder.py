@@ -773,3 +773,62 @@ class RealMemoryPathTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         rc, _ = self.io.mem("has", "--msg-id", "absent", "--db", str(self.db))
         self.assertEqual(rc, 1)
+
+
+class FoundMatrixTests(unittest.TestCase):
+    """ARCH-341 gap 5: `found()` decides whether an answer is already out.
+
+    A send response without reply_to proves only that some row carries the
+    idempotency key; the status endpoint has to say it answers *this* inbound
+    message. A wrong row, a missing row, or a status the responder cannot read
+    all mean "not found", because the alternative is a second answer.
+    """
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.fake = Fake()
+        data = Path(self.temp.name)
+        roster = data / "roster.json"
+        roster.write_text(json.dumps({"humans": ["HUMAN_A"], "nodes": {}}), encoding="utf-8")
+        os.utime(roster, (1000, 1000))
+        c = config({"A2A_DATA_DIR": str(data), "A2A_SCOPE": self.fake.scope,
+                    "A2A_ROSTER_PATH": str(roster), "A2A_BRAIN_CMD": "BRAIN_CMD",
+                    "A2A_BRAIN_MODEL": "MODEL_A", "A2A_JOB_ID": "JOB_A",
+                    "A2A_JOB_HOME": "JOB_HOME", "A2A_MEM_DB": str(data / "memory.sqlite3")})
+        self.r = Responder(c, self.fake, lambda: self.fake.now)
+        self.addCleanup(self.r.close)
+
+    def test_found_matrix(self):
+        row = {"id": "in-1", "idem": "key-1"}
+        send_ok = {"status": 200, "msg_id": "answer-1"}
+        cases = [
+            # name, send result, status result, expected, status consulted
+            ("direct-match",
+             dict(send_ok, reply_to="in-1"), None, True, False),
+            ("direct-mismatch",
+             dict(send_ok, reply_to="in-2"), None, False, False),
+            ("status-match",
+             send_ok, {"status": 200, "msg_id": "answer-1", "reply_to": "in-1"}, True, True),
+            ("status-404",
+             send_ok, {"status": 404}, False, True),
+            ("status-mismatch",
+             send_ok, {"status": 200, "msg_id": "answer-1", "reply_to": "in-2"}, False, True),
+            ("status-500",
+             send_ok, {"status": 500}, False, True),
+            ("status-0",
+             send_ok, {"status": 0}, False, True),
+        ]
+        for name, result, status, expected, consulted in cases:
+            with self.subTest(name):
+                self.fake.calls.clear()
+                self.fake.status_override = status
+                got = self.r.found(dict(result), row)
+                self.assertEqual(got, expected, name)
+                status_queries = [c for c in self.fake.calls if c[0] == "status"]
+                self.assertEqual(bool(status_queries), consulted,
+                                 "%s: status consulted=%s" % (name, bool(status_queries)))
+                if consulted:
+                    self.assertEqual(status_queries[0][1][-1], "key-1",
+                                     "%s: status was not asked for the row's idempotency key" % name)
+        self.fake.status_override = None
