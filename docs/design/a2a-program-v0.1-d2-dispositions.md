@@ -9,6 +9,7 @@ Inputs:
 - Grok review: `docs/design/a2a-program-v0.1-grok-d2-q6-review.md`, commit `6348407`.
 - Text of record: `docs/design/a2a-program-v0.1.md` §3.6 (revision 19 after this round).
 - Q6 as decided: commit `3073c5b` (§2.11, §3.5 item 6, §7 Q6).
+- Lane outputs verbatim: `docs/design/a2a-program-v0.1-d2-review-outputs.md`.
 
 Verdict on the review: **all five blockers are accepted in substance.** One (B2) rejects
 Grok's implied remedy, not its finding. One (B4) first proposed a partial re-check and was

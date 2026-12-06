@@ -2309,8 +2309,9 @@ permanent slot; and the person branch runs before the ladder, so a human marker 
 step 3. Two of Grok's non-blocking items were also fixed because they were arithmetic or
 precedence errors, not opinions: the budget predicate and the 60-minute expiry that could let
 a peer exceed the cap. **Q10** (a fourth completion code, raised by Warden) is opened for
-Captain. Per-finding dispositions and the verbatim gist of every comment are in
-`docs/design/a2a-program-v0.1-d2-dispositions.md`. **No approval is claimed**: round 18 is the
+Captain. Per-finding dispositions and the gist of every comment are in
+`docs/design/a2a-program-v0.1-d2-dispositions.md`; the lane outputs themselves are in
+`docs/design/a2a-program-v0.1-d2-review-outputs.md`. **No approval is claimed**: round 18 is the
 closure pass on revision 19.
 
 **Revision 20 / D2 round 18 (the last round).** Round 18 re-reviewed revision 19
