@@ -6,6 +6,8 @@ deployment.
 Branch `impl/a2a-v0.2-s5`, base `c266e43` (`impl/a2a-v0.2-s4`).
 Go 1.27.4, Python 3.13, `CGO_ENABLED=0`.
 
+Branch head: `b0e1808`, 10 commits, pushed to origin.
+
 ## 1. What this slice adds
 
 | Gap | Test | File |
@@ -59,9 +61,9 @@ go test ./internal/daemon -count=1 -timeout 300s \
   --- FAIL: TestAmbiguousPrincipalIsAudited                               (G2, D1)
   G1 six/six rows PASS; G4a sixteen subtests PASS
 
-# full package set
+# full package set (HEAD b0e1808)
 go test ./internal/... -count=1 -timeout 900s
-  every package ok except internal/daemon, where only the three subtests above fail
+  27 packages ok; internal/daemon fails only on the three subtests above
 
 # responder
 cd tools/responder && python3 -m unittest test_a2a_responder test_doctor
@@ -73,7 +75,7 @@ cd tools/responder && python3 -m unittest test_a2a_responder test_doctor
 ```
 go test ./test/acceptance -count=1 -timeout 900s
   --- FAIL: TestT5NoThirdParty   (A2A_PCAP unset; needs root to capture)
-  FAIL github.com/mmini-bot/a2a/test/acceptance 306.857s
+  FAIL github.com/mmini-bot/a2a/test/acceptance 334.693s
 ```
 
 Every other scenario passes, including `TestCeremonyWithoutARosterSaysItSawNone`.
