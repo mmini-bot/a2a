@@ -108,6 +108,12 @@ Both identity flags are required, and the server refuses to start without them:
   runs as the daemon's account. Deploy the client under its own account; the bench
   loads the operator token in the daemon, then sets the file to mode `000`.
 
+In a split-account deployment the bearer must belong to the account that runs the
+server, and `a2a agent token` mints it as the account that runs the command. Install
+it under the server's account rather than copying it across:
+`install -m 0600 -o a2a-mcp -g a2a-mcp agent.token /home/a2a-mcp/agent.token`. The
+server reads the bearer once at start-up and keeps it; rotating the file is a restart.
+
 The tools are seven, and no others:
 
 | Tool | Arguments | Returns |

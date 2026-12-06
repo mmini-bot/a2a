@@ -16,7 +16,8 @@ package mcp
 // agent's scope; if the same account could read the operator token, the scope
 // would be a suggestion.
 //
-// The token bytes are read once, after the checks, and handed to the server.
+// The token bytes are read once, after the bearer file's own checks, and handed
+// to the server.
 // Every later tool call uses those bytes: the identity that was verified is the
 // identity in use, even if the file is replaced or rotated underneath. A new
 // bearer needs a new start-up, which is the point of verifying one.
@@ -24,6 +25,7 @@ package mcp
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -88,17 +90,26 @@ func bearerWhoami(dataDir, token string) (localapi.Whoami, error) {
 // readTokenFile is the bearer file's own contract: a regular file this account
 // owns, mode 0400 or 0600, holding one non-empty token. A group- or
 // world-readable bearer is a different local principal's credential, whatever
-// the file was meant to be. The bytes are returned so the server can keep using
-// the identity it verified.
+// the file was meant to be.
+//
+// The file is opened once and every check reads that one handle: stat and read
+// by path would be two lookups, and a rename between them would let unchecked
+// bytes through the checks. The bytes come back from the same open file the
+// owner and mode were read from, so what was checked is what is used.
 func readTokenFile(path string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", errors.New("--token-file is required: it names the bearer this server speaks with")
 	}
-	info, err := os.Stat(path)
+	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", fmt.Errorf("token file %s does not exist", path)
 		}
+		return "", fmt.Errorf("token file %s: %v", path, err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
 		return "", fmt.Errorf("token file %s: %v", path, err)
 	}
 	if !info.Mode().IsRegular() {
@@ -117,7 +128,7 @@ func readTokenFile(path string) (string, error) {
 	} else if mode != 0o400 && mode != 0o600 {
 		return "", fmt.Errorf("token file %s has mode %04o: a bearer must be mode 0400 or 0600, so group and other cannot read it", path, mode)
 	}
-	b, err := os.ReadFile(path)
+	b, err := io.ReadAll(f)
 	if err != nil {
 		return "", fmt.Errorf("token file %s cannot be read: %v", path, err)
 	}

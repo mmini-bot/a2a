@@ -31,6 +31,15 @@ func TestMCPCommandRequiresIdentity(t *testing.T) {
 		{"empty principal", []string{"mcp", "--token-file", token, "--principal", "  "}, "--principal"},
 		{"empty token file flag", []string{"mcp", "--token-file", "", "--principal", "agent:scratch/mcp"}, "--token-file"},
 	}
+	// A path with a newline in it is not a second failure: the refusal is one
+	// line whatever the operator typed.
+	odd := filepath.Join(t.TempDir(), "line\nbreak.token")
+	cases = append(cases, struct {
+		name string
+		args []string
+		want string
+	}{"path with a newline", []string{"mcp", "--token-file", odd, "--principal", "agent:scratch/mcp"}, "does not exist"})
+
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
@@ -49,16 +58,20 @@ func TestMCPCommandRequiresIdentity(t *testing.T) {
 			if !strings.HasPrefix(last, "a2a mcp: ") || !strings.Contains(last, c.want) {
 				t.Fatalf("the last stderr line %q is not the refusal naming %s (all: %q)", last, c.want, stderr.String())
 			}
-			// The refusal is one line, not a sentence wrapped over several:
-			// the operator reads one sentence and the client sees none.
+			// One refusal line, not a sentence wrapped over several. The
+			// instance-resolution notes come before it and are a separate,
+			// deliberate contract ("run record at ...", "note: ..."), so
+			// they are counted out by prefix rather than tolerated blindly.
 			n := 0
 			for _, line := range lines {
-				if strings.HasPrefix(line, "a2a mcp: ") {
-					n++
+				line = strings.TrimSpace(line)
+				if line == "" || strings.HasPrefix(line, "run record at ") || strings.HasPrefix(line, "note: ") {
+					continue
 				}
+				n++
 			}
 			if n != 1 {
-				t.Fatalf("%d refusal lines, want exactly one (all: %q)", n, stderr.String())
+				t.Fatalf("%d non-note stderr lines, want exactly one (all: %q)", n, stderr.String())
 			}
 		})
 	}

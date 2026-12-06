@@ -70,6 +70,13 @@ func startMCP(t *testing.T, name string, h *Host) *mcpServer {
 	if err := os.Chmod(filepath.Join(h.Dir, "run", "api.token"), 0o000); err != nil {
 		t.Fatalf("%s: seal the operator bearer: %v", name, err)
 	}
+	// Root (and any uid with CAP_DAC_OVERRIDE) can still open mode 000, so the
+	// server would refuse to start for a reason the bench cannot fix. Say so
+	// instead of failing every MCP test on such a host.
+	if fh, err := os.Open(filepath.Join(h.Dir, "run", "api.token")); err == nil {
+		fh.Close()
+		t.Skip("this account can read mode 000 (root?): the MCP identity tests need a non-root bench")
+	}
 	cmd := exec.Command(binPath, "mcp", "--data-dir", h.Dir, "--token-file", h.MCPToken, "--principal", h.MCPPrincipal)
 	in, err := cmd.StdinPipe()
 	if err != nil {

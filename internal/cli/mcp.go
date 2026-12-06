@@ -44,11 +44,23 @@ func runMcp(args []string, stdout, stderr io.Writer) error {
 	if strings.TrimSpace(*principal) == "" {
 		return errors.New("--principal is required: the bearer must name agent:<node>/<name>, and the server refuses to start when it does not")
 	}
-	return mcp.Serve(os.Stdin, stdout, mcp.Options{
+	err := mcp.Serve(os.Stdin, stdout, mcp.Options{
 		DataDir:   *dd,
 		TokenFile: strings.TrimSpace(*tokenFile),
 		Principal: strings.TrimSpace(*principal),
 		Version:   Version,
 		Stderr:    stderr,
 	})
+	// The refusal is one line even when a path in it is not: a newline in a
+	// file name would otherwise turn one sentence into a second stderr line
+	// that reads like a second failure.
+	return oneLine(err)
+}
+
+// oneLine folds a message onto one line.
+func oneLine(err error) error {
+	if err == nil {
+		return nil
+	}
+	return errors.New(strings.Join(strings.Fields(strings.ReplaceAll(err.Error(), "\n", " ")), " "))
 }

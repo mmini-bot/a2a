@@ -660,21 +660,35 @@ func noAnswer(err error) bool {
 
 // confirmOwn refuses a msg_id that is not in this bearer's inbox. The guard
 // helper judges any message in the store, so without this check an agent-scoped
-// server could ask about another agent's mail and learn from the verdict. The
-// question is asked of the daemon, whose inbox query is already scoped to the
-// bearer; if no daemon answers there is no way to prove the message is ours,
-// and a verdict nobody can bound is not permission to run the helper.
+// server could ask about another agent's mail and learn from the verdict.
+//
+// The question is asked of the daemon, whose inbox query is already scoped to
+// the bearer. When no daemon answers, the same store the inbox falls back to is
+// the answer, scoped the same way by inboxFromFiles: a stopped daemon must not
+// turn the guard into either a blanket refusal (the inbox still works) or a
+// blank cheque (the store is not scoped by itself).
 func (s *server) confirmOwn(msgID string) error {
-	c, err := s.client()
-	if err != nil {
-		return fmt.Errorf("NO_DAEMON: cannot confirm the message belongs to this bearer (%v)", err)
-	}
-	var rows []localapi.Message
-	if err := c.Do("GET", "/local/v1/inbox?all=1", nil, &rows); err != nil {
-		var le *localapi.Error
-		if errors.As(err, &le) {
-			return fmt.Errorf("%s: cannot confirm the message belongs to this bearer", le.Code)
+	if c, err := s.client(); err == nil {
+		var rows []localapi.Message
+		err := c.Do("GET", "/local/v1/inbox?all=1", nil, &rows)
+		if err == nil {
+			for _, m := range rows {
+				if m.MsgID == msgID {
+					return nil
+				}
+			}
+			return errors.New("AGENT_SCOPE: msg_id is not in this bearer's inbox")
 		}
+		if !noAnswer(err) {
+			var le *localapi.Error
+			if errors.As(err, &le) {
+				return fmt.Errorf("%s: cannot confirm the message belongs to this bearer", le.Code)
+			}
+			return fmt.Errorf("NO_DAEMON: cannot confirm the message belongs to this bearer (%v)", err)
+		}
+	}
+	rows, err := s.inboxFromFiles(false, true)
+	if err != nil {
 		return fmt.Errorf("NO_DAEMON: cannot confirm the message belongs to this bearer (%v)", err)
 	}
 	for _, m := range rows {
@@ -753,7 +767,7 @@ func toolDefs() []map[string]any {
 		},
 		{
 			"name":        "a2a_inbox",
-			"description": "List this node's messages as the same JSON objects `a2a inbox --json` prints. Taken, completed and expired messages are hidden unless all is true.",
+			"description": "List this bearer's messages as the same JSON objects `a2a inbox --json` prints: the agent's own queue plus node-wide messages. Taken, completed and expired messages are hidden unless all is true.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{

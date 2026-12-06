@@ -15,9 +15,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -37,7 +39,11 @@ import (
 func startError(t *testing.T, opts Options) (string, error) {
 	t.Helper()
 	var out bytes.Buffer
-	err := Serve(strings.NewReader(""), &out, opts)
+	// The input is a frame that would draw an answer if it were read. A
+	// refusal that leaves stdout empty is evidence the server never read
+	// stdin, not merely evidence that EOF produced nothing.
+	frame := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` + "\n"
+	err := Serve(strings.NewReader(frame), &out, opts)
 	if err == nil {
 		t.Fatalf("the server started; want a start-up refusal")
 	}
@@ -75,6 +81,16 @@ func TestStartupFailsWithoutTokenOrPrincipal(t *testing.T) {
 				}
 			},
 			want: "is empty",
+		},
+		{
+			name:   "principal is the operator",
+			mutate: func(t *testing.T, o *Options) { o.Principal = "operator" },
+			want:   "--principal must name an agent",
+		},
+		{
+			name:   "principal is a human",
+			mutate: func(t *testing.T, o *Options) { o.Principal = "human:mark" },
+			want:   "--principal must name an agent",
 		},
 		{
 			// A directory can be opened, so a check that only asked "can I
@@ -204,6 +220,21 @@ func TestStartupFailsWhenOperatorTokenReadable(t *testing.T) {
 	if err := operatorTokenProblem(filepath.Dir(missing)); err != nil {
 		t.Fatalf("a node with no operator token was refused: %v", err)
 	}
+	// An open error that is neither "missing" nor "permission denied" is not
+	// evidence that the bearer is unreadable. A symlink loop is the cheap
+	// stand-in: the check cannot tell, so it refuses instead of passing.
+	loopDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(loopDir, "run"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	loop := filepath.Join(loopDir, "run", "api.token")
+	if err := os.Symlink(loop, loop); err != nil {
+		t.Skipf("symlink loops are not available here: %v", err)
+	}
+	lerr := operatorTokenProblem(loopDir)
+	if lerr == nil || !strings.Contains(lerr.Error(), "cannot tell") {
+		t.Fatalf("an unopenable operator bearer produced %v, want a refusal that says it cannot tell", lerr)
+	}
 }
 
 func TestTokenFilePermissionsRefused(t *testing.T) {
@@ -309,14 +340,20 @@ func TestInboxDefaultAndAllAndStaleAreScoped(t *testing.T) {
 	// The default sends no agent filter: the daemon scopes the answer to the
 	// bearer. Adding one would be the server claiming an identity of its own.
 	frames, _ := runFrames(t, opts, toolCallFrame(t, 1, "a2a_inbox", map[string]any{}))
-	if isErr, text := toolOutcome(t, frames[0]); isErr {
+	isErr, text := toolOutcome(t, frames[0])
+	if isErr {
 		t.Fatalf("a2a_inbox failed: %s", text)
+	}
+	if !strings.Contains(text, "m-1") {
+		t.Fatalf("a2a_inbox returned %q, want the daemon's row: a successful empty answer is not the queue", text)
 	}
 	if f.lastInbox == nil {
 		t.Fatal("a2a_inbox did not reach the daemon")
 	}
-	if got := f.lastInbox.Get("agent"); got != "" {
-		t.Fatalf("the default inbox sent agent=%q, want no filter", got)
+	// Presence, not value: agent= is the same filter as agent=x for a
+	// server that must send none.
+	if _, present := f.lastInbox["agent"]; present {
+		t.Fatalf("the default inbox sent agent=%q, want no filter key at all", f.lastInbox.Get("agent"))
 	}
 	if f.lastInbox.Get("all") != "" || f.lastInbox.Get("stale") != "" {
 		t.Fatalf("the default inbox sent all/stale: %v", f.lastInbox)
@@ -325,25 +362,33 @@ func TestInboxDefaultAndAllAndStaleAreScoped(t *testing.T) {
 	// all and stale are the same bearer's rows, not everyone's.
 	f.lastInbox = nil
 	frames, _ = runFrames(t, opts, toolCallFrame(t, 2, "a2a_inbox", map[string]any{"all": true}))
-	if isErr, text := toolOutcome(t, frames[0]); isErr {
+	isErr, text = toolOutcome(t, frames[0])
+	if isErr {
 		t.Fatalf("inbox all failed: %s", text)
 	}
-	if f.lastInbox == nil || f.lastInbox.Get("all") != "1" || f.lastInbox.Get("agent") != "" {
-		t.Fatalf("inbox all sent %v, want all=1 and no agent filter", f.lastInbox)
+	if !strings.Contains(text, "m-1") {
+		t.Fatalf("inbox all returned %q, want the daemon's row", text)
+	}
+	if _, present := f.lastInbox["agent"]; f.lastInbox == nil || f.lastInbox.Get("all") != "1" || present {
+		t.Fatalf("inbox all sent %v, want all=1 and no agent filter key", f.lastInbox)
 	}
 	f.lastInbox = nil
 	frames, _ = runFrames(t, opts, toolCallFrame(t, 3, "a2a_inbox", map[string]any{"stale": true}))
-	if isErr, text := toolOutcome(t, frames[0]); isErr {
+	isErr, text = toolOutcome(t, frames[0])
+	if isErr {
 		t.Fatalf("inbox stale failed: %s", text)
 	}
-	if f.lastInbox == nil || f.lastInbox.Get("stale") != "1" || f.lastInbox.Get("agent") != "" {
-		t.Fatalf("inbox stale sent %v, want stale=1 and no agent filter", f.lastInbox)
+	if !strings.Contains(text, "m-1") {
+		t.Fatalf("inbox stale returned %q, want the daemon's row", text)
+	}
+	if _, present := f.lastInbox["agent"]; f.lastInbox == nil || f.lastInbox.Get("stale") != "1" || present {
+		t.Fatalf("inbox stale sent %v, want stale=1 and no agent filter key", f.lastInbox)
 	}
 
 	// A foreign agent is refused before the call, even with all/stale.
 	f.lastInbox = nil
 	frames, _ = runFrames(t, opts, toolCallFrame(t, 4, "a2a_inbox", map[string]any{"agent": "other", "all": true}))
-	isErr, text := toolOutcome(t, frames[0])
+	isErr, text = toolOutcome(t, frames[0])
 	if !isErr || !strings.Contains(text, "AGENT_SCOPE") {
 		t.Fatalf("a foreign agent produced (isError=%v, %q), want an AGENT_SCOPE refusal", isErr, text)
 	}
@@ -360,8 +405,8 @@ func TestInboxDefaultAndAllAndStaleAreScoped(t *testing.T) {
 	if isErr, text := toolOutcome(t, frames[0]); isErr {
 		t.Fatalf("a2a_inbox for the bearer's own agent failed: %s", text)
 	}
-	if f.lastInbox == nil || f.lastInbox.Get("agent") != "" {
-		t.Fatalf("inbox agent=mcp sent %v, want no agent filter: the daemon scopes to the bearer", f.lastInbox)
+	if _, present := f.lastInbox["agent"]; present {
+		t.Fatalf("inbox agent=mcp sent %v, want no agent filter key: the daemon scopes to the bearer", f.lastInbox)
 	}
 }
 
@@ -434,22 +479,130 @@ func TestForeignMsgIDRefusedForAckCompleteGuard(t *testing.T) {
 			t.Fatalf("guard when the inbox call fails = (isError=%v, %q), want a refusal", isErr, text)
 		}
 	})
-	t.Run("no daemon", func(t *testing.T) {
-		f, opts := newFakeNode(t)
-		f.inbox = []localapi.Message{{MsgID: "m-mine", State: "AVAILABLE"}}
-		// Serve verifies identity first, so drop the address only after the
-		// server is running: the fixture's frames are answered by hand.
-		s := &server{dir: opts.DataDir, token: f.token, scope: agenttok.Scope{Kind: agenttok.KindAgent, ID: "scratch/mcp"}, version: "test"}
-		if err := os.Remove(filepath.Join(opts.DataDir, "run", "api.addr")); err != nil {
-			t.Fatal(err)
+	t.Run("no daemon falls back to the store, still scoped", func(t *testing.T) {
+		// Serve is not used here: it would refuse start-up without a daemon.
+		// The server under test is the one that was running when the daemon
+		// stopped, holding the bearer and the scope it verified.
+		dir := t.TempDir()
+		if err := config.Init(dir, &config.Config{NodeID: "scratch", APIAddr: "127.0.0.1:7442"}); err != nil {
+			t.Fatalf("config.Init: %v", err)
+		}
+		s := &server{dir: dir, token: "held", scope: agenttok.Scope{Kind: agenttok.KindAgent, ID: "scratch/mcp"}, version: "test"}
+		st, err := store.Open(dir)
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		if err := st.WithInbox(func(tx *store.InboxTx) error {
+			return tx.Put(&store.InRecord{From: "a", MsgID: "m-mine", Kind: envelope.KindText, ToAgent: "mcp", State: envelope.RxAvailable, Deadline: time.Now().Add(time.Hour), CreatedAt: ids.Now()})
+		}); err != nil {
+			t.Fatalf("seed inbox: %v", err)
 		}
 		script := fakeHelper(t, "echo ALLOW")
 		t.Setenv("A2A_GUARD_CMD", script)
 		frame := resultFrame(t, s.toolGuard(json.RawMessage(`{"msg_id":"m-mine"}`)))
-		if isErr, text := toolOutcome(t, frame); !isErr || !strings.Contains(text, "NO_DAEMON") {
-			t.Fatalf("guard without a daemon = (isError=%v, %q), want NO_DAEMON", isErr, text)
+		if isErr, text := toolOutcome(t, frame); isErr || text != "ALLOW" {
+			t.Fatalf("guard without a daemon on the bearer's own row = (isError=%v, %q), want ALLOW from the store", isErr, text)
+		}
+		frame = resultFrame(t, s.toolGuard(json.RawMessage(`{"msg_id":"m-other"}`)))
+		if isErr, text := toolOutcome(t, frame); !isErr || !strings.Contains(text, "AGENT_SCOPE") {
+			t.Fatalf("guard without a daemon on an unknown row = (isError=%v, %q), want AGENT_SCOPE", isErr, text)
 		}
 	})
+}
+
+// TestVerifiedBearerIsHeldNotReRead is the test the first review asked for: the
+// file the bearer came from changes under a running server, and the server goes
+// on using the identity it verified. If the token were re-read per call, the
+// second send would carry the replacement and this daemon would refuse it.
+func TestVerifiedBearerIsHeldNotReRead(t *testing.T) {
+	f, opts := newFakeNode(t)
+	sess := startSession(t, opts)
+
+	if isErr, text := sess.call(1, "a2a_send", map[string]any{"to": "b", "text": "first"}); isErr {
+		t.Fatalf("the first send failed: %s", text)
+	}
+	wantAuth := "Bearer " + f.token
+	if f.lastAuth != wantAuth {
+		t.Fatalf("the first send carried %q, want the verified bearer", f.lastAuth)
+	}
+
+	// Another agent's bearer, same mode, same path.
+	replacement := "agent:scratch/evil:" + strings.Repeat("b", 40) + "\n"
+	if err := os.WriteFile(opts.TokenFile, []byte(replacement), 0o600); err != nil {
+		t.Fatalf("replace the bearer file: %v", err)
+	}
+
+	if isErr, text := sess.call(2, "a2a_send", map[string]any{"to": "b", "text": "second"}); isErr {
+		t.Fatalf("the send after the file changed failed: %s", text)
+	}
+	if f.lastAuth != wantAuth {
+		t.Fatalf("after the file changed the send carried %q, want the bearer verified at start-up", f.lastAuth)
+	}
+	if isErr, text := sess.call(3, "a2a_whoami", map[string]any{}); isErr {
+		t.Fatalf("a2a_whoami failed: %s", text)
+	} else if !strings.Contains(text, fixturePrincipal) || strings.Contains(text, "evil") {
+		t.Fatalf("a2a_whoami after the file changed = %q, want the verified scope", text)
+	}
+}
+
+// session is a running Serve with pipe stdin/stdout, so a test can change the
+// world between two calls.
+type session struct {
+	t      *testing.T
+	in     *io.PipeWriter
+	frames chan map[string]any
+}
+
+func startSession(t *testing.T, opts Options) *session {
+	t.Helper()
+	pr, pw := io.Pipe()
+	outR, outW := io.Pipe()
+	go func() {
+		err := Serve(pr, outW, opts)
+		outW.CloseWithError(err)
+	}()
+	s := &session{t: t, in: pw, frames: make(chan map[string]any, 8)}
+	go func() {
+		dec := json.NewDecoder(outR)
+		for {
+			var f map[string]any
+			if err := dec.Decode(&f); err != nil {
+				close(s.frames)
+				return
+			}
+			s.frames <- f
+		}
+	}()
+	t.Cleanup(func() {
+		pw.Close()
+		pr.Close()
+	})
+	// initialize, as a client does before any tool.
+	s.call(0, "", nil)
+	return s
+}
+
+// call writes one frame and returns the next answer. An empty name sends an
+// initialize request, which is what the session helper needs first.
+func (s *session) call(id int, name string, args map[string]any) (isErr bool, text string) {
+	s.t.Helper()
+	var frame string
+	if name == "" {
+		frame = `{"jsonrpc":"2.0","id":` + strconv.Itoa(id) + `,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}`
+	} else {
+		frame = toolCallFrame(s.t, id, name, args)
+	}
+	if _, err := io.WriteString(s.in, frame+"\n"); err != nil {
+		s.t.Fatalf("write frame: %v", err)
+	}
+	f, ok := <-s.frames
+	if !ok {
+		s.t.Fatal("the server stopped answering")
+	}
+	if name == "" {
+		return false, ""
+	}
+	return toolOutcome(s.t, f)
 }
 
 // resultFrame turns a toolResult into the frame shape toolOutcome reads, so a
