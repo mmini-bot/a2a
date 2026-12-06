@@ -1,12 +1,12 @@
 # A2A program design v0.1 — MCP adapter, responder acceptance gate, L3 boundary
 
-Status: **revision 6**, design only. **No production code is changed by this document.**
+Status: **revision 7**, design only. **No production code is changed by this document.**
 Branch: `design/a2a-program-v0.1` · Baseline: `main` @ `322d4ef`
 Author: Mate (design host) · Decision owner: Captain · Final review: Grok
 Tickets: ARCH-340, ARCH-341, ARCH-342 (parents ARCH-306, ARCH-335)
 Normative input: `docs/design/a2a-data-boundary.md` @ `322d4ef`; decisions 1A, 2A, 3B.
 
-Revision 6 incorporates review rounds 1–5 (Claude Code and Codex on the sandbox
+Revision 7 incorporates review rounds 1–6 (Claude Code and Codex on the sandbox
 host; round 4 was Codex only, because the Claude dispatch was blocked by the
 return-scan gate and re-run in round 5). Round 2 found that revision 2 still over-claimed L3 containment and MCP
 guard gating, and surfaced a live defect the design had missed: the responder calls
@@ -276,11 +276,15 @@ input is echoed.
   equals the hash of the bytes it is about to send; otherwise `GUARD_REQUIRED` (no
   verdict) or `GUARD_DENIED`. The verdict is **consumed on use**, so one ALLOW
   authorises one exact body once, not a ten-minute window of different drafts.
-- `a2a_complete` is gated on content, with no default-allow path: any completion
-  whose `outcome` is not `rejected` and that carries `text` requires an ALLOW whose
-  draft hash equals `sha256(text)`; with no ALLOW it is `GUARD_REQUIRED`. The hash is
-  retained as `lastAllowedHash[msg_id]` after the verdict is consumed, so
-  complete-after-send still verifies; a sent hash never authorises a different body.
+- `a2a_complete` is gated on content, with no default-allow path. For a **non-L3**
+  message, any completion whose `outcome` is not `rejected` and that carries `text`
+  requires an ALLOW whose draft hash equals `sha256(text)`; with no ALLOW it is
+  `GUARD_REQUIRED`. The hash is retained as `lastAllowedHash[msg_id]` after the
+  verdict is consumed, so complete-after-send still verifies; a sent hash never
+  authorises a different body. **On an L3 thread the comparison is the authorised
+  `outcome` code, not a hash**: the document hash and the code differ by
+  construction, so applying the text-hash rule there would refuse the authorised
+  completion.
 - `a2a_complete` with `outcome: rejected` is allowed without a draft ALLOW, but its
   `text` must be empty or one of the fixed lowercase reason codes
   (`ref_unavailable`, `approval_pending`, `approval_denied`, `out_of_scope`);
@@ -487,9 +491,10 @@ production data.
 - The fake brain echoes a per-question token; A2/A3 assert the token reached it.
 - The harness asserts it is **not root** (`id -u != 0`), so mode `000` is a real
   denial. After the daemon starts, it sets `a/run/api.token` to mode `000`; the
-  daemon holds the value in memory. Test 16 runs two real MCP start-ups under the
-  harness's effective credentials: readable token (0400) must exit 1, mode 000 must
-  start and answer `whoami`. No override flag exists.
+  daemon holds the value in memory. Test **36** runs two real MCP start-ups under
+  the harness's effective credentials: readable token (0400) must exit 1, mode 000
+  must start and answer `whoami`; unit test 16 covers the check function itself. No
+  override flag exists.
 - **The fake implements only subcommands that exist.** After D1, the responder
   calls `context` and `scan`; the fake implements exactly those and `record`,
   `has`, `guard`. A fake that invents `history` is how D1 hid for a week.
@@ -724,7 +729,7 @@ New codes:
    echoed input.
 
 Completion: `apiComplete` checks the inbound row's `ContentType`; for a marker row
-`text` must be one of `done|ref_unavailable|approval_pending|approval_denied`, else
+`text` must be one of `done|ref_unavailable|approval_pending|approval_denied|out_of_scope`, else
 `L3_PAYLOAD_FORBIDDEN`. `outcome: rejected` is allowed with an empty text or one of
 the fixed reason codes (§2.6); free prose is refused on both paths.
 
@@ -776,7 +781,7 @@ prompt (`a2a_responder.py:289-297,420-424`). For L3:
 - `prompt` from reference fields only, no history, no thread body;
 - `draft` not persisted for L3;
 - an **outcome receipt** stores `{request_id, outcome}` only, re-validated as the
-  outcome document; no body, no prose, audit `l3_answer_sent`; the pointer sentence
+  outcome document; no body, no prose, audit `l3_answer_received`; the pointer sentence
   is rendered from the code at read time, never stored.
 
 **Memory.** `record --data-class L3 --conclusion-file -` (stdin only; no
@@ -854,7 +859,9 @@ to test the scanner's limits.
     is asserted separately (no send, `rejected`), because it runs after receive.
 19. `TestL3OutcomeReplyRoundTrip` — driven through MCP: guard on the canonical
     outcome bytes → ALLOW → `a2a_send` with the same document → receiver validates
-    it as an outcome receipt, renders the pointer sentence, audits `l3_answer_sent`.
+    it as an outcome receipt, renders the pointer sentence, audits
+    `l3_answer_received`, while the sending daemon's `l3_answer_sent` is asserted
+    on the other side.
     A changed document after ALLOW is refused (hash mismatch); completion with a
     code other than the authorised `outcome` is refused, and the authorised code
     completes; a direct daemon call that bypasses the guard is still validated, so
@@ -981,10 +988,9 @@ gate. Calendar: about 3 weeks, excluding the freeze.
 ## 7. Open questions
 
 **Q1 — A5 turn cap.** FR-3.3 says round 4 silent; the guard default is 4. A5
-certifies the **deployed** value; the recommendation is 3, changed in S7, but if
-Captain keeps 4 the test uses 4 and nothing else moves. This is why Q1 is a
-confirmation, not a blocker: the test cannot silently certify a bench-only
-override.
+certifies the **deployed** value; the recommendation is 3, changed in S7. If
+Captain keeps 4, A5 is **FAIL** under the ticket's "fourth turn silent" unless he
+explicitly changes the acceptance criterion; a bench-only override cannot rescue it.
 
 **Q2 — exit code for policy refusal.** Recommendation: add `8 POLICY_REFUSED` and
 map both L3 codes. A catch-all adapter branch still sees an error. Captain owns the
@@ -993,8 +999,9 @@ SPEC row.
 **Q3 — MCP on a root-only data directory.** Settled by evidence, not deferred: the
 MCP client needs **read and write** on the socket (connecting to a unix socket
 requires write), read on its own token, and nothing else.
-Recommendation: a shared `a2a-clients` group with `0750` on `run/` and the socket,
-`0400` agent tokens; **no proxy component**. If a node's data directory cannot be
+Recommendation: a shared `a2a-clients` group with `0750` on `run/`, socket mode
+`0660` (group read **and write**, which connecting needs), `0400` agent tokens;
+**no proxy component**. If a node's data directory cannot be
 group-ACLed, that node does not get MCP clients in this phase. This removes the
 unowned proxy that round 3 flagged; the deployment step is in §6.1's docs row.
 
@@ -1045,7 +1052,7 @@ Evidence index at `322d4ef`: `internal/mcp/mcp.go`, `internal/mcp/mcp_test.go`,
 Rounds 1–5 complete. Rounds 1–3 and 5 had both reviewers (all CHANGES_REQUIRED,
 each with concrete new blockers); round 4 was Codex only, because the Claude
 dispatch was blocked by the return-scan gate and re-ran in round 5. Findings and
-dispositions are in `docs/design/a2a-program-v0.1-reviews.md`. Round 6 re-runs both
+dispositions are in `docs/design/a2a-program-v0.1-reviews.md`. Round 7 re-runs both
 on this revision; the design is not final until both are clean and Captain has sent
 it to Grok.
 

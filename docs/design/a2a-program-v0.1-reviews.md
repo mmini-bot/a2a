@@ -376,3 +376,23 @@ Codex:
 
 Round 5 verdicts: _both CHANGES_REQUIRED; revision 6 written 2026-12-06T09:02Z._
 
+## 7. Round 6
+
+Dispatched 2026-12-06T09:03Z; completed 2026-12-06T09:05Z. Reviewers: Claude Code
+(`82940af8fde4`), Codex (`c0e6bcd8bea0`). Verdicts: both CHANGES_REQUIRED, **text
+only** - stale cross-references, no design defect, as both said explicitly.
+
+1. [B] §3.1 still assigned the two real start-ups to test 16. **Accepted** - now
+   test 36; test 16 is the unit test.
+2. [B] §4.5 and test 19 gave the receiver the sender's `l3_answer_sent`.
+   **Accepted** - receiver audits `l3_answer_received`; test 19 asserts both sides.
+3. [B] §4.3 completion list omitted `out_of_scope`. **Accepted** - shared enum.
+4. [B] Q3 gave the socket `0750`, which the group cannot write. **Accepted** -
+   `0750` on `run/`, `0660` on the socket.
+5. [B] The text-hash rule still applied to L3 completion. **Accepted** - non-L3 uses
+   the hash; L3 uses the authorised outcome code.
+6. [B] Q1 said "nothing else moves" if the cap stays 4. **Accepted** - cap 4 is FAIL
+   unless the acceptance criterion changes.
+
+Round 6 verdicts: _both CHANGES_REQUIRED; revision 7 written 2026-12-06T09:16Z._
+
