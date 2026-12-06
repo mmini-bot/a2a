@@ -43,6 +43,22 @@ func putTakenRow(t *testing.T, b *reachNode, id, takenBy, takenClaim string) {
 	}
 }
 
+// putCompletedRow writes a row that is already finished, with the owner and
+// claim it recorded, so the second-complete rules can be checked against rows
+// the API did not just complete in the same test.
+func putCompletedRow(t *testing.T, b *reachNode, id, takenBy, takenClaim string) {
+	t.Helper()
+	if err := b.st.WithInbox(func(tx *store.InboxTx) error {
+		return tx.Put(&store.InRecord{From: "a", MsgID: id, Kind: envelope.KindText,
+			ToAgent: "responder", State: envelope.RxCompleted, TakenAt: "2026-01-01T00:00:00Z",
+			TakenBy: takenBy, TakenClaim: takenClaim, Outcome: "done",
+			OutcomeDetail: "the first answer", OutcomeAt: "2026-01-01T00:05:00Z",
+			Deadline: time.Now().Add(time.Hour)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // totalReceipts counts every queued receipt, whichever message it names.
 func totalReceipts(n *reachNode) int {
 	count := 0
@@ -162,6 +178,67 @@ func TestCompletePreClaimTakenRow(t *testing.T) {
 		if row == nil || row.State != envelope.RxCompleted || row.Outcome != first.Outcome ||
 			row.OutcomeDetail != first.OutcomeDetail || row.OutcomeAt != first.OutcomeAt {
 			t.Fatalf("second complete changed the row:\n first %+v\n then  %+v", first, row)
+		}
+	})
+
+	// Idempotent does not mean permissive: a completed row still belongs to the
+	// caller that finished it. A foreign owner or a wrong claim gets the old
+	// CONFLICT, not ALREADY_COMPLETED, and nothing is written.
+	held := "00000000-0000-4000-a000-000000000501"
+	other := "00000000-0000-4000-a000-000000000502"
+
+	t.Run("foreign-completed-row-is-refused", func(t *testing.T) {
+		putCompletedRow(t, b, "m-done-foreign", "other-agent", held)
+		beforeReceipts := totalReceipts(b)
+		rec := claimTestPost(t, b, tok, "/local/v1/complete",
+			`{"msg_id":"m-done-foreign","outcome":"failed","claim_id":"`+held+`"}`)
+		if rec.Code != http.StatusConflict || claimTestCode(t, rec) != "CONFLICT" {
+			t.Fatalf("foreign completed row: HTTP %d code %q (%s), want 409 CONFLICT",
+				rec.Code, claimTestCode(t, rec), rec.Body.String())
+		}
+		if got := totalReceipts(b); got != beforeReceipts {
+			t.Fatalf("foreign completed row queued %d receipts, want 0", got-beforeReceipts)
+		}
+		row, _ := b.st.FindIn("m-done-foreign")
+		if row == nil || row.State != envelope.RxCompleted || row.Outcome != "done" ||
+			row.TakenBy != "other-agent" || row.TakenClaim != held {
+			t.Fatalf("a refused complete changed the foreign completed row: %+v", row)
+		}
+	})
+
+	t.Run("wrong-claim-on-own-completed-row-is-refused", func(t *testing.T) {
+		putCompletedRow(t, b, "m-done-own", "responder", held)
+		beforeReceipts := totalReceipts(b)
+		rec := claimTestPost(t, b, tok, "/local/v1/complete",
+			`{"msg_id":"m-done-own","outcome":"failed","claim_id":"`+other+`"}`)
+		if rec.Code != http.StatusConflict || claimTestCode(t, rec) != "CONFLICT" {
+			t.Fatalf("wrong claim on own completed row: HTTP %d code %q (%s), want 409 CONFLICT",
+				rec.Code, claimTestCode(t, rec), rec.Body.String())
+		}
+		if got := totalReceipts(b); got != beforeReceipts {
+			t.Fatalf("wrong claim queued %d receipts, want 0", got-beforeReceipts)
+		}
+		row, _ := b.st.FindIn("m-done-own")
+		if row == nil || row.State != envelope.RxCompleted || row.Outcome != "done" || row.TakenClaim != held {
+			t.Fatalf("a refused complete changed the own completed row: %+v", row)
+		}
+	})
+
+	t.Run("owner-retry-without-claim-is-idempotent", func(t *testing.T) {
+		putCompletedRow(t, b, "m-done-noclaim", "responder", "")
+		beforeReceipts := totalReceipts(b)
+		rec := claimTestPost(t, b, tok, "/local/v1/complete",
+			`{"msg_id":"m-done-noclaim","outcome":"failed"}`)
+		if rec.Code != http.StatusConflict || claimTestCode(t, rec) != "ALREADY_COMPLETED" {
+			t.Fatalf("owner retry without claim: HTTP %d code %q (%s), want 409 ALREADY_COMPLETED",
+				rec.Code, claimTestCode(t, rec), rec.Body.String())
+		}
+		if got := totalReceipts(b); got != beforeReceipts {
+			t.Fatalf("owner retry queued %d receipts, want 0", got-beforeReceipts)
+		}
+		row, _ := b.st.FindIn("m-done-noclaim")
+		if row == nil || row.State != envelope.RxCompleted || row.Outcome != "done" {
+			t.Fatalf("the owner retry changed the row: %+v", row)
 		}
 	})
 }

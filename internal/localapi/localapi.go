@@ -33,7 +33,12 @@ const (
 	CodeAgentScope = "AGENT_SCOPE"
 	CodeNotFound   = "NOT_FOUND"
 	CodeConflict   = "CONFLICT"
-	CodeInternal   = "INTERNAL"
+	// CodeAlreadyCompleted: a complete on a row this caller already finished.
+	// HTTP 409, like CONFLICT, but it is the caller's own retry, not a refusal
+	// of it: a responder that lost the response can settle the row instead of
+	// parking it. The row is not rewritten and no second receipt is queued.
+	CodeAlreadyCompleted = "ALREADY_COMPLETED"
+	CodeInternal         = "INTERNAL"
 	// The two L3 policy refusals (ARCH-342). Both answer HTTP 422 and CLI
 	// exit 8 POLICY_REFUSED; nothing is queued for either.
 	CodeL3PayloadForbidden   = "L3_PAYLOAD_FORBIDDEN"

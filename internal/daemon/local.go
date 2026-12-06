@@ -338,7 +338,8 @@ func statusForCode(code string) int {
 	switch code {
 	case localapi.CodeAgentScope:
 		return http.StatusForbidden
-	case localapi.CodeUnroutable, localapi.CodeNoCurrentPath, localapi.CodeConflict:
+	case localapi.CodeUnroutable, localapi.CodeNoCurrentPath, localapi.CodeConflict,
+		localapi.CodeAlreadyCompleted:
 		return http.StatusConflict
 	case localapi.CodeNotFound, localapi.CodeUnknownPeer:
 		return http.StatusNotFound
@@ -884,6 +885,18 @@ func (n *Node) take(m *store.InRecord, caller string) error {
 	})
 }
 
+// completeAnsweredFor reports whether a complete on a COMPLETED row is the
+// caller's own retry rather than a competing claim on it. It applies the same
+// entitlement the take path applies to a TAKEN row: the caller owns the row
+// (or the row records no owner - the pre-claim migration form), and the claim
+// it presents is the one the row records (or the row records none).
+func completeAnsweredFor(m *store.InRecord, caller, claim string) bool {
+	if m.TakenBy != "" && m.TakenBy != caller {
+		return false
+	}
+	return m.TakenClaim == "" || m.TakenClaim == claim
+}
+
 func (n *Node) apiComplete(r *http.Request) (any, error) {
 	var req localapi.CompleteRequest
 	if err := decode(r, &req); err != nil {
@@ -908,6 +921,14 @@ func (n *Node) apiComplete(r *http.Request) (any, error) {
 			return nil, rf.asAPI()
 		}
 		return nil, err
+	}
+	if m.State == envelope.RxCompleted && completeAnsweredFor(m, agentOf(r), req.ClaimID) {
+		// The caller already finished this row: this is a retry whose answer
+		// it never saw, not a competing completion. Answer it, do not rewrite
+		// the row and do not queue a second outcome receipt. A caller that is
+		// not entitled to the row falls through to the refusals below.
+		return nil, apiErr(localapi.CodeAlreadyCompleted,
+			"message %s is already COMPLETED with outcome %s", m.MsgID, m.Outcome)
 	}
 	if req.ClaimID != "" {
 		if m.State != envelope.RxTaken {
