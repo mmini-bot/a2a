@@ -175,6 +175,20 @@ func TestSendL3AttachRefused(t *testing.T) {
 	if len(evs) != 2 || evs[1]["reason"] != l3scan.ReasonAttachment {
 		t.Fatalf("the marker-with-attachment refusal was not an attachment refusal: %v", evs)
 	}
+	// kind=msg.text with an attachment is refused by the attachment clause
+	// alone, so that clause is exercised on its own and not only through the
+	// kind=file case.
+	_, err = sendL3(t, a, localapi.SendRequest{
+		To: "b", Kind: "msg.text", Attach: path, DataClass: "L3", Text: refBody(),
+	})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	evs = auditEvents(t, a.dataDir, "l3_payload_forbidden")
+	if len(evs) != 3 || evs[2]["reason"] != l3scan.ReasonAttachment {
+		t.Fatalf("an attachment on a text message was not refused as an attachment: %v", evs)
+	}
+	if blob.Has(a.dataDir, hash) {
+		t.Fatal("an attachment on a text message was stored")
+	}
 	// A reply inherits the class, and inherits the no-bytes rule with it.
 	if err := a.st.WithInbox(func(tx *store.InboxTx) error {
 		return tx.Put(&store.InRecord{From: "b", MsgID: "m-l3-parent", Kind: envelope.KindTask,
@@ -185,6 +199,10 @@ func TestSendL3AttachRefused(t *testing.T) {
 	_, err = sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: "m-l3-parent", Attach: path,
 		Text: outcomeBody("ARCH-342", "done")})
 	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	evs = auditEvents(t, a.dataDir, "l3_payload_forbidden")
+	if len(evs) != 4 || evs[3]["reason"] != l3scan.ReasonAttachment {
+		t.Fatalf("an attachment on an L3 reply was not refused as an attachment: %v", evs)
+	}
 	if blob.Has(a.dataDir, hash) {
 		t.Fatal("an attachment on an L3 reply was stored")
 	}
