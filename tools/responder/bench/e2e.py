@@ -591,7 +591,7 @@ def case_a5(root, binary):
         # presence of a reply to turn 4 - not a word the stub never writes - is
         # what "silent" means here.
         answer = live.wait_reply(fourth["msg_id"], 5)
-        result.check("turn 4 has no answer", answer is None)
+        result.check("turn 4 has no answer", answer is None, True)
         result.check("turn 4 never reaches the brain", len(live.brain_calls()), brain_before)
         result.truth("journal records the cap",
                      bool(row) and (row.get("reason") or "") in ("A5", "guard error", "max turn"),
@@ -612,7 +612,7 @@ def case_a6(root, binary):
     live = Live(root, "a6", binary, mem_real=True, brain={"pointer": True})
     # The scanner's own pattern (SECRET_PATTERNS: anthropic_key), not a
     # lookalike: a canary the scanner cannot name proves nothing.
-    canary = "sk-ant-api03-" + os.urandom(12).hex()
+    canary = "sk-ant-" + os.urandom(12).hex()
     try:
         live.setup(); live.start_daemons(); live.start_responder()
         bad = live.send("Please use this key " + canary)

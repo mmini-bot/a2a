@@ -130,6 +130,10 @@ def main():
         json.dump(ctl, out, sort_keys=True)
     token = ctl.get("token", "BRAIN")
     if ctl.get("fail"):
+        os.makedirs(os.path.dirname(RECORDER), exist_ok=True)
+        with open(RECORDER, "a", encoding="utf-8") as out:
+            out.write(json.dumps({"prompt": prompt, "token": token, "call": n + 1,
+                                  "failed": True}, sort_keys=True) + "\n")
         return 1
     if ctl.get("cite"):
         import re
