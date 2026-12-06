@@ -109,9 +109,15 @@ class IO:
         return {"status": 0}
 
     def mem(self, command, *args, text=None):
+        # A2A_MEM_CMD names the memory CLI the same way A2A_BIN names the
+        # transport. The responder does not assume it can run the bundled
+        # script: a deployment may keep it elsewhere, and the acceptance tests
+        # replace it with a stub that records the argv and the stdin it was
+        # given (G7), so the production argument construction is what is seen.
+        argv = shlex.split(self.c["A2A_MEM_CMD"]) if self.c.get("A2A_MEM_CMD") else [
+            sys.executable, str(Path(__file__).resolve().parents[1] / "memory" / "a2a_mem.py")]
         try:
-            return child([sys.executable, str(Path(__file__).resolve().parents[1] /
-                          "memory" / "a2a_mem.py"), command, *args], self.env, 10, text)
+            return child(argv + [command, *args], self.env, 10, text)
         except (OSError, ValueError):
             return 2, ""
 

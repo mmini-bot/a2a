@@ -500,6 +500,7 @@ MESSAGE:
 | `A2A_RESPONDER_STATE` | heartbeat/alert | `$STATE` |
 | `A2A_BRAIN_CMD` | brain wrapper | required |
 | `A2A_BRAIN_MODEL` | brain wrapper | required |
+| `A2A_MEM_CMD` | memory CLI | bundled `tools/memory/a2a_mem.py` under the service's Python |
 | `A2A_BRAIN_TIMEOUT` | brain wrapper | 90 |
 | `A2A_POLL_WAIT` | poll | 25 |
 | `A2A_ACK_DEADLINE` | metrics | 30 |
