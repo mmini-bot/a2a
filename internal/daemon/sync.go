@@ -1053,7 +1053,8 @@ func (n *Node) queueReceipt(peerID, forID string, raw json.RawMessage) bool {
 	}
 	dl, _ := ids.Parse(e.Deadline)
 	o := &store.OutRecord{MsgID: e.MsgID, Peer: peerID, Kind: envelope.KindReceipt, IsReceipt: true, ReceiptFor: forID,
-		PayloadHash: e.PayloadHash, CreatedAt: e.CreatedAt, Deadline: dl, Envelope: raw}
+		PayloadHash: e.PayloadHash, ContentType: e.Payload.ContentType, ContentTypeKnown: true,
+		CreatedAt: e.CreatedAt, Deadline: dl, Envelope: raw}
 	o.SetState(n.initialState(peerID), "receipt")
 	err = n.st.PutOut(o)
 	if err != nil && !errors.Is(err, store.ErrNotDurable) && !errors.Is(err, store.ErrDuplicate) {

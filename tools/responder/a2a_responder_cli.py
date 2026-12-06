@@ -2,7 +2,12 @@
 """Operator entry point for the resident responder.
 
 Only the commands the service and its runbook need are implemented here:
-run, doctor, status, rollback, dismiss.  The daemon itself is in a2a_responder.
+run, doctor, status, rollback, dismiss, reconcile and verify-receipts.  The
+daemon itself is in a2a_responder.
+
+reconcile, dismiss and run take the responder's own lock, so the service must be
+stopped for the first two: two writers on one journal is the failure this guard
+exists to prevent.
 """
 import argparse
 import json
@@ -12,7 +17,7 @@ import sys
 import time
 
 import l3doc
-from a2a_responder import IO, Responder, config, roster
+from a2a_responder import IO, Responder, config, roster, verify_receipts
 
 
 def load_env(filename):
@@ -65,6 +70,24 @@ def status_rows(config):
         db.close()
 
 
+def autoclosed_acknowledged(config):
+    """How many closes this journal records, by their meaning (design 3.6.6).
+
+    Read defensively: a journal from before the D2 migration has no
+    `autoclose`/`close_meaning` columns, and a status read must not fail on it.
+    """
+    db = journal(config)
+    try:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
+        if not {"autoclose", "close_meaning"} <= columns:
+            return 0
+        return db.execute(
+            "SELECT count(*) FROM messages WHERE autoclose=1 "
+            "AND state='COMPLETED' AND close_meaning='acknowledged'").fetchone()[0]
+    finally:
+        db.close()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--config")
@@ -78,6 +101,17 @@ def main(argv=None):
     dismiss = commands.add_parser("dismiss")
     dismiss.add_argument("msg_id")
     dismiss.add_argument("--reason", required=True)
+    # The two operator verbs of design 3.6.3. They are different decisions and
+    # never one verb: settling a row does not free its parent, and freeing a
+    # parent does not settle the row.
+    reconcile = commands.add_parser("reconcile")
+    reconcile.add_argument("--msg-id")
+    reconcile.add_argument("--park")
+    reconcile.add_argument("--release-parent")
+    reconcile.add_argument("--reason")
+    reconcile.add_argument("--evidence")
+    verify = commands.add_parser("verify-receipts")
+    verify.add_argument("--since", type=float)
     args = parser.parse_args(argv)
 
     os.umask(0o077)
@@ -87,7 +121,14 @@ def main(argv=None):
             env["A2A_TOKEN_FILE"] = args.token_file
         c = config(env)
         if args.command == "status":
-            print(json.dumps(status_rows(c), indent=2, sort_keys=True))
+            # A counter beside the rows, because the row list alone cannot say
+            # how many closes happened and what they meant. The name carries
+            # the meaning (design 3.6.6): a counter called `autoclosed` reads
+            # as "finished" to anyone who has not read the design.
+            print(json.dumps({"rows": status_rows(c),
+                              "counters": {"autoclosed_acknowledged":
+                                           autoclosed_acknowledged(c)}},
+                             indent=2, sort_keys=True))
             return 0
         if args.command == "doctor":
             io = IO(c)
@@ -117,6 +158,20 @@ def main(argv=None):
             print(json.dumps(result, sort_keys=True))
             return 0 if all((result["identity"] == "ok", result["roster"] == "ok",
                              result["inbox"] == "ok", result["cron_disabled"])) else 1
+        if args.command == "verify-receipts":
+            # Read-only: no responder lock, so the check can run while the
+            # service is up (the watchdog and the gate both need that).
+            result = verify_receipts(c, time.time(), args.since)
+            print(json.dumps(result, indent=2, sort_keys=True))
+            # An overdue RECONCILING row is a mismatch too: it is a close that
+            # neither finished nor was refused, and the gate must not read it as
+            # a pass (design 3.6.6, case 15).
+            overdue = [row for row in result["reconcile"]
+                       if row.get("age_s", 0) > c["RETENTION"]]
+            broken = (result["missing_event"] or result["orphan_event"]
+                      or result["duplicate_parent"] or result["close_meaning_missing"]
+                      or overdue)
+            return 1 if broken else 0
         responder = Responder(c)
         if args.command == "run":
             responder.run()
@@ -124,6 +179,19 @@ def main(argv=None):
             responder.dismiss(args.msg_id, args.reason)
         elif args.command == "rollback":
             responder.rollback()
+        elif args.command == "reconcile":
+            if args.msg_id and args.park:
+                print(json.dumps(responder.park_manual(args.msg_id, args.park), sort_keys=True))
+            elif args.release_parent:
+                if not args.reason:
+                    print("reconcile --release-parent needs --reason", file=sys.stderr)
+                    return 2
+                print(json.dumps(responder.release_parent(
+                    args.release_parent, args.reason, args.evidence or ""), sort_keys=True))
+            else:
+                print("reconcile needs --msg-id with --park, or --release-parent",
+                      file=sys.stderr)
+                return 2
         return 0
     except (OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
         print(str(exc), file=sys.stderr)

@@ -356,6 +356,12 @@ type Status struct {
 	ReceiptStages  []string `json:"receipt_stages"`
 	CorrelationID  string   `json:"correlation_id,omitempty"`
 	IdempotencyKey string   `json:"idempotency_key,omitempty"`
+	// ContentType and ContentTypeKnown are the payload's class as it left this
+	// node (ARCH-341 D2). Both are always present: a reader that cannot tell
+	// "unknown class" from "no such field" cannot apply the veto. Known is false
+	// for a row written before the field existed, and false is not a class.
+	ContentType      string `json:"content_type"`
+	ContentTypeKnown bool   `json:"content_type_known"`
 	// BlobWait explains an accepted file message whose blob has not fully
 	// left this node, with the seconds since it was accepted.
 	BlobWait     string `json:"blob_wait,omitempty"`

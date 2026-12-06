@@ -554,8 +554,15 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 		}
 		return nil, err
 	}
+	// The class stored with the row is the class on the wire, read back off the
+	// signed payload after classification and reply inheritance (ARCH-341 D2,
+	// design 3.6.1). Storing the caller's input instead would let a reply the
+	// classifier promoted to L3 be recorded as known non-L3, which is the
+	// fail-open the veto exists to prevent. A receipt is written the same way in
+	// queueReceipt, so every row this build writes carries a class.
 	o := &store.OutRecord{MsgID: e.MsgID, Peer: to, Kind: kind, FromAgent: req.FromAgent, ToAgent: toAgent,
 		CorrelationID: req.CorrelationID, IdempotencyKey: req.IdempotencyKey, PayloadHash: e.PayloadHash,
+		ContentType: e.Payload.ContentType, ContentTypeKnown: true,
 		BlobHashes: hashes, CreatedAt: e.CreatedAt, Deadline: dl, Envelope: raw}
 	o.SetState(n.initialState(to), "send ("+string(mode)+")")
 	// A row that is in place but not proven durable is queued: a restart loads
@@ -983,7 +990,8 @@ func StatusOf(o *store.OutRecord) localapi.Status {
 	st := localapi.Status{MsgID: o.MsgID, Peer: o.Peer, Kind: string(o.Kind), State: string(o.State), Attempts: o.Attempts,
 		Path: o.Path, CreatedAt: o.CreatedAt, Deadline: ids.Format(o.Deadline), AcceptedAt: o.AcceptedAt,
 		ProcessedAt: o.ProcessedAt, Outcome: o.Outcome, OutcomeDetail: o.OutcomeDetail, Reason: o.Reason,
-		ReceiptStages: o.ReceiptStages, CorrelationID: o.CorrelationID, IdempotencyKey: o.IdempotencyKey}
+		ReceiptStages: o.ReceiptStages, CorrelationID: o.CorrelationID, IdempotencyKey: o.IdempotencyKey,
+		ContentType: o.ContentType, ContentTypeKnown: o.ContentTypeKnown}
 	if st.ReceiptStages == nil {
 		st.ReceiptStages = []string{}
 	}
