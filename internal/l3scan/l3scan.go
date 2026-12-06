@@ -149,22 +149,28 @@ func IsMarker(ct string) bool {
 }
 
 // MarkerOf classifies a content type. A marker with parameters, in another
-// letter case, or any other near-miss of the vnd.a2a.l3 family is refused as a
-// variant: the boundary is not widened by a spelling the sender chose.
+// letter case, with surrounding white space, or any other near-miss of the
+// vnd.a2a.l3 family is refused as a variant: the boundary is not widened by a
+// spelling the sender chose, and it is not evaded by one either.
 func MarkerOf(ct string) (Marker, error) {
 	if ct == "" {
 		return MarkerNone, nil
 	}
 	base, _, hasParams := strings.Cut(ct, ";")
-	lower := strings.ToLower(base)
+	// Detection ignores surrounding white space so that a marker cannot hide
+	// behind it; acceptance still demands the exact string below. The parsed
+	// media type is what mime.ParseMediaType would read, and its result is
+	// never used to normalise the value that is sent.
+	trimmed := strings.TrimSpace(base)
+	lower := strings.ToLower(trimmed)
 	switch lower {
 	case MediaRef:
-		if base != MediaRef || hasParams {
+		if base != lower || hasParams {
 			return MarkerNone, &Refusal{Reason: ReasonMediaTypeVariant, Field: "content_type"}
 		}
 		return MarkerRef, nil
 	case MediaOutcome:
-		if base != MediaOutcome || hasParams {
+		if base != lower || hasParams {
 			return MarkerNone, &Refusal{Reason: ReasonMediaTypeVariant, Field: "content_type"}
 		}
 		return MarkerOutcome, nil

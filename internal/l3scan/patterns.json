@@ -8,7 +8,7 @@
     {"name": "github_fine_grained", "regex": "github_pat_[A-Za-z0-9_]{22,255}"},
     {"name": "gitlab_token", "regex": "glpat-[A-Za-z0-9_-]{20,64}"},
     {"name": "slack_token", "regex": "xox[abposr]-[A-Za-z0-9-]{10,120}"},
-    {"name": "openai_key", "regex": "sk-[A-Za-z0-9_-]{20,200}"},
+    {"name": "openai_key", "regex": "(?:^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{20,200}"},
     {"name": "google_api_key", "regex": "AIza[0-9A-Za-z_-]{35}"},
     {"name": "stripe_live_key", "regex": "sk_live_[0-9A-Za-z]{16,}"},
     {"name": "vault_token", "regex": "hvs\\.[A-Za-z0-9_-]{20,}"},

@@ -72,6 +72,8 @@ func TestValidateReferenceRefuses(t *testing.T) {
 		{"bad approval status", strings.Replace(goodRef, `"pending"`, `"maybe"`, 1), ReasonBadApproval},
 		{"bad approval id", strings.Replace(goodRef, `"APR-77"`, `"APR 77"`, 1), ReasonBadApproval},
 		{"duplicate key", strings.Replace(goodRef, `"operation": "read",`, `"operation": "read", "operation": "read",`, 1), ReasonNotADocument},
+		{"duplicate key inside approval", strings.Replace(goodRef, `"status": "pending"`, `"status": "pending", "status": "pending"`, 1), ReasonNotADocument},
+		{"bytes after the document", goodRef + " x", ReasonNotADocument},
 		{"purpose not allowed", strings.Replace(goodRef, `"retention_check"`, `"other_purpose"`, 1), ReasonPurposeNotAllowed},
 	}
 	for _, tc := range cases {
@@ -144,6 +146,8 @@ func TestMarkerOf(t *testing.T) {
 		{MediaRef + "; charset=utf-8", MarkerNone, false},
 		{"Application/VND.A2A.L3-REF+JSON", MarkerNone, false},
 		{"application/vnd.a2a.l3-ref+json ", MarkerNone, false},
+		{" application/vnd.a2a.l3-ref+json", MarkerNone, false},
+		{"	application/vnd.a2a.l3-outcome+json", MarkerNone, false},
 		{"application/vnd.a2a.l3-something+json", MarkerNone, false},
 	} {
 		got, err := MarkerOf(tc.ct)

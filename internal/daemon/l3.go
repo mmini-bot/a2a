@@ -90,13 +90,12 @@ func splitList(s string) []string {
 // message is effective-L3, and, when it is, the validated document and the
 // marker type the envelope must carry.
 type l3Send struct {
-	declared string
-	effL3    bool
-	isReply  bool
-	media    string
-	body     []byte
-	ref      *l3scan.Reference
-	outcome  *l3scan.Outcome
+	effL3   bool
+	isReply bool
+	media   string
+	body    []byte
+	ref     *l3scan.Reference
+	outcome *l3scan.Outcome
 }
 
 // classifyL3 is steps 1-3 of section 4.3: validate the declared class, decide
@@ -113,7 +112,7 @@ func (n *Node) classifyL3(req *localapi.SendRequest, kind envelope.Kind) (l3Send
 	default:
 		return l3Send{}, apiErr(localapi.CodeBadRequest, "data_class must be empty, L0, L1, L2 or L3")
 	}
-	out := l3Send{declared: req.DataClass}
+	out := l3Send{}
 	marker, err := l3scan.MarkerOf(req.ContentType)
 	if err != nil {
 		return out, asL3Refuse(err, "the content type is a variant of an L3 marker; only the exact marker type declares an L3 payload")
@@ -132,10 +131,10 @@ func (n *Node) classifyL3(req *localapi.SendRequest, kind envelope.Kind) (l3Send
 			// An unknown parent is not evidence of a non-L3 thread: a reply
 			// cannot escape the class of a thread this node does not hold.
 			return out, apiErr(localapi.CodeBadRequest,
-				"in_reply_to %q names no message in this node's inbox or outbox; nothing queued", req.InReplyTo)
+				"in_reply_to names no message in this node's inbox or outbox; nothing queued")
 		}
 	}
-	out.effL3 = out.declared == "L3" || marker != l3scan.MarkerNone || parentL3
+	out.effL3 = req.DataClass == "L3" || marker != l3scan.MarkerNone || parentL3
 	if !out.effL3 {
 		return out, nil
 	}
@@ -200,7 +199,10 @@ func asL3Refuse(err error, sentence string) error {
 	var rf *l3scan.Refusal
 	if errors.As(err, &rf) {
 		msg := sentence
-		if rf.Field != "" {
+		// A field name from our own schema is a constant and safe to name. An
+		// unknown member's name is whatever the sender typed, so it is not
+		// repeated anywhere, not even back to the caller.
+		if rf.Field != "" && rf.Reason != l3scan.ReasonUnknownKey {
 			msg += " (" + rf.Field + ")"
 		}
 		return &l3Refuse{Code: localapi.CodeL3PayloadForbidden, Reason: rf.Reason, Msg: msg}
@@ -210,22 +212,27 @@ func asL3Refuse(err error, sentence string) error {
 
 // replyParentIsL3 finds the message a reply answers in both local stores: the
 // inbox (a reply to a message this node received) and the outbox (a follow-up
-// to a message this node sent). The outbox row's class is read from its stored
-// envelope, whose payload content type is the class the message went out with.
-// A row that exists but cannot be read is treated as L3, not as evidence of a
-// non-L3 thread.
+// to a message this node sent). Both rows are consulted even when the first
+// one hits: a peer can present a message id this node also used, and an
+// ordinary inbox row must not mask an L3 outbox row with the same id. The
+// outbox row's class is read from its stored envelope, whose payload content
+// type is the class the message went out with. A row that exists but cannot be
+// read is treated as L3, not as evidence of a non-L3 thread.
 func (n *Node) replyParentIsL3(msgID string) (isL3 bool, found bool) {
 	if in, ok := n.st.FindIn(msgID); ok {
-		return l3scan.IsMarker(in.ContentType), true
+		found = true
+		isL3 = l3scan.IsMarker(in.ContentType)
 	}
 	if out, ok := n.st.GetOut(msgID); ok {
+		found = true
 		e, err := envelope.Parse(out.Envelope)
 		if err != nil || e.Payload == nil {
-			return true, true
+			isL3 = true
+		} else if l3scan.IsMarker(e.Payload.ContentType) {
+			isL3 = true
 		}
-		return l3scan.IsMarker(e.Payload.ContentType), true
 	}
-	return false, false
+	return isL3, found
 }
 
 // l3AuditRefID is HMAC(handle) keyed by a per-node audit key. The code base has

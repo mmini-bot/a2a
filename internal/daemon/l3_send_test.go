@@ -225,6 +225,22 @@ func TestSendL3FieldCanaries(t *testing.T) {
 		{"unknown key inside approval", refBody(func(s string) string {
 			return strings.Replace(s, `"status":"pending"`, `"status":"pending","by":"mark"`, 1)
 		}), l3scan.ReasonUnknownKey},
+		{"a key in the wrong case", refBody(func(s string) string {
+			return strings.Replace(s, `"operation":"read"`, `"operation":"read","Operation":"read"`, 1)
+		}), l3scan.ReasonUnknownKey},
+		{"a member spelled twice", refBody(func(s string) string {
+			return strings.Replace(s, `{"schema":"a2a.l3-ref/1"`,
+				`{"schema":"a2a.l3-ref/1","schema":"a2a.l3-ref/1"`, 1)
+		}), l3scan.ReasonNotADocument},
+		{"bytes after the document", refBody(func(s string) string {
+			return s + " trailing"
+		}), l3scan.ReasonNotADocument},
+		{"empty optional digest", refBody(func(s string) string {
+			return strings.Replace(s, `"approval":`, `"sha256":"","approval":`, 1)
+		}), l3scan.ReasonBadField},
+		{"null optional digest", refBody(func(s string) string {
+			return strings.Replace(s, `"approval":`, `"sha256":null,"approval":`, 1)
+		}), l3scan.ReasonBadField},
 	}
 	for _, tc := range cases {
 		_, err := sendL3(t, a, localapi.SendRequest{To: "b", DataClass: "L3", Text: tc.body})
@@ -241,6 +257,15 @@ func TestSendL3FieldCanaries(t *testing.T) {
 		}
 		noRowQueued(t, a)
 	}
+	// No refusal line carries anything the sender typed: the canary and each
+	// case's distinctive value are the probe.
+	logs := auditText(t, a)
+	for _, probe := range []string{l3Canary, "a2a.l3-ref/2", "-ARCH-342", "not-a-digest",
+		"APR 77", "Retention Check", "peek", `"by"`, `"note"`} {
+		if strings.Contains(logs, probe) {
+			t.Fatalf("the refusal audit echoes %q: %s", probe, logs)
+		}
+	}
 	// A grammar-valid, scanner-clean random id is accepted. This is the
 	// residual named in section 4.8: the shape rules cannot prove an id is a
 	// reference, only that it is not a known secret shape.
@@ -254,6 +279,19 @@ func TestSendL3FieldCanaries(t *testing.T) {
 	_, err := sendL3(t, a, localapi.SendRequest{To: "b", DataClass: "L3", Text: refBody(),
 		IdempotencyKey: "has spaces in it"})
 	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	// The idem and corr fields are on the L3 path too, and a refused one is
+	// named by shape only: nothing repeats the value.
+	awsCanary := "AKIA" + "IOSFODNN7EXAMPLE"
+	for _, req := range []localapi.SendRequest{
+		{To: "b", DataClass: "L3", Text: refBody(), IdempotencyKey: awsCanary},
+		{To: "b", DataClass: "L3", Text: refBody(), CorrelationID: awsCanary},
+	} {
+		_, err := sendL3(t, a, req)
+		wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	}
+	if strings.Contains(auditText(t, a), awsCanary) {
+		t.Fatalf("the audit echoes the idem/corr value")
+	}
 }
 
 // 4. TestSendL3PurposeNotInAllowList.
@@ -302,8 +340,16 @@ func TestSendL3ReferenceAccepted(t *testing.T) {
 	if len(refID) != 64 {
 		t.Fatalf("ref_id %q is not an HMAC digest", refID)
 	}
+	// A digest in the document stays in the document: it is not an audit field.
+	digest := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	withDigest := refBody(func(s string) string {
+		return strings.Replace(s, `"approval":`, `"sha256":"`+digest+`","approval":`, 1)
+	})
+	if _, err := sendL3(t, a, localapi.SendRequest{To: "b", DataClass: "L3", Text: withDigest}); err != nil {
+		t.Fatalf("a reference carrying its digest was refused: %v", err)
+	}
 	logs := auditText(t, a)
-	for _, leaked := range []string{"vault://keeper/items/01J8Z3K4T9", l3scan.SchemaRef, "approval_pending"} {
+	for _, leaked := range []string{"vault://keeper/items/01J8Z3K4T9", l3scan.SchemaRef, digest} {
 		if strings.Contains(logs, leaked) {
 			t.Fatalf("the audit log carries %q: %s", leaked, logs)
 		}
@@ -358,6 +404,13 @@ func TestSendL3MarkerForgedRefused(t *testing.T) {
 		To: "b", ContentType: l3scan.MediaRef + "; charset=utf-8", DataClass: "L3", Text: refBody(),
 	})
 	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	// White space around a marker is a variant, not a way past the check. The
+	// parser trims it, so a classifier that did not would send prose.
+	for _, ct := range []string{" " + l3scan.MediaRef, "	" + l3scan.MediaOutcome, l3scan.MediaRef + " "} {
+		_, err := sendL3(t, a, localapi.SendRequest{To: "b", ContentType: ct, Text: l3Canary + " prose"})
+		wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+		noRowQueued(t, a)
+	}
 }
 
 // 8. TestReplyInheritsL3FromParent: a reply with no data_class to a marker row
@@ -403,15 +456,49 @@ func TestReplyInheritsL3FromParent(t *testing.T) {
 	if got := auditEvents(t, a.dataDir, "l3_answer_sent"); len(got) != 1 || got[0]["outcome"] != "done" {
 		t.Fatalf("outcome acceptance not audited: %v", got)
 	}
+	// Declaring a lower class on the reply does not escape the thread: the
+	// parent decides, and prose is still refused.
+	_, err = sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: inboxParent, DataClass: "L0", Text: "it went fine"})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
 	// Parent only in the local outbox: a follow-up to a message a sent.
 	parent, err := sendL3(t, a, localapi.SendRequest{To: "b", DataClass: "L3", Text: refBody()})
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Prose in the same thread is refused before a row exists, so the next
+	// case cannot pass merely because an ordinary reply would also succeed.
+	outBefore := len(a.st.ListOut(nil))
+	_, err = sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: parent.MsgID, Text: "just checking in"})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	if n := len(a.st.ListOut(nil)); n != outBefore {
+		t.Fatalf("prose in an L3 thread queued a row: %d -> %d", outBefore, n)
+	}
 	if _, err := sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: parent.MsgID,
 		Text: outcomeBody("ARCH-342", "ref_unavailable")}); err != nil {
 		t.Fatalf("a follow-up to a sent reference did not inherit L3: %v", err)
 	}
+	// A row with the same id in the inbox does not mask the L3 outbox row:
+	// both stores are consulted and either verdict of L3 wins.
+	if err := a.st.WithInbox(func(tx *store.InboxTx) error {
+		return tx.Put(&store.InRecord{From: "b", MsgID: parent.MsgID, Kind: envelope.KindTask,
+			ContentType: "application/json", State: envelope.RxAvailable,
+			Deadline: time.Now().Add(time.Hour)})
+	}); err != nil {
+		t.Fatalf("planting a colliding inbox row: %v", err)
+	}
+	_, err = sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: parent.MsgID, Text: "just checking in"})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
+	// A row that exists but cannot be read is treated as L3, not as evidence
+	// of a non-L3 thread: the class cannot be proved, so the reply does not
+	// get the benefit of the doubt.
+	if err := a.st.UpdateOut(parent.MsgID, func(r *store.OutRecord) error {
+		r.Envelope = []byte(`"not-an-envelope"`)
+		return nil
+	}); err != nil {
+		t.Fatalf("breaking the outbox row: %v", err)
+	}
+	_, err = sendL3(t, a, localapi.SendRequest{To: "b", InReplyTo: parent.MsgID, Text: "just checking in"})
+	wantRefusal(t, err, localapi.CodeL3PayloadForbidden)
 	// A parent in neither store is BAD_REQUEST, and nothing is queued. Count
 	// before and after: the two accepted sends above are the only rows.
 	before := len(a.st.ListOut(nil))

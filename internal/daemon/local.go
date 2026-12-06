@@ -378,6 +378,13 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 	case len(req.Text) > envelope.MaxInlinePayload:
 		return nil, apiErr(localapi.CodeTooLarge, "payload %d bytes exceeds the 256 KiB inline limit", len(req.Text))
 	}
+	// The peer is resolved before the payload is classified, so that a refusal
+	// never writes a caller-supplied `to` into the audit log (only a roster id
+	// can reach that point) and so that an unknown peer keeps answering
+	// UNKNOWN_PEER, the precedence this endpoint has always had.
+	if _, ok := n.rosterNode(to); !ok || to == n.cfg.NodeID {
+		return nil, apiErr(localapi.CodeUnknownPeer, "%q is not a peer in roster seq %d", to, n.rs.Seq())
+	}
 	// L3 classification and payload validation happen here, before anything is
 	// stored: no attachment is hashed, no blob written, no row queued for a
 	// message the policy refuses. A validated L3 body is replaced by its
@@ -394,9 +401,6 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 	if ls.effL3 {
 		req.Text = string(ls.body)
 		req.ContentType = ls.media
-	}
-	if _, ok := n.rosterNode(to); !ok || to == n.cfg.NodeID {
-		return nil, apiErr(localapi.CodeUnknownPeer, "%q is not a peer in roster seq %d", to, n.rs.Seq())
 	}
 	// Step 4: the receiver must be one this operator has asserted understands
 	// references. This is checked before routing: a policy refusal is not a

@@ -158,6 +158,17 @@
       "name": "sk-shaped but too short",
       "input": "sk-short",
       "expect": "clean"
+    },
+    {
+      "name": "an id whose tail is sk-shaped",
+      "input": "task-0192f3a4-1b2c-7d3e-8f40",
+      "expect": "clean",
+      "note": "sk- inside an ordinary identifier after a letter is not a credential prefix; the openai pattern requires a non-alphanumeric boundary."
+    },
+    {
+      "name": "another id whose tail is sk-shaped",
+      "input": "disk-0123456789abcdef01234567",
+      "expect": "clean"
     }
   ]
 }
