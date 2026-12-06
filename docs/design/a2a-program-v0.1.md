@@ -1,6 +1,6 @@
 # A2A program design v0.1 — MCP adapter, responder acceptance gate, L3 boundary
 
-Status: **revision 9**, design only. **No production code is changed by this document.**
+Status: **revision 10**, design only. **No production code is changed by this document.**
 Branch: `design/a2a-program-v0.1` · Baseline: `main` @ `322d4ef`
 Author: Mate (design host) · Decision owner: Captain · Final review: Grok
 Tickets: ARCH-340, ARCH-341, ARCH-342 (parents ARCH-306, ARCH-335)
@@ -457,8 +457,8 @@ Expected: three responses, seven tool names, `kind:"agent"`, no other stdout.
 37. `TestL3RejectBeforeAuthorisation` — on an L3 marker row with **no** prior ALLOW,
     `rejected` with empty text succeeds and `rejected` with a fixed reason code
     succeeds; after an ALLOW the same two succeed; `rejected` with any other text is
-    `GUARD_REQUIRED`. Test 9 additionally asserts the secret rejection's wire text is
-    empty.
+    `GUARD_REQUIRED`. Test 4.7-9 additionally asserts the secret rejection's wire
+    text is empty.
 
 Client interoperability is evidence, not a unit test: the one-session check plus
 one real `send → inbox → ack` for **Grok CLI and Claude Code** (the ticket's
@@ -853,7 +853,8 @@ to test the scanner's limits.
 8. `TestReplyInheritsL3FromParent` — a reply without `data_class` to a marker row
    is L3; prose is refused, and a valid outcome document is accepted with the
    outcome marker type (positive half; round trip in test 19).
-9. `TestResponderInboundSecretRefused`.
+9. `TestResponderInboundSecretRefused` — and asserts the `rejected` completion text
+   is empty (the reason is the audit event only).
 10. `TestResponderL3BodyIsReferenceOnly`.
 11. `TestResponderL3PromptHasNoHistory`.
 12. `TestResponderL3MemoryStoresReferenceOnly`.
@@ -1063,10 +1064,11 @@ Evidence index at `322d4ef`: `internal/mcp/mcp.go`, `internal/mcp/mcp_test.go`,
 
 ## 9. Review chain
 
-Rounds 1–7 complete. Rounds 1–3, 5, 6 and 7 had both reviewers; round 4 was Codex
-only, because the Claude dispatch was blocked by the return-scan gate and re-ran in
-round 5. Every round until round 7 returned CHANGES_REQUIRED with concrete blockers;
-round 8 was the first clean Codex verdict. Findings and
+Rounds 1–9 complete. Rounds 1–3 and 5–9 had both reviewers; round 4 was Codex only,
+because the Claude dispatch was blocked by the return-scan gate and re-ran in round
+5. Every round until round 8 returned CHANGES_REQUIRED from at least one reviewer;
+Codex was clean in rounds 8 and 9. Round 10 confirms the last text fix (a test
+reference), which Claude said it would approve without another design round. Findings and
 dispositions are in `docs/design/a2a-program-v0.1-reviews.md`. Round 9 re-runs both
 on this revision; the design is not final until both are clean and Captain has sent
 it to Grok.
