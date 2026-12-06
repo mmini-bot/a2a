@@ -110,10 +110,12 @@ class DoctorCLITests(unittest.TestCase):
             # A real operator bearer copied into the responder's token file:
             # whoami reports scope "operator", so the scope comparison already
             # refuses it. (A whoami that reports kind=operator while echoing an
-            # agent scope is not producible: the operator's scope string is
-            # "operator", and config() refuses a non-agent A2A_SCOPE outright.
-            # The reachable operator case is pinned here and by
-            # operator-scope-cannot-start below.)
+            # agent scope is not producible today: the operator's scope string
+            # is "operator", and config() refuses a non-agent A2A_SCOPE
+            # outright. The two reachable operator refusals - invalid scope and
+            # scope mismatch - are pinned here and by
+            # operator-scope-cannot-start below. The missing kind check in
+            # doctor's predicate is defence in depth, not a required row.)
             ("operator-token", {"A2A_STUB_SCOPE": "operator",
                                 "A2A_STUB_KIND": "operator"}, 1,
              dict(good, identity="mismatch")),
@@ -162,7 +164,9 @@ class DoctorCLITests(unittest.TestCase):
         with self.subTest("operator-scope-cannot-start"):
             # The operator credential is refused before doctor can even run:
             # config() accepts only "agent:<node>/<name>". This is the reachable
-            # form of the design's operator-kind row.
+            # form of the design's operator-kind row; the design's
+            # operator-kind row itself is not producible, and the missing kind
+            # check is defence in depth, not a required row.
             proc = self.run_cli(A2A_SCOPE="operator", A2A_STUB_SCOPE="operator",
                                 A2A_STUB_KIND="operator")
             self.assertEqual(proc.returncode, 1, proc.stderr)

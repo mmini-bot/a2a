@@ -1,5 +1,9 @@
 # ARCH-341 S5 report — acceptance tests for gaps 1–6
 
+> S5b (`impl/a2a-v0.2-s5b`) closes D1–D3 and settles O1–O3; see
+> `ARCH-341-S5b-REPORT.md`. The results and open-gap statements below describe
+> S5 as committed at `12c104f` and are kept as its history.
+
 Status: tests written, reviewed twice, and committed. **Three production
 defects exposed and left red**; no production file changed; no merge, no
 deployment.

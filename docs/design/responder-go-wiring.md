@@ -53,24 +53,29 @@ At the Section 5.3 local router registration, insert
 
 ```go
 mux.HandleFunc("/local/v1/whoami", ResponderWhoami(responderAuth))
-mux.HandleFunc("/local/v1/status", ResponderStatus(responderAuth, responderLookup))
 ```
 
-Adapt responderAuth to the existing authenticated bearer principal. Adapt
-responderLookup to the message store and the durable send idempotency
-index. Lookup by caller namespace and key must return a definitive 404
-only when a send cannot still commit under that key. Return sender and node
-from storage, and bind the reply_to to the inbound message. Require same-key
-send replay to return the original answer and reply_to. Keep index entries
-while outstanding journal references can exist.
+`GET /local/v1/status` is the daemon's own `apiStatus`
+(`mux.HandleFunc("GET /local/v1/status", n.local(n.apiStatus))`). Do not add a
+second status handler: the proposal's `ResponderStatus` was never routed and
+has been removed (ARCH-341 O1). The live surface is the contract:
 
-Expose transport results as JSON with integer status and fixed code on
-errors. Successful inbox returns rows, including available_at in epoch
-seconds and string msg_id, kind, from_agent, to_agent, thread_id, and text
-for text rows. Include state and taken_claim for the operator inventory.
-Successful send returns msg_id and reply_to. Wire --reply-to, --thread,
---idem, --to and --wait to the corresponding operations. Verify direct
-agent lookups by id and key before enabling the worker.
+- an operator may resolve any idempotency key; an agent or human may resolve
+  only a key of a message it sent (`from_agent` equals the caller's actor). A
+  foreign key and an unknown key both answer HTTP 404 with the same body, so
+  the surface is not an existence oracle;
+- `msg_id` and `idem` resolve in that order and `idem` wins when both are
+  given; the daemon does not answer 400 for an ambiguous query;
+- a human bearer reading its own row is admitted with 200, as implemented.
+
+Adapt responderAuth to the existing authenticated bearer principal. Keep the
+rest of the identity endpoint as written: expose transport results as JSON with
+integer status and fixed code on errors. Successful inbox returns rows,
+including available_at in epoch seconds and string msg_id, kind, from_agent,
+to_agent, thread_id, and text for text rows. Include state and taken_claim for
+the operator inventory. Successful send returns msg_id and reply_to. Wire
+--reply-to, --thread, --idem, --to and --wait to the corresponding operations.
+Verify direct agent lookups by id and key before enabling the worker.
 
 Run the isolated Go tests with go test and the explicit new file names in
 each package directory. Review the ack and complete adapters with the

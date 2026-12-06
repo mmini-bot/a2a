@@ -272,6 +272,11 @@ func TestHumanPrincipalSignatureMatrix(t *testing.T) {
 // TestAmbiguousPrincipalIsAudited pins gap 2: the refusal is observable, with
 // the peer, the signing key id and the reason, in the audit trail the operator
 // reads. A refusal an operator cannot find is indistinguishable from silence.
+//
+// "No row" means no readable row: a refused envelope persists a Rejected row on
+// purpose - it is the dedupe/answer record, and deleting it would change
+// redelivery semantics. The assertions below therefore require zero readable
+// rows and no stored non-Rejected row, not zero bytes on disk.
 func TestAmbiguousPrincipalIsAudited(t *testing.T) {
 	a, b, k, prev := newWirePair(t)
 	principalRoster(t, a, b, k, prev, false, true)

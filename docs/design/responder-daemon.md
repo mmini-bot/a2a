@@ -289,8 +289,11 @@ and CLI changes; the wire format is unchanged.
   `code=ALREADY_TAKEN`, `taken_by`, `taken_claim`.
 - `complete` requires the same `claim_id` when one is stored. A missing or different claim is
   409 `CLAIM_MISMATCH`; `ALREADY_TAKEN` from an ack is also a conflict. `ALREADY_COMPLETED` for
-  the same message is success. The legacy operator may override a conflict only with
-  `--force --reason`; an agent may not.
+  the same message is success: the daemon answers 409 with that code when the row is already
+  COMPLETED and the presented claim (or the caller's ownership of the row) matches what the
+  row records, without rewriting the row or queueing a second receipt. A foreign or wrong
+  claim still answers the existing CONFLICT. The legacy operator may override a conflict only
+  with `--force --reason`; an agent may not.
 - Complete error codes are fixed: `ALREADY_COMPLETED` = success, `CLAIM_MISMATCH` and
   `ALREADY_TAKEN` = conflict, `NOT_TAKEN` = no claim to complete. A conflict leaves the row
   TAKEN; it never becomes AVAILABLE.
@@ -307,7 +310,12 @@ and CLI changes; the wire format is unchanged.
 - `GET /local/v1/status?msg_id=<id>` or `?idem=<id>` returns the state and the answer id for
   a message the caller sent (`from_agent` equals the caller's agent) or any message for the
   operator. An agent cannot read another sender's message. The `idem` form resolves the
-  original message for a retried send.
+  original message for a retried send. This endpoint (`apiStatus`) is the only status
+  surface: there is no second, responder-specific status handler.
+- A key the caller may not read and a key that does not exist answer the same 404 body,
+  byte for byte: the surface is not an existence oracle. `idem` wins when both selectors are
+  given; an ambiguous query is not a 400. A human bearer reading its own row is admitted
+  (200), because ownership, not kind, is what the live surface checks.
 - The responder uses `whoami` at startup and exact string comparison. It uses status to
   recover `SENDING`/`ANSWERED` after a crash.
 - `a2a status <answer_msg_id>` and `a2a status --idem` must be tested with the agent bearer;
@@ -584,7 +592,8 @@ Unit tests (mock CLI, clock, brain):
 - job enabled at startup and re-enabled at runtime: refuse/stop acking;
 - heartbeat timer during a 90 s brain call stays under 2 minutes;
 - disk full/WAL failure stops before ack and after restart the row is still `AVAILABLE`;
-- scoped status: own message readable, other sender 403, `idem` resolves.
+- scoped status: own message readable, another sender's key answers 404 with the same body
+  as an unknown key, `idem` resolves.
 
 Integration tests on a two-node pair:
 
@@ -604,7 +613,7 @@ Integration tests on a two-node pair:
 | A12 | 24-hour soak, 20 messages/day | no unmatched, no duplicate, heartbeat gaps < 2 min |
 | A13 | rollback drill | stop < 60 s; reconcile own rows; cron canary passes |
 | A14 | canary L3 literal | no literal in prompt, outbox, memory or log |
-| A15 | agent bearer status | own answer readable; other sender 403 |
+| A15 | agent bearer status | own answer readable; another sender's key answers 404, byte-identical to an unknown key |
 | A16 | non-human sender | PARKED, no ack, dismiss/TTL works |
 | A17 | ack expired, then complete NOT_TAKEN | FAILED/QUARANTINED; no second answer |
 
