@@ -18,15 +18,20 @@ Machine-readable evidence is in `docs/design/evidence/a11-s8b.json` and
 Run root: `/private/tmp/arch341-fullfinal`
 Command: `python3 -m tools.responder.bench.e2e --root /private/tmp/arch341-fullfinal --binary /usr/local/bin/a2a --operator-token-file /private/tmp/arch341-fullfinal/tokens/operator.token`
 
-Result: 12 PASS, 0 FAIL, 1 BLOCKED.
+Result: 12 PASS, 0 FAIL, 1 BLOCKED from the e2e runner.
 
 - PASS: A1, A2, A2-control, A3, A3-control, A4a, A5, A6, A7, A8, A9, A10
-- BLOCKED: A4b (same signed wrapper replayed 3x at ingress). The production
-  daemon exposes no ingress replay hook; the signed wrapper is verified before
-  the local API, so replaying it requires the peer TLS key. The responder half
-  is A11 case 16; the daemon half has no named Go test in this tree.
+- BLOCKED in the runner: A4b (same signed wrapper replayed 3x at ingress).
+  The e2e bench cannot authenticate the wrapper without the peer TLS key.
+  A4b is covered by the named Go test `TestIngressReplaySameWrapper` in
+  `internal/daemon/ingress_replay_test.go` (third replay keeps the first
+  answer, one row, one runnable task, one task after restart). That test runs
+  in the "Responder reference checks" CI job.
+
+Acceptance for A4b therefore comes from the Go test, not from an e2e PASS.
+The runner keeps reporting BLOCKED so the two evidence paths stay distinct.
 
 Evidence: `docs/design/evidence/e2e-a1-a10-s8b.jsonl`.
-A4b remains an explicit blocked gap, not a PASS.
+A4b has two evidence paths and is not counted as an e2e PASS.
 
 No merge, no deployment, no 3B gate sign-off.
