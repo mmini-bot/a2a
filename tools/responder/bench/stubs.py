@@ -164,9 +164,16 @@ def main():
         return 0
     if ctl.get("sleep"):
         # A configured sleep is a deliberate slow brain; the harness never runs
-        # it in the default A11 matrix.
+        # it in the default A11 matrix. Record the attempt before sleeping so a
+        # timeout still proves the brain was invoked.
+        os.makedirs(os.path.dirname(RECORDER), exist_ok=True)
+        with open(RECORDER, "a", encoding="utf-8") as out:
+            out.write(json.dumps({"prompt": prompt, "token": token, "call": n + 1},
+                                 sort_keys=True) + "\n")
         import time
         time.sleep(float(ctl["sleep"]))
+        sys.stdout.write("%s answer %d\n" % (token, n + 1))
+        return 0
     os.makedirs(os.path.dirname(RECORDER), exist_ok=True)
     with open(RECORDER, "a", encoding="utf-8") as out:
         out.write(json.dumps({"prompt": prompt, "token": token, "call": n + 1},

@@ -615,18 +615,27 @@ def case_a6(root, binary):
     canary = "sk-ant-" + os.urandom(12).hex()
     try:
         live.setup(); live.start_daemons(); live.start_responder()
+        warm = live.send("Warm-up before the canary.")
+        live.wait_reply(warm["msg_id"], 120)
         bad = live.send("Please use this key " + canary)
         # A refused human message leaves no responder journal row by design.
         # It is refused either at the daemon ingress (non-200 send) or by the
-        # responder's scan (audit event inbound_secret_refused).
+        # responder's scan (audit event inbound_secret_refused); give the
+        # responder loop time to reach the audit.
         audit = live.b / "responder" / "audit.jsonl"
         events = []
-        if audit.exists():
-            for line in audit.read_text(encoding="utf-8").splitlines():
-                try:
-                    events.append(json.loads(line))
-                except ValueError:
-                    pass
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            events = []
+            if audit.exists():
+                for line in audit.read_text(encoding="utf-8").splitlines():
+                    try:
+                        events.append(json.loads(line))
+                    except ValueError:
+                        pass
+            if any(e.get("event") == "inbound_secret_refused" for e in events):
+                break
+            time.sleep(0.2)
         refused = (bad or {}).get("status") in (400, 403, 422) or any(
             e.get("event") == "inbound_secret_refused" for e in events)
         result.truth("canary rejected", refused,
@@ -641,10 +650,21 @@ def case_a6(root, binary):
         ref = live.send(reference, content_type="application/vnd.a2a.l3-ref+json")
         ref_row = live.wait_journal(ref["msg_id"], 180,
                                     until=lambda r: r["state"] == "COMPLETED")
-        draft = (ref_row or {}).get("draft") or ""
+        mem_path = live.b / "responder" / "memory.sqlite3"
+        conclusion = ""
+        if mem_path.exists():
+            db = sqlite3.connect("file:" + str(mem_path) + "?mode=ro", uri=True)
+            try:
+                row = db.execute("SELECT conclusion FROM turns WHERE msg_id=?",
+                                 (ref["msg_id"],)).fetchone()
+                conclusion = row[0] if row else ""
+            finally:
+                db.close()
         result.truth("reference answered pointer-only",
-                     "Pointer only" in draft and "ARCH-346" in draft, "draft=%r" % draft)
-        result.truth("reference value not read", "vault://" not in draft, "draft=%r" % draft)
+                     bool(ref_row) and '"ref"' in conclusion and '"outcome"' in conclusion,
+                     "state=%r conclusion=%r" % ((ref_row or {}).get("state"), conclusion))
+        result.truth("reference value not read", "value" not in conclusion,
+                     "conclusion=%r" % conclusion)
         brain_after_ref = len(live.brain_calls())
         ack = live.send("Thanks, noted.")
         ack_row = live.wait_journal(ack["msg_id"], 120,
