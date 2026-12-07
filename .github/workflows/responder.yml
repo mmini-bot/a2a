@@ -15,3 +15,7 @@ jobs:
         working-directory: cmd/a2a
       - run: go test responder_identity.go responder_test.go
         working-directory: internal/localapi
+      # A4b: the same signed wrapper replayed three times at ingress. The e2e
+      # bench cannot drive the authenticated ingress without a peer TLS key;
+      # this named Go test covers that half directly.
+      - run: go test ./internal/daemon -run '^TestIngressReplaySameWrapper$' -count=1
