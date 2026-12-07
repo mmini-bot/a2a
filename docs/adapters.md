@@ -143,10 +143,34 @@ the runtime can make HTTP calls, and whether the node runs the daemon as root.
 | Shape | OS | Adapter |
 |---|---|---|
 | Hermes host with a resident gateway | macOS / Linux / Windows | gated cron: monitor prints `msg_id|sender|kind`, the agent run happens only when that set changes; plus a backlog watchdog that reports anything unacknowledged after twenty minutes |
-| Host with no resident gateway (ssh-driven worker) | any | none yet - needs an on-demand runner; not built |
+| Host with no resident gateway (worker node) | Linux | systemd timer, every two minutes: run the inbox gate, and start exactly one agent turn (`hermes -z`) only when it reports mail. Both units are `enabled`, so a reboot does not break dispatch |
 | Runtime that speaks MCP | any | `a2a mcp` over stdio, no adapter code in the runtime |
 | Runtime that can only make HTTP calls | any | loopback relay (`deploy/a2a-relay.py`) with a bearer token; the cloud brain reaches it through a tunnel route that the operator must choose deliberately |
 | Node driven by its own agent loop | Linux | none yet - the loop would have to call the CLI itself |
 
 A node with no adapter is addressable and can deliver; it just does not answer by
 itself yet.
+
+### Headless worker adapter in detail
+
+Two systemd units, both `enabled`: `a2a.service` (the daemon, transport) and
+`a2a-inbox-tick.timer` with a matching `.service` (the consumer). The timer fires every
+two minutes; the service runs the gate script and either exits in milliseconds or starts
+one agent turn. An idle node therefore costs nothing and stays silent.
+
+Rules that came from failures, not from design:
+
+- `flock -n` around the tick, so a long turn skips the next beat instead of stacking.
+- The prompt lives in a file, `state/a2a-inbox-prompt.txt`, never inlined into a command
+  line. Quoting through ssh and systemd destroys backticks and `$` without an error.
+- Pause that node's Hermes A2A cron jobs first. If a gateway is ever started again, cron
+  and the timer both consume the same message (double acknowledgement, double reply).
+- `gateway status` reporting "not running" proves nothing: a manually started foreground
+  process writes no status file. Check processes and execution records instead.
+- `pkill -f "hermes.*gateway"` matches the ssh command line that runs it, so the remote
+  shell kills itself and ssh exits 255. Use `[h]ermes.*gateway`, or resolve a PID first.
+
+Acceptance is three checks, all required: an idle tick exits without spending tokens; a
+new message is acknowledged and answered inside one timer interval; and a message sent
+after the gateway has been stopped is still processed.
+
