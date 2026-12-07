@@ -8,6 +8,7 @@ be evidence about the host, not about the candidate.
 import os
 import secrets
 import stat
+import tempfile
 from pathlib import Path
 
 MARKER_NAME = ".bench-marker"
@@ -54,7 +55,9 @@ def new_root(base=None, run_id=None):
     if base is None:
         # /tmp is a symlink on macOS; use its real path so the root itself is
         # not a symlink and the design's "realpath contains the marker" holds.
-        base = Path("/private/tmp")
+        # The platform temp dir may be a symlink (/tmp on macOS). Resolve it so
+        # the run root itself is never a symlink; CI (Linux) uses /tmp too.
+        base = Path(tempfile.gettempdir()).resolve()
     root = _resolve_root(Path(base))
     run_id = run_id or secrets.token_hex(8)
     if "/" in run_id or run_id in (".", ".."):
