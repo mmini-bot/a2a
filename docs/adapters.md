@@ -18,6 +18,11 @@ A node without an adapter is still a useful node: it can be addressed, it can de
 Hermes runs scheduled jobs, so the adapter is a **gated cron job**: a monitor script that is cheap
 and deterministic, plus an agent run that only happens when the monitor's output changes.
 
+The on-demand variant lives at `tools/a2a/adapters/hermes_adapter.py`; it exposes `monitor`,
+`once` and `watch`, uses `hermes chat --continue` for one durable A2A session per peer, and is the
+shape for an SSH-driven worker that has no resident gateway. It is a separate process from the
+mailbox and never reads A2A internals.
+
 The monitor prints one line per unacknowledged message, sorted, with no timestamps:
 
 ```
