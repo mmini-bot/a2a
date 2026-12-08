@@ -1019,23 +1019,18 @@ def _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text, max_turn)
     facts["root_author"] = root_author
     facts["root_from_agent"] = root_from_agent
 
-    # R5 — the sender must be a person. Two agents deriving authority from each
-    # other have none. This judges the sender and NOT the thread root: threading
-    # is routinely incomplete (an adapter that answers without --reply-to breaks
-    # the chain), and a root-based test then denies a human's legitimate
-    # follow-up — measured on a real Mate thread, where the root of the chain
-    # became the responder's own unthreaded answer.
+    # R5 — loop safety, not identity policing (ARCH-346 option A, 2026-12-08).
+    # A roster agent may address a responder and must get an answer, so being an
+    # agent is no longer a refusal on its own. What still creates a loop is this
+    # node answering a message it sent itself, or a thread it started; the turn
+    # cap (A5/R6) and the per-message turn record (R4) bound the rest. The sender
+    # and root author stay in the facts, so the audit still names the principal.
     sender = _record_from_agent(message) or _record_author(message, where)
     facts["sender"] = sender
-    if where == "outbox" or not is_person(sender, peer_ids):
-        return "deny", "R5", "sender is an agent, not a person", facts
-    # ... and the thread it sits in must have been started by a person. Both
-    # halves are needed: an agent may not answer an agent, and a human's message
-    # inside an agent-started thread is still agent-to-agent traffic with extra
-    # steps. Adapters that do not pass --from-agent stamp "operator" on their
-    # own sends, so the root test is what catches them.
-    if root_where == "outbox" or not is_person(root_author, peer_ids):
-        return "deny", "R5", "thread root is an agent's message", facts
+    if where == "outbox":
+        return "deny", "R5", "message is this node's own send", facts
+    if root_where == "outbox":
+        return "deny", "R5", "thread root is this node's own send", facts
 
     # R4 — the memory database is this node's record of the turns it took. The
     # question is whether THIS message was answered, not whether the thread has

@@ -701,6 +701,51 @@ class ResponderTests(unittest.TestCase):
 
     # -- 342b: responder hygiene and tests 9-19 (design section 4.5/4.7) ----
 
+    def test_a_roster_agent_question_is_answered(self):
+        # ARCH-346 option A (2026-12-08): an agent principal on the roster may ask
+        # a responder and gets a normal answer. Authorship comes from the bearer,
+        # never from a human token, and the journal names the agent that asked.
+        self.path.write_text(json.dumps(
+            {"humans": ["HUMAN_A"], "nodes": {"NODE_B": {"agents": ["AGENT_B"]}}}),
+            encoding="utf-8")
+        self.restart()
+        self.r.receive({"msg_id": "agent-q", "from": "NODE_B", "from_agent": "AGENT_B",
+                        "kind": "text", "text": "how deep is the queue?"}, self.r.members())
+        row = self.row("agent-q")
+        self.assertIn(row["state"], ("ACKING", "ACKED"))
+        self.assertEqual(row["admitted"], 1)
+        self.assertIsNotNone(row["claim"])
+        self.assertEqual(row["sender"], "AGENT_B")
+        # It reaches the brain: the prompt is built and the answer is sent.
+        self.r.step(self.row("agent-q"))
+        self.assertTrue(self.fake.prompts)
+        events = [e for e in self.audit_events() if e.get("id") == "agent-q"]
+        self.assertTrue(events)
+        self.assertNotIn("HUMAN_A", json.dumps(events))
+
+    def test_a_human_bearer_is_refused(self):
+        # Identity is the responder's own agent scope. Borrowing a human token to
+        # report on a worker's behalf is exactly what must not happen, so startup
+        # refuses instead of proceeding.
+        self.fake.scope = "human:HUMAN_A"
+        with self.assertRaises(RuntimeError):
+            self.r.identity()
+
+    def test_a_receipt_from_a_roster_agent_stays_with_d2(self):
+        # A receipt is a slot close, not mail: even from an answerable agent it
+        # takes the ladder path and is never answered.
+        self.path.write_text(json.dumps(
+            {"humans": ["HUMAN_A"], "nodes": {"NODE_B": {"agents": ["AGENT_B"]}}}),
+            encoding="utf-8")
+        self.restart()
+        self.r.receive({"msg_id": "agent-receipt", "from": "NODE_B",
+                        "from_agent": "AGENT_B", "kind": "text",
+                        "content_type": "application/vnd.a2a.receipt", "text": "receipt"},
+                       self.r.members())
+        row = self.row("agent-receipt")
+        self.assertEqual(row["admitted"], 0)
+        self.assertNotEqual(row["state"], "ACKING")
+
     def test_responder_inbound_secret_refused(self):
         # 9. A secret shape is refused before any write. The wire text is
         # empty: the audit event is the reason, not a string built from input.

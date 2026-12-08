@@ -376,7 +376,12 @@ class MarkerLadder(Base):
         for index, media in enumerate(variants):
             msg = "c%d" % index
             self.deliver(msg, content_type=media)
-            self.assert_parked(msg, "non-human sender")
+            if media == "":
+                # ARCH-346 option A: no content type at all is plain mail from an
+                # agent, so it is answered. It still must not close as a carrier.
+                self.assertEqual(self.state(msg), "ACKED")
+            else:
+                self.assert_parked(msg, "non-human sender")
 
     def test_marker_with_literal_body_is_a_shape_error(self):
         self.fake.add_parent(PARENT)
@@ -579,13 +584,17 @@ class LiteralLadder(Base):
         self.deliver("c1", content_type="", text="ACK")
         self.assert_parked("c1", "receipt_carrier_not_granted")
 
-    def test_literal_near_misses_are_not_carriers(self):
+    def test_literal_near_misses_are_answered_as_mail_not_closed(self):
+        # ARCH-346 option A: a near-miss body from a roster agent is ordinary
+        # mail, so it is answered. What must not happen is a close as a carrier.
         self.fake.add_parent(PARENT)
         for index, body in enumerate(("ack", "ACK ", "ACK.", "ACK please",
                                       "received", "A C K")):
             msg = "c%d" % index
             self.deliver(msg, content_type="", text=body)
-            self.assert_parked(msg, "non-human sender")
+            # Answered as mail, or completed as a terminal no-answer when the
+            # body is only an acknowledgement; never closed as a carrier.
+            self.assertIn(self.state(msg), ("ACKED", "COMPLETED"))
 
     def test_plain_text_is_not_a_literal_carrier(self):
         self.fake.add_parent(PARENT)

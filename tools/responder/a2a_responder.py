@@ -1412,7 +1412,15 @@ class Responder:
                 else:
                     return
         sender = item.get("from_agent", "").strip(ASCII_SPACE)
-        person = bool(members[0]) and sender in members[0]
+        humans, agents = members[0], members[1]
+        person = bool(humans) and sender in humans
+        # ARCH-346 option A (2026-12-08): a roster agent is answered too. Its
+        # authorship comes from the signed bearer the daemon resolved, never from
+        # a caller flag and never from a borrowed human token. Loop safety is the
+        # per-msg_id answer record, the thread turn cap and the fact that the
+        # responder never initiates; being an agent is not itself a refusal.
+        agent_peer = bool(agents) and sender in agents and sender not in humans
+        answering = person or agent_peer
         kind = item.get("kind")
         wanted = kind in ("text", "msg.text")
         text = item.get("text", "") or ""
@@ -1451,15 +1459,29 @@ class Responder:
             except l3doc.L3Error as exc:
                 marker_error = exc
 
-        # Non-human senders never reach the answerer. Scan refusals park with
-        # an empty body; the human refusal routes below complete and store no
+        # Senders outside the roster's principal list never reach the answerer:
+        # an unknown author has no proven identity to answer. Scan refusals park
+        # with an empty body, and a valid L3 outcome (a receipt, not mail) parks
+        # for D2 to close. A roster agent does reach the answerer (ARCH-346
+        # option A), with the refusal routes below completing and storing no
         # body. A valid L3 outcome document is validated first and journalled
         # as {request_id, outcome}: it is a receipt, not mail, and D2 closes it,
         # so S7 parks it here without acking or completing it. Every other
         # non-human row goes to D2's ladder (design 3.6.4): a row that is not
         # receipt-shaped keeps today's reason, so enabling D2 changes nothing
         # for ordinary agent mail.
-        if not person:
+        # A receipt stays D2's business whoever sends it: it is a slot close, not
+        # mail, so an agent's receipt keeps the ladder path and is never answered.
+        # The carrier test is the cheap predicate ladder() step 2 uses.
+        # An agent's row is mail only when it is plain text: no attachment, no
+        # content type, no L3 marker. Anything else keeps the ladder path, which
+        # names the actual shape problem instead of answering a receipt as if it
+        # were a question.
+        plain_mail = (wanted and not item.get("blobs")
+                      and not (item.get("content_type") or "")
+                      and marker is None and marker_error is None
+                      and text not in LITERAL_BODIES)
+        if not answering or (agent_peer and not plain_mail):
             if scan_rc == 3:
                 self._park(item, "scan_refused", event="inbound_secret_refused")
             elif scan_rc in (2,):
@@ -1498,7 +1520,7 @@ class Responder:
         if marker == "ref":
             with self.mutex:
                 depth = self.depth()
-            admitted = person and wanted and depth < self.c["QUEUE_MAX"]
+            admitted = answering and wanted and depth < self.c["QUEUE_MAX"]
             reason = ("" if admitted else "unsupported kind" if not wanted
                       else "busy; retry later")
             self._insert(item, "ACKING",
@@ -1534,13 +1556,13 @@ class Responder:
         # journaled and acked, and never reaches the brain.
         with self.mutex:
             depth = self.depth()
-            admitted = person and wanted and (scan_rc == 4 or depth < self.c["QUEUE_MAX"])
+            admitted = answering and wanted and (scan_rc == 4 or depth < self.c["QUEUE_MAX"])
             reason = ("acknowledgement" if scan_rc == 4 else
                       "unsupported kind" if not wanted else
                       "busy; retry later" if not admitted else "")
         self._insert(item, "ACKING", body=text[:4000] if admitted else "",
                      reason=reason, admitted=int(admitted),
-                     claim=str(uuid.uuid4()) if person else None)
+                     claim=str(uuid.uuid4()) if answering else None)
         self.ack(self.query("SELECT * FROM messages WHERE id=?", (msg,))[0])
 
     def transient(self, row):

@@ -160,21 +160,25 @@ class _GuardBase:  # helper mixin: collected only through GuardTest
         self.inbox("m1", frm="")
         self.assert_allow(*self.guard("m1"))
 
-    def test_root_matching_a_peer_node_is_an_agent(self):
+    def test_a_peer_node_sender_is_answered(self):
+        # ARCH-346 option A: a roster agent may address a responder, so being an
+        # agent is not a refusal. The principal is still reported in the facts.
         self.inbox("m1", from_agent="peerA")
-        self.assert_deny("R5", *self.guard("m1"))
+        code, out, _err = self.guard("m1", "--json")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["facts"]["sender"], "peerA")
 
-    def test_root_from_a_peer_directory_without_from_agent_is_an_agent(self):
+    def test_a_peer_directory_sender_without_from_agent_is_answered(self):
         self.inbox("m1", frm="peerB", peer_dir="peerB")
-        self.assert_deny("R5", *self.guard("m1"))
+        self.assert_allow(*self.guard("m1"))
 
-    def test_root_named_bot_is_an_agent(self):
+    def test_a_bot_named_sender_is_answered(self):
         self.inbox("m1", from_agent="ops-bot")
-        self.assert_deny("R5", *self.guard("m1"))
+        self.assert_allow(*self.guard("m1"))
 
-    def test_root_named_responder_is_an_agent(self):
+    def test_a_responder_named_sender_is_answered(self):
         self.inbox("m1", from_agent="responder-two")
-        self.assert_deny("R5", *self.guard("m1"))
+        self.assert_allow(*self.guard("m1"))
 
     # -- R2 ---------------------------------------------------------------
 
@@ -243,12 +247,23 @@ class _GuardBase:  # helper mixin: collected only through GuardTest
             self.outbox("s%d" % i)
         self.assert_deny("R4", *self.guard("reply", "--cap", "1"))
 
-    def test_r5_precedes_r4(self):
-        # An agent's message that we also happen to have a turn for is still
-        # refused on identity first: the reason matters to the reader.
+    def test_a_second_answer_to_the_same_message_is_refused_by_r4(self):
+        # ARCH-346 option A: identity no longer refuses an agent, so the guard
+        # that stops a second answer is R4 — one answer per message.
         self.inbox("ag", from_agent="peerA")
         self.record_turn("ag")
-        self.assert_deny("R5", *self.guard("ag"))
+        self.assert_deny("R4", *self.guard("ag"))
+
+    def test_two_agents_cannot_ping_pong_past_the_turn_cap(self):
+        # ARCH-346 option A loop safety: identity no longer refuses an agent, so
+        # the only thing bounding an agent-to-agent exchange is the turn cap.
+        parent = None
+        for i in range(4):
+            msg = "p%d" % i
+            self.inbox(msg, from_agent="peerA" if i % 2 == 0 else "peerB",
+                       parent=parent, created=iso(10 - i))
+            parent = msg
+        self.assert_deny("A5", *self.guard("p3"))
 
     def test_the_round_cap_denies_a_long_agent_thread(self):
         parent = None
@@ -326,17 +341,17 @@ class _GuardBase:  # helper mixin: collected only through GuardTest
         self.assert_allow(*self.guard("h3", "--max-turn", "10"))
 
 
-    def test_an_agent_sender_is_denied_even_in_a_human_thread(self):
+    def test_an_agent_sender_in_a_human_thread_is_answered(self):
         self.inbox("root", from_agent="operator", created=iso(20))
         self.inbox("a1", from_agent="peerA", parent="root", created=iso(10))
-        self.assert_deny("R5", *self.guard("a1"))
+        self.assert_allow(*self.guard("a1"))
 
-    def test_a_human_message_inside_an_agent_rooted_thread_is_denied(self):
-        # Threads an agent started are agent traffic with extra steps, no
-        # matter who speaks last.
+    def test_a_human_message_inside_an_agent_rooted_thread_is_answered(self):
+        # ARCH-346 option A: an agent-originated thread is mail now; the turn cap
+        # bounds it, not the identity of the root author.
         self.inbox("root", from_agent="peerA", created=iso(20))
         self.inbox("h1", from_agent="operator", parent="root", created=iso(10))
-        self.assert_deny("R5", *self.guard("h1"))
+        self.assert_allow(*self.guard("h1"))
 
     def test_a_human_follow_up_in_a_human_thread_is_allowed(self):
         self.inbox("root", from_agent="operator", created=iso(20))
