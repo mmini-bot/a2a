@@ -88,6 +88,11 @@ runs on the VM (root, shell access) can use `a2a` directly, which is enough for 
 with an MCP client - Grok Build CLI here, Claude Code, Codex, anything that speaks the protocol -
 registers one server and gets A2A, with no adapter code in the runtime.
 
+The runtime-side on-demand adapters for Hermes and DSH are in
+`tools/a2a/adapters/`; the DSH one injects into a live session through
+`api.sessions.prompt`, and the Hermes one uses a named `--source a2a` session.
+
+
 A stdio client registers it like this:
 
 ```toml
