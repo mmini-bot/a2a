@@ -9,6 +9,24 @@ Companion documents: docs/design/principals.md, docs/operations.md, docs/adapter
 This revision answers every blocker from the Claude Code and Codex reviews of v3.1. The
 disposition table in section 0 is the checklist; the normative rules are in sections 4-10.
 
+## Amendment 2026-12-08 (ARCH-346): agent-origin requests
+
+Mark decided Option A: a roster agent may ask a responder and get an answer using its
+own agent bearer. The earlier goal G5, the "non-human sender" invariant, the PARKED
+prefilter and the A16 expectation below described the old human-only policy and are
+superseded by this amendment. The rest of this document is unchanged.
+
+- A sender is answerable when it is a roster human or a roster agent. The agent bearer,
+  never a caller flag and never a human token, determines `from_agent`.
+- An agent-origin row is answered as mail only when it is plain text: no attachment, no
+  content type, no L3 marker, and not a literal receipt body. Everything else keeps the
+  existing D2 ladder, so receipts still close slots and are never answered.
+- R5 no longer denies a sender because it is an agent. It denies only this node's own
+  send and a thread rooted in this node's own send.
+- Loop safety rests on R4 (one answer per `msg_id`), A5 (thread turn cap 3) and the fact
+  that a responder never initiates. A worker that needs Mate uses its agent bearer; a
+  human bearer is never a reporting credential.
+
 ## 0. Review disposition
 
 | Finding | v4 resolution |
@@ -74,8 +92,9 @@ Approve a resident responder on Mate and then the keeper node, with:
 - G3: after SIGKILL or power loss at any transition, either the answer exists exactly once or
   the message ends failed with a reason; never a silent `done` and never a duplicate answer.
 - G4: thread state survives restart; a follow-up can cite the earlier conclusion.
-- G5: answer only messages from a human principal in the signed roster. No agent-to-agent
-  answering. R5 is roster-backed, not name-shaped.
+- G5: answer messages from a human principal or an agent principal in the signed roster.
+  Agent-origin mail is limited to plain text; agent carriers and receipts keep the D2
+  ladder. `from_agent` is roster- and bearer-derived, never caller-supplied.
 - G6: no L3 content in the prompt, no tools in the brain, no L3 root literal in outbox,
   memory or log.
 - G7: observable heartbeat, state counts, breaker state, last error; an alert reaches Mark
@@ -88,7 +107,8 @@ Approve a resident responder on Mate and then the keeper node, with:
 - Replacing the daemon, transport, or roster.
 - Tools in the responder brain.
 - Editing code or making network calls from the brain.
-- Answering other agents.
+- Answering other agents: allowed for plain text under ARCH-346; agent carriers and
+  receipts still follow the D2 ladder.
 - Cross-node failover of the responder in this phase.
 - A second responder on the same node.
 
@@ -99,7 +119,9 @@ Approve a resident responder on Mate and then the keeper node, with:
 - One message has at most one responder answer. A crash may produce one answer or none, never
   two.
 - A row is never completed `done` unless an answer was sent to the peer.
-- A non-human sender is never answered, never acked and never completed by the responder.
+- An agent-origin row is answered only when it is plain text (no attachment, content
+  type, L3 marker or literal receipt body); the D2 ladder handles every other agent row.
+  A non-human sender is never required to use a human bearer.
 - No A2A token, private key or L3 content in a prompt, a command line, a log, or this
   document.
 - The responder never reads or writes the brain's provider key.
@@ -155,8 +177,10 @@ Every row is keyed by `msg_id`; the journal is SQLite with `PRAGMA journal_mode=
 
 ```
 SEEN
-  non-human -> PARKED
+  agent plain text -> ACKING
   human text -> ACKING
+  agent carrier/receipt -> D2 ladder (never answered here)
+  human non-text -> ack/complete rejected
 
 ACKING --ack ok--> ACKED
 ACKING --ack foreign claim--> CONFLICT(other claim)
@@ -237,19 +261,22 @@ Rules:
   HTTP 410 becomes `FAILED`; a journal `FAILED(ack expired)` row is reopened when the inbox row
   is still `AVAILABLE`. It never overrides a daemon row owned by a different claim.
 
-### 4.5 Human-only prefilter
+### 4.5 Sender prefilter (humans and agents)
 
 - Read the roster from `$DATA_DIR/roster/current.json` as the service account, using a
   group-readable path; never through an agent bearer. Build `humans` and `agents` from the
   signed document; do not trust the message's `from_name`.
 - Normalize `from_agent` by stripping leading and trailing ASCII whitespace. The comparison is
-  exact and case-sensitive after the strip; no case folding, no aliases.
-- A `from_agent` that is exactly a `humans` name is a person. A name that is an agent, an
-  unknown name, `operator`, or empty is not a person.
-- Non-human: journal `PARKED`, do not ack, do not complete, do not call the brain. The row
-  stays `AVAILABLE`. Operator `responder dismiss <msg_id> --reason` moves the journal to
-  `DISMISSED`; a 20-hour TTL does the same with reason `parked ttl`. The peer row is untouched.
-- Human text: proceed.
+  exact and case-sensitive after the strip; no case folding, no aliases. `from_agent` is
+  whatever the signed bearer names; there is no caller override.
+- A `from_agent` that is exactly a `humans` name is a person. A `from_agent` that is exactly an
+  `agents` name is an agent. Unknown names, `operator`, and empty are neither.
+- Human text: proceed to `ACKING`.
+- Agent-origin row: answer as mail only when it is plain text: no attachment, no content type,
+  no L3 marker, no literal receipt body, and the thread is not this node's own send (R5). Such a
+  row proceeds to `ACKING` with the agent principal recorded in the audit.
+- Agent carrier or receipt: keep the D2 ladder; a receipt closes its slot and is never answered.
+  A malformed carrier is refused by its own shape rule, not by "non-human sender".
 - Human non-text: ack, complete `rejected` with reason `unsupported kind`, one alert. No file,
   knowledge or reply payload is read.
 - Empty `to_agent` is node-level and accepted: the node has exactly one responder by 4.6, so
@@ -257,6 +284,8 @@ Rules:
   leaves the row `AVAILABLE` for its owner.
 - Roster file missing, unparsable, or older than `A2A_ROSTER_MAX_AGE`: do not ack or answer;
   alert and stop the loop. Fail closed.
+- A worker that needs a responder uses its own agent bearer. A human bearer is never a
+  reporting credential.
 
 ### 4.6 Scope and addressing
 
@@ -378,7 +407,9 @@ closed.
 | Failure | Outcome | Reason | Alert |
 |---|---|---|---|
 | Roster missing/stale | no ack, row AVAILABLE | `roster unavailable` | yes |
-| Non-human sender | PARKED, no ack | `non-human sender` | once, not per poll |
+| Agent receipt/carrier | D2 ladder; receipt closes slot, never answered | `duplicate_of` / D2 code | once |
+| Agent plain text | answered like human mail | none | no |
+| Unknown sender | PARKED, no ack | `unknown sender` | once, not per poll |
 | Non-text human | acked, rejected | `unsupported kind` | yes |
 | Ack 409 foreign | CONFLICT, row TAKEN | `ack foreign claim` | yes |
 | Ack expired | FAILED, row still AVAILABLE; next poll reopens | `ack expired` | yes |
@@ -567,11 +598,12 @@ Unit tests (mock CLI, clock, brain):
 - ack in poll loop while a fake brain sleeps 90 s: ack <= 30 s;
 - queue cap: third message is acked then rejected busy;
 - guard exit 0/3/2 mapping; guard timeout is 2;
-- roster-backed R5: `agent:cage/scribe` denied, human accepted, `operator` denied, roster
-  missing exits 2;
+- R5 authorship: a node's own send and a thread rooted in its own send are denied; a roster
+  agent's plain-text request is allowed; `operator` and unknown names stay PARKED;
 - whoami exact match accepted; a different scope refuses to start;
-- non-human `PARKED`, not acked, not completed; the same row is not re-acked on the next poll;
-  TTL dismiss; operator dismiss;
+- non-human `PARKED` for unknown/operator senders; roster agent plain text is admitted and
+  answered; agent receipt/carrier stays on the D2 ladder; the same row is not re-acked on the
+  next poll; TTL dismiss; operator dismiss;
 - non-text human rejected; empty addressee accepted on the single-responder node;
 - draft cap truncates and alerts;
 - stdin-only draft; no text in argv;
@@ -605,7 +637,7 @@ Integration tests on a two-node pair:
 | A13 | rollback drill | stop < 60 s; reconcile own rows; cron canary passes |
 | A14 | canary L3 literal | no literal in prompt, outbox, memory or log |
 | A15 | agent bearer status | own answer readable; other sender 403 |
-| A16 | non-human sender | PARKED, no ack, dismiss/TTL works |
+| A16 | roster agent asks in plain text | answered; audit names the agent; no human bearer |
 | A17 | ack expired, then complete NOT_TAKEN | FAILED/QUARANTINED; no second answer |
 
 Acceptance gate for each stage is the Stage 1 gate in 9.4, measured over seven days, not a
