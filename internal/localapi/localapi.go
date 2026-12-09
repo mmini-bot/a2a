@@ -275,7 +275,9 @@ type InboxWaitResponse struct {
 
 // AckRequest is POST /local/v1/ack.
 type AckRequest struct {
-	MsgID string `json:"msg_id"`
+	MsgID     string `json:"msg_id"`
+	ClaimID   string `json:"claim_id,omitempty"`
+	ClaimOnly bool   `json:"claim_only,omitempty"`
 }
 
 // CompleteRequest is POST /local/v1/complete.
@@ -283,6 +285,23 @@ type CompleteRequest struct {
 	MsgID   string `json:"msg_id"`
 	Outcome string `json:"outcome"` // done | failed | rejected
 	Text    string `json:"text,omitempty"`
+	ClaimID string `json:"claim_id,omitempty"`
+}
+
+// Whoami is GET /local/v1/whoami: the principal the bearer names.
+type Whoami struct {
+	Scope string `json:"scope"`
+	Kind  string `json:"kind"`
+	Node  string `json:"node"`
+	Agent string `json:"agent"`
+}
+
+// IdemStatus is GET /local/v1/status?idem=KEY. Status is 200 when the key has
+// an outbox row and 404 when no send can still commit under it.
+type IdemStatus struct {
+	Status  int    `json:"status"`
+	MsgID   string `json:"msg_id,omitempty"`
+	ReplyTo string `json:"reply_to,omitempty"`
 }
 
 // Status is one outbox row as reported by status.
@@ -395,6 +414,24 @@ func NewClient(dataDir string) (*Client, error) {
 		return nil, err
 	}
 	return &Client{Addr: addr, Token: tok, HTTP: &http.Client{Timeout: 30 * time.Second}}, nil
+}
+
+// NewClientWithToken is NewClient with the bearer read from tokenFile instead
+// of run/api.token. It exists for a service account that holds an agent bearer
+// but must not be able to read the operator token.
+func NewClientWithToken(dataDir, tokenFile string) (*Client, error) {
+	addr, err := readRunFile(filepath.Join(dataDir, "run", "api.addr"))
+	if err != nil {
+		return nil, err
+	}
+	tok, err := readRunFile(tokenFile)
+	if err != nil {
+		return nil, fmt.Errorf("bearer token: %w", err)
+	}
+	if err := LoopbackProblem(addr); err != nil {
+		return nil, err
+	}
+	return &Client{Addr: addr, Token: tok, HTTP: &http.Client{Timeout: 75 * time.Second}}, nil
 }
 
 // HeaderPID and HeaderStarted are what every local API response says about the

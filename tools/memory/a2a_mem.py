@@ -46,6 +46,43 @@ SECRET_PATTERNS = (
 )
 
 
+ASCII_SPACE = " \t\n\r\v\f"
+
+
+def roster(path, age, now):
+    """Load the signed roster and return (humans, agents), exact names only."""
+    with Path(path).open(encoding="utf-8") as source:
+        if now - os.fstat(source.fileno()).st_mtime > age:
+            raise ValueError("stale roster")
+        data = json.load(source)
+
+    def names(values):
+        if not isinstance(values, list):
+            raise ValueError("invalid roster names")
+        result = set()
+        for value in values:
+            if isinstance(value, dict):
+                value = value.get("id")
+            if isinstance(value, str):
+                result.add(value.strip(ASCII_SPACE))
+        return result
+
+    humans = names(data["humans"])
+    nodes = data["nodes"]
+    if isinstance(nodes, dict):
+        nodes = list(nodes.values())
+    agents = set().union(*(names(node.get("agents", [])) for node in nodes))
+    return humans - agents - {"", "operator"}, agents
+
+
+def sent_count(db, sender, since):
+    """Count answers this responder sent to one peer since a timestamp."""
+    row = db.execute(
+        "SELECT count(*) FROM messages WHERE sender=? AND sent>? AND sent_kind='answer'",
+        (sender, since),
+    ).fetchone()
+    return int(row[0])
+
 def find_secret(text: str) -> str | None:
     """Name of the first secret shape in `text`, or None."""
     for name, pattern in SECRET_PATTERNS:
@@ -367,6 +404,16 @@ def record(
     finally:
         conn.close()
     return peer, thread_root, turn
+
+
+def has_record(msg_id: str, db_path: Path | None = None) -> bool:
+    """True when this message id already has a stored turn."""
+    conn = connect(db_path)
+    try:
+        row = conn.execute("SELECT 1 FROM turns WHERE msg_id = ?", (msg_id,)).fetchone()
+        return row is not None
+    finally:
+        conn.close()
 
 
 def context(data_dir: Path, msg_id: str, limit: int = 8, db_path: Path | None = None):
@@ -866,9 +913,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     rec = sub.add_parser("record", help="store the conclusion for one message")
     rec.add_argument("--msg-id", required=True)
-    rec.add_argument("--conclusion", required=True)
+    rec.add_argument("--conclusion")
+    rec.add_argument("--conclusion-file", help="read the conclusion from a file ('-' for stdin)")
     rec.add_argument("--data-dir")
     rec.add_argument("--db")
+
+    has = sub.add_parser("has", help="exit 0 when this message id already has a turn")
+    has.add_argument("--msg-id", required=True)
+    has.add_argument("--db")
 
     prn = sub.add_parser("prune", help="delete entries older than the retention")
     prn.add_argument("--data-dir")
@@ -885,7 +937,7 @@ def build_parser() -> argparse.ArgumentParser:
     grd.add_argument("--msg-id", required=True)
     grd.add_argument("--data-dir")
     grd.add_argument("--db")
-    grd.add_argument("--cap", type=int, default=DEFAULT_BUDGET_CAP)
+    grd.add_argument("--cap", type=int, default=None)
     grd.add_argument(
         "--window-minutes", type=int, default=DEFAULT_WINDOW_MINUTES
     )
@@ -893,6 +945,10 @@ def build_parser() -> argparse.ArgumentParser:
     grd.add_argument(
         "--check-text",
         help="also deny when this draft is nothing but an acknowledgement",
+    )
+    grd.add_argument(
+        "--check-text-file",
+        help="read the draft from a file ('-' for stdin) instead of argv",
     )
     # dest is as_json so it does not shadow the json module used below.
     grd.add_argument("--json", action="store_true", dest="as_json")
@@ -916,9 +972,22 @@ def main(argv=None) -> int:
             return 0
 
         if args.command == "record":
-            peer, root, turn = record(data_dir, args.msg_id, args.conclusion, db_path)
+            conclusion = args.conclusion
+            if args.conclusion_file:
+                if args.conclusion_file == "-":
+                    conclusion = sys.stdin.read()
+                else:
+                    with open(args.conclusion_file, encoding="utf-8") as source:
+                        conclusion = source.read()
+            if not conclusion:
+                print("record: --conclusion or --conclusion-file is required", file=sys.stderr)
+                return 2
+            peer, root, turn = record(data_dir, args.msg_id, conclusion, db_path)
             print("recorded %s turn %d for %s/%s" % (args.msg_id, turn, peer, root))
             return 0
+
+        if args.command == "has":
+            return 0 if has_record(args.msg_id, db_path) else 1
 
         if args.command == "prune":
             removed = prune(data_dir, args.days, db_path)
@@ -930,13 +999,20 @@ def main(argv=None) -> int:
             return 0
 
         if args.command == "guard":
+            check_text = args.check_text
+            if args.check_text_file:
+                if args.check_text_file == "-":
+                    check_text = sys.stdin.read()
+                else:
+                    with open(args.check_text_file, encoding="utf-8") as source:
+                        check_text = source.read()
             verdict, rule, reason, facts = guard(
                 data_dir,
                 args.msg_id,
                 db_path,
-                args.cap,
+                int(os.environ.get("A2A_R6_CAP", DEFAULT_BUDGET_CAP)) if args.cap is None else args.cap,
                 args.window_minutes,
-                args.check_text,
+                check_text,
                 args.max_turn,
             )
             if args.as_json:

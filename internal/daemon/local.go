@@ -54,6 +54,7 @@ func (n *Node) bindLocalAPI() (net.Listener, *http.Server, error) {
 	mux.HandleFunc("POST /local/v1/ack", n.local(n.apiAck))
 	mux.HandleFunc("POST /local/v1/complete", n.local(n.apiComplete))
 	mux.HandleFunc("GET /local/v1/status", n.local(n.apiStatus))
+	mux.HandleFunc("GET /local/v1/whoami", n.local(n.apiWhoami))
 	mux.HandleFunc("GET /local/v1/peers", n.local(n.apiPeers))
 	mux.HandleFunc("GET /local/v1/reach/{peer}", n.local(n.apiReach))
 	mux.HandleFunc("GET /local/v1/health", n.local(n.apiHealth))
@@ -224,14 +225,14 @@ func (n *Node) apiStop(r *http.Request) (any, error) {
 	}, nil
 }
 
-// operatorOnly refuses a bearer scoped to one agent. These views are the
-// operator's: the node's key history, its roster document, its health. They are
-// not one agent's queue, and an agent token that could read them would be a
-// second operator by accident.
+// operatorOnly refuses a bearer scoped to a principal other than the legacy
+// operator. These views are the operator's: the node's key history, its roster
+// document, its health. They are not one agent's queue, and an agent token that
+// could read them would be a second operator by accident.
 func operatorOnly(r *http.Request, what string) error {
-	if a := agentOf(r); a != agenttok.OperatorAgent {
+	if p := principalOf(r); !p.IsOperator() {
 		return apiErr(localapi.CodeAgentScope,
-			"%s answers the operator: this bearer is scoped to agent %q (use run/api.token)", what, a)
+			"%s answers the operator: this bearer is scoped to %s (use run/api.token)", what, p.Describe())
 	}
 	return nil
 }
@@ -247,23 +248,28 @@ type accepted struct {
 	After func()
 }
 
-// agentKey carries the agent a request's bearer token is scoped to.
-type agentKey struct{}
+// principalKey carries the principal a request's bearer token is scoped to.
+type principalKey struct{}
 
-// agentOf returns the agent the request's token is scoped to. The local()
-// wrapper has already refused a request with no usable token, so this is never
-// empty inside a handler.
-func agentOf(r *http.Request) string {
-	if a, ok := r.Context().Value(agentKey{}).(string); ok {
-		return a
+// principalOf returns the principal the request's token is scoped to. The
+// local() wrapper has already refused a request with no usable token, so this
+// is never the zero scope inside a handler.
+func principalOf(r *http.Request) agenttok.Scope {
+	if p, ok := r.Context().Value(principalKey{}).(agenttok.Scope); ok {
+		return p
 	}
-	return ""
+	return agenttok.Scope{}
 }
 
+// agentOf returns the actor the bearer names: the agent name, the human id, or
+// "operator". Queue ownership and from_agent are both written in that short
+// form; the node part of an agent principal is already the envelope's from.
+func agentOf(r *http.Request) string { return principalOf(r).Actor() }
+
 // local wraps one local API handler. The bearer token must resolve to exactly
-// one agent (SPEC 3, review finding 19); the agent it names travels with the
-// request, and the handlers that can act for an agent refuse to act for a
-// different one.
+// one principal (SPEC 3, review finding 19); the principal it names travels
+// with the request, and the handlers that can act for an agent refuse to act
+// for a different one.
 func (n *Node) local(f apiFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Which process answered, on every response - a refusal included. A
@@ -275,16 +281,16 @@ func (n *Node) local(f apiFunc) http.HandlerFunc {
 			w.Header().Set(localapi.HeaderStarted, n.selfStarted)
 		}
 		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		var agent string
+		var p agenttok.Scope
 		var ok bool
 		if n.agents != nil {
-			agent, ok = n.agents.Agent(got)
+			p, ok = n.agents.Scope(got)
 		}
 		if !ok {
 			writeJSON(w, http.StatusUnauthorized, &localapi.Error{Code: "UNAUTHORIZED", Message: "bad or missing token"})
 			return
 		}
-		r = r.WithContext(context.WithValue(r.Context(), agentKey{}, agent))
+		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, p))
 		v, err := f(r)
 		if err != nil {
 			var e *localapi.Error
@@ -346,7 +352,7 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 	}
 	if req.FromAgent != "" && req.FromAgent != agentOf(r) {
 		return nil, apiErr(localapi.CodeAgentScope,
-			"this bearer is scoped to agent %q and cannot send as %q", agentOf(r), req.FromAgent)
+			"this bearer is scoped to %s and cannot send as %q", principalOf(r).Describe(), req.FromAgent)
 	}
 	req.FromAgent = agentOf(r)
 	to, toAgent, _ := strings.Cut(req.To, "/")
@@ -531,7 +537,7 @@ func (n *Node) apiInbox(r *http.Request) (any, error) {
 		// with the operator the one exception (and it is not silent there).
 		if agent != "" && agent != self && self != agenttok.OperatorAgent {
 			return nil, apiErr(localapi.CodeAgentScope,
-				"this bearer is scoped to agent %q and cannot read the queue of %q", self, agent)
+				"this bearer is scoped to %s and cannot read the queue of %q", principalOf(r).Describe(), agent)
 		}
 		if agent == "" {
 			agent = self
@@ -548,7 +554,7 @@ func (n *Node) apiInbox(r *http.Request) (any, error) {
 			// about who read what (Mark's ruling, batch 8; SPEC 9).
 			if self != agenttok.OperatorAgent {
 				return nil, apiErr(localapi.CodeAgentScope,
-					"this bearer is scoped to agent %q and cannot read the queue of %q", self, agent)
+					"this bearer is scoped to %s and cannot read the queue of %q", principalOf(r).Describe(), agent)
 			}
 			privileged = true
 		} else {
@@ -667,7 +673,7 @@ func (n *Node) findInbox(r *http.Request, id string) (*store.InRecord, error) {
 	}
 	if m.ToAgent != "" && m.ToAgent != agentOf(r) {
 		return nil, apiErr(localapi.CodeAgentScope,
-			"message %s is for agent %q; this bearer is scoped to agent %q", id, m.ToAgent, agentOf(r))
+			"message %s is for agent %q; this bearer is scoped to %s", id, m.ToAgent, principalOf(r).Describe())
 	}
 	return m, nil
 }
@@ -681,16 +687,58 @@ func (n *Node) apiAck(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := n.take(m); err != nil {
+	if req.ClaimOnly && req.ClaimID == "" {
+		// Claim-only must never fall back to take(): the flag exists
+		// precisely to inspect a claim without taking an AVAILABLE row.
+		return nil, apiErr(localapi.CodeNotFound, "message %s is not TAKEN", req.MsgID)
+	}
+	if req.ClaimID != "" {
+		if err := n.takeClaim(m, agentOf(r), req.ClaimID, req.ClaimOnly); err != nil {
+			return nil, err
+		}
+	} else if err := n.take(m, agentOf(r)); err != nil {
 		return nil, err
 	}
 	m, _ = n.st.FindIn(req.MsgID)
 	return opview.InboxItem(m), nil
 }
 
+// takeClaim is the per-row claim form of ack. A claim-only call never takes an
+// AVAILABLE row: it answers NOT_TAKEN so the caller can ack with the claim.
+func (n *Node) takeClaim(m *store.InRecord, caller, claim string, claimOnly bool) error {
+	if m.State == envelope.RxTaken {
+		if m.TakenBy == caller && m.TakenClaim == claim {
+			return nil
+		}
+		return apiErr(localapi.CodeConflict, "message %s is TAKEN by %s", m.MsgID, m.TakenBy)
+	}
+	if m.State != envelope.RxAvailable {
+		return apiErr(localapi.CodeConflict, "message %s is %s, not AVAILABLE", m.MsgID, m.State)
+	}
+	if claimOnly {
+		return apiErr(localapi.CodeNotFound, "message %s is not TAKEN", m.MsgID)
+	}
+	if time.Now().After(m.Deadline) {
+		return apiErr(localapi.CodeConflict, "message %s is past its deadline", m.MsgID)
+	}
+	return n.commitReceipt(m.From, m.MsgID, envelope.StageProcessed, "", "", func(r *store.InRecord) error {
+		if r.State != envelope.RxAvailable {
+			return apiErr(localapi.CodeConflict, "message %s is %s", r.MsgID, r.State)
+		}
+		if time.Now().After(r.Deadline) {
+			return apiErr(localapi.CodeConflict, "message %s is past its deadline", r.MsgID)
+		}
+		r.TakenAt = ids.Now()
+		r.TakenBy = caller
+		r.TakenClaim = claim
+		r.SetState(envelope.RxTaken, "ack")
+		return nil
+	})
+}
+
 // take moves AVAILABLE -> TAKEN and records, in the same durable write, the
 // processed receipt the sender is owed.
-func (n *Node) take(m *store.InRecord) error {
+func (n *Node) take(m *store.InRecord, caller string) error {
 	if m.State == envelope.RxTaken {
 		return nil
 	}
@@ -710,6 +758,7 @@ func (n *Node) take(m *store.InRecord) error {
 			return apiErr(localapi.CodeConflict, "message %s is past its deadline", r.MsgID)
 		}
 		r.TakenAt = ids.Now()
+		r.TakenBy = caller
 		r.SetState(envelope.RxTaken, "ack")
 		return nil
 	})
@@ -727,8 +776,27 @@ func (n *Node) apiComplete(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if req.ClaimID != "" {
+		if m.State != envelope.RxTaken {
+			return nil, apiErr(localapi.CodeConflict, "message %s is %s, not TAKEN", m.MsgID, m.State)
+		}
+		if m.TakenBy != agentOf(r) {
+			// A pre-claim TAKEN row may have no owner recorded. Treat it as a
+			// migration row: the first caller that presents a claim may finish
+			// it, rather than leaving it stuck forever. Rows written since
+			// claims exist always name their owner.
+			if !(m.TakenBy == "" && m.TakenClaim == "") {
+				return nil, apiErr(localapi.CodeConflict, "message %s is held by %s", m.MsgID, m.TakenBy)
+			}
+		}
+		if m.TakenClaim != "" && m.TakenClaim != req.ClaimID {
+			return nil, apiErr(localapi.CodeConflict, "message %s is not held by claim %s", m.MsgID, req.ClaimID)
+		}
+		// A pre-claim TAKEN row has no TakenClaim; the caller that owns it may
+		// finish it, which is the migration path for rows taken before claims.
+	}
 	if m.State == envelope.RxAvailable {
-		if err := n.take(m); err != nil {
+		if err := n.take(m, agentOf(r)); err != nil {
 			return nil, err
 		}
 	} else if m.State != envelope.RxTaken {
@@ -782,9 +850,39 @@ func (n *Node) statusOf(o *store.OutRecord) localapi.Status {
 	return s
 }
 
+func (n *Node) apiWhoami(r *http.Request) (any, error) {
+	p := principalOf(r)
+	kind := string(p.Kind)
+	if p.Kind == agenttok.KindLegacy {
+		kind = "operator"
+	}
+	return localapi.Whoami{Scope: p.Principal(), Kind: kind, Node: p.Node(), Agent: p.Actor()}, nil
+}
+
 func (n *Node) apiStatus(r *http.Request) (any, error) {
 	q := r.URL.Query()
 	id, corr, all := q.Get("msg_id"), q.Get("corr"), q.Get("all") != ""
+	if key := q.Get("idem"); key != "" {
+		o, ok := n.st.FindOutByIdem(key)
+		if !ok {
+			return localapi.IdemStatus{Status: http.StatusNotFound}, nil
+		}
+		// An idempotency key is caller-private. An agent or human bearer may
+		// only resolve keys of messages it sent; the legacy operator may
+		// inspect any row.
+		if p := principalOf(r); !p.IsOperator() && o.FromAgent != p.Actor() {
+			return localapi.IdemStatus{Status: http.StatusNotFound}, nil
+		}
+		var env struct {
+			InReplyTo string `json:"in_reply_to"`
+		}
+		if err := json.Unmarshal(o.Envelope, &env); err != nil || env.InReplyTo == "" {
+			// A row that cannot prove what it answers is not a committed
+			// answer for this key. Fail closed instead of returning 200.
+			return localapi.IdemStatus{Status: http.StatusNotFound}, nil
+		}
+		return localapi.IdemStatus{Status: http.StatusOK, MsgID: o.MsgID, ReplyTo: env.InReplyTo}, nil
+	}
 	if id != "" {
 		o, ok := n.st.GetOut(id)
 		if !ok {

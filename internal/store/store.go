@@ -126,6 +126,8 @@ type InRecord struct {
 	LastSeen       string                 `json:"last_seen"`
 	Path           string                 `json:"path"` // pushed-by-peer | pull
 	TakenAt        string                 `json:"taken_at,omitempty"`
+	TakenBy        string                 `json:"taken_by,omitempty"`
+	TakenClaim     string                 `json:"taken_claim,omitempty"`
 	Outcome        string                 `json:"outcome,omitempty"`
 	OutcomeAt      string                 `json:"outcome_at,omitempty"`
 	OutcomeDetail  string                 `json:"outcome_detail,omitempty"`

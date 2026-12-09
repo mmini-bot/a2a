@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mmini-bot/a2a/internal/agenttok"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/localapi"
@@ -55,7 +56,7 @@ func (n *Node) identityProblems(r *roster.Roster) []string {
 			n.setRotation(nil)
 		}
 	}
-	out = append(out, n.scopeProblems(node)...)
+	out = append(out, n.scopeProblems(r)...)
 	return out
 }
 
@@ -169,17 +170,25 @@ func (n *Node) currentEncID() string {
 // grants nothing and withholds nothing, and refusing to start over a token
 // that has not been created yet would take the node down for a provisioning
 // step that grants no privilege.
-func (n *Node) scopeProblems(node *roster.Node) []string {
-	local := []string{}
+func (n *Node) scopeProblems(r *roster.Roster) []string {
+	node, ok := r.Lookup(n.cfg.NodeID)
+	if !ok {
+		return []string{fmt.Sprintf("node %q is not in roster seq %d", n.cfg.NodeID, r.Seq)}
+	}
+	local := []agenttok.Scope{}
 	if n.agents != nil {
-		local = n.agents.Agents()
+		local = n.agents.Scopes()
+	}
+	humans := make([]string, 0, len(r.Humans))
+	for _, h := range r.Humans {
+		humans = append(humans, h.ID)
 	}
 	// The refusal is the shared decision (startcheck.OutOfScope), which
 	// `a2a doctor` calls too, so the node and the doctor cannot disagree about
 	// a scope. The other direction - a roster agent with no local token - is a
 	// warning here and there.
-	out := startcheck.OutOfScope(n.rs.Seq(), node.Agents, local)
-	if missing := startcheck.UnspokenFor(node.Agents, local); len(missing) > 0 {
+	out := startcheck.OutOfScope(r.Seq, n.cfg.NodeID, humans, node.Agents, local)
+	if missing := startcheck.UnspokenFor(n.cfg.NodeID, node.Agents, local); len(missing) > 0 {
 		n.log.Warn(startcheck.UnspokenForSentence(missing), "agents", strings.Join(missing, ","), "where", "run/agents/<agent>.token")
 	}
 	return out

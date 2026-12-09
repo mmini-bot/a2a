@@ -75,6 +75,34 @@ flag. `--from-agent` survives only as a check that the flag agrees with the
 token, and a mismatch is refused (`AGENT_SCOPE`), because a flag a caller can
 set freely is the hole this design closes.
 
+## Slice 2 (implemented): the bearer names one principal
+
+A local bearer now carries the scope it names, and the daemon derives
+`from_agent` from it:
+
+- `a2a agent token --scope human:<id>` writes `run/humans/<id>.token`
+  (mode 0600). A human may act from any node; `roster.humans` is the only
+  authority, and `home` stays advisory.
+- `a2a agent token --scope agent:<node>/<name>` writes
+  `run/agents/<name>.token` (mode 0600), only on the node the roster gives
+  that agent.
+- A minted token carries its principal as a prefix
+  (`human:mark:<secret>`); a token file from an earlier release has no prefix
+  and keeps the meaning its file name always had. `run/api.token` is still the
+  legacy `operator` bearer and is not rewritten.
+- Minting refuses a principal the installed, verified roster does not name,
+  and the refusal repeats the flat list `a2a roster agents --json` prints.
+  The secret goes to the file only: stdout and stderr name the principal and
+  the path, never the token.
+- `a2a send` takes `from_agent` from the bearer's scope. `--from-agent` is
+  only an agreement check; a disagreement is `AGENT_SCOPE` naming both.
+- Start-up refuses a local bearer for a human `roster.humans` does not name,
+  or an agent the roster does not give this node (or gives to another node).
+  The legacy `operator` bearer always passes, exactly as before.
+
+A running daemon loads its bearers at start-up; restart the service after
+minting so the new token is served.
+
 ## What the guard reads
 
 `a2a-mem guard` currently decides "is this a person?" from a string test, and
@@ -90,8 +118,9 @@ the thread root must be a person" — only the source of truth changes.
 ## Migration (this is the risky part)
 
 1. Sign seq N+1 with `humans: [mark]` and one agent per responder host
-   (`mmini2/responder`, `mmega/responder`). No node loses an identity it
-   currently has; `operator` is not removed yet.
+   (`mmini2/responder`, `mmega/responder-mmega`; agent names are unique across
+   the fleet because `from_agent` carries the bare name, not the node). No node
+   loses an identity it currently has; `operator` is not removed yet.
 2. Roll the roster out node by node (grayscale: cage-host first, then mmega,
    mmini2, Captain last), verifying `a2a doctor` and a real send/receive each
    time.
