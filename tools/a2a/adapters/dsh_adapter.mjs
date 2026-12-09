@@ -15,9 +15,10 @@
  */
 
 import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { NodeApiClient, unwrap } from 'file:///C:/Users/81991/OneDrive/Documents/deepseek-harness/default-workspace/surfcore/src/dsh-client.js';
 
 const execFileP = promisify(execFile);
 
@@ -26,8 +27,10 @@ function arg(name, fallback = '') {
   return i >= 0 ? process.argv[i + 1] : (process.env[name.toUpperCase().replaceAll('-', '_')] ?? fallback);
 }
 
-const root = arg('root', 'C:/Users/81991/OneDrive/Documents/deepseek-harness/default-workspace/surfcore');
-const a2a = arg('a2a', process.env.A2A_BIN || 'C:/Users/81991/a2a-v02/a2a.exe');
+const root = arg('root', process.env.DSH_ROOT || '');
+if (!root) throw new Error('--root or DSH_ROOT is required (path to the live surfcore workspace)');
+const a2a = arg('a2a', process.env.A2A_BIN || 'a2a');
+const { NodeApiClient, unwrap } = await import(pathToFileURL(path.join(root, 'src', 'dsh-client.js')).href);
 const a2aShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(a2a);
 const agent = arg('agent', 'dafeiyu');
 const sessionKey = arg('session-key', 'private:819910805');
@@ -134,12 +137,22 @@ async function processRow(row) {
     '---',
     bodyOf(row),
   ].join('\n');
-  const result = await injectAndCapture(sessionIdFor(sessionKey), framed);
-  if (!result.captured) throw new Error('agent produced no text');
-  await a2aRun('send', '--to', sender, '--text', result.captured, '--kind', 'msg.reply',
-    '--reply-to', msgId, '--idem', `dsh-adapter-reply-${msgId}`, '--json');
-  await a2aRun('complete', msgId, '--outcome', 'done', '--text', 'answered by DSH live session');
-  process.stderr.write(`processed ${msgId} from ${sender}\n`);
+  try {
+    const result = await injectAndCapture(sessionIdFor(sessionKey), framed);
+    if (!result.captured) throw new Error('agent produced no text');
+    await a2aRun('send', '--to', sender, '--text', result.captured, '--kind', 'msg.reply',
+      '--reply-to', msgId, '--idem', `dsh-adapter-reply-${msgId}`, '--json');
+    await a2aRun('complete', msgId, '--outcome', 'done', '--text', 'answered by DSH live session');
+    process.stderr.write(`processed ${msgId} from ${sender}\n`);
+  } catch (error) {
+    const detail = String(error?.message ?? error).slice(0, 2000);
+    try {
+      await a2aRun('complete', msgId, '--outcome', 'failed', '--text', `dsh adapter: ${detail}`);
+    } catch (completeError) {
+      process.stderr.write(`adapter: could not mark ${msgId} failed: ${completeError?.message ?? completeError}\n`);
+    }
+    throw error;
+  }
 }
 
 async function main() {

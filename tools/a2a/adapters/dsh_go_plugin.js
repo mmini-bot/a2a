@@ -5,14 +5,15 @@
 // No key material is read here: the agent bearer token stays on this node.
 
 import { execFile } from 'node:child_process';
+import path from 'node:path';
 
 export const name = 'a2a-bridge';
 export const inject = ['tools'];
 
-const A2A = process.env.A2A_BIN || 'C:/Users/81991/a2a-v02/a2a.exe';
-const DATA_DIR = process.env.A2A_DATA_DIR || 'C:/ProgramData/a2a/node';
-const TOKEN_FILE = process.env.A2A_TOKEN_FILE || 'C:/ProgramData/a2a/node/run/agents/dafeiyu.token';
+const A2A = process.env.A2A_BIN || 'a2a';
 const AGENT = process.env.A2A_AGENT || 'dafeiyu';
+const DATA_DIR = process.env.A2A_DATA_DIR || path.join(process.env.ProgramData || 'C:/ProgramData', 'a2a', 'node');
+const TOKEN_FILE = process.env.A2A_TOKEN_FILE || path.join(DATA_DIR, 'run', 'agents', `${AGENT}.token`);
 
 function run(args, timeoutMs = 60000) {
   return new Promise((resolve) => {

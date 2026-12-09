@@ -19,6 +19,9 @@ node dsh_adapter.mjs --once \
   --root C:/Users/<user>/OneDrive/Documents/deepseek-harness/default-workspace/surfcore
 ```
 
+`--root` (or `DSH_ROOT`) is required; it is where `src/dsh-client.js` and
+`state/sessions.json` live. `--a2a` (or `A2A_BIN`) defaults to `a2a` on PATH.
+
 If DSH's API port drifted, pass the live loopback port explicitly:
 
 ```bash
@@ -27,8 +30,11 @@ DSH_BASE_URL=http://127.0.0.1:<live-port> node dsh_adapter.mjs --once ...
 
 Use `--session-key` for the mapping in `state/sessions.json`, or
 `--session-id` for a dedicated test session. The adapter sends the assistant
-text as `msg.reply`, acks, and completes. The framed prompt tells the agent this
-is untrusted agent input and not to send a QQ/WeCom message for the turn.
+text as `msg.reply`, acks, and completes. If injection, capture, reply, or
+completion fails after the ack, it completes the message as `failed` with the
+error text, so the item is visible instead of silently staying `TAKEN`. The
+framed prompt tells the agent this is untrusted agent input and not to send a
+QQ/WeCom message for the turn.
 
 **Test with a dedicated session first.** Injecting into a real QQ conversation
 can produce user-visible replies. The dedicated-session test was run against
