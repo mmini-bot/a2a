@@ -122,6 +122,10 @@ async function injectAndCapture(sessionId, text) {
   }
 }
 
+function alreadyCompleted(error) {
+  return /ALREADY_COMPLETED/.test(String(error?.message ?? error));
+}
+
 async function processRow(row) {
   const msgId = row.msg_id ?? row.id;
   const sender = row.sender ?? row.from ?? row.from_agent;
@@ -137,14 +141,25 @@ async function processRow(row) {
     '---',
     bodyOf(row),
   ].join('\n');
+  let replied = false;
   try {
     const result = await injectAndCapture(sessionIdFor(sessionKey), framed);
     if (!result.captured) throw new Error('agent produced no text');
     await a2aRun('send', '--to', sender, '--text', result.captured, '--kind', 'msg.reply',
       '--reply-to', msgId, '--idem', `dsh-adapter-reply-${msgId}`, '--json');
-    await a2aRun('complete', msgId, '--outcome', 'done', '--text', 'answered by DSH live session');
+    replied = true;
+    try {
+      await a2aRun('complete', msgId, '--outcome', 'done', '--text', 'answered by DSH live session');
+    } catch (error) {
+      if (!alreadyCompleted(error)) throw error;
+      process.stderr.write(`complete already recorded for ${msgId}; treating reply as done\n`);
+    }
     process.stderr.write(`processed ${msgId} from ${sender}\n`);
   } catch (error) {
+    if (replied && alreadyCompleted(error)) {
+      process.stderr.write(`processed ${msgId} from ${sender}; completion already recorded\n`);
+      return;
+    }
     const detail = String(error?.message ?? error).slice(0, 2000);
     try {
       await a2aRun('complete', msgId, '--outcome', 'failed', '--text', `dsh adapter: ${detail}`);
