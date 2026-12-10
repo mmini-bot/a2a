@@ -62,11 +62,10 @@ The v0.2 implementation exists on `impl/a2a-v0.2-s8b`:
   plain-text agent-mail expectations were rebased to `ACKED` and the full 155
   pass again (`evidence/A11-INTEGRATION.md`).
 - A11 case 23: the five Go invariants pass.
-- A1-A10: 12 PASS, 0 FAIL. A4b was BLOCKED in the original live runner because
-  the runner had no peer TLS key. The integration candidate adds a test-only
-  ingress replay hook (`POST /local/v1/test/ingress`, enabled only by
-  `A2A_TEST_INGRESS_REPLAY=1`), and the live A4b now PASSES: one inbound row,
-  one turn, one answer, one outbox row (`evidence/A4B-LIVE.md`).
+- A1-A10: the integration full run produced 9 PASS; A4a failed once with a
+  memory-turn count of 0 while its answer was present, then passed on a fresh
+  root. A6 initially blocked until the bench passed the L3 purpose allow-list
+  to the daemon; it then passed. See `evidence/A1-A10-INTEGRATION.md`.
 - Live smoke: one A1 on each of the two deployed responder nodes, with their
   real brains, roster, guard and transport, both PASS.
 - The responder CI job is green on the branch. The v0.2 tree has not passed
