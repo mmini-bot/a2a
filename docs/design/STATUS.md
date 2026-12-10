@@ -83,7 +83,9 @@ The gate is **closed**: the owner approved the evidence package on 2026-12-10
 
 1. Design-host soak, 24 h, on the candidate: **running** on mmini2 (20 sends
    over 24 hours; health every five minutes; the silent watchdog reads the
-   records).
+   records). A separate agent-level soak is also running: `mmega/keeper` asks
+   `mmini2/mate` and the reply is matched by `in_reply_to`
+   (`evidence/INTER-AGENT-SOAK.md`).
 2. Captain-host soak, 24 h, after the design host.
 3. Separate 3B unfreeze and rollout decision after both soaks.
 4. The last-mile adapter negative tests that need a live adapter: the
