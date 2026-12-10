@@ -723,6 +723,23 @@ class ResponderTests(unittest.TestCase):
         self.assertTrue(events)
         self.assertNotIn("HUMAN_A", json.dumps(events))
 
+    def test_a_roster_agent_question_with_cli_content_type_is_answered(self):
+        # A live CLI message carries text/plain; charset=utf-8. The ARCH-346
+        # fixture above has no content type, so this pins the shape the wire
+        # actually uses and stops the plain-mail test from rejecting it.
+        self.path.write_text(json.dumps(
+            {"humans": ["HUMAN_A"], "nodes": {"NODE_B": {"agents": ["AGENT_B"]}}}),
+            encoding="utf-8")
+        self.restart()
+        self.r.receive({"msg_id": "agent-q-cli", "from": "NODE_B", "from_agent": "AGENT_B",
+                        "kind": "msg.text", "content_type": "text/plain; charset=utf-8",
+                        "text": "how deep is the queue?"}, self.r.members())
+        row = self.row("agent-q-cli")
+        self.assertIn(row["state"], ("ACKING", "ACKED"))
+        self.assertEqual(row["admitted"], 1)
+        self.r.step(self.row("agent-q-cli"))
+        self.assertTrue(self.fake.prompts)
+
     def test_a_human_bearer_is_refused(self):
         # Identity is the responder's own agent scope. Borrowing a human token to
         # report on a worker's behalf is exactly what must not happen, so startup

@@ -1477,8 +1477,13 @@ class Responder:
         # content type, no L3 marker. Anything else keeps the ladder path, which
         # names the actual shape problem instead of answering a receipt as if it
         # were a question.
+        # A CLI text message carries `text/plain; charset=utf-8`, while the
+        # ARCH-346 fixtures carry an empty content type. Treat the text/plain
+        # family as ordinary mail, but keep any L3 marker and any attachment out
+        # of this branch: those still go to the ladder and are never answered.
+        content_type = (item.get("content_type") or "").split(";", 1)[0].strip().lower()
         plain_mail = (wanted and not item.get("blobs")
-                      and not (item.get("content_type") or "")
+                      and content_type in ("", "text/plain")
                       and marker is None and marker_error is None
                       and text not in LITERAL_BODIES)
         if not answering or (agent_peer and not plain_mail):
