@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "about": "Secret-shape patterns for A2A L3 traffic. One file, read by the Go scanner (internal/l3scan) and by the Python responder scanner (a2a-mem scan, S2). Patterns are plain regular expressions, searched unanchored, in file order; the first match names the shape. Every regex must be valid in both Go (RE2) and Python (re): no backreferences, no lookaround, no possessive quantifiers. This is a shape check, not a classifier: it catches known credential forms only (design v0.1 section 4.8).",
+  "patterns": [
+    {"name": "private_key_block", "regex": "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"},
+    {"name": "aws_access_key_id", "regex": "(A3T[A-Z0-9]|AKIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA)[A-Z0-9]{16}"},
+    {"name": "github_token", "regex": "gh[pousr]_[A-Za-z0-9]{36,255}"},
+    {"name": "github_fine_grained", "regex": "github_pat_[A-Za-z0-9_]{22,255}"},
+    {"name": "gitlab_token", "regex": "glpat-[A-Za-z0-9_-]{20,64}"},
+    {"name": "slack_token", "regex": "xox[abposr]-[A-Za-z0-9-]{10,120}"},
+    {"name": "openai_key", "regex": "(?:^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{20,200}"},
+    {"name": "google_api_key", "regex": "AIza[0-9A-Za-z_-]{35}"},
+    {"name": "stripe_live_key", "regex": "sk_live_[0-9A-Za-z]{16,}"},
+    {"name": "vault_token", "regex": "hvs\\.[A-Za-z0-9_-]{20,}"},
+    {"name": "jwt", "regex": "eyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}"}
+  ]
+}

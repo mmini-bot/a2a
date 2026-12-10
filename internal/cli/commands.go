@@ -283,6 +283,7 @@ func runSend(args []string, stdout, stderr io.Writer) error {
 	fs.StringVar(&req.Delegation, "delegation", "", "re-delegation record id this message's data moves under")
 	fs.BoolVar(&req.RequirePath, "require-path", false, "fail (exit 3) instead of WAITING_PATH")
 	fs.StringVar(&req.Attach, "attach", "", "file to send as a blob (kind defaults to file)")
+	fs.StringVar(&req.DataClass, "data-class", "", "declared payload class: L0, L1, L2 or L3 (L3 sends a reference document only)")
 	deadline := fs.Duration("deadline", 24*time.Hour, "deadline, e.g. 60s, 2h")
 	if _, err := parse(fs, args); err != nil {
 		return err
@@ -552,12 +553,23 @@ func runComplete(args []string, stdout, stderr io.Writer) error {
 	if err := c.Do("POST", "/local/v1/complete", &localapi.CompleteRequest{MsgID: pos[0], Outcome: *outcome, Text: *text, ClaimID: *claim}, &m); err != nil {
 		if *js {
 			var e *localapi.Error
-			if errors.As(err, &e) && (e.Code == localapi.CodeNotFound || e.Code == localapi.CodeConflict) {
+			if errors.As(err, &e) && (e.Code == localapi.CodeNotFound || e.Code == localapi.CodeConflict ||
+				e.Code == localapi.CodeAlreadyCompleted) {
 				status := http.StatusConflict
 				if e.Code == localapi.CodeNotFound {
 					status = http.StatusNotFound
 				}
 				return printJSON(stdout, map[string]any{"status": status, "code": e.Code})
+			}
+			// An L3 completion refusal is a policy answer, not a fault. The
+			// responder reads the status and code to decide whether the row is
+			// still TAKEN, while the exit code stays 8 for an adapter (SPEC 9).
+			if errors.As(err, &e) && e.Code == localapi.CodeL3PayloadForbidden {
+				if perr := printJSON(stdout, map[string]any{
+					"status": http.StatusUnprocessableEntity, "code": e.Code}); perr != nil {
+					return perr
+				}
+				return withCode(ExitPolicyRefused, errPrinted)
 			}
 		}
 		return err

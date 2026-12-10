@@ -33,7 +33,20 @@ const (
 	CodeAgentScope = "AGENT_SCOPE"
 	CodeNotFound   = "NOT_FOUND"
 	CodeConflict   = "CONFLICT"
-	CodeInternal   = "INTERNAL"
+	// CodeAlreadyCompleted: a complete on a row this caller already finished.
+	// HTTP 409, like CONFLICT, but it is the caller's own retry, not a refusal
+	// of it: a responder that lost the response can settle the row instead of
+	// parking it. The row is not rewritten and no second receipt is queued.
+	CodeAlreadyCompleted = "ALREADY_COMPLETED"
+	CodeInternal         = "INTERNAL"
+	// The two L3 policy refusals (ARCH-342). Both answer HTTP 422 and CLI
+	// exit 8 POLICY_REFUSED; nothing is queued for either.
+	CodeL3PayloadForbidden   = "L3_PAYLOAD_FORBIDDEN"
+	CodeL3ReceiverUnverified = "L3_RECEIVER_UNVERIFIED"
+	// CodeAttachDenied: an attachment path is outside every configured attach
+	// root, has a symlink or '..' component, is not a regular single-linked
+	// file, or attachments are disabled. HTTP 403.
+	CodeAttachDenied = "ATTACH_DENIED"
 )
 
 // Error is the JSON error body.
@@ -63,8 +76,23 @@ type SendRequest struct {
 	DeadlineS   int64  `json:"deadline_s,omitempty"`
 	RequirePath bool   `json:"require_path,omitempty"`
 	// Attach is a local file path; the daemon stores it as a blob and the
-	// envelope references it (SPEC 6).
+	// envelope references it (SPEC 6). The daemon confines it to
+	// A2A_ATTACH_ROOT and opens it once, without following a symlink.
 	Attach string `json:"attach,omitempty"`
+	// AttachData is the attachment's bytes, base64, for a client that has
+	// already opened the file under its own confinement (the MCP server).
+	// The daemon writes a temp file, fsyncs, hashes and stores it; it never
+	// opens a path. At most attach.MaxBytes decoded. Mutually exclusive with
+	// Attach.
+	AttachData string `json:"attach_data,omitempty"`
+	// AttachName is the leaf name for AttachData. It is a display name only;
+	// the store is content-addressed.
+	AttachName string `json:"attach_name,omitempty"`
+	// DataClass is the sender's declared class of the payload (ARCH-342):
+	// empty (unclassified), L0, L1, L2 or L3. Anything else is BAD_REQUEST.
+	// L3 selects the reference-only branch; declared L0-L2 do not switch it
+	// off for a marker body or a reply in an L3 thread.
+	DataClass string `json:"data_class,omitempty"`
 }
 
 // GrantRequest is POST /local/v1/delegation/grant: the signed bytes of a Keeper
@@ -240,6 +268,10 @@ type Message struct {
 	// message became readable and how long it has waited (batch twenty-four).
 	ReadableAt string `json:"readable_at,omitempty"`
 	AgeS       int64  `json:"age_s,omitempty"`
+	// Redacted is set by the MCP server, never by the daemon, when a row
+	// carries an L3 marker whose body does not match that marker's shape.
+	// Text is then empty: a malformed L3 body is not shown to a model.
+	Redacted string `json:"redacted,omitempty"`
 }
 
 // MaxInboxWaitS is the longest GET /local/v1/inbox?wait= may block. A longer
@@ -324,6 +356,12 @@ type Status struct {
 	ReceiptStages  []string `json:"receipt_stages"`
 	CorrelationID  string   `json:"correlation_id,omitempty"`
 	IdempotencyKey string   `json:"idempotency_key,omitempty"`
+	// ContentType and ContentTypeKnown are the payload's class as it left this
+	// node (ARCH-341 D2). Both are always present: a reader that cannot tell
+	// "unknown class" from "no such field" cannot apply the veto. Known is false
+	// for a row written before the field existed, and false is not a class.
+	ContentType      string `json:"content_type"`
+	ContentTypeKnown bool   `json:"content_type_known"`
 	// BlobWait explains an accepted file message whose blob has not fully
 	// left this node, with the seconds since it was accepted.
 	BlobWait     string `json:"blob_wait,omitempty"`
@@ -420,18 +458,29 @@ func NewClient(dataDir string) (*Client, error) {
 // of run/api.token. It exists for a service account that holds an agent bearer
 // but must not be able to read the operator token.
 func NewClientWithToken(dataDir, tokenFile string) (*Client, error) {
-	addr, err := readRunFile(filepath.Join(dataDir, "run", "api.addr"))
-	if err != nil {
-		return nil, err
-	}
 	tok, err := readRunFile(tokenFile)
 	if err != nil {
 		return nil, fmt.Errorf("bearer token: %w", err)
 	}
+	c, err := NewClientWithBearer(dataDir, tok)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// NewClientWithBearer is NewClient with a bearer the caller already holds. A
+// server that verified its identity at start-up uses this: the bearer it was
+// checked against is the bearer it keeps using, whatever the file says later.
+func NewClientWithBearer(dataDir, token string) (*Client, error) {
+	addr, err := readRunFile(filepath.Join(dataDir, "run", "api.addr"))
+	if err != nil {
+		return nil, err
+	}
 	if err := LoopbackProblem(addr); err != nil {
 		return nil, err
 	}
-	return &Client{Addr: addr, Token: tok, HTTP: &http.Client{Timeout: 75 * time.Second}}, nil
+	return &Client{Addr: addr, Token: token, HTTP: &http.Client{Timeout: 75 * time.Second}}, nil
 }
 
 // HeaderPID and HeaderStarted are what every local API response says about the

@@ -15,6 +15,19 @@ Enforce the backend's file and network restrictions in its deployment
 sandbox. A remote backend needs provider-only egress and a private key file
 owned by the wrapper account with mode 0400.
 
+Before answering, the responder reads the thread with
+`a2a-mem context --msg-id <id> --limit 6` and runs `a2a-mem scan` on the joined
+turns before they enter the prompt. A scan that cannot be evaluated drops the
+history and raises the alert rather than answering with an unscanned prompt.
+Deploy `tools/memory` and `internal/l3scan/patterns.json` together: the scanner
+reads that file at run time and fails closed without it.
+
+`A2A_MEM_CMD` names the memory CLI when it is not the bundled
+`tools/memory/a2a_mem.py`, exactly as `A2A_BIN` names the transport. The value
+is a command line, split like a shell word list; the subcommand and its
+arguments are appended. The acceptance tests set it to a stub, so the argv and
+the stdin asserted there are the ones production builds.
+
 | State | Resume action |
 | --- | --- |
 | ACKING | Reuse stored claim. At TTL check ownership without acquiring. |

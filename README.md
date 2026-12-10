@@ -140,6 +140,26 @@ A2A has not been through an independent security audit. See
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — build, test and contribution rules.
 - [`SECURITY.md`](SECURITY.md) — security policy.
 
+## Repository checks
+
+`scripts/check.sh` is the local gate: formatting, vet, cross-platform builds, the
+documentation assertions and the Go test suite. It also runs `scripts/check_english.py`,
+which fails if a tracked text file contains CJK characters; `vendor/`, binary files and
+the checker's own fixtures under `scripts/testdata/` are the documented exceptions. CI
+runs the same checker as the `english-only` job.
+
+## Status by stage
+
+| Stage | Tests | State |
+|-------|-------|-------|
+| 1 single-host pair | T1 T6 T7 T8 | pass |
+| 2 sync exchange, pair modes | T2 | pass |
+| 3 blobs | T3 T4 | pass |
+| 4 no third party | T5 | analyses an operator capture (`A2A_PCAP`); fails with the capture commands when unset |
+| 5 one-way file (sender push, BLOB_WAITING) | T9 | pass |
+| 6 field defects and recovery | T10 T11 | pass |
+| 7 second review round | T12 | pass |
+
 ## Project status
 
 A2A is pre-1.0. The transport, roster, receipts, blobs, local API, MCP server and the

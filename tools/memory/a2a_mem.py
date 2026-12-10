@@ -17,6 +17,7 @@ import os
 import re
 import sqlite3
 import sys
+import warnings
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -29,7 +30,11 @@ ELLIPSIS = "\u2026"
 # Loop guard defaults (docs/loop-guard.md, R6 and A5).
 DEFAULT_BUDGET_CAP = 20
 DEFAULT_WINDOW_MINUTES = 60
-DEFAULT_MAX_TURN = 4
+# Q1 (design v0.1 section 7): turns 1-3 are answered, the fourth is silent.
+DEFAULT_MAX_TURN = 3
+# L3 memory mode refuses a conclusion that is not a pointer-only turn. It is a
+# distinct exit so an operator can tell a shape refusal from a write failure.
+RECORD_EXIT_L3_SHAPE = 6
 
 # A6: secret shapes that must never leave the machine inside an answer. These
 # are token-prefixed or structural rather than "some long random string": a bare
@@ -90,6 +95,192 @@ def find_secret(text: str) -> str | None:
             return name
     return None
 
+
+# --------------------------------------------------------------------------
+# scan: the responder's text classifier (design v0.1 section 4.5).
+#
+# These codes are a2a-mem's own and internal to the helper; they are not the
+# transport CLI's exit table. 0 clean, 3 secret shape, 4 pure acknowledgement,
+# 2 the pattern file could not be loaded. 3 outranks 4: a body that is both a
+# credential shape and an acknowledgement is a secret, so it is never journaled,
+# prompted or answered.
+#
+# NOTE: `guard` still judges drafts with SECRET_PATTERNS (find_secret) and the
+# acknowledgement list below, so the two sets can disagree (a `tp-` token is in
+# SECRET_PATTERNS only). Making guard call this scanner is design section 4.5
+# work scheduled with the responder hygiene slice; until then the responder
+# keeps guard for drafts and uses scan for memory, and nothing treats scan as
+# the draft check.
+
+SCAN_EXIT_CLEAN = 0
+SCAN_EXIT_UNEVALUABLE = 2
+SCAN_EXIT_SECRET = 3
+SCAN_EXIT_ACK = 4
+
+# The one pattern file, the same one the Go scanner embeds (internal/l3scan).
+# It is read from the tree this tool lives in; a deployment that cannot find it
+# must fail closed (exit 2) rather than scan with an empty set -- an unavailable
+# scanner silently disabling a check is exactly how D1 hid.
+PATTERNS_PATH = Path(__file__).resolve().parents[2] / "internal" / "l3scan" / "patterns.json"
+
+# RE2 POSIX classes, e.g. [[:digit:]], also inside a wider class such as
+# [a-z[:digit:]] or [^[:space:]]. Python's re has no such classes; it would treat
+# the text as ordinary characters and silently match nothing.
+POSIX_CLASS = re.compile(r"\[:\^?[a-z]+:\]")
+
+# The escapes whose meaning is the same in RE2 and in Python with re.ASCII:
+# \d \w \b are ASCII in both. \s is excluded because Python's set adds \v, which
+# RE2's does not, so \S would miss what RE2 catches.
+ALLOWED_ESCAPES = frozenset("AbBdDwWxnrtfv")
+# (?i) is refused: RE2 folds Unicode case, Python with re.ASCII folds ASCII, so a
+# case-insensitive pattern would miss what the Go scanner catches.
+GROUP_HEAD = re.compile(r"\(\?[ms]*(?:-[ms]+)?[:)]")
+NAMED_GROUP = re.compile(r"\(\?P<[A-Za-z_][A-Za-z0-9_]*>")
+# {,n} is a literal brace pair in RE2 and a quantifier in Python; {n,m}+ is a
+# possessive quantifier Python accepts and RE2 does not.
+BRACE_QUIRK = re.compile(r"\{,|\{\d*(?:,\d*)*\}\+")
+
+
+def re2_divergence(regex):
+    """The first construct this scanner would read differently from RE2, or None.
+
+    The pattern file is shared with the Go scanner, so a construct that means one
+    thing to RE2 and another to Python must be refused rather than compiled into
+    a checker that quietly answers a different question. Escapes, groups and
+    quantifiers are therefore limited to the spellings both engines agree on;
+    the shipped file uses only those. One difference is left on purpose: Python's
+    `$` also matches before a trailing newline where RE2's does not, which can
+    only make this scanner fire more often than the Go one, never less.
+    """
+    in_class = False
+    i, n = 0, len(regex)
+    while i < n:
+        ch = regex[i]
+        if ch == "\\":
+            nxt = regex[i + 1] if i + 1 < n else ""
+            if not nxt:
+                return "a trailing backslash"
+            if nxt.isalnum() and nxt not in ALLOWED_ESCAPES:
+                return "the escape \\%s" % nxt
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            i += 1
+            continue
+        if regex.startswith("(?", i):
+            if GROUP_HEAD.match(regex, i) or NAMED_GROUP.match(regex, i):
+                i += 1
+                continue
+            return "the group %.4s" % regex[i:i + 4]
+        if ch == "{" and BRACE_QUIRK.match(regex, i):
+            span = re.match(r"\{[^}]*\}", regex[i:])
+            return "the quantifier %s" % (span.group(0) if span else "{")
+        if ch in "+*?" and regex.startswith(ch + "+", i):
+            return "the possessive quantifier %s+" % ch
+        i += 1
+    if in_class:
+        return "an unclosed character class"
+    return None
+
+
+class ScanUnevaluable(Exception):
+    """The scanner's pattern file could not be loaded, so no verdict exists."""
+
+
+def _stdin_text():
+    """Read stdin as UTF-8 regardless of the caller's locale.
+
+    The responder pipes UTF-8, but a terminal may not. A byte that is not valid
+    UTF-8 raises UnicodeDecodeError, which the scan branch maps to exit 2: an
+    unreadable body is unevaluable, never clean.
+    """
+    buffer = getattr(sys.stdin, "buffer", None)
+    if buffer is None:  # a StringIO in tests, already text
+        return sys.stdin.read()
+    return buffer.read().decode("utf-8")
+
+
+def load_secret_patterns(path=None):
+    """Compile the shared pattern file into (name, regex) pairs in file order.
+
+    Raises ScanUnevaluable for a missing/unreadable/malformed file, an empty or
+    duplicate pattern set, or a regex Python cannot compile. It never returns an
+    empty scanner: "no patterns" must not read as "no secrets". The checks mirror
+    internal/l3scan.NewScanner so the two scanners accept the same file, and the
+    patterns compile with re.ASCII so \\d, \\w, \\s and \\b mean what they mean in
+    RE2 (ASCII only) rather than Python's Unicode-aware default.
+    """
+    if path is not None:
+        if not str(path).strip():
+            raise ScanUnevaluable("pattern file path is empty")
+        source = Path(path)
+    else:
+        override = os.environ.get("A2A_L3_PATTERNS")
+        if override is not None and not override.strip():
+            # An empty override is a misconfiguration, not "use the default":
+            # the same rule the --patterns flag follows.
+            raise ScanUnevaluable("A2A_L3_PATTERNS is empty")
+        source = Path(override) if override else PATTERNS_PATH
+    try:
+        with source.open(encoding="utf-8") as fh:
+            document = json.load(fh)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ScanUnevaluable("cannot read %s: %s" % (source, exc)) from exc
+    specs = document.get("patterns") if isinstance(document, dict) else None
+    if not isinstance(specs, list) or not specs:
+        raise ScanUnevaluable("pattern set is empty: %s" % source)
+    compiled, seen = [], set()
+    for spec in specs:
+        name = spec.get("name") if isinstance(spec, dict) else None
+        regex = spec.get("regex") if isinstance(spec, dict) else None
+        if not isinstance(name, str) or not name or not isinstance(regex, str) or not regex:
+            raise ScanUnevaluable("pattern with an empty name or regex: %s" % source)
+        if name in seen:
+            raise ScanUnevaluable("duplicate pattern name %r: %s" % (name, source))
+        seen.add(name)
+        # A POSIX class is valid RE2 and is not a character class in Python: it
+        # would compile into a set of literal characters and silently match
+        # nothing (and Python does not always warn). Refusing keeps the two
+        # scanners from diverging quietly.
+        if POSIX_CLASS.search(regex):
+            raise ScanUnevaluable("pattern %r uses a POSIX class, which this "
+                                  "scanner cannot translate: %s" % (name, source))
+        divergence = re2_divergence(regex)
+        if divergence is not None:
+            raise ScanUnevaluable("pattern %r uses %s, which RE2 reads "
+                                  "differently: %s" % (name, divergence, source))
+        try:
+            # A nested-set warning ("Possible nested set") means Python read the
+            # regex differently from RE2; treat any warning as unloadable rather
+            # than run a weaker pattern.
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                compiled.append((name, re.compile(regex, re.ASCII)))
+        except (re.error, OverflowError, RecursionError, Warning) as exc:
+            raise ScanUnevaluable("pattern %r: %s" % (name, exc)) from exc
+    return tuple(compiled)
+
+
+def scan_text(text, path=None):
+    """Classify text and return (exit code, matched pattern name).
+
+    Only 0, 3 and 4 are returned; an unusable pattern file raises
+    ScanUnevaluable and the caller reports 2.
+    """
+    for name, pattern in load_secret_patterns(path):
+        if pattern.search(text or ""):
+            return SCAN_EXIT_SECRET, name
+    if is_acknowledgement(text):
+        return SCAN_EXIT_ACK, ""
+    return SCAN_EXIT_CLEAN, ""
+
+
 GUARD_EXIT_ALLOW = 0
 GUARD_EXIT_DENY = 3
 GUARD_EXIT_UNEVALUABLE = 2
@@ -98,18 +289,21 @@ GUARD_EXIT_UNEVALUABLE = 2
 AGENT_MARKERS = ("agent", "bot", "responder")
 
 # R2/R3's whole-answer acknowledgements. Stored in normalised form (lowercase,
-# punctuation and whitespace removed) so a localized "Got it!" and
-# "No action needed." match without one regex per spelling. Only a body that is
-# *nothing but* one of these is denied; "ok, port 7443 is open" is a substantive
-# answer.
+# punctuation and whitespace removed) so "Understood!" and "No action needed."
+# match without one regex per spelling. Only a body that is *nothing but* one
+# of these is denied; "ok, port 7443 is open" is a substantive answer.
+#
+# The seven entries written as \u escapes are the operators' own
+# acknowledgements, kept verbatim as data: they are matched, never displayed,
+# and the escapes keep every tracked file ASCII.
 ACK_PHRASES = (
-    "收到",
-    "好的",
-    "好",
-    "明白",
-    "明白了",
-    "已确认",
-    "确认",
+    "\u6536\u5230",
+    "\u597d\u7684",
+    "\u597d",
+    "\u660e\u767d",
+    "\u660e\u767d\u4e86",
+    "\u5df2\u786e\u8ba4",
+    "\u786e\u8ba4",
     "ack",
     "ok",
     "okay",
@@ -123,7 +317,11 @@ ACK_PHRASES = (
 )
 ACK_NORMS = frozenset("".join(phrase.split()) for phrase in ACK_PHRASES)
 PUNCTUATION = set(" \t\r\n.,!?;:'\"()[]{}<>/\\|`~@#$%^&*+=_-")
-PUNCTUATION.update("。，、！？；：（）【】《》〈〉「」『』…—～·")
+PUNCTUATION.update(
+    "\u3002\uff0c\u3001\uff01\uff1f\uff1b\uff1a\uff08\uff09\u3010"
+    "\u3011\u300a\u300b\u3008\u3009\u300c\u300d\u300e\u300f\u2026"
+    "\u2014\uff5e\u00b7"
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS turns (
@@ -364,14 +562,66 @@ def _now_iso() -> str:
 # --------------------------------------------------------------------------
 # commands
 
+L3_OPERATIONS = frozenset({"read", "update", "delete", "export"})
+L3_OUTCOMES = frozenset({
+    "done", "ref_unavailable", "approval_pending", "approval_denied", "out_of_scope",
+})
+L3_REF_RE = re.compile(r"^vault://[a-z0-9-]{1,32}/items/[A-Za-z0-9_-]{1,64}$")
+
+
+def _l3_pairs(pairs):
+    seen = set()
+    for key, _ in pairs:
+        if key in seen:
+            raise ValueError("duplicate key")
+        seen.add(key)
+    return dict(pairs)
+
+
+def l3_conclusion(text: str) -> str:
+    """Return the canonical pointer-only conclusion, or raise ValueError.
+
+    Design section 4.5: an L3 turn stores {ref, operation, outcome} and no free
+    text. The outcome is an enum. Every value is ASCII by grammar, so compact
+    sorted JSON is the same canonical form the receiver validated.
+    """
+    try:
+        value = json.loads(text, object_pairs_hook=_l3_pairs,
+                           parse_constant=lambda _v: (_ for _ in ()).throw(ValueError("constant")))
+    except (ValueError, TypeError, RecursionError):
+        raise ValueError("not a JSON object") from None
+    if not isinstance(value, dict) or set(value) != {"ref", "operation", "outcome"}:
+        raise ValueError("keys must be exactly ref, operation, outcome")
+    ref, operation, outcome = value["ref"], value["operation"], value["outcome"]
+    if not all(isinstance(v, str) and v for v in (ref, operation, outcome)):
+        raise ValueError("values must be strings")
+    if not L3_REF_RE.match(ref):
+        raise ValueError("ref is not a vault handle")
+    if operation not in L3_OPERATIONS:
+        raise ValueError("operation is not allowed")
+    if outcome not in L3_OUTCOMES:
+        raise ValueError("outcome is not an allowed code")
+    try:
+        for v in (ref, operation, outcome):
+            v.encode("ascii")
+    except UnicodeEncodeError:
+        raise ValueError("values must be ASCII") from None
+    for _name, pattern in load_secret_patterns():
+        if pattern.search(ref) or pattern.search(operation) or pattern.search(outcome):
+            raise ValueError("a value matches a secret shape")
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+
 
 def record(
     data_dir: Path,
     msg_id: str,
     conclusion: str,
     db_path: Path | None = None,
+    data_class: str = "",
 ):
     """Store or replace this message's turn. Returns (peer, thread_root, turn)."""
+    if data_class == "L3":
+        conclusion = l3_conclusion(conclusion)
     walked = walk_thread(data_dir, msg_id)
     if walked is None:
         raise LookupError("message %r not found under %s" % (msg_id, data_dir / "state"))
@@ -662,7 +912,7 @@ def _peer_ids(data_dir: Path, records: dict) -> set:
     """Node ids the store layout names: inbox peer dirs and outbox recipients.
 
     An author equal to one of these is a responder node even when its name says
-    nothing ("node-b"), which is the common case in this store.
+    nothing ("mmini2"), which is the common case in this store.
     """
     ids = set()
     inbox = data_dir / "state" / "inbox"
@@ -769,23 +1019,18 @@ def _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text, max_turn)
     facts["root_author"] = root_author
     facts["root_from_agent"] = root_from_agent
 
-    # R5 — the sender must be a person. Two agents deriving authority from each
-    # other have none. This judges the sender and NOT the thread root: threading
-    # is routinely incomplete (an adapter that answers without --reply-to breaks
-    # the chain), and a root-based test then denies a human's legitimate
-    # follow-up — measured on a real Mate thread, where the root of the chain
-    # became the responder's own unthreaded answer.
+    # R5 — loop safety, not identity policing (ARCH-346 option A, 2026-12-08).
+    # A roster agent may address a responder and must get an answer, so being an
+    # agent is no longer a refusal on its own. What still creates a loop is this
+    # node answering a message it sent itself, or a thread it started; the turn
+    # cap (A5/R6) and the per-message turn record (R4) bound the rest. The sender
+    # and root author stay in the facts, so the audit still names the principal.
     sender = _record_from_agent(message) or _record_author(message, where)
     facts["sender"] = sender
-    if where == "outbox" or not is_person(sender, peer_ids):
-        return "deny", "R5", "sender is an agent, not a person", facts
-    # ... and the thread it sits in must have been started by a person. Both
-    # halves are needed: an agent may not answer an agent, and a human's message
-    # inside an agent-started thread is still agent-to-agent traffic with extra
-    # steps. Adapters that do not pass --from-agent stamp "operator" on their
-    # own sends, so the root test is what catches them.
-    if root_where == "outbox" or not is_person(root_author, peer_ids):
-        return "deny", "R5", "thread root is an agent's message", facts
+    if where == "outbox":
+        return "deny", "R5", "message is this node's own send", facts
+    if root_where == "outbox":
+        return "deny", "R5", "thread root is this node's own send", facts
 
     # R4 — the memory database is this node's record of the turns it took. The
     # question is whether THIS message was answered, not whether the thread has
@@ -811,7 +1056,7 @@ def _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text, max_turn)
     # A5 - the round cap. A thread that has run this long between agents is a
     # loop even when every hop looked legitimate; past the cap the responder
     # acknowledges and says nothing else.
-    if max_turn and len(chain) >= max_turn:
+    if max_turn and len(chain) > max_turn:
         return (
             "deny",
             "A5",
@@ -899,8 +1144,34 @@ def _guard(data_dir, msg_id, db_path, cap, window_minutes, check_text, max_turn)
 # CLI
 
 
+class _Parser(argparse.ArgumentParser):
+    """An argument error never repeats a caller's value.
+
+    A canary passed by mistake on a command line would otherwise land in the
+    error text, and from there in a log. The S1 L3 refusals follow the same rule:
+    the reason names the rule, never the value that failed it. Messages that only
+    name an option ("the following arguments are required: --msg-id") keep their
+    text -- those are how a missing flag is diagnosed.
+    """
+
+    # argparse can print a caller's value in almost any message. Only these two
+    # shapes are rebuilt from the parser's own option names, so they cannot
+    # carry anything the caller typed, and they are the ones that say which flag
+    # is missing.
+    SAFE = re.compile(
+        r"^(?:the following arguments are required: -{1,2}[A-Za-z0-9_-]+"
+        r"(?:, -{1,2}[A-Za-z0-9_-]+)*"
+        r"|argument -{1,2}[A-Za-z0-9_-]+: expected one argument)$")
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        if not self.SAFE.match(message):
+            message = "invalid arguments"
+        self.exit(2, "%s: error: %s\n" % (self.prog, message))
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="a2a_mem.py",
         description="Adapter-side A2A conversation memory.",
     )
@@ -916,12 +1187,27 @@ def build_parser() -> argparse.ArgumentParser:
     rec.add_argument("--msg-id", required=True)
     rec.add_argument("--conclusion")
     rec.add_argument("--conclusion-file", help="read the conclusion from a file ('-' for stdin)")
+    rec.add_argument("--data-class", choices=("", "L3"), default="",
+                     help="L3 stores the pointer-only conclusion {ref, operation, outcome}")
     rec.add_argument("--data-dir")
     rec.add_argument("--db")
 
     has = sub.add_parser("has", help="exit 0 when this message id already has a turn")
     has.add_argument("--msg-id", required=True)
     has.add_argument("--db")
+
+    scn = sub.add_parser(
+        "scan", help="classify text: 0 clean, 3 secret shape, 4 acknowledgement, 2 unreadable"
+    )
+    # Text never travels on argv: a canary on a command line is visible to every
+    # process on the host. The file is required, and '-' means stdin.
+    scn.add_argument(
+        "--text-file", required=True, help="read the text from a file ('-' for stdin)"
+    )
+    scn.add_argument(
+        "--patterns", help="pattern file (default the shared internal/l3scan/patterns.json)"
+    )
+    scn.add_argument("--json", action="store_true", dest="as_json")
 
     prn = sub.add_parser("prune", help="delete entries older than the retention")
     prn.add_argument("--data-dir")
@@ -974,7 +1260,21 @@ def main(argv=None) -> int:
 
         if args.command == "record":
             conclusion = args.conclusion
-            if args.conclusion_file:
+            if args.data_class == "L3":
+                # The pointer-only conclusion travels on stdin only: a canary
+                # must not appear on a command line (design section 4.5).
+                if args.conclusion is not None or args.conclusion_file != "-":
+                    print("record: L3 needs --conclusion-file - and no --conclusion",
+                          file=sys.stderr)
+                    return RECORD_EXIT_L3_SHAPE
+                try:
+                    stream = getattr(sys.stdin, "buffer", sys.stdin)
+                    raw = stream.read()
+                    conclusion = raw.decode("utf-8", "strict") if isinstance(raw, bytes) else raw
+                except (OSError, ValueError) as exc:
+                    print("record: cannot read the conclusion: %s" % exc, file=sys.stderr)
+                    return RECORD_EXIT_L3_SHAPE
+            elif args.conclusion_file:
                 if args.conclusion_file == "-":
                     conclusion = sys.stdin.read()
                 else:
@@ -983,12 +1283,45 @@ def main(argv=None) -> int:
             if not conclusion:
                 print("record: --conclusion or --conclusion-file is required", file=sys.stderr)
                 return 2
-            peer, root, turn = record(data_dir, args.msg_id, conclusion, db_path)
+            try:
+                peer, root, turn = record(data_dir, args.msg_id, conclusion, db_path,
+                                          args.data_class)
+            except ValueError as exc:
+                if args.data_class != "L3":
+                    raise
+                print("record: L3 conclusion refused: %s" % exc, file=sys.stderr)
+                return RECORD_EXIT_L3_SHAPE
             print("recorded %s turn %d for %s/%s" % (args.msg_id, turn, peer, root))
             return 0
 
         if args.command == "has":
             return 0 if has_record(args.msg_id, db_path) else 1
+
+        if args.command == "scan":
+            try:
+                if args.text_file == "-":
+                    text = _stdin_text()
+                else:
+                    # Bytes, then strict UTF-8: read_text() would translate CRLF
+                    # and lone CR to LF, so a pattern containing \r\n would match
+                    # the stdin branch and miss the file branch.
+                    text = Path(args.text_file).read_bytes().decode("utf-8")
+            except (OSError, ValueError) as exc:
+                print("a2a-mem: cannot read the text to scan: %s" % exc, file=sys.stderr)
+                return SCAN_EXIT_UNEVALUABLE
+            code, name = scan_text(text, args.patterns)
+            if getattr(args, "as_json", False):
+                print(json.dumps({"verdict": {SCAN_EXIT_CLEAN: "clean",
+                                              SCAN_EXIT_SECRET: "secret",
+                                              SCAN_EXIT_ACK: "acknowledgement"}[code],
+                                  "pattern": name}, sort_keys=True))
+            elif code == SCAN_EXIT_SECRET:
+                print("secret: %s" % name)
+            elif code == SCAN_EXIT_ACK:
+                print("acknowledgement")
+            else:
+                print("clean")
+            return code
 
         if args.command == "prune":
             removed = prune(data_dir, args.days, db_path)
@@ -1039,6 +1372,10 @@ def main(argv=None) -> int:
         # treat this as permission. The prompt checks for exit 2 explicitly.
         print("guard could not be evaluated: %s" % exc, file=sys.stderr)
         return GUARD_EXIT_UNEVALUABLE
+    except ScanUnevaluable as exc:
+        # Fail closed: no pattern file, no scan. Never "clean" by default.
+        print("a2a-mem: scan could not be evaluated: %s" % exc, file=sys.stderr)
+        return SCAN_EXIT_UNEVALUABLE
     except ReadDenied as exc:
         print("a2a-mem: cannot read the store: %s" % exc, file=sys.stderr)
         print(

@@ -617,16 +617,20 @@ type expectation struct {
 // file from every node to every other node, checking every one arrives with a
 // matching hash.
 func (c *ceremony) stepDaemonsAndTraffic() (string, error) {
+	// The file step sends paths, and a path attachment is confined to
+	// A2A_ATTACH_ROOT (design section 2.8). The ceremony's daemons are given
+	// the directory the files are written to, so the step proves the confined
+	// path works rather than bypassing it.
+	files := c.path("files")
+	if err := os.MkdirAll(files, 0o700); err != nil {
+		return "", err
+	}
 	for _, n := range c.nodes {
 		if err := c.startDaemon(n); err != nil {
 			return "", err
 		}
 	}
 	var want []expectation
-	files := c.path("files")
-	if err := os.MkdirAll(files, 0o700); err != nil {
-		return "", err
-	}
 	for _, from := range c.nodes {
 		cl, err := localapi.NewClient(from.dir)
 		if err != nil {
@@ -1074,7 +1078,7 @@ func (c *ceremony) startDaemon(n *node) error {
 	defer lf.Close()
 	os.Remove(filepath.Join(n.dir, "run", "api.addr"))
 	cmd := exec.Command(c.opts.Bin, "daemon", "--data-dir", n.dir)
-	cmd.Env = c.childEnv()
+	cmd.Env = append(c.childEnv(), "A2A_ATTACH_ROOT="+c.path("files"))
 	cmd.Stdout, cmd.Stderr = lf, lf
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start %s: %w", n.id, err)

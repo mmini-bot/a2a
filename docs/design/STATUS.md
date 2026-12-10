@@ -57,11 +57,16 @@ The v0.2 implementation exists on `impl/a2a-v0.2-s8b`:
 
 - S1 through S9a are implemented, including the seven-tool MCP surface, the
   L3 send and receive paths, the responder test slices, and D2.
-- S9b: A11 cases 1-22 pass as 155 separate fixtures, 0 FAIL, 0 BLOCKED.
+- S9b: A11 cases 1-22 pass as 155 separate fixtures, 0 FAIL, 0 BLOCKED. The
+  S8b record predates ARCH-346 option A; on the integration candidate the nine
+  plain-text agent-mail expectations were rebased to `ACKED` and the full 155
+  pass again (`evidence/A11-INTEGRATION.md`).
 - A11 case 23: the five Go invariants pass.
-- A1-A10: 12 PASS, 0 FAIL; A4b is BLOCKED in the live runner because the
-  runner has no peer TLS key. The daemon half is covered by the named Go test
-  `TestIngressReplaySameWrapper`, which runs in the responder CI job.
+- A1-A10: 12 PASS, 0 FAIL. A4b was BLOCKED in the original live runner because
+  the runner had no peer TLS key. The integration candidate adds a test-only
+  ingress replay hook (`POST /local/v1/test/ingress`, enabled only by
+  `A2A_TEST_INGRESS_REPLAY=1`), and the live A4b now PASSES: one inbound row,
+  one turn, one answer, one outbox row (`evidence/A4B-LIVE.md`).
 - Live smoke: one A1 on each of the two deployed responder nodes, with their
   real brains, roster, guard and transport, both PASS.
 - The responder CI job is green on the branch. The v0.2 tree has not passed
@@ -71,13 +76,11 @@ The v0.2 implementation exists on `impl/a2a-v0.2-s8b`:
 
 The gate is not closed. The open items are:
 
-1. Q6: four mandatory clients, each with a full round trip. Strict evidence is
-   currently DSH only, so the gate count is 1 of 4. Claude Code is recorded as a
-   vendor pull-only boundary; Grok is downgraded; the Hermes last-mile injection
-   is not the same as an MCP client round trip.
-2. A4b has a Go-test acceptance path, but the design's live A1-A11 gate item
-   still records BLOCKED. This needs an explicit Captain ruling or an ingress
-   replay hook.
+1. Q6: **revised on 2026-12-10** by the owner's written scope change in
+   `docs/design/Q6-SCOPE-CHANGE.md`. DSH must pass a full round trip; Hermes is
+   evidenced by the last-mile live-session injection; Claude Code is an accepted
+   vendor pull-only boundary; Grok is downgraded to asynchronous coordination.
+2. A4b: **closed** by the test-only ingress replay hook and the live PASS above.
 3. The 48-hour soak has not run.
 4. The five negative tests have not run.
 5. Captain's written approval is absent.

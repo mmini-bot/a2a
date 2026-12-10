@@ -98,10 +98,34 @@ A stdio client registers it like this:
 ```toml
 [mcp_servers.a2a]
 command = "/usr/local/bin/a2a"
-args = ["mcp", "--data-dir", "/var/lib/a2a"]
+args = ["mcp", "--data-dir", "/var/lib/a2a",
+        "--token-file", "/var/lib/a2a/run/agents/claude-code.token",
+        "--principal", "agent:mmini/claude-code"]
 ```
 
-The tools are six, and no others:
+Both identity flags are required, and the server refuses to start without them:
+
+- `--token-file` (or `A2A_MCP_TOKEN_FILE`) is the bearer the server speaks with. It must
+  be a regular file owned by the server's account, mode `0400` or `0600`; a bearer
+  group or world can read is refused, naming the mode. An agent bearer is minted by
+  `a2a agent token --scope agent:<node>/<name>`.
+- `--principal` is the identity that bearer must name. Start-up asks the daemon
+  `whoami` with the bearer and refuses unless `whoami.scope` equals `--principal` and
+  the scope is an agent. A 401, no daemon, an operator bearer, or a mismatch is one
+  line on stderr, exit 1, and nothing on stdout.
+- The server also refuses to start if its own account can open `run/api.token` (the
+  operator bearer). This is the common misconfiguration where a model-facing process
+  runs as the daemon's account. Deploy the client under its own account; the bench
+  loads the operator token in the daemon, then sets the file to mode `000`.
+
+In a split-account deployment the bearer must belong to the account that runs the
+server, and `a2a agent token` mints it as the account that runs the command. Install
+it under the server's account rather than copying it across (as root, or as the
+account itself for its own home):
+`install -m 0600 -o a2a-mcp -g a2a-mcp agent.token /home/a2a-mcp/agent.token`. The
+server reads the bearer once at start-up and keeps it; rotating the file is a restart.
+
+The tools are seven, and no others:
 
 | Tool | Arguments | Returns |
 |---|---|---|
@@ -111,6 +135,13 @@ The tools are six, and no others:
 | `a2a_complete` | `msg_id`, `outcome` (`done`\|`failed`), `text` | the confirmation line, with the outcome |
 | `a2a_guard` | `msg_id`, `check_text`?, `cap`?, `window_minutes`?, `max_turn`? | the `ALLOW` line, or an `isError` result with the `DENY` line |
 | `a2a_peers` | none | the same rows `a2a peers --json` prints |
+| `a2a_whoami` | none | `{scope, kind, node, agent, version}` |
+
+The sender is the bearer's agent: `a2a_send` takes no `from_agent`, and a call that
+passes one is refused with `AGENT_SCOPE`. `a2a_inbox` sends no agent filter, so the
+daemon scopes the answer to the bearer (including `all` and `stale`); naming another
+agent is refused before the call. `a2a_guard` refuses a `msg_id` that is not in the
+bearer's inbox, because the guard helper reads the whole store.
 
 There is no delete, no roster, no key, no signing and no service control: an adapter that can do
 everything is an adapter nobody can reason about, and this one is reachable by a model.

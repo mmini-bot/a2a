@@ -19,6 +19,8 @@ for os in linux darwin windows; do
 done
 echo "docs:"
 ./scripts/check-docs.sh
+echo "english:"
+python3 ./scripts/check_english.py --verbose
 # -count=1: a cached "ok" is not evidence about this tree. The acceptance
 # suite builds the binary from source at run time, which the test cache cannot
 # see, so a green that says "(cached)" can describe a build that is gone.

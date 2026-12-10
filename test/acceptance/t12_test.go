@@ -27,6 +27,7 @@ package acceptance
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -196,9 +197,10 @@ func t12AssertOutcome(t *testing.T, b *Bench, id, want string, boundary int64, o
 // T12 pull: the receiver dials the sender, which serves the frames on GET.
 func TestT12ShortChunkRefusedPull(t *testing.T) {
 	t.Parallel()
-	b := NewLocalBench(t, PairOptions{ListenA: true, ListenB: true, EnvA: []string{"A2A_FAULT_SHORT_BLOB_CHUNK=1"}})
+	srcDir := t.TempDir()
+	b := NewLocalBench(t, PairOptions{ListenA: true, ListenB: true, EnvA: []string{"A2A_FAULT_SHORT_BLOB_CHUNK=1"}, AttachRoot: srcDir})
 	b.WaitReady()
-	src := t.TempDir() + "/src-3MiB.bin"
+	src := filepath.Join(srcDir, "src-3MiB.bin")
 	want := makeFile(t, src, t12Size)
 	id := sendFile(t, b.A, src)
 
@@ -226,10 +228,11 @@ func TestT12ShortChunkRefusedPush(t *testing.T) {
 	// move the blob. There is no WaitReady here on purpose: in this topology one
 	// side genuinely cannot reach the other, and the bench readiness check waits
 	// for both directions.
-	b := NewLocalBench(t, PairOptions{SealA: true, ListenB: true, EnvA: []string{"A2A_FAULT_SHORT_BLOB_CHUNK=1"}})
+	srcDir := t.TempDir()
+	b := NewLocalBench(t, PairOptions{SealA: true, ListenB: true, EnvA: []string{"A2A_FAULT_SHORT_BLOB_CHUNK=1"}, AttachRoot: srcDir})
 	waitMode(t, b.A, "b", "I_DIAL", 70*time.Second)
 	waitMode(t, b.B, "a", "THEY_DIAL", 70*time.Second)
-	src := t.TempDir() + "/src-3MiB.bin"
+	src := filepath.Join(srcDir, "src-3MiB.bin")
 	want := makeFile(t, src, t12Size)
 	id := sendFile(t, b.A, src)
 

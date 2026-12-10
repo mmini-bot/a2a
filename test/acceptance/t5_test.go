@@ -147,7 +147,7 @@ func runT5Scenario(t *testing.T, fault bool) *t5Run {
 	dir := t.TempDir()
 	obsAddr, stopObs := startObserver(t, dir)
 	start := time.Now()
-	opts := PairOptions{ListenA: true, ListenB: true}
+	opts := PairOptions{ListenA: true, ListenB: true, AttachRoot: dir}
 	if fault {
 		opts.EnvA = []string{"A2A_FAULT_THIRD_PARTY=1", "A2A_FAULT_THIRD_PARTY_ADDR=" + obsAddr}
 	}

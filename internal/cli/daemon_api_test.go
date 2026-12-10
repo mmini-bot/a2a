@@ -192,3 +192,26 @@ func TestReadOnlyCommandsReadTheFilesPastAnOlderDaemon(t *testing.T) {
 		}
 	}
 }
+
+// complete --json: a second complete of a row the caller already finished is a
+// retry, and its code has to reach the responder. a2a_responder.py settles the
+// row only when it reads ALREADY_COMPLETED from this answer; a generic 409 body
+// would park the row in STUCK. The daemon answers 409 with that code, and this
+// pins the CLI half of the path.
+func TestCompleteAlreadyCompletedReachesTheResponder(t *testing.T) {
+	stageResolution(t)
+	dd := t.TempDir()
+	fakeDaemon(t, dd, map[string]http.HandlerFunc{
+		"/local/v1/complete": jsonRoute(http.StatusConflict,
+			`{"error":"ALREADY_COMPLETED","message":"message m-1 is already COMPLETED with outcome done"}`),
+	})
+	code, out, errs := cliRun(t, "complete", "m-1", "--json", "--data-dir", dd)
+	if code != ExitOK {
+		t.Fatalf("complete --json: exit %d, stderr %q", code, errs)
+	}
+	for _, want := range []string{`"status": 409`, `"code": "ALREADY_COMPLETED"`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("the responder cannot read the retry: %q missing from\n%s", want, out)
+		}
+	}
+}

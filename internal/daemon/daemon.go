@@ -140,6 +140,12 @@ type Node struct {
 	// inboxWake wakes the local API's long polls when an inbox row is
 	// committed (internal/daemon/inboxwait.go). Zero value is usable.
 	inboxWake inboxWake
+	// l3 is this node's L3 allow-lists (ARCH-342). Both default empty, which
+	// refuses every L3 send: the operator opts in.
+	l3 l3Policy
+	// attach holds the resolved A2A_ATTACH_ROOT roots for operator path
+	// attachments. Empty means path attachments are disabled.
+	attach attachPolicy
 
 	ctx   context.Context
 	wg    sync.WaitGroup
@@ -347,6 +353,8 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 		outSem: make(chan struct{}, exchange.MaxOutboundSessions), inSem: make(chan struct{}, exchange.MaxInboundSessions),
 		fatal: make(chan error, 4), peers: map[string]*peer{}, conns: newConnTracker(),
 		blobs: newBlobState(), xlog: newExchangeLog(), probes: &probeWatch{first: map[string]bool{}},
+		l3:     nodeL3Policy(logger),
+		attach: nodeAttachPolicy(logger),
 	}
 	n.conns.log = logger
 	if n.blobs.faultChunk >= 0 {
@@ -459,6 +467,14 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 			return cfgErr(err)
 		}
 	}
+	// The roster's peer records must exist before the address that lets a
+	// client reach this node is published. A send that arrives the instant the
+	// address appears is then answered from the roster; without this, a missing
+	// peer record made Mode() read "neither side has a listen address" and the
+	// caller was told UNROUTABLE about a peer the signed roster gives a
+	// listener. The CLI idem test exposed it under load (ARCH-341 S5c).
+	n.ensurePeers()
+
 	// The start record, the run files, the readiness signal and the restart
 	// marker are published together, after both binds and before either
 	// listener serves.
@@ -477,7 +493,6 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	logger.Info("daemon started", "node", cfg.NodeID, "version", version, "incarnation", n.incarnation,
 		"listen", cfg.Listen, "api", cfg.APIAddr, "roster_seq", r.Seq, "first_contact_in", time.Until(n.firstAt).Round(time.Millisecond).String())
 
-	n.ensurePeers()
 	n.goLoop(n.sweeper)
 	n.goLoop(n.housekeeping)
 	n.goLoop(n.blobLoop)

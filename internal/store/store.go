@@ -60,36 +60,47 @@ type Transition struct {
 
 // OutRecord is one outbox row and the sender's audit row for it.
 type OutRecord struct {
-	MsgID          string               `json:"msg_id"`
-	Peer           string               `json:"peer"`
-	Kind           envelope.Kind        `json:"kind"`
-	IsReceipt      bool                 `json:"is_receipt,omitempty"`
-	ReceiptFor     string               `json:"receipt_for,omitempty"`
-	FromAgent      string               `json:"from_agent,omitempty"`
-	ToAgent        string               `json:"to_agent,omitempty"`
-	CorrelationID  string               `json:"correlation_id,omitempty"`
-	IdempotencyKey string               `json:"idempotency_key,omitempty"`
-	PayloadHash    string               `json:"payload_hash"`
-	BlobHashes     []string             `json:"blob_hashes,omitempty"`
-	CreatedAt      string               `json:"created_at"`
-	Deadline       time.Time            `json:"deadline"`
-	State          envelope.SenderState `json:"state"`
-	Attempts       int                  `json:"attempts"`
-	RetryCount     int                  `json:"retry_count,omitempty"`  // retry answers received
-	NextAttempt    time.Time            `json:"next_attempt,omitempty"` // earliest next offer; zero means now
-	FirstAttemptAt string               `json:"first_attempt_at,omitempty"`
-	LastAttemptAt  string               `json:"last_attempt_at,omitempty"`
-	Path           string               `json:"path,omitempty"` // push | pulled-by-peer
-	AcceptedAt     string               `json:"accepted_at,omitempty"`
-	ProcessedAt    string               `json:"processed_at,omitempty"`
-	Outcome        string               `json:"outcome,omitempty"`
-	OutcomeAt      string               `json:"outcome_at,omitempty"`
-	OutcomeDetail  string               `json:"outcome_detail,omitempty"`
-	Reason         string               `json:"reason,omitempty"`
-	Receipts       []json.RawMessage    `json:"receipts,omitempty"` // receiver-signed, verbatim
-	ReceiptStages  []string             `json:"receipt_stages,omitempty"`
-	History        []Transition         `json:"history"`
-	Envelope       json.RawMessage      `json:"envelope"`
+	MsgID          string        `json:"msg_id"`
+	Peer           string        `json:"peer"`
+	Kind           envelope.Kind `json:"kind"`
+	IsReceipt      bool          `json:"is_receipt,omitempty"`
+	ReceiptFor     string        `json:"receipt_for,omitempty"`
+	FromAgent      string        `json:"from_agent,omitempty"`
+	ToAgent        string        `json:"to_agent,omitempty"`
+	CorrelationID  string        `json:"correlation_id,omitempty"`
+	IdempotencyKey string        `json:"idempotency_key,omitempty"`
+	PayloadHash    string        `json:"payload_hash"`
+	BlobHashes     []string      `json:"blob_hashes,omitempty"`
+	// ContentType is the payload's media type as it left this node, taken from
+	// the signed envelope after classification and reply inheritance (ARCH-341
+	// D2, design 3.6.1). It is the class on the wire, not the caller's input: a
+	// reply the classifier promoted to L3 must read as L3 here, or the D2 veto
+	// would be reading a claim the envelope contradicts.
+	ContentType string `json:"content_type"`
+	// ContentTypeKnown is true only when this build wrote the class. A row
+	// written before the class existed decodes with false, and false is not a
+	// class: D2 parks such a parent `receipt_l3_parent` rather than assuming it
+	// is ordinary text.
+	ContentTypeKnown bool                 `json:"content_type_known"`
+	CreatedAt        string               `json:"created_at"`
+	Deadline         time.Time            `json:"deadline"`
+	State            envelope.SenderState `json:"state"`
+	Attempts         int                  `json:"attempts"`
+	RetryCount       int                  `json:"retry_count,omitempty"`  // retry answers received
+	NextAttempt      time.Time            `json:"next_attempt,omitempty"` // earliest next offer; zero means now
+	FirstAttemptAt   string               `json:"first_attempt_at,omitempty"`
+	LastAttemptAt    string               `json:"last_attempt_at,omitempty"`
+	Path             string               `json:"path,omitempty"` // push | pulled-by-peer
+	AcceptedAt       string               `json:"accepted_at,omitempty"`
+	ProcessedAt      string               `json:"processed_at,omitempty"`
+	Outcome          string               `json:"outcome,omitempty"`
+	OutcomeAt        string               `json:"outcome_at,omitempty"`
+	OutcomeDetail    string               `json:"outcome_detail,omitempty"`
+	Reason           string               `json:"reason,omitempty"`
+	Receipts         []json.RawMessage    `json:"receipts,omitempty"` // receiver-signed, verbatim
+	ReceiptStages    []string             `json:"receipt_stages,omitempty"`
+	History          []Transition         `json:"history"`
+	Envelope         json.RawMessage      `json:"envelope"`
 }
 
 // Claim is the idempotency claim of one accepted message. It is stored inside
@@ -320,6 +331,13 @@ func openWith(dataDir string, ro, journaled bool) (*Store, error) {
 	for _, pr := range s.problems {
 		_ = s.Audit(map[string]any{"side": "store", "event": "state_unreadable", "file": pr})
 	}
+	// Bring a store written by an older build up to StoreVersion before any
+	// row is handed out, so a class is either present or explicitly unknown.
+	if !ro {
+		if err := s.migrate(); err != nil {
+			return nil, err
+		}
+	}
 	// The journal is the authority for the records it was written for: replay
 	// it over the rows on disk before the claim index is built, so an
 	// acceptance whose row file never landed is still there, with its claim
@@ -350,6 +368,59 @@ func openWith(dataDir string, ro, journaled bool) (*Store, error) {
 		s.indexClaimLocked(r)
 	}
 	return s, nil
+}
+
+// StoreVersion is the on-disk shape of this package's records. It is bumped
+// when a field is added that must be present in a row written by this build, so
+// an older row can be told apart from a new one.
+const StoreVersion = 2
+
+// storeMeta is the migration marker kept at state/schema.json.
+type storeMeta struct {
+	Version int `json:"version"`
+}
+
+// migrate brings a store written by an older build up to StoreVersion. It is
+// additive and idempotent, and it is the whole of the store's migration for the
+// outbox wire class (ARCH-341 D2, design 3.6.1): version 1 rows predate
+// OutRecord.ContentType and OutRecord.ContentTypeKnown, so those two keys are
+// absent from their JSON.
+//
+// The point of rewriting them is that "no such field" and "known false" must not
+// be the same reading. After this pass every outbox row carries both keys, so a
+// row without a class is a row this build wrote and cannot explain, not merely a
+// row from before the field existed.
+func (s *Store) migrate() error {
+	metaPath := filepath.Join(s.dir, "schema.json")
+	meta := storeMeta{}
+	if raw, err := os.ReadFile(metaPath); err == nil {
+		_ = json.Unmarshal(raw, &meta)
+	}
+	if meta.Version >= StoreVersion {
+		return nil
+	}
+	for id, r := range s.out {
+		if r.ContentTypeKnown {
+			continue
+		}
+		path := s.outPath(id)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue // unreadable is already a reported problem; keep the file
+		}
+		var probe map[string]json.RawMessage
+		if json.Unmarshal(raw, &probe) != nil {
+			continue
+		}
+		if _, ok := probe["content_type_known"]; ok {
+			continue
+		}
+		if err := s.write(path, r); err != nil && !errors.Is(err, ErrNotDurable) {
+			return fmt.Errorf("migrate %s: %w", id, err)
+		}
+	}
+	meta.Version = StoreVersion
+	return s.write(metaPath, meta)
 }
 
 // Problems returns the state files this run could not read, one line each. The
@@ -731,6 +802,21 @@ func (s *Store) FindIn(id string) (*InRecord, bool) {
 		}
 	}
 	return nil, false
+}
+
+// FindInAll returns every inbox row with msg_id id. The inbox is keyed by
+// sender and id, so two peers can present the same id; a caller that must not
+// let one peer's row decide a property of the thread uses this, not FindIn.
+func (s *Store) FindInAll(id string) []*InRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*InRecord
+	for _, r := range s.in {
+		if r.MsgID == id {
+			out = append(out, cloneIn(r))
+		}
+	}
+	return out
 }
 
 // UpdateIn applies fn to an inbox row and persists it, keeping the claim index

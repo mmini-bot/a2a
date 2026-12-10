@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,10 +17,12 @@ import (
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/attach"
 	"github.com/mmini-bot/a2a/internal/blob"
 	"github.com/mmini-bot/a2a/internal/doctor"
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/l3scan"
 	"github.com/mmini-bot/a2a/internal/localapi"
 	"github.com/mmini-bot/a2a/internal/opview"
 	"github.com/mmini-bot/a2a/internal/pairmode"
@@ -79,6 +82,14 @@ func (n *Node) bindLocalAPI() (net.Listener, *http.Server, error) {
 	mux.HandleFunc("GET /local/v1/agents", n.local(n.apiAgents))
 	mux.HandleFunc("POST /local/v1/agents/keygen", n.local(n.apiAgentKeygen))
 	mux.HandleFunc("GET /local/v1/doctor", n.local(n.apiDoctor))
+	// Test-only ingress replay. A4b needs the exact signed wrapper to arrive
+	// three times at the point where the daemon accepts it. The production
+	// listener authenticates the peer before this layer, so a live bench has no
+	// peer TLS key to replay. This route is absent unless the bench process sets
+	// A2A_TEST_INGRESS_REPLAY=1; it is not part of the operator surface.
+	if os.Getenv("A2A_TEST_INGRESS_REPLAY") == "1" {
+		mux.HandleFunc("POST /local/v1/test/ingress", n.local(n.apiTestIngress))
+	}
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
 	return ln, srv, nil
 }
@@ -140,6 +151,34 @@ func (n *Node) handRunDirToOperator() {
 		}
 	}
 	n.log.Info("run/ belongs to the account that owns the data directory", "uid", uid, "gid", gid)
+}
+
+// apiTestIngress is POST /local/v1/test/ingress: the A4b bench's replay of
+// one exact signed wrapper after peer authentication. The route exists only
+// when A2A_TEST_INGRESS_REPLAY=1 and is bound to loopback with the normal local
+// bearer; it is not a production operation.
+func (n *Node) apiTestIngress(r *http.Request) (any, error) {
+	var req struct {
+		From     string          `json:"from"`
+		Attempt  int             `json:"attempt"`
+		SentAt   string          `json:"sent_at"`
+		Envelope json.RawMessage `json:"envelope"`
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, 8<<20))
+	if err := dec.Decode(&req); err != nil {
+		return nil, apiErr(localapi.CodeBadRequest, "invalid replay body: %v", err)
+	}
+	if req.From == "" || len(req.Envelope) == 0 {
+		return nil, apiErr(localapi.CodeBadRequest, "from and envelope are required")
+	}
+	if req.Attempt <= 0 {
+		req.Attempt = 1
+	}
+	if req.SentAt == "" {
+		req.SentAt = ids.Now()
+	}
+	w := envelope.Wrapper{Attempt: req.Attempt, SentAt: req.SentAt, Envelope: req.Envelope}
+	return n.acceptInbound(req.From, w, pathPushedByPeer), nil
 }
 
 // apiKeys is GET /local/v1/keys: the retained-key view.
@@ -297,18 +336,7 @@ func (n *Node) local(f apiFunc) http.HandlerFunc {
 			if !errors.As(err, &e) {
 				e = &localapi.Error{Code: localapi.CodeInternal, Message: err.Error()}
 			}
-			status := http.StatusBadRequest
-			switch e.Code {
-			case localapi.CodeAgentScope:
-				status = http.StatusForbidden
-			case localapi.CodeUnroutable, localapi.CodeNoCurrentPath, localapi.CodeConflict:
-				status = http.StatusConflict
-			case localapi.CodeNotFound, localapi.CodeUnknownPeer:
-				status = http.StatusNotFound
-			case localapi.CodeInternal:
-				status = http.StatusInternalServerError
-			}
-			writeJSON(w, status, e)
+			writeJSON(w, statusForCode(e.Code), e)
 			return
 		}
 		if a, ok := v.(accepted); ok {
@@ -338,16 +366,56 @@ func apiErr(code, format string, a ...any) error {
 	return &localapi.Error{Code: code, Message: fmt.Sprintf(format, a...)}
 }
 
+// statusForCode is the HTTP status that carries one local API error code.
+// Unknown codes keep the historical 400. The two L3 policy refusals are 422
+// (HTTP 422, design section 4.3), not 400: the request is understood and is
+// refused by policy, which an adapter can tell apart.
+func statusForCode(code string) int {
+	switch code {
+	case localapi.CodeAgentScope:
+		return http.StatusForbidden
+	case localapi.CodeUnroutable, localapi.CodeNoCurrentPath, localapi.CodeConflict,
+		localapi.CodeAlreadyCompleted:
+		return http.StatusConflict
+	case localapi.CodeNotFound, localapi.CodeUnknownPeer:
+		return http.StatusNotFound
+	case localapi.CodeInternal:
+		return http.StatusInternalServerError
+	case localapi.CodeL3PayloadForbidden, localapi.CodeL3ReceiverUnverified:
+		return http.StatusUnprocessableEntity
+	case localapi.CodeAttachDenied:
+		return http.StatusForbidden
+	}
+	return http.StatusBadRequest
+}
+
 func decode(r *http.Request, v any) error {
-	if err := json.NewDecoder(io.LimitReader(r.Body, 2*envelope.MaxInlinePayload)).Decode(v); err != nil {
-		return apiErr(localapi.CodeBadRequest, "bad JSON: %v", err)
+	return decodeLimit(r, v, 2*envelope.MaxInlinePayload)
+}
+
+// decodeLimit is decode with an explicit body bound. The send endpoint needs a
+// larger one because attach_data carries up to 8 MiB base64-encoded; every
+// other endpoint keeps the inline limit.
+func decodeLimit(r *http.Request, v any, limit int64) error {
+	if err := json.NewDecoder(io.LimitReader(r.Body, limit)).Decode(v); err != nil {
+		// A syntax error names the byte offset, never the byte: the body may
+		// hold anything, including a value this node must not repeat.
+		var se *json.SyntaxError
+		if errors.As(err, &se) {
+			return apiErr(localapi.CodeBadRequest, "bad JSON at byte %d", se.Offset)
+		}
+		return apiErr(localapi.CodeBadRequest, "the request body is not valid JSON")
 	}
 	return nil
 }
 
 func (n *Node) apiSend(r *http.Request) (any, error) {
 	var req localapi.SendRequest
-	if err := decode(r, &req); err != nil {
+	// attach_data is up to 8 MiB of bytes, which is roughly 10.7 MiB once
+	// base64-encoded; the text field may sit beside it and JSON can expand one
+	// byte to six (\u0000), so the body bound must cover both before JSON
+	// decoding reads it. Every other endpoint keeps the inline limit.
+	if err := decodeLimit(r, &req, int64(attach.MaxBytes)*4/3+6*envelope.MaxInlinePayload+(64<<10)); err != nil {
 		return nil, err
 	}
 	if req.FromAgent != "" && req.FromAgent != agentOf(r) {
@@ -363,13 +431,50 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 	switch {
 	case !envelope.ValidKind(kind) || kind == envelope.KindReceipt:
 		return nil, apiErr(localapi.CodeBadRequest, "kind %q cannot be sent in slice 1", kind)
-	case kind == envelope.KindFile && req.Attach == "":
-		return nil, apiErr(localapi.CodeBadRequest, "kind file needs --attach <path>")
+	case req.AttachData != "" && req.Attach != "":
+		return nil, apiErr(localapi.CodeBadRequest, "attach and attach_data are mutually exclusive: send one attachment")
+	case req.AttachData != "" && kind != envelope.KindFile:
+		return nil, apiErr(localapi.CodeBadRequest, "attach_data is an attachment: kind must be file")
+	case kind == envelope.KindFile && req.Attach == "" && req.AttachData == "":
+		return nil, apiErr(localapi.CodeBadRequest, "kind file needs --attach <path> or attach_data")
 	case len(req.Text) > envelope.MaxInlinePayload:
 		return nil, apiErr(localapi.CodeTooLarge, "payload %d bytes exceeds the 256 KiB inline limit", len(req.Text))
 	}
+	// The peer is resolved before the payload is classified, so that a refusal
+	// never writes a caller-supplied `to` into the audit log (only a roster id
+	// can reach that point) and so that an unknown peer keeps answering
+	// UNKNOWN_PEER, the precedence this endpoint has always had.
 	if _, ok := n.rosterNode(to); !ok || to == n.cfg.NodeID {
-		return nil, apiErr(localapi.CodeUnknownPeer, "%q is not a peer in roster seq %d", to, n.rs.Seq())
+		// The destination is not repeated: it is caller text, and a value that
+		// looks like an id can still be a credential pasted into the wrong
+		// flag. The roster sequence is enough to act on.
+		return nil, apiErr(localapi.CodeUnknownPeer, "the destination is not a peer in roster seq %d", n.rs.Seq())
+	}
+	// L3 classification and payload validation happen here, before anything is
+	// stored: no attachment is hashed, no blob written, no row queued for a
+	// message the policy refuses. A validated L3 body is replaced by its
+	// canonical bytes, and the marker type is forced.
+	ls, err := n.classifyL3(&req, kind)
+	if err != nil {
+		var rf *l3Refuse
+		if errors.As(err, &rf) {
+			n.auditL3Refusal(req.FromAgent, to, rf)
+			return nil, rf.asAPI()
+		}
+		return nil, err
+	}
+	if ls.effL3 {
+		req.Text = string(ls.body)
+		req.ContentType = ls.media
+	}
+	// Step 4: the receiver must be one this operator has asserted understands
+	// references. This is checked before routing: a policy refusal is not a
+	// path problem, and nothing may be queued while it waits for a path.
+	if ls.effL3 && !n.l3.receivers[to] {
+		rf := &l3Refuse{Code: localapi.CodeL3ReceiverUnverified, Reason: l3scan.ReasonReceiverUnverified,
+			Msg: fmt.Sprintf("%s is not on this node's L3 receiver allow-list (A2A_L3_RECEIVERS): this node has no evidence it understands references; nothing queued", to)}
+		n.auditL3Refusal(req.FromAgent, to, rf)
+		return nil, rf.asAPI()
 	}
 	mode := n.Mode(to)
 	if mode == pairmode.NoPathDeclared {
@@ -407,29 +512,71 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 	// of it: a retry computes "now + duration" again and must still be the
 	// same message. The hash is taken before the blob is stored so a conflict
 	// does not write a new outbox row or replace the original body.
-	payloadHash := envelope.PayloadHash([]byte(req.Text))
-	var hashes []string
-	if req.Attach != "" {
-		hash, _, err := blob.HashFile(req.Attach)
-		if err != nil {
-			return nil, apiErr(localapi.CodeBadRequest, "attach: %v", err)
+	// The attachment is resolved once, here, before anything is written. L3
+	// traffic was refused above (an L3 message may not carry bytes), so this
+	// point is reachable only for non-L3 messages. attach_data is already in
+	// memory; a path is opened under A2A_ATTACH_ROOT with the no-symlink walk
+	// and that same descriptor is stored - it is never reopened, and it is
+	// read exactly once, into the store.
+	var attachBytes []byte
+	var attachFile *os.File
+	attachName := ""
+	switch {
+	case req.AttachData != "":
+		// Bound the allocation before it happens; DecodeString would accept
+		// anything the HTTP body allowed. DecodedLen rounds the final padded
+		// group up, so allow its two-byte overestimate and check exactly after.
+		if n := base64.StdEncoding.DecodedLen(len(req.AttachData)); n > attach.MaxBytes+2 {
+			return nil, apiErr(localapi.CodeTooLarge, "attachment is larger than %d bytes", attach.MaxBytes)
 		}
-		hashes = []string{hash}
-	}
-	if req.IdempotencyKey != "" {
-		if existing, ok := n.st.FindOutByIdem(req.IdempotencyKey); ok {
-			return n.idemSendResult(existing, to, toAgent, kind, req.FromAgent, payloadHash, hashes)
+		b, derr := base64.StdEncoding.DecodeString(req.AttachData)
+		if derr != nil {
+			return nil, apiErr(localapi.CodeBadRequest, "attach_data is not valid base64")
 		}
+		if len(b) == 0 {
+			return nil, apiErr(localapi.CodeBadRequest, "attach_data is empty")
+		}
+		if len(b) > attach.MaxBytes {
+			return nil, apiErr(localapi.CodeTooLarge, "attachment is %d bytes; the limit is %d", len(b), attach.MaxBytes)
+		}
+		attachBytes = b
+		attachName = safeAttachName(req.AttachName)
+	case req.Attach != "":
+		f, oerr := attach.OpenMax(n.attach.roots, req.Attach, blob.MaxSize)
+		if oerr != nil {
+			return nil, apiErr(localapi.CodeAttachDenied, "%s", attachRefusal(oerr))
+		}
+		attachFile = f
+		defer f.Close()
+		attachName = safeAttachName(f.Name())
 	}
 	var refs []envelope.BlobRef
-	if req.Attach != "" {
-		hash, size, err := blob.Put(n.dataDir, req.Attach)
-		if err != nil {
-			return nil, apiErr(localapi.CodeBadRequest, "attach: %v", err)
+	var hashes []string
+	if attachFile != nil {
+		hash, size, perr := blob.PutReader(n.dataDir, attachFile)
+		if perr != nil {
+			return nil, apiErr(localapi.CodeBadRequest, "attach: the attachment could not be stored")
 		}
-		refs = []envelope.BlobRef{{Hash: hash, Size: size, ContentType: "application/octet-stream", Name: filepath.Base(req.Attach)}}
+		refs = []envelope.BlobRef{{Hash: hash, Size: size, ContentType: "application/octet-stream", Name: attachName}}
 		hashes = []string{hash}
-		n.log.Info("blob stored for send", "hash", hash, "size", size, "name", filepath.Base(req.Attach))
+		n.log.Info("blob stored for send", "hash", hash, "size", size, "name", attachName)
+	} else if attachBytes != nil {
+		hash, size, perr := blob.PutBytes(n.dataDir, attachBytes)
+		if perr != nil {
+			return nil, apiErr(localapi.CodeBadRequest, "attach: the attachment could not be stored")
+		}
+		refs = []envelope.BlobRef{{Hash: hash, Size: size, ContentType: "application/octet-stream", Name: attachName}}
+		hashes = []string{hash}
+		n.log.Info("blob stored for send", "hash", hash, "size", size, "name", attachName)
+	}
+	payloadHash := envelope.PayloadHash([]byte(req.Text))
+	if req.IdempotencyKey != "" {
+		// Checked after the blob store: the store is content-addressed, so a
+		// retry writes nothing new, and the check now sees the same hash the
+		// envelope will carry. A conflict still writes no outbox row.
+		if existing, ok := n.st.FindOutByIdem(req.IdempotencyKey); ok {
+			return n.idemSendResult(existing, to, toAgent, kind, req.FromAgent, payloadHash, req.InReplyTo, req.CorrelationID, ct, hashes)
+		}
 	}
 	dl := time.Now().Add(time.Duration(dls) * time.Second)
 	e, raw, err := n.makeEnvelope(to, kind, []byte(req.Text), ct, envOpts{FromAgent: req.FromAgent, ToAgent: toAgent,
@@ -443,8 +590,15 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 		}
 		return nil, err
 	}
+	// The class stored with the row is the class on the wire, read back off the
+	// signed payload after classification and reply inheritance (ARCH-341 D2,
+	// design 3.6.1). Storing the caller's input instead would let a reply the
+	// classifier promoted to L3 be recorded as known non-L3, which is the
+	// fail-open the veto exists to prevent. A receipt is written the same way in
+	// queueReceipt, so every row this build writes carries a class.
 	o := &store.OutRecord{MsgID: e.MsgID, Peer: to, Kind: kind, FromAgent: req.FromAgent, ToAgent: toAgent,
 		CorrelationID: req.CorrelationID, IdempotencyKey: req.IdempotencyKey, PayloadHash: e.PayloadHash,
+		ContentType: e.Payload.ContentType, ContentTypeKnown: true,
 		BlobHashes: hashes, CreatedAt: e.CreatedAt, Deadline: dl, Envelope: raw}
 	o.SetState(n.initialState(to), "send ("+string(mode)+")")
 	// A row that is in place but not proven durable is queued: a restart loads
@@ -454,12 +608,17 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 	// the loser does not become a second row.
 	stored, reused, err := n.st.PutOutNew(o)
 	if reused {
-		return n.idemSendResult(stored, to, toAgent, kind, req.FromAgent, e.PayloadHash, hashes)
+		return n.idemSendResult(stored, to, toAgent, kind, req.FromAgent, e.PayloadHash, req.InReplyTo, req.CorrelationID, ct, hashes)
 	}
 	if !n.outboxWritten(e.MsgID, "send", err) {
 		return nil, apiErr(localapi.CodeDiskLow, "outbox commit failed: %v", err)
 	}
 	n.log.Info("message queued", "msg_id", e.MsgID, "peer", to, "kind", string(kind), "state", string(o.State), "mode", string(mode))
+	if ls.effL3 {
+		// Fields only: no body, no digest. A retry that reused an existing row
+		// returned above and is not audited twice.
+		n.auditL3Accepted(ls, req.FromAgent, to, e.MsgID)
+	}
 	n.wakePeer(to)
 	return &localapi.SendResponse{MsgID: e.MsgID, State: string(o.State), Deadline: e.Deadline, Path: n.pathInfo(to)}, nil
 }
@@ -468,8 +627,13 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 // The same body returns that message's id and status and does not wake the
 // peer again. A different body, recipient, kind, or sending agent returns the
 // original id as a conflict and does not enqueue or overwrite anything.
-func (n *Node) idemSendResult(existing *store.OutRecord, to, toAgent string, kind envelope.Kind, fromAgent, payloadHash string, blobs []string) (any, error) {
-	if existing.Peer == to && existing.ToAgent == toAgent && existing.Kind == kind &&
+func (n *Node) idemSendResult(existing *store.OutRecord, to, toAgent string, kind envelope.Kind, fromAgent, payloadHash, inReplyTo, corr, ct string, blobs []string) (any, error) {
+	sameThread := false
+	if e, perr := envelope.Parse(existing.Envelope); perr == nil {
+		sameThread = e.InReplyTo == inReplyTo && e.Payload != nil && e.Payload.ContentType == ct
+	}
+	if sameThread && existing.Peer == to && existing.ToAgent == toAgent && existing.Kind == kind &&
+		existing.CorrelationID == corr &&
 		existing.FromAgent == fromAgent && existing.PayloadHash == payloadHash && sameStrings(existing.BlobHashes, blobs) {
 		return &localapi.SendResponse{
 			MsgID: existing.MsgID, State: string(existing.State),
@@ -764,6 +928,18 @@ func (n *Node) take(m *store.InRecord, caller string) error {
 	})
 }
 
+// completeAnsweredFor reports whether a complete on a COMPLETED row is the
+// caller's own retry rather than a competing claim on it. It applies the same
+// entitlement the take path applies to a TAKEN row: the caller owns the row
+// (or the row records no owner - the pre-claim migration form), and the claim
+// it presents is the one the row records (or the row records none).
+func completeAnsweredFor(m *store.InRecord, caller, claim string) bool {
+	if m.TakenBy != "" && m.TakenBy != caller {
+		return false
+	}
+	return m.TakenClaim == "" || m.TakenClaim == claim
+}
+
 func (n *Node) apiComplete(r *http.Request) (any, error) {
 	var req localapi.CompleteRequest
 	if err := decode(r, &req); err != nil {
@@ -775,6 +951,27 @@ func (n *Node) apiComplete(r *http.Request) (any, error) {
 	m, err := n.findInbox(r, req.MsgID)
 	if err != nil {
 		return nil, err
+	}
+	// An inbound marker row completes with the outcome vocabulary, never with
+	// prose (ARCH-342 section 4.3). A row that is not a marker is unchanged.
+	if err := n.checkL3Completion(m, &req); err != nil {
+		var rf *l3Refuse
+		if errors.As(err, &rf) {
+			// The peer identifies the row; its from_agent is the remote
+			// peer's own text and is not repeated in this node's audit.
+			n.audit(map[string]any{"side": "receiver", "event": "l3_payload_forbidden",
+				"reason": rf.Reason, "peer": m.From})
+			return nil, rf.asAPI()
+		}
+		return nil, err
+	}
+	if m.State == envelope.RxCompleted && completeAnsweredFor(m, agentOf(r), req.ClaimID) {
+		// The caller already finished this row: this is a retry whose answer
+		// it never saw, not a competing completion. Answer it, do not rewrite
+		// the row and do not queue a second outcome receipt. A caller that is
+		// not entitled to the row falls through to the refusals below.
+		return nil, apiErr(localapi.CodeAlreadyCompleted,
+			"message %s is already COMPLETED with outcome %s", m.MsgID, m.Outcome)
 	}
 	if req.ClaimID != "" {
 		if m.State != envelope.RxTaken {
@@ -829,7 +1026,8 @@ func StatusOf(o *store.OutRecord) localapi.Status {
 	st := localapi.Status{MsgID: o.MsgID, Peer: o.Peer, Kind: string(o.Kind), State: string(o.State), Attempts: o.Attempts,
 		Path: o.Path, CreatedAt: o.CreatedAt, Deadline: ids.Format(o.Deadline), AcceptedAt: o.AcceptedAt,
 		ProcessedAt: o.ProcessedAt, Outcome: o.Outcome, OutcomeDetail: o.OutcomeDetail, Reason: o.Reason,
-		ReceiptStages: o.ReceiptStages, CorrelationID: o.CorrelationID, IdempotencyKey: o.IdempotencyKey}
+		ReceiptStages: o.ReceiptStages, CorrelationID: o.CorrelationID, IdempotencyKey: o.IdempotencyKey,
+		ContentType: o.ContentType, ContentTypeKnown: o.ContentTypeKnown}
 	if st.ReceiptStages == nil {
 		st.ReceiptStages = []string{}
 	}
@@ -1012,4 +1210,36 @@ func (n *Node) apiHealth(r *http.Request) (any, error) {
 		// encryption key this node retains but no longer holds as current
 		// (SPEC 9): enc_key, since (the rotation's start) and deadline.
 		"rotation_pending": n.RotationPending()}, nil
+}
+
+// safeAttachName trims a caller-supplied display name to a leaf. The store is
+// content-addressed, so the name is presentation only; a traversal-looking
+// name is reduced to its base rather than trusted or echoed back.
+func safeAttachName(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "blob"
+	}
+	s = filepath.Base(filepath.ToSlash(s))
+	if s == "" || s == "." || s == "/" {
+		return "blob"
+	}
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	return s
+}
+
+// attachRefusal turns a confinement error into a fixed sentence. The path is
+// caller input and is never repeated: the operator knows which root they set.
+func attachRefusal(err error) string {
+	switch {
+	case errors.Is(err, attach.ErrUnsupported):
+		return "attachments are not supported on this platform"
+	case errors.Is(err, attach.ErrDenied):
+		return "the attachment is outside A2A_ATTACH_ROOT, or is not a regular single-linked file reached without a symlink or '..' component"
+	case os.IsNotExist(err):
+		return "the attachment is outside A2A_ATTACH_ROOT, or is not a regular single-linked file reached without a symlink or '..' component"
+	}
+	return "the attachment could not be opened under A2A_ATTACH_ROOT"
 }

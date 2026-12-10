@@ -32,3 +32,23 @@ jobs:
 
       - name: vet
         run: go vet ./...
+
+  # The repository is English only: prose in Markdown, comments, docstrings and
+  # string literals. The checker reads `git ls-files`, so it covers every
+  # tracked text file rather than a list of extensions someone must maintain.
+  # vendor/ (third-party), binaries and the checker's own fixtures are the
+  # documented exceptions.
+  english-only:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: no CJK in tracked text
+        run: python3 scripts/check_english.py --verbose
+
+      - name: the gate's own tests
+        run: python3 -m unittest discover -s scripts -p "test_*.py"
