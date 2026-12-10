@@ -105,9 +105,10 @@ These are engineering estimates, not a claim that the gate is passed.
 
 ## Next actions
 
-1. Back up the design host, deploy the candidate, and start the 24-hour soak;
-   one node at a time, with the previous binary kept for rollback.
-2. After the design host passes, do the same on the captain host.
+1. Finish the design-host 24-hour soak; the captain preflight is recorded in
+   `evidence/CAPTAIN-PREFLIGHT.md` and no captain production change is made
+   until the design host passes.
+2. Back up the captain, deploy the same candidate, and start its 24-hour soak.
 3. After both soaks, request the separate 3B unfreeze/rollout decision.
 4. Close the two adapter-level negative-test gaps before calling the adapters
    production-grade.
