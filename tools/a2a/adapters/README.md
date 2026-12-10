@@ -61,4 +61,4 @@ there is no resident gateway to tick.
 The adapter was exercised against a fake A2A CLI plus the real Hermes binary:
 the fake inbox returned one message, Hermes answered `PONG`, and the adapter
 sent a `msg.reply`, acked, and completed. The production A2A transport still
-needs the runtime-specific live-session test in ARCH-366.
+needs the runtime-specific live-session test tracked in the design notes.
