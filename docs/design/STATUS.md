@@ -100,16 +100,14 @@ These are engineering estimates, not a claim that the gate is passed.
 
 ## Next actions
 
-1. Create an integration branch from `main`, merge `impl/a2a-v0.2-s8b` into it,
-   and resolve the last-mile and program-document split before any merge to
-   `main`.
-2. Close Q6 with real client evidence, or record a Captain-approved scope
-   change per client.
-3. Decide A4b: accept the named Go test as the gate evidence, or add the
-   ingress replay hook and rerun the live case.
-4. Run the 48-hour soak and the five negative tests.
-5. Backfill the missing stage, batch and slice reports, move the evidence into
+1. Run the 48-hour soak and the five negative tests on the integration
+   candidate.
+2. Obtain Captain's written approval of the evidence package; the gate is not
+   closed until then.
+3. After the gate, run the separate 24-hour plus 24-hour soak and request the
+   production/3B unfreeze approval.
+4. Backfill the missing stage, batch and slice reports, move the evidence into
    the design tree, and update the design README and program status.
-6. Keep the public tree English-only and free of cluster identifiers; the S5d
+5. Keep the public tree English-only and free of cluster identifiers; the S5d
    `check_english.py` gate is the model, but it must be ported after the
    remaining live acknowledgement literals are accounted for.
