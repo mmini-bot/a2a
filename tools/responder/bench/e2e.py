@@ -169,6 +169,11 @@ class Live:
             log = open(self.root / (node + "-daemon.log"), "ab")
             env = dict(os.environ)
             env["A2A_TEST_INGRESS_REPLAY"] = "1"
+            # A6 sends an L3 reference to the receiver. The daemon validates the
+            # purpose at ingress, so the bench's allow-list must be on the daemon
+            # too, not only in the responder environment.
+            env["A2A_L3_PURPOSES"] = "bench"
+            env["A2A_L3_RECEIVERS"] = "b"
             self.procs[node] = subprocess.Popen(
                 [self.binary, "daemon", "--data-dir", str(data)],
                 stdout=log, stderr=log, start_new_session=True, env=env)

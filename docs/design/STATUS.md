@@ -81,8 +81,12 @@ The gate is not closed. The open items are:
    evidenced by the last-mile live-session injection; Claude Code is an accepted
    vendor pull-only boundary; Grok is downgraded to asynchronous coordination.
 2. A4b: **closed** by the test-only ingress replay hook and the live PASS above.
-3. The 48-hour soak has not run.
-4. The five negative tests have not run.
+3. The post-gate soak has not run. The design places it **after** the gate:
+   candidate on the design host, then the captain host, 24 h each (48 h total).
+4. The last-mile negative tests are not fully run at the adapter layer. Replay,
+   busy queue and loop-guard paths are covered by A4b/A9 and the guard tests;
+   the adapter kill-after-PRESENTED and prompt-injection cases still need a live
+   adapter run. They are adapter hardening, not §3.5 gate items.
 5. Captain's written approval is absent.
 
 ## Percentages
@@ -100,14 +104,16 @@ These are engineering estimates, not a claim that the gate is passed.
 
 ## Next actions
 
-1. Run the 48-hour soak and the five negative tests on the integration
-   candidate.
-2. Obtain Captain's written approval of the evidence package; the gate is not
+1. Run A1-A10 on the integration candidate; A4a is flaky in the current run
+   and must be repeated on a fresh root. A6 passes after the daemon received the
+   bench L3 purpose allow-list.
+2. Run the last-mile adapter negative tests that need a live adapter.
+3. Obtain Captain's written approval of the evidence package; the gate is not
    closed until then.
-3. After the gate, run the separate 24-hour plus 24-hour soak and request the
+4. After the gate, run the separate 24-hour plus 24-hour soak and request the
    production/3B unfreeze approval.
-4. Backfill the missing stage, batch and slice reports, move the evidence into
+5. Backfill the missing stage, batch and slice reports, move the evidence into
    the design tree, and update the design README and program status.
-5. Keep the public tree English-only and free of cluster identifiers; the S5d
+6. Keep the public tree English-only and free of cluster identifiers; the S5d
    `check_english.py` gate is the model, but it must be ported after the
    remaining live acknowledgement literals are accounted for.
