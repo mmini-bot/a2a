@@ -1482,8 +1482,12 @@ class Responder:
         # family as ordinary mail, but keep any L3 marker and any attachment out
         # of this branch: those still go to the ladder and are never answered.
         content_type = (item.get("content_type") or "").split(";", 1)[0].strip().lower()
+        # A text/plain body can still be a receipt document. It is not mail:
+        # leave it to the receipt ladder instead of answering it.
+        receipt_shape = text.lstrip().startswith('{"schema":"a2a.receipt')
         plain_mail = (wanted and not item.get("blobs")
                       and content_type in ("", "text/plain")
+                      and not receipt_shape
                       and marker is None and marker_error is None
                       and text not in LITERAL_BODIES)
         if not answering or (agent_peer and not plain_mail):

@@ -81,7 +81,9 @@ The v0.2 implementation exists on `impl/a2a-v0.2-s8b`:
 The gate is **closed**: the owner approved the evidence package on 2026-12-10
 (`GATE-APPROVAL.md`). The open items are now post-gate:
 
-1. Design-host soak, 24 h, on the candidate.
+1. Design-host soak, 24 h, on the candidate: **running** on mmini2 (20 sends
+   over 24 hours; health every five minutes; the silent watchdog reads the
+   records).
 2. Captain-host soak, 24 h, after the design host.
 3. Separate 3B unfreeze and rollout decision after both soaks.
 4. The last-mile adapter negative tests that need a live adapter: the

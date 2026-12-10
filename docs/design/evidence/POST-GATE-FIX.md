@@ -20,5 +20,14 @@ the journal records an answer body and the audit shows the full
 ACKING→ACKED→THINKING→DRAFTED→SENDING→ANSWERED→RECORDING→COMPLETING→COMPLETED
 transition chain.
 
-The two earlier canaries remain parked test artifacts; they are not counted in
-the soak's new-message ledger.
+A fourth canary after the follow-up fix:
+`01a25f15-c5e4-7857-a162-1cef7fed7d15`, also `COMPLETED`.
+
+The fix also had to keep a receipt-shaped body on the ladder: a `text/plain`
+message whose body starts with the receipt schema is not ordinary mail. A11
+re-ran after that change: 155 PASS, 0 FAIL, 0 BLOCKED. The responder suite is
+75 tests, OK.
+
+The design-host 24-hour transport soak is now running (20 sends over 24 hours,
+health sampled every five minutes). Its records are in `/Users/mmini2/a2a-soak`
+on the design host; the separate silent watchdog reads them.
