@@ -253,7 +253,7 @@ func digestSession(t *testing.T, s *mcpServer) [][]byte {
 }
 
 // TestMCPFrameSession is the frame-level contract: initialize names the
-// protocol and itself, tools/list is exactly the four tools, a tools/call
+// protocol and itself, tools/list is exactly the six tools, a tools/call
 // answers, and the two kinds of error land where they belong.
 func TestMCPFrameSession(t *testing.T) {
 	t.Parallel()
@@ -286,7 +286,7 @@ func TestMCPFrameSession(t *testing.T) {
 	s.notify("notifications/initialized")
 
 	names := toolNames(t, s)
-	want := []string{"a2a_send", "a2a_inbox", "a2a_ack", "a2a_peers"}
+	want := []string{"a2a_send", "a2a_inbox", "a2a_ack", "a2a_complete", "a2a_guard", "a2a_peers"}
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("tools/list = %v, want exactly %v", names, want)
 	}
@@ -347,14 +347,16 @@ func TestMCPStdoutIsFramesOnly(t *testing.T) {
 }
 
 // TestMCPToolListHasNoDestructiveVerb holds the surface small: send, read,
-// acknowledge, look. Nothing that deletes, signs, rotates or drives a service.
+// acknowledge, complete, guard and peers. Nothing that deletes, signs, rotates
+// or drives a service.
 func TestMCPToolListHasNoDestructiveVerb(t *testing.T) {
 	t.Parallel()
 	s := startMCP(t, "tools", t.TempDir())
 	names := toolNames(t, s)
 	bad := regexp.MustCompile(`(?i)(delete|remove|key|roster|sign|service)`)
-	if len(names) != 4 {
-		t.Fatalf("tools/list = %v, want four tools", names)
+	want := []string{"a2a_send", "a2a_inbox", "a2a_ack", "a2a_complete", "a2a_guard", "a2a_peers"}
+	if len(names) != len(want) {
+		t.Fatalf("tools/list = %v, want %v", names, want)
 	}
 	for _, n := range names {
 		if bad.MatchString(n) {

@@ -205,7 +205,7 @@ OPERATOR VIEWS
     were the roster".
 
 
-Decisions I made that Mark should know about
+Decisions the operator should know about
 --------------------------------------------
 
 These are choices inside the requirements, not findings I skipped. Each is one

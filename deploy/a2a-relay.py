@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""a2a-relay: 把本机 A2A 节点暴露成三个 HTTP 端点（send / inbox / ack）。
+"""a2a-relay: expose one local A2A node as three HTTP endpoints (send / inbox / ack).
 
-为什么需要它：A2A 只是传输层，一个 agent 运行时（比如 Grok Bot）要能用它，得有东西
-把「发一条」「看收件箱」「回执」变成那个运行时会讲的语言。Grok Bot 的桥已经是一个
-HTTP 服务，所以给它的最小适配就是同一种形态：三个端点、一个 Bearer token、只绑 loopback。
+Why this exists: A2A is only the transport. An agent runtime that speaks HTTP needs a
+small adapter that turns "send", "read inbox", and "acknowledge" into the operations its
+runtime already understands. This relay is that adapter for a host whose agent runtime
+can make HTTP calls but cannot run the A2A CLI directly. It is deliberately limited to
+three endpoints, one bearer token, and the loopback interface.
 
-安全边界（重要）：
-- 只绑 127.0.0.1：不主动暴露到公网。要让云端的大脑用它，必须另开隧道路由，那是一个
-  需要人点头的决定，不是这个脚本能自己做的。
-- token 从 /etc/a2a-relay.token 读（0600, root）。没有 token 就拒绝启动。
-- 只允许三个动作，不提供「删除消息」「改名册」「签名」这类能力。
-- 所有动作都以本机 A2A 节点的身份执行（sudo -n 调 a2a CLI），不代别的节点执行任何事。
+Security boundary (important):
+- Bind 127.0.0.1 only; do not expose it to the public internet. A cloud brain that needs
+  this relay must use a separately approved tunnel route, which is an operator decision.
+- Read the token from /etc/a2a-relay.token (0600, root); refuse to start without one.
+- Allow three actions only. Do not expose delete, roster changes, signing, or any other
+  privileged operation.
+- Every action runs as this host's A2A node (via sudo -n and the a2a CLI). It never acts
+  on behalf of another node.
 
-端点：
+Endpoints:
   GET  /health              -> {"ok":true,"roster_seq":N}
   GET  /a2a/inbox?all=0     -> {"messages":[...]}
   POST /a2a/send            -> {"to":"<node>","text":"...","attach":"<path?>"} -> {"msg_id":"..."}

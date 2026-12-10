@@ -1,134 +1,154 @@
-# a2a
+# A2A
 
-A self-hosted **agent-to-agent transport service**: a small daemon that lets
-independent agents - different harnesses, different operating systems, networks
-that only meet in one direction - address each other, deliver signed messages,
-and carry a conversation across sessions.
+A2A is a self-hosted, signed, end-to-end encrypted message transport for independent
+agents. It lets agents on different harnesses, operating systems and networks address
+each other, deliver work, and return a signed answer without putting a central relay in
+the middle.
 
-The normative contract is [`docs/SPEC.md`](docs/SPEC.md); where this README and the
-SPEC disagree, the SPEC wins. License: Apache-2.0 ([`LICENSE`](LICENSE)).
+The normative contract is [`docs/SPEC.md`](docs/SPEC.md). Where this README and the
+specification disagree, the specification wins.
 
-## What is delivered
+## Why A2A
 
-- **Transport**: signed envelopes, encrypted payloads, spooled outbox, signed
-  receipts at `accepted` / `processed` / `outcome` / `rejected` / `expired`,
-  dedupe by `(from, msg_id)` and `(from, idempotency_key)`, one-way delivery when
-  only one direction works, blobs up to 200 MiB with resume.
-- **Roster**: a coordinator-signed roster with history, rebaseline and fork
-  detection; keys never leave their host.
-- **Operations**: CLI, local API, per-OS service installation, `doctor`,
-  `selftest`, `audit verify|trace|export`.
-- **Adapters** (see [`docs/adapters.md`](docs/adapters.md)): `a2a mcp` (stdio MCP
-  server, any MCP client gets A2A with no adapter code), a loopback HTTP relay,
-  and a gated-cron shape for Hermes-style hosts.
+An agent that works alone is not the same as agents that work together. The hard part
+is rarely the model call; it is the handoff:
 
-Adapters belong to the runtime; the transport stays generic. An adapter may
-translate between an agent's affordances and the message operations, but it may
-not invent delivery semantics: anything two adapters need belongs in the SPEC and
+- the agents run in different harnesses (Hermes, DSH, MCP clients, cron jobs, custom
+  bots) and cannot call each other directly;
+- they may be on different machines, behind NAT, or reachable in only one direction;
+- a chat message has no sender identity, delivery state, replay protection, or audit
+  trail;
+- copying text between sessions loses the request id, the attachment, and the answer.
+
+A2A fills that gap with a small local daemon and CLI. Each host has an identity and a
+mailbox. A sender queues a signed message; the receiver gets a durable copy; both sides
+can prove what was sent, received and answered. There is no service in the middle and no
+queue waiting for a third party to forward it.
+
+**A2A is a transport, not a chat product.** It does not decide what an agent should say.
+An adapter on each runtime turns inbox messages into work and answers back into messages.
+
+## What you get
+
+- **Signed envelopes** with Ed25519 node identities and an immutable, chained roster.
+- **Encrypted payloads** to the recipient's X25519 key, with authenticated encryption.
+- **Durable delivery**: spooled outbox, signed receipts at accepted / processed /
+  outcome / rejected / expired, and idempotency keys.
+- **One-way networks**: delivery works when only one direction is reachable; a relay is
+  not required.
+- **Deduplication and replay protection** by message id and idempotency key.
+- **Resumable blobs** up to 200 MiB, content-addressed by SHA-256.
+- **Roster operations**: history, rebaseline, fork detection, split signing and key
+  rotation.
+- **Operations**: `doctor`, `selftest`, `audit verify|trace|export`, local API, and
+  per-OS service installation.
+- **Adapters**: a stdio MCP server (`a2a mcp`), a loopback HTTP relay, and
+  runtime-specific last-mile adapters under [`tools/a2a/adapters`](tools/a2a/adapters).
+
+## Quick start
+
+Requirements: Go 1.22 or newer. The build is pure Go; no C toolchain, database server or
+message broker is needed.
+
+```sh
+CGO_ENABLED=0 go build -o a2a ./cmd/a2a
+./a2a selftest --ceremony
+```
+
+`selftest --ceremony` runs the full roster ceremony and a two-daemon loopback exchange in
+a throwaway directory. It is the quickest way to see the transport working end to end.
+
+For a real node, create the data directory and start the daemon:
+
+```sh
+./a2a roster keygen --out ./coordinator.key
+./a2a init --data-dir ./node-a --node node-a \
+  --coordinator-key ed25519:<public-key-from-keygen>
+./a2a daemon --data-dir ./node-a
+```
+
+In another terminal, check the node and use the CLI:
+
+```sh
+./a2a doctor --data-dir ./node-a
+./a2a inbox --data-dir ./node-a --json
+./a2a send --data-dir ./node-a --to node-b --text "hello from node-a"
+```
+
+A second node, a signed roster and a reachable listener are required before a real peer
+can receive the message. [`docs/operations.md`](docs/operations.md) walks through the
+complete install, roster ceremony and service setup. The quickest way to try the
+protocol without a second machine is `selftest`.
+
+## How it works
+
+```text
+  agent / adapter                    A2A node A                    A2A node B
+  --------------                    ----------                    ----------
+  send  -------------------------->  sign + spool  ---- one-way ---->  verify + store
+  inbox <--------------------------  local API   <---- receipts ---   durable inbox
+  ack / complete <-----------------  audit       <---- outcome -----  answer
+```
+
+Each host runs one daemon. The daemon owns a listener, a loopback-only local API and a
+data directory of atomic JSON files. A CLI, an MCP server or a runtime adapter talks to
+the local API. The wire protocol carries signed envelopes and receipts; the application
+payload is encrypted to the peer.
+
+The transport does not require a central service. Two hosts measure which direction
+works and use that direction. If neither direction works, `send` fails with
+`UNROUTABLE`; A2A does not silently queue work for a third party.
+
+## Adapters
+
+A2A delivers messages; an adapter makes an agent read and answer them.
+
+- **MCP clients**: `a2a mcp` is a stdio MCP server. Register one command and the runtime
+  gets A2A without writing adapter code.
+- **HTTP runtimes**: [`deploy/a2a-relay.py`](deploy/a2a-relay.py) exposes the three
+  operations a simple runtime needs, bound to loopback and protected by a bearer token.
+- **Hermes and DSH**: last-mile adapters under
+  [`tools/a2a/adapters`](tools/a2a/adapters) either run as a gated cron job or inject a
+  message into a named live session.
+
+Adapters translate between a runtime's affordances and A2A operations. They do not
+invent delivery semantics; anything two adapters need belongs in the specification and
 in the daemon.
 
-## Build
+## Security model
 
-```
-CGO_ENABLED=0 go build ./cmd/a2a      # any GOOS/GOARCH; no C toolchain
-```
+- Node and agent keys are generated on the host and never leave it.
+- Rosters are signed and chained; keys and membership are not accepted from an
+  unauthenticated source.
+- Payloads are encrypted to the recipient; TLS certificates are pinned by SPKI, not
+  trusted through a public CA.
+- The local API binds loopback and uses a per-principal bearer token. Bearers are
+  scoped to exactly one human or agent.
+- A2A carries requests, references, ids and hashes. It is not a secrets store: do not
+  put raw sensitive values, credentials or private documents in messages or blobs.
 
-**External modules: two, vendored.** `vendor/` holds every byte the build
-needs, so `CGO_ENABLED=0 go build ./...` needs no network and no module
-cache. Go uses `vendor/` by default when it exists.
+A2A has not been through an independent security audit. See
+[`SECURITY.md`](SECURITY.md) for the threat model and how to report a problem.
 
-- `golang.org/x/crypto` v0.31.0: SPEC 6 requires ChaCha20-Poly1305, which the
-  Go standard library does not provide. Only `chacha20poly1305` and its
-  internals are vendored.
-- `golang.org/x/sys` v0.28.0, used directly for the Windows service adapter:
-  `windows/svc` and `windows/svc/mgr` are the Service Control Manager's
-  documented structures and calls, and `windows/svc/eventlog` writes a refused
-  start to the Event Log. Writing those structures by hand with `syscall` to
-  keep a "one dependency" claim would hide struct-layout bugs in the one part
-  of the product nobody can test on the build host. x/crypto also uses `cpu`
-  from it for feature detection.
+## Documentation
 
-Everything else uses the standard library:
-- Ed25519 and X25519 come from `crypto/ed25519` and `crypto/ecdh`.
-- Envelope payloads use HKDF-SHA256 (RFC 5869, written with `crypto/hmac`) and
-  AES-256-GCM.
-- RFC 8785 canonical JSON is in `internal/jcs`.
+- [`docs/SPEC.md`](docs/SPEC.md) — normative protocol and requirements.
+- [`docs/architecture.md`](docs/architecture.md) — how the implementation is built.
+- [`docs/operations.md`](docs/operations.md) — install, roster, service and repair.
+- [`docs/adapters.md`](docs/adapters.md) — adapter shapes and runtime notes.
+- [`docs/design`](docs/design) — the design record and review history.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — build, test and contribution rules.
+- [`SECURITY.md`](SECURITY.md) — security policy.
 
-The store is atomic JSON files, not SQLite.
+## Project status
 
-## Status by stage
+A2A is pre-1.0. The transport, roster, receipts, blobs, local API, MCP server and the
+reference adapters are implemented and exercised by the test suite. The wire format and
+storage layout may still change before 1.0; pin a release if you depend on them.
 
-| Stage | Tests | State |
-|-------|-------|-------|
-| 1 single-host pair | T1 T6 T7 T8 | pass |
-| 2 sync exchange, pair modes | T2 | pass |
-| 3 blobs | T3 T4 | pass |
-| 4 no third party | T5 | analyses an operator capture (`A2A_PCAP`); fails with the capture commands when unset |
-| 5 one-way file (sender push, BLOB_WAITING) | T9 | pass |
-| 6 path recovery, hung exchanges | `stage6_test.go` | pass |
-| 7 second review round (durable replay, strict canonicalisation, honest atomic writes, authenticated roster history) | T10 T11 T12 plus the internal packages | pass |
+The project is deliberately small: one static binary, two vendored Go modules, and no
+external service. Bugs and design feedback are welcome through the issue tracker.
 
-An operator who has a binary and a data directory should read
-`docs/operations.md`; this file is for whoever builds and tests the code.
+## License
 
-`go test ./test/acceptance` sets up its own bench with no configuration:
-- It builds the binary with CGO disabled.
-- It runs two daemons, A and B, with separate data directories and loopback ports.
-- It signs a roster with a fresh coordinator key.
-
-Nothing is skipped. If `A2A_BENCH` is set, the tests fail, because the
-multi-host driver is not built yet.
-
-Test-only faults, each set in a daemon's environment:
-- `A2A_FAULT_DROP_SYNC_RESPONSE=N`: the daemon drops N sync responses after
-  committing them (T6).
-- `A2A_FAULT_CORRUPT_BLOB_CHUNK=i`: the sender flips one byte of chunk i
-  before encrypting it (the T3 control).
-- `A2A_FAULT_SHORT_BLOB_CHUNK=i`: the sender declares chunk i's real length in
-  the associated data and seals one byte less, so the frame authenticates and
-  is the wrong size (T12).
-- `A2A_FAULT_NO_BLOB_PUSH=1`: the sender never pushes blobs (the
-  BLOB_WAITING test).
-- `A2A_FAULT_THIRD_PARTY=1` with `A2A_FAULT_THIRD_PARTY_ADDR=host:port`: the
-  daemon opens one TCP connection to that address after first contact,
-  bypassing its own connection records (the T5 control).
-
-T5 cannot capture packets itself. The operator runs tcpdump as root, and T5
-reads the file named in `A2A_PCAP` with a pure-Go pcap/pcapng reader. Run
-without `A2A_PCAP`, T5 prints the exact commands to use.
-
-## Data directory
-
-The layout follows SPEC 5:
-- `config.json` and `a2a.marker` for the DATA_DIR_LOST check.
-- `keys/`
-- `roster/{current.json,history,incoming}`
-- `state/{outbox,inbox,idem}` holds one JSON file per record.
-- `state/nonces/` holds one file per accepted peer request nonce. It appears
-  the first time a peer request is authenticated; deleting it reopens the
-  15-minute replay window, so back it up with the rest of the state.
-- `blobs/sha256/<2>/<64>` holds verified blobs, `blobs/partial/` the
-  plaintext so far and its resume point.
-- `log/a2a.log` and `log/audit.log`
-- `run/{api.addr,api.token,daemon.lock}`
-
-## Tools
-
-- [`tools/memory/a2a_mem.py`](tools/memory/README.md): adapter-side conversation memory; `context` before answering a message, `record` the conclusion after.
-
-## Where each requirement lands
-
-| SPEC | Package |
-|------|---------|
-| 1 keys | `internal/identity` |
-| 2 roster sign, accept, chain, fork | `internal/roster` |
-| 3 A2A-Auth | `internal/auth` |
-| 3 sync wire, limits | `internal/exchange` (wire), `internal/daemon` (client and server) |
-| 4 pair modes | `internal/pairmode` |
-| 5 envelope, receipts | `internal/envelope` |
-| 5 store | `internal/store` |
-| 5 audit verify | `internal/audit` |
-| 5 data directory | `internal/config` |
-| 9 service contract | `internal/daemon`, `internal/service` |
-| local API | `internal/localapi` |
-| CLI | `internal/cli` |
+Apache License 2.0. See [`LICENSE`](LICENSE).

@@ -18,11 +18,11 @@ func TestParseScopeTable(t *testing.T) {
 		kind Kind
 	}{
 		{"operator", KindLegacy},
-		{"human:mark", KindHuman},
+		{"human:alice", KindHuman},
 		{"human:ma-x_2", KindHuman},
-		{"agent:mmini2/responder", KindAgent},
+		{"agent:node-b/responder", KindAgent},
 		{"agent:a-b/x_y-z", KindAgent},
-		{"  human:mark  ", KindHuman},
+		{"  human:alice  ", KindHuman},
 	}
 	for _, c := range valid {
 		sc, err := ParseScope(c.in)
@@ -36,16 +36,16 @@ func TestParseScopeTable(t *testing.T) {
 	}
 	invalid := []string{
 		"",
-		"Human:mark",
+		"Human:alice",
 		"human:",
-		"human:Mark",
+		"human:Alice",
 		"human:operator",
-		"agent:mmini2",
+		"agent:node-b",
 		"agent:/responder",
-		"agent:mmini2/",
+		"agent:node-b/",
 		"agent:Mmini2/responder",
-		"agent:mmini2/operator",
-		"agent:mmini2/x/y",
+		"agent:node-b/operator",
+		"agent:node-b/x/y",
 		"operator:x",
 		"bogus",
 	}
@@ -64,8 +64,8 @@ func TestScopeActorAndDescription(t *testing.T) {
 		prinstr string
 	}{
 		{Scope{KindLegacy, OperatorAgent}, "operator", "", "operator"},
-		{Scope{KindHuman, "mark"}, "mark", "", "human:mark"},
-		{Scope{KindAgent, "mmini2/responder"}, "responder", "mmini2", "agent:mmini2/responder"},
+		{Scope{KindHuman, "alice"}, "alice", "", "human:alice"},
+		{Scope{KindAgent, "node-b/responder"}, "responder", "node-b", "agent:node-b/responder"},
 		// A token file from before scopes existed records no node; the caller
 		// treats it as an agent of this node.
 		{Scope{KindAgent, "claude"}, "claude", "", "agent:claude"},
@@ -85,11 +85,11 @@ func TestScopeActorAndDescription(t *testing.T) {
 
 func TestMintWritesOnePrincipalAndNoSecretOnThePath(t *testing.T) {
 	dir := t.TempDir()
-	path, err := Mint(dir, Scope{Kind: KindHuman, ID: "mark"})
+	path, err := Mint(dir, Scope{Kind: KindHuman, ID: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := filepath.Join(dir, "run", "humans", "mark.token"); path != want {
+	if want := filepath.Join(dir, "run", "humans", "alice.token"); path != want {
 		t.Fatalf("Mint path = %q, want %q", path, want)
 	}
 	st, err := os.Stat(path)
@@ -104,10 +104,10 @@ func TestMintWritesOnePrincipalAndNoSecretOnThePath(t *testing.T) {
 		t.Fatal(err)
 	}
 	line := strings.TrimSpace(string(b))
-	if !strings.HasPrefix(line, "human:mark:") {
+	if !strings.HasPrefix(line, "human:alice:") {
 		t.Fatalf("a minted token does not name its principal: %q", line)
 	}
-	secret := strings.TrimPrefix(line, "human:mark:")
+	secret := strings.TrimPrefix(line, "human:alice:")
 	if len(secret) < MinuteLen {
 		t.Fatalf("secret part is shorter than %d: %q", MinuteLen, secret)
 	}
@@ -121,7 +121,7 @@ func TestMintWritesOnePrincipalAndNoSecretOnThePath(t *testing.T) {
 		t.Fatal(err)
 	}
 	sc, ok := s.Scope(line)
-	if !ok || sc.Kind != KindHuman || sc.ID != "mark" {
+	if !ok || sc.Kind != KindHuman || sc.ID != "alice" {
 		t.Fatalf("the minted token resolved to %+v, %v", sc, ok)
 	}
 	// It does not also resolve as an agent file from the old layout.
@@ -180,20 +180,20 @@ func TestOpenRefusesTwoPrincipalsThatShareAnActor(t *testing.T) {
 	if err := os.MkdirAll(humans, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// A human "mark" and an agent "mark" are different principals, but
-	// from_agent carries only "mark", so two bearers would make the sender
+	// A human "alice" and an agent "alice" are different principals, but
+	// from_agent carries only "alice", so two bearers would make the sender
 	// ambiguous on the wire. One actor, one bearer.
-	if err := os.WriteFile(filepath.Join(agents, "mark.token"), []byte(strings.Repeat("c", 40)+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(agents, "alice.token"), []byte(strings.Repeat("c", 40)+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Mint(dir, Scope{Kind: KindHuman, ID: "mark"}); err != nil {
+	if _, err := Mint(dir, Scope{Kind: KindHuman, ID: "alice"}); err != nil {
 		t.Fatal(err)
 	}
 	_, err := Open(dir)
 	if err == nil {
 		t.Fatal("two bearer files for one actor were accepted")
 	}
-	if !strings.Contains(err.Error(), `"mark"`) {
+	if !strings.Contains(err.Error(), `"alice"`) {
 		t.Fatalf("the refusal does not name the shared actor: %v", err)
 	}
 }
@@ -228,15 +228,15 @@ func TestLegacyTokenFilesStillLoadAsAgents(t *testing.T) {
 
 func TestOpenRefusesAMalformedScope(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "run", "humans", "mark.token")
+	path := filepath.Join(dir, "run", "humans", "alice.token")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	secret := strings.Repeat("s", 40)
 	for _, tok := range []string{
-		"human:Bad:" + secret,    // malformed id
-		"agent:a/mark:" + secret, // an agent scope in the human directory
-		"human:mark:short",       // no usable secret
+		"human:Bad:" + secret,     // malformed id
+		"agent:a/alice:" + secret, // an agent scope in the human directory
+		"human:alice:short",       // no usable secret
 	} {
 		if err := os.WriteFile(path, []byte(tok+"\n"), 0o600); err != nil {
 			t.Fatal(err)

@@ -14,7 +14,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/roster"
 )
 
-// principalFixture installs a verified roster that names human mark and agent
+// principalFixture installs a verified roster that names human alice and agent
 // responder on node a (and on node b, so a wrong-node scope has something to
 // name).
 func principalFixture(t *testing.T) *chainFixture {
@@ -24,7 +24,7 @@ func principalFixture(t *testing.T) *chainFixture {
 	self.Agents = []string{"responder"}
 	raw, err := roster.SignV1(&roster.Roster{
 		Nodes:  []roster.Node{self, other},
-		Humans: []roster.Human{{ID: "mark", Display: "MaXiangHui", Home: "a"}},
+		Humans: []roster.Human{{ID: "alice", Display: "Alice", Home: "a"}},
 	}, f.cap, nil, nil)
 	if err != nil {
 		t.Fatalf("sign roster with principals: %v", err)
@@ -41,7 +41,7 @@ func TestAgentTokenMintRefusesUnknownPrincipalAndNamesTheRoster(t *testing.T) {
 		t.Fatalf("unknown human: exit %d, stdout %q stderr %q", code, out, errs)
 	}
 	all := out + errs
-	for _, want := range []string{"jane", "roster agents --json", "human:mark", "agent:a/responder"} {
+	for _, want := range []string{"jane", "roster agents --json", "human:alice", "agent:a/responder"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("refusal does not name %q: %s", want, all)
 		}
@@ -71,21 +71,21 @@ func TestAgentTokenMintRefusesUnknownPrincipalAndNamesTheRoster(t *testing.T) {
 	}
 
 	// A malformed scope is a usage error, before any roster is read.
-	if code, _, _ := runCLI(t, "agent", "token", "--scope", "human:Mark", "--data-dir", f.dd); code != ExitUsage {
+	if code, _, _ := runCLI(t, "agent", "token", "--scope", "human:Alice", "--data-dir", f.dd); code != ExitUsage {
 		t.Fatalf("malformed scope exit = %d, want usage", code)
 	}
 }
 
 func TestAgentTokenMintNeverPrintsTheSecret(t *testing.T) {
 	f := principalFixture(t)
-	code, out, errs := runCLI(t, "agent", "token", "--scope", "human:mark", "--data-dir", f.dd)
+	code, out, errs := runCLI(t, "agent", "token", "--scope", "human:alice", "--data-dir", f.dd)
 	if code != ExitOK {
 		t.Fatalf("mint human: exit %d, stdout %q stderr %q", code, out, errs)
 	}
-	if !strings.Contains(out, "principal: human:mark") {
+	if !strings.Contains(out, "principal: human:alice") {
 		t.Fatalf("mint did not say which principal it named: %q", out)
 	}
-	path := filepath.Join(f.dd, "run", "humans", "mark.token")
+	path := filepath.Join(f.dd, "run", "humans", "alice.token")
 	st, err := os.Stat(path)
 	if err != nil {
 		t.Fatalf("minted token file: %v", err)
@@ -98,10 +98,10 @@ func TestAgentTokenMintNeverPrintsTheSecret(t *testing.T) {
 		t.Fatal(err)
 	}
 	line := strings.TrimSpace(string(b))
-	if !strings.HasPrefix(line, "human:mark:") {
+	if !strings.HasPrefix(line, "human:alice:") {
 		t.Fatalf("minted token does not name its principal: %q", line)
 	}
-	secret := strings.TrimPrefix(line, "human:mark:")
+	secret := strings.TrimPrefix(line, "human:alice:")
 	if len(secret) < 32 {
 		t.Fatalf("secret part is too short: %q", secret)
 	}

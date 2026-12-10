@@ -21,7 +21,7 @@ import (
 
 // principal is one line of `a2a roster agents --json`, the flat list a guard
 // reads to decide whether a sender is a person. ID is the principal id -
-// "mark", or "mmini2/responder" - and Node is the agent's host or the human's
+// "alice", or "node-b/responder" - and Node is the agent's host or the human's
 // advisory home, so a caller never has to split the id to know who is where.
 // Key is the pinned signing key; a principal without one is still on a host
 // key, which is the migration state and exactly today's behaviour.

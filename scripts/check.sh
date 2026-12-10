@@ -22,4 +22,8 @@ echo "docs:"
 # -count=1: a cached "ok" is not evidence about this tree. The acceptance
 # suite builds the binary from source at run time, which the test cache cannot
 # see, so a green that says "(cached)" can describe a build that is gone.
-go test -count=1 ./...
+# CGO_ENABLED=0 keeps the test binaries pure Go, matching the release build.
+# T5 needs a root tcpdump capture supplied through A2A_PCAP; it is an operator
+# test, not part of the default build gate. Run it separately as documented in
+# test/acceptance/t5_test.go.
+CGO_ENABLED=0 go test -count=1 -skip '^TestT5NoThirdParty$' ./...

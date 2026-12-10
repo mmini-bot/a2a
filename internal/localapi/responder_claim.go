@@ -21,7 +21,7 @@ type ResponderFault struct {
 
 type ResponderForceAudit struct {
 	MessageID, Operator, TakenBy, TakenClaim, Reason string
-	Time                                            time.Time
+	Time                                             time.Time
 }
 
 func responderFault(status int, code string, row ResponderClaimRow) *ResponderFault {

@@ -47,7 +47,7 @@ class MemoryTest(unittest.TestCase):
 
     # -- fixtures ---------------------------------------------------------
 
-    def write_message(self, msg_id, peer="mmini2", parent=None, created=CREATED):
+    def write_message(self, msg_id, peer="node-b", parent=None, created=CREATED):
         envelope = {
             "msg_id": msg_id,
             "from": peer,
@@ -69,7 +69,7 @@ class MemoryTest(unittest.TestCase):
         path.write_text(json.dumps(record), encoding="utf-8")
         return path
 
-    def write_outbox(self, msg_id, peer="mmini2", parent=None, created=CREATED):
+    def write_outbox(self, msg_id, peer="node-b", parent=None, created=CREATED):
         envelope = {
             "msg_id": msg_id,
             "from": "responder",
@@ -139,9 +139,9 @@ class MemoryTest(unittest.TestCase):
         lines = self.context("m3")
         self.assertEqual(len(lines), 2)
         self.assertEqual(
-            lines[0], "[turn 1, peer mmini2, 26-12-05 14:22] The data port is 7443."
+            lines[0], "[turn 1, peer node-b, 26-12-05 14:22] The data port is 7443."
         )
-        self.assertTrue(lines[1].startswith("[turn 2, peer mmini2, 26-12-05 14:22] "))
+        self.assertTrue(lines[1].startswith("[turn 2, peer node-b, 26-12-05 14:22] "))
         self.assertIn("7443", lines[0])
 
     # -- acceptance 2 -----------------------------------------------------
@@ -149,21 +149,21 @@ class MemoryTest(unittest.TestCase):
     def test_memory_survives_a_module_restart(self):
         self.write_message("m1")
         self.write_message("m2", parent="m1")
-        self.record("m1", "Deploy went to mmini2 at 14:00.")
+        self.record("m1", "Deploy went to node-b at 14:00.")
 
         importlib.reload(a2a_mem)
 
         lines = self.context("m2")
         self.assertEqual(len(lines), 1)
-        self.assertIn("Deploy went to mmini2 at 14:00.", lines[0])
+        self.assertIn("Deploy went to node-b at 14:00.", lines[0])
 
     # -- acceptance 3 -----------------------------------------------------
 
     def test_two_peers_and_threads_do_not_cross_talk(self):
-        self.write_message("a1", peer="mmini2")
-        self.write_message("a2", peer="mmini2", parent="a1")
-        self.write_message("b1", peer="mmini3")
-        self.write_message("c1", peer="mmini2")
+        self.write_message("a1", peer="node-b")
+        self.write_message("a2", peer="node-b", parent="a1")
+        self.write_message("b1", peer="node-c")
+        self.write_message("c1", peer="node-b")
         self.record("a1", "thread a fact")
         self.record("b1", "thread b fact")
         self.record("c1", "thread c fact")
@@ -192,7 +192,7 @@ class MemoryTest(unittest.TestCase):
         lines = self.context("root")
         self.assertEqual(len(lines), 1)
         self.assertTrue(
-            lines[0].startswith("[turn 1, peer mmini2, 26-12-05 14:22] ")
+            lines[0].startswith("[turn 1, peer node-b, 26-12-05 14:22] ")
         )
         self.assertIn("A root with no parent.", lines[0])
 
@@ -338,7 +338,7 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         self.assertIn("I asked about the port.", lines[0])
         self.assertIn("The peer answered 7443.", lines[1])
-        self.assertTrue(lines[0].startswith("[turn 1, peer mmini2, "))
+        self.assertTrue(lines[0].startswith("[turn 1, peer node-b, "))
 
     @unittest.skipIf(os.geteuid() == 0, "root can read anything")
     def test_unreadable_store_file_is_not_reported_as_missing(self):

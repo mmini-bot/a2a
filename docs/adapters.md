@@ -54,7 +54,7 @@ Operational notes that cost us an evening, so they are written down:
 - A node whose Hermes has no resident gateway (an ssh-driven worker) gets no ticks from a cron job.
   Such a node needs an on-demand runner instead; that is not built.
 
-## 2. HTTP relays (implemented for Grok Bot)
+## 2. HTTP relays (implemented for relay host)
 
 For a runtime that can make HTTP calls, expose the node as three endpoints on loopback, behind a
 bearer token:
@@ -66,11 +66,11 @@ POST /a2a/ack          <- {"msg_id":"..."}
 GET  /health           -> {"ok":true,"roster_seq":N}
 ```
 
-`a2a-relay.py` (see the Grok Bot host) implements exactly this, binds `127.0.0.1`, reads its token
+`a2a-relay.py` (see the relay host) implements exactly this, binds `127.0.0.1`, reads its token
 from a root-only file, and refuses to start without one. It offers no delete, no roster and no
 signing: an adapter that can do everything is an adapter nobody can reason about.
 
-**It is deliberately not exposed to the internet.** The Grok Bot brain runs in a cloud box and the
+**It is deliberately not exposed to the internet.** The relay host brain runs in a cloud box and the
 local VM is only a client, so making A2A reachable to it means adding a tunnel route - a decision for
 the operator, not a default. Two shapes that decision can take:
 

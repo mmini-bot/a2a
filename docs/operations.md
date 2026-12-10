@@ -2,7 +2,7 @@
 
 What a person does to install, run, check, repair and upgrade this program. It assumes
 you have the binary (`a2a`) and a data directory, and no memory of the design. The
-normative document is `../../SPEC.md`; this file is the how, not the what.
+normative document is `docs/SPEC.md`; this file is the how, not the what.
 
 Throughout, `--data-dir` names the node's data directory. Set `A2A_DATA_DIR` once
 instead of repeating it; every command accepts both.

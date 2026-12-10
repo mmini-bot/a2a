@@ -163,7 +163,7 @@ The old expectation `unit: not installed (<path> expected)` became
 ## 4. The ownership rule, written down
 
 `docs/operations.md` **5.4** states it in one sentence — *the daemon owns the files, the
-operator asks the daemon* — and then the four parts Mark asked for: which user runs the
+operator asks the daemon* — and then the four parts the operator asked for: which user runs the
 daemon (root, both platforms), who owns the data directory (the daemon), what the operator's
 CLI may do (ask; table of endpoint per command; operator bearer only), and **why root on
 macOS**, with both symptoms of the Local Network wall:

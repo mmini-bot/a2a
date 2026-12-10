@@ -1,7 +1,7 @@
 # A2A data boundary: references, not L3 payloads
 
-Status: normative decision, Mark 2026-12-06.
-Related: ARCH-306 (2A), ARCH-335, ARCH-340.
+Status: normative design decision.
+Related: the A2A data-boundary design notes.
 
 ## Decision
 
@@ -23,7 +23,7 @@ It must **not** contain:
 - an L3-derived conclusion in the A2A memory/journal unless the owner has
   explicitly classified that conclusion as non-L3.
 
-The actual L3 read, change and approval remain in the mmega vault workflow.
+The actual L3 read, change and approval remain in the secrets-host vault workflow.
 A2A may carry the approval reference, but it does not grant access.
 
 ## Enforcement points
@@ -38,7 +38,7 @@ A2A may carry the approval reference, but it does not grant access.
    owner's classification.
 4. **Audit**: record who requested, which reference, which approval, and the
    outcome. Do not record the L3 value.
-5. **mmega vault**: remains the only component that can resolve an L3 handle
+5. **secrets-host vault**: remains the only component that can resolve an L3 handle
    and decide whether the caller is authorized.
 
 ## Acceptance tests

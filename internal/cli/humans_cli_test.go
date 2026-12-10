@@ -46,9 +46,9 @@ func writeDraft(t *testing.T, path string) []roster.Node {
 
 func TestRosterHumanKeygen(t *testing.T) {
 	dir := t.TempDir()
-	keyFile := filepath.Join(dir, "mark.pem")
-	code, out, errs := runCLI(t, "roster", "human", "keygen", "--id", "mark", "--display", "MaXiangHui",
-		"--home", "mmini", "--out", keyFile, "--data-dir", dir)
+	keyFile := filepath.Join(dir, "alice.pem")
+	code, out, errs := runCLI(t, "roster", "human", "keygen", "--id", "alice", "--display", "Alice",
+		"--home", "node-a", "--out", keyFile, "--data-dir", dir)
 	if code != ExitOK {
 		t.Fatalf("keygen: exit %d, stderr %q", code, errs)
 	}
@@ -56,7 +56,7 @@ func TestRosterHumanKeygen(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &h); err != nil {
 		t.Fatalf("keygen stdout is not a roster entry: %v\n%s", err, out)
 	}
-	if h.ID != "mark" || h.Display != "MaXiangHui" || h.Home != "mmini" {
+	if h.ID != "alice" || h.Display != "Alice" || h.Home != "node-a" {
 		t.Fatalf("entry = %+v", h)
 	}
 	if _, err := roster.ParseHumanSignKey(h.SignKey); err != nil {
@@ -73,7 +73,7 @@ func TestRosterHumanKeygen(t *testing.T) {
 		t.Fatal("private key file is empty")
 	}
 	// A key is never overwritten: silent re-keying loses signatures.
-	if code, _, _ := runCLI(t, "roster", "human", "keygen", "--id", "mark", "--out", keyFile, "--data-dir", dir); code == ExitOK {
+	if code, _, _ := runCLI(t, "roster", "human", "keygen", "--id", "alice", "--out", keyFile, "--data-dir", dir); code == ExitOK {
 		t.Fatal("keygen overwrote an existing private key")
 	}
 	// The default location follows the data directory's keys/, so the entry
@@ -99,20 +99,20 @@ func TestRosterHumanAndAgentAdd(t *testing.T) {
 	agentKey, _ := signKey(t)
 	agentKeyStr := "ed25519:" + hexOf(agentKey)
 
-	code, out, errs := runCLI(t, "roster", "human", "add", "--id", "mark", "--display", "MaXiangHui",
+	code, out, errs := runCLI(t, "roster", "human", "add", "--id", "alice", "--display", "Alice",
 		"--home", "a", "--sign-key", humanKeyStr, "--in", draft, "--data-dir", dir)
 	if code != ExitOK {
 		t.Fatalf("human add: exit %d, stderr %q", code, errs)
 	}
-	if !strings.Contains(out, `human "mark"`) || !strings.Contains(out, "unsigned") {
+	if !strings.Contains(out, `human "alice"`) || !strings.Contains(out, "unsigned") {
 		t.Fatalf("human add did not say what changed: %q", out)
 	}
 	// A duplicate is a refusal, not a second entry.
-	if code, _, _ := runCLI(t, "roster", "human", "add", "--id", "mark", "--in", draft, "--data-dir", dir); code != ExitRejected {
+	if code, _, _ := runCLI(t, "roster", "human", "add", "--id", "alice", "--in", draft, "--data-dir", dir); code != ExitRejected {
 		t.Fatalf("duplicate human exit = %d, want rejected", code)
 	}
 	// An invalid id is refused before the file is opened.
-	if code, _, _ := runCLI(t, "roster", "human", "add", "--id", "Mark", "--in", draft, "--data-dir", dir); code != ExitUsage {
+	if code, _, _ := runCLI(t, "roster", "human", "add", "--id", "Alice", "--in", draft, "--data-dir", dir); code != ExitUsage {
 		t.Fatalf("invalid human id exit = %d, want usage", code)
 	}
 	// A home the document does not name as a node is refused.
@@ -151,7 +151,7 @@ func TestRosterHumanAndAgentAdd(t *testing.T) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if len(doc.Humans) != 1 || doc.Humans[0].ID != "mark" || doc.Humans[0].SignKey != humanKeyStr {
+	if len(doc.Humans) != 1 || doc.Humans[0].ID != "alice" || doc.Humans[0].SignKey != humanKeyStr {
 		t.Fatalf("humans in the draft = %+v", doc.Humans)
 	}
 	var found bool
@@ -189,7 +189,7 @@ func TestRosterHumanAddRefusesASignedRoster(t *testing.T) {
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, _, errs := runCLI(t, "roster", "human", "add", "--id", "mark", "--in", path, "--data-dir", dir)
+	code, _, errs := runCLI(t, "roster", "human", "add", "--id", "alice", "--in", path, "--data-dir", dir)
 	if code != ExitRejected || !strings.Contains(errs, "signatures") {
 		t.Fatalf("editing a signed roster: exit %d, stderr %q", code, errs)
 	}
@@ -212,7 +212,7 @@ func TestRosterAgentsJSON(t *testing.T) {
 	}
 	r := &roster.Roster{
 		Nodes:  nodes,
-		Humans: []roster.Human{{ID: "mark", Display: "MaXiangHui", Home: "a", SignKey: "ed25519:" + hexOf(humanKey)}},
+		Humans: []roster.Human{{ID: "alice", Display: "Alice", Home: "a", SignKey: "ed25519:" + hexOf(humanKey)}},
 	}
 	raw, err := roster.Sign(r, f.routinePair(), nil, nil)
 	if err != nil {
@@ -241,7 +241,7 @@ func TestRosterAgentsJSON(t *testing.T) {
 	if len(list) != 3 {
 		t.Fatalf("principals = %+v, want 3", list)
 	}
-	if p := got["mark"]; p.Kind != "human" || p.Node != "a" || p.Key == "" {
+	if p := got["alice"]; p.Kind != "human" || p.Node != "a" || p.Key == "" {
 		t.Fatalf("human principal = %+v", p)
 	}
 	if p := got["a/responder"]; p.Kind != "agent" || p.Node != "a" || p.Key != agentKeyStr {

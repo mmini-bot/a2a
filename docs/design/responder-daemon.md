@@ -1,9 +1,9 @@
 # Proposal v4: a resident A2A responder for the two trusted nodes
 
-Status: deployed on mmini2 (Mate) and mmega (keeper); both have been verified end to end with a human message. Other nodes remain on the earlier responder-cron design.
-Author: Captain (mmini)
-Reviewers: Mate (mmini2), Warden / Claude Code / Codex, Grok
-Scope: one resident responder per trusted node, starting with Mate and then the keeper node
+Status: deployed on the trusted node set; these nodes have been verified end to end with a human message. Other nodes remain on the earlier responder-cron design.
+Author: A2A maintainers
+Reviewers: internal review group
+Scope: one resident responder per trusted node, starting with the responder nodes
 Companion documents: docs/design/principals.md, docs/operations.md, docs/adapters.md
 
 This revision answers every blocker from the Claude Code and Codex reviews of v3.1. The
@@ -32,7 +32,7 @@ disposition table in section 0 is the checklist; the normative rules are in sect
 
 ## 1. Decision requested
 
-Approve a resident responder on Mate and then the keeper node, with:
+Approve a resident responder on the responder nodes, with:
 
 - ack in the poll loop, independent of the brain;
 - one answer worker with a two-message admission queue;
@@ -47,7 +47,7 @@ Approve a resident responder on Mate and then the keeper node, with:
 ## 2. What exists today
 
 - The current answering path is a Hermes cron job with a monitor gate, every 5 minutes.
-  Measured lateness on Mate: mean 253.6 s, p95 294 s, maximum 296 s. That is a 5-6 minute ack.
+  Measured lateness on node-b: mean 253.6 s, p95 294 s, maximum 296 s. That is a 5-6 minute ack.
 - `stop` waits for an in-flight turn. A model call that hangs has no hard timeout and leaves a
   message in `TAKEN`.
 - Messages are daemon-local state. A crashed process that acked a row cannot tell whether an
@@ -78,7 +78,7 @@ Approve a resident responder on Mate and then the keeper node, with:
   answering. R5 is roster-backed, not name-shaped.
 - G6: no L3 content in the prompt, no tools in the brain, no L3 root literal in outbox,
   memory or log.
-- G7: observable heartbeat, state counts, breaker state, last error; an alert reaches Mark
+- G7: observable heartbeat, state counts, breaker state, last error; an alert reaches the operator
   within 20 minutes of a stuck or failed responder.
 - G8: no wire-format change. Local API additions only: claim on ack/complete, `whoami`, scoped
   status; CLI bearer selection is local.
@@ -454,7 +454,7 @@ MESSAGE:
 - Files: `tools/responder/a2a_responder.py`, `a2a_responder_cli.py`, `deploy/com.a2a.responder.plist`,
   `deploy/a2a-responder.service`, `deploy/responder.env.example`, `README.md`.
 - Virtualenv: `/opt/a2a-responder/venv`; Python 3.11+; standard library only.
-- User: `responder` (Linux) or a dedicated macOS user; group read on `a2a-node` and roster.
+- User: `responder` (Linux) or a dedicated macOS user; group read on the A2A data directory and roster.
 - State: `/var/lib/a2a-responder` (Linux) or `/Users/<user>/a2a-responder` (macOS).
 - One instance only: lock file plus `launchctl`/`systemd` single service.
 
@@ -477,7 +477,7 @@ MESSAGE:
 | `A2A_QUEUE_MAX` | admission | 2 |
 | `A2A_ROSTER_PATH` | R5 | `$DATA_DIR/roster/current.json` |
 | `A2A_ROSTER_MAX_AGE` | R5 | 86400 |
-| `A2A_L3_LITERAL_FILE` | guard/record | required for keeper |
+| `A2A_L3_LITERAL_FILE` | guard/record | required for secrets host |
 | `A2A_R6_CAP` | guard | 20 |
 | `A2A_BREAKER_FAILS` | breaker | 5 |
 | `A2A_BREAKER_OPEN` | breaker | 600 |
@@ -523,17 +523,17 @@ Stage 0 - prerequisites (no production responder):
 - transport: `--token-file`, claim on ack/complete, `whoami`, scoped status;
 - guard: roster-backed R5, `--check-text-file -`, R6 receipt exclusion, record literal
   refusal, `a2a-mem has`;
-- human bearer for `mark` on the sending node; test sender uses it;
+- human bearer for `<profile>` on the sending node; test sender uses it;
 - watchdog rewrite to heartbeat/flag/15 minutes; `docs/adapters.md` to 15 minutes;
 - unit tests and CI for `tools/memory` and `tools/responder`;
 - ownerless `TAKEN` inventory: list every `TAKEN` row, decide force-complete or leave for the
   operator, and record the reason; the responder never auto-completes one;
 - rollback drill on a disposable data directory.
 
-Stage 1 - Mate, seven days:
+Stage 1 - node-b, seven days:
 
 - cron job disabled; responder installed as a service; one canary.
-- Keeper has no auto-answer during this stage: its cron job is disabled too, and the keeper
+- Keeper has no auto-answer during this stage: its cron job is disabled too, and the secrets host
   only reads its inbox manually. This is explicit, not an oversight.
 - Gate (all required):
   - seven days, gate-based;
@@ -551,11 +551,11 @@ Stage 1 - Mate, seven days:
   - rollback drill passed within 60 seconds of stop;
   - no L3 content in prompt, outbox, memory or log (canary test).
 
-Stage 2 - keeper, seven days:
+Stage 2 - secrets host, seven days:
 
 - same gate, same seven days; no 48-hour shortcut.
-- The keeper's L3 access stays human-only. If the responder cannot prove it has no L3 read,
-  it does not ship on the keeper.
+- The secrets host's L3 access stays human-only. If the responder cannot prove it has no L3 read,
+  it does not ship on the secrets host.
 
 ## 10. Test plan and acceptance
 
@@ -620,7 +620,7 @@ calendar shortcut.
    - roster-backed R5 in `a2a_mem.py`;
    - `--check-text-file -`, R6 receipt exclusion, record literal refusal, `a2a-mem has`.
 2. Human identity: mint `human:mark` on the sending node; test sender uses it; verify one send
-   stamps `mark`.
+   stamps `<profile>`.
 3. Responder core: journal schema, state machine, poll/ack loop, worker, crash recovery, claim
    reuse, status.
 4. Brain wrapper: empty tool list, minimal env, provider key isolation, timeout, process-group
@@ -629,7 +629,7 @@ calendar shortcut.
 6. Tests: unit + two-node acceptance + crash matrix + canary + rollback drill.
 7. CI: `.github/workflows/ci.yml` runs `tools/memory/test_a2a_mem.py` and
    `tools/responder/test_a2a_responder.py`; no network, no production paths.
-8. Rollout: Mate seven days, then keeper seven days; cron jobs disabled, not deleted.
+8. Rollout: node-b seven days, then secrets host seven days; cron jobs disabled, not deleted.
 9. Docs: `docs/design/responder-daemon.md` (this file), `docs/operations.md`,
    `docs/adapters.md`, `docs/design/principals.md` cross-reference.
 
@@ -643,10 +643,10 @@ Risks:
   and visible as `rejected(busy)`, not `done`.
 - PARKED rows remain in the peer inbox. They are visible in `responder status` and watchdog,
   and never silently done. The operator owns dismissal.
-- A root responder on the keeper widens the blast radius. Phase 1 uses the least privilege the
+- A root responder on the secrets host widens the blast radius. Phase 1 uses the least privilege the
   roster read allows; the follow-up is a read-only roster sidecar.
-- Seven days without keeper auto-answer is an availability cost. Mark accepted a slow cron
-  today; this is slower for the keeper for one week.
+- Seven days without secrets host auto-answer is an availability cost. The operator accepted a slow cron
+  today; this is slower for the secrets host for one week.
 
 Open questions:
 
@@ -655,44 +655,44 @@ Open questions:
 2. Should all nodes that send to the responder migrate to human/agent bearers before Stage 1,
    or is PARKED plus a per-sender allowlist acceptable? Recommended: migrate the two trusted
    nodes now; PARKED for everyone else.
-3. Is seven days on the keeper too conservative once Mate's gate is stable? Recommended: keep
+3. Is seven days on the secrets host too conservative once node-b's gate is stable? Recommended: keep
    seven days; the second node has the same code and a different data class.
-4. Should the keeper's brain get a literal-path refusal in the prompt as a second layer?
+4. Should the secrets host's brain get a literal-path refusal in the prompt as a second layer?
    Recommended: no; the prompt is not a control and it would put the literal in the prompt.
 5. Should `responder dismiss` require a ticket id as well as a reason? Recommended: yes for
-   keeper; optional for Mate.
+   secrets host; optional for node-b.
 
 ## 13. Decision
 
 Approve v4 for implementation with the transport prerequisites as separate commits. If
 approved, the first deliverable is the transport and guard diff with tests; the responder core
-follows only after those tests pass. Mate reviews the diff, then Warden/Claude Code/Codex
-review the implementation, then Grok reviews proposal and code together.
+follows only after those tests pass. Maintainers review the diff, then external reviewers
+review the implementation, then external reviewer reviews proposal and code together.
 
 ## 14. Operations after rollout
 
 Service: `com.a2a.responder`, one launchd user agent per node, running as the node's normal
-account. Data directory is the node's existing `a2a-node` directory; responder state is under
+account. Data directory is the node's existing A2A data directory; responder state is under
 `a2a-responder/state/`.
 
 ```sh
 # health
-launchctl print gui/501/com.a2a.responder | grep -E 'state =|pid'
+launchctl print gui/<uid>/com.a2a.responder | grep -E 'state =|pid'
 sudo -u <user> /usr/bin/python3 /Users/<user>/a2a-responder/tools/responder/a2a_responder_cli.py \
   --config /Users/<user>/a2a-responder/etc/responder.env status
 
 # restart
-launchctl kickstart -k gui/501/com.a2a.responder
+launchctl kickstart -k gui/<uid>/com.a2a.responder
 
 # rollback to the old cron responder (per node)
-hermes -p mark cron resume <job-id>      # mmini2 a2e5a124dc2c / 8ab7f1b35f1f
-hermes -p mark cron resume <job-id>      # mmega 00f030df9270 / be23d7e02932
-launchctl bootout gui/501/com.a2a.responder
+hermes -p <profile> cron resume <job-id>      # node-b <job-id>
+hermes -p <profile> cron resume <job-id>      # node-c <job-id>
+launchctl bootout gui/<uid>/com.a2a.responder
 ```
 
 The cron jobs stay in the store and paused, never deleted. The responder and the cron task must
 not both be enabled: that would ack the same message twice. The watchdog job
-`7c935c4fee12` checks the launchd state, journal rows stuck in `ACKING`/`SENDING`/`COMPLETING`
+`<watchdog-job-id>` checks the launchd state, journal rows stuck in `ACKING`/`SENDING`/`COMPLETING`
 for 15 minutes, and the alert file; it is silent when healthy.
 
 `A2A_R6_CAP` is a test-time override only. The default is 20 sends per peer per 60 minutes. A

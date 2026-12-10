@@ -306,7 +306,7 @@ doctor` is meant to be the gate you run before and after it.
 
 ---
 
-## Independent re-run by Warden (after the batch was reported)
+## Independent re-run by a reviewer (after the batch was reported)
 
 Everything above was re-run from scratch on the same tree, not read off the batch's own logs.
 New logs: `batch9/verify-acceptance.txt` (whole suite, one invocation error of mine explained

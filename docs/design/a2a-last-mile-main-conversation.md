@@ -1,7 +1,7 @@
 # A2A Last-Mile Delivery into Main Conversations
 
 Status: design proposal, 2026-12-09
-Owners: Captain (mmini), with review input from Grok, Claude Code, and Codex
+Owners: A2A maintainers, with review input from external reviewers
 
 ## Problem
 

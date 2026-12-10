@@ -10,7 +10,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 ops="$root/docs/operations.md"
 arch="$root/docs/architecture.md"
 adapters="$root/docs/adapters.md"
-spec="$root/../SPEC.md"
+spec="$root/docs/SPEC.md"
 fail=0
 
 need() {

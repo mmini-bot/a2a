@@ -32,9 +32,12 @@ if (!root) throw new Error('--root or DSH_ROOT is required (path to the live sur
 const a2a = arg('a2a', process.env.A2A_BIN || 'a2a');
 const { NodeApiClient, unwrap } = await import(pathToFileURL(path.join(root, 'src', 'dsh-client.js')).href);
 const a2aShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(a2a);
-const agent = arg('agent', 'dafeiyu');
-const sessionKey = arg('session-key', 'private:819910805');
+const agent = arg('agent', '');
+const sessionKey = arg('session-key', '');
 const sessionIdArg = arg('session-id', '');
+if (!sessionKey && !sessionIdArg) {
+  throw new Error('--session-key or --session-id is required (name the live session explicitly)');
+}
 const dataDir = arg('data-dir', '');
 const tokenFile = arg('token-file', '');
 const wait = arg('wait', '25s');

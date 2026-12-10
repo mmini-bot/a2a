@@ -98,9 +98,10 @@ GUARD_EXIT_UNEVALUABLE = 2
 AGENT_MARKERS = ("agent", "bot", "responder")
 
 # R2/R3's whole-answer acknowledgements. Stored in normalised form (lowercase,
-# punctuation and whitespace removed) so "收到！" and "No action needed." match
-# without one regex per spelling. Only a body that is *nothing but* one of
-# these is denied; "ok, port 7443 is open" is a substantive answer.
+# punctuation and whitespace removed) so a localized "Got it!" and
+# "No action needed." match without one regex per spelling. Only a body that is
+# *nothing but* one of these is denied; "ok, port 7443 is open" is a substantive
+# answer.
 ACK_PHRASES = (
     "收到",
     "好的",
@@ -661,7 +662,7 @@ def _peer_ids(data_dir: Path, records: dict) -> set:
     """Node ids the store layout names: inbox peer dirs and outbox recipients.
 
     An author equal to one of these is a responder node even when its name says
-    nothing ("mmini2"), which is the common case in this store.
+    nothing ("node-b"), which is the common case in this store.
     """
     ids = set()
     inbox = data_dir / "state" / "inbox"

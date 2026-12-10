@@ -53,7 +53,7 @@ func TestHumansAreSignedAndSurviveRoundTrip(t *testing.T) {
 	r := &Roster{
 		Nodes: []Node{{ID: "a", Listen: []string{}}, {ID: "b", Listen: []string{}}},
 		Humans: []Human{
-			{ID: "mark", Display: "MaXiangHui", Home: "a", SignKey: identity.SignKeyString(pub)},
+			{ID: "alice", Display: "Alice", Home: "a", SignKey: identity.SignKeyString(pub)},
 			{ID: "ops", Home: "b"},
 		},
 	}
@@ -65,7 +65,7 @@ func TestHumansAreSignedAndSurviveRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a roster with humans does not verify: %v", err)
 	}
-	if len(parsed.Humans) != 2 || parsed.Humans[0].ID != "mark" || parsed.Humans[0].SignKey != identity.SignKeyString(pub) {
+	if len(parsed.Humans) != 2 || parsed.Humans[0].ID != "alice" || parsed.Humans[0].SignKey != identity.SignKeyString(pub) {
 		t.Fatalf("humans did not survive parsing: %+v", parsed.Humans)
 	}
 	// The document a node stores and reads back is re-encoded; the signatures
@@ -113,20 +113,20 @@ func TestParseHumanSignKeyAcceptsBothForms(t *testing.T) {
 
 func TestCheckHumansRefusals(t *testing.T) {
 	pub, _, _ := ed25519.GenerateKey(rand.Reader)
-	good := Human{ID: "mark", Home: "a", SignKey: identity.SignKeyString(pub)}
+	good := Human{ID: "alice", Home: "a", SignKey: identity.SignKeyString(pub)}
 	cases := []struct {
 		name   string
 		humans []Human
 		want   string
 	}{
-		{"uppercase id", []Human{{ID: "Mark", Home: "a"}}, "not a short lowercase id"},
+		{"uppercase id", []Human{{ID: "Alice", Home: "a"}}, "not a short lowercase id"},
 		{"one character", []Human{{ID: "a", Home: "a"}}, "not a short lowercase id"},
-		{"punctuation", []Human{{ID: "mark!", Home: "a"}}, "not a short lowercase id"},
+		{"punctuation", []Human{{ID: "alice!", Home: "a"}}, "not a short lowercase id"},
 		{"too long", []Human{{ID: strings.Repeat("m", 33), Home: "a"}}, "not a short lowercase id"},
 		{"empty id", []Human{{ID: "", Home: "a"}}, "not a short lowercase id"},
-		{"duplicate", []Human{good, {ID: "mark"}}, "listed twice"},
-		{"home is not a node", []Human{{ID: "mark", Home: "zzz"}}, "not a node of this roster"},
-		{"sign key is not a key", []Human{{ID: "mark", SignKey: "ed25519:00"}}, "bad human sign_key"},
+		{"duplicate", []Human{good, {ID: "alice"}}, "listed twice"},
+		{"home is not a node", []Human{{ID: "alice", Home: "zzz"}}, "not a node of this roster"},
+		{"sign key is not a key", []Human{{ID: "alice", SignKey: "ed25519:00"}}, "bad human sign_key"},
 	}
 	for _, c := range cases {
 		r := &Roster{Nodes: []Node{{ID: "a"}, {ID: "b"}}, Humans: c.humans}
@@ -136,7 +136,7 @@ func TestCheckHumansRefusals(t *testing.T) {
 	}
 	// Signing refuses the same documents: nothing invalid reaches a signature.
 	k := newV2Keys(t)
-	bad := &Roster{Nodes: []Node{{ID: "a"}}, Humans: []Human{{ID: "Mark"}}}
+	bad := &Roster{Nodes: []Node{{ID: "a"}}, Humans: []Human{{ID: "Alice"}}}
 	if _, err := Sign(bad, k.signers(KeyCaptain, KeyMate), nil, nil); err == nil {
 		t.Fatal("Sign accepted an invalid human id")
 	}

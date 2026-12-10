@@ -210,7 +210,7 @@ deployed node only after the daemon there is restarted with this build. That is
 the ordinary deploy order (stop, replace, start, doctor) and the reason
 `deployment_roster` is UNKNOWN rather than PASS before that restart. Nothing
 was restarted on this machine: the coding-host's own daemon is not the batch's subject
-and a restart here is Mark's call.
+and a restart here is the operator's call.
 
 ## Open question for the reviewer
 

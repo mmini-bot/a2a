@@ -1,7 +1,6 @@
 # Architecture (as built)
 
-This file describes what the code does today. `../SPEC.md` (copied in as `docs/SPEC.md` when
-this directory becomes its own repository) is normative; where they disagree, the SPEC wins
+This file describes what the code does today. `docs/SPEC.md` is normative; where they disagree, the SPEC wins
 and this file is out of date. `operations.md` is the how-to for an operator.
 
 ## What runs on a host

@@ -11,7 +11,8 @@ export const name = 'a2a-bridge';
 export const inject = ['tools'];
 
 const A2A = process.env.A2A_BIN || 'a2a';
-const AGENT = process.env.A2A_AGENT || 'dafeiyu';
+const AGENT = process.env.A2A_AGENT || '';
+if (!AGENT) throw new Error('A2A_AGENT is required (the local agent identity)');
 const DATA_DIR = process.env.A2A_DATA_DIR || path.join(process.env.ProgramData || 'C:/ProgramData', 'a2a', 'node');
 const TOKEN_FILE = process.env.A2A_TOKEN_FILE || path.join(DATA_DIR, 'run', 'agents', `${AGENT}.token`);
 
@@ -51,7 +52,7 @@ function parseJson(value) {
 const send = {
   name: 'a2a_send',
   description: 'Send a signed A2A message through the Go A2A transport to a cluster peer. ' +
-    'Use node/agent addressing (for example mmini or grok) and include an idempotency key. ' +
+    'Use node/agent addressing (for example node-a or node-b/agent) and include an idempotency key. ' +
     'Do not send credentials or L3 content.',
   parameters: {
     type: 'object',
