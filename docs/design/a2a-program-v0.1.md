@@ -74,8 +74,10 @@ receipt is not an answer; the close allow-list is the three states a peer receip
 (`FAILED_OUTCOME`, `REJECTED` and `BLOB_WAITING` removed); a recovered pre-ack decision
 re-runs the **whole ladder** from the stored carrier instead of re-checking three inputs;
 and a **person branch** runs before the ladder, so a human marker never reaches step 3.
-Q6 is verified against `3073c5b` and unchanged; a fourth completion code is opened as
-**Q10** for Captain. No decision changes, no protocol change, no implementation.
+Q6 was decided at `3073c5b`; it was **revised on 2026-12-10** by the owner's
+written scope change in `docs/design/Q6-SCOPE-CHANGE.md`, so the earlier
+four-mandatory reading no longer applies. A fourth completion code is opened as
+**Q10** for Captain. No protocol change, no implementation change.
 
 Revision 20 is the round-18 response and the last revision this discussion will take. Both
 lanes closed B2, B3 and B5 and left B1 and B4 open on two remaining holes, which they
@@ -726,14 +728,16 @@ One bundle, all of:
    ambiguity, both rollback phases and the two caps;
 4. a non-L3 regression run on the candidate (ordinary message, journal + answer);
 5. the live current-build rows;
-6. MCP client evidence at the Q6 minimum: **four mandatory clients — Grok CLI,
-   Claude Code, Hermes Agent and DeepSeek Harness — each pass a full round trip**
-   (one-session check plus `send → inbox → ack`, receiver state captured). A
-   mandatory client that is missing, unreachable, cannot call MCP tools, or cannot
-   complete the round trip is a **failed gate item**, never a blocked gap or a pass;
-   record client name, version, launch method and artifact path. Codex is optional:
-   if reachable, handshake + `a2a_whoami` + `a2a_inbox`; full round trip only if
-   declared available; unreachable Codex is recorded, not passed;
+6. MCP client evidence at the revised Q6 minimum (2026-12-10): **DeepSeek
+   Harness** passes a full round trip; **Hermes Agent** is evidenced by the
+   last-mile live-session injection path; **Claude Code** is an accepted
+   vendor pull-only boundary with no active main-session injection; **Grok** is
+   downgraded to asynchronous A2A/record-visible coordination. A client that is
+   declared mandatory but cannot produce its revised evidence is a **failed gate
+   item**, never a blocked gap or a pass. Record client name, version, launch
+   method and artifact path. Codex is optional: if reachable, handshake +
+   `a2a_whoami` + `a2a_inbox`; full round trip only if declared available;
+   unreachable Codex is recorded, not passed. See `Q6-SCOPE-CHANGE.md`;
 7. zero skips: `--- PASS` per named test, `unittest` `skipped=0`;
 8. Captain's written approval.
 
@@ -2156,14 +2160,18 @@ daemon post-gate.
 **Q5 — identity cache.** Start-up check + per-call daemon re-validation; `whoami`
 re-queries.
 
-**Q6 — client minimum: DECIDED.** Four clients are mandatory and each must pass a
-full round trip: **Grok CLI, Claude Code, Hermes Agent and DeepSeek Harness**
-(one-session MCP check plus `send → inbox → ack`, receiver state captured; record
-client name, version, launch method and artifact path). A mandatory client that is
-missing, unreachable, cannot call MCP tools, or cannot complete the round trip is a
-**failed gate item**, never a blocked gap or a pass. Codex is optional: if reachable,
-handshake + `a2a_whoami` + `a2a_inbox`; full round trip only if declared available;
-an unreachable Codex is recorded as unreachable, not as a pass (§2.11, §3.5 item 6).
+**Q6 — client minimum: DECIDED and REVISED 2026-12-10.** The original
+four-mandatory reading is superseded by the owner's written scope change in
+`docs/design/Q6-SCOPE-CHANGE.md`. The mandatory evidence is now: **DeepSeek
+Harness** passes a full round trip; **Hermes Agent** is evidenced by the
+last-mile live-session injection path (a full MCP round trip is not required);
+**Claude Code** is recorded as a vendor pull-only boundary with no active
+main-session injection and is an accepted scope exception, not a failed gate;
+**Grok** is downgraded to asynchronous A2A/record-visible coordination and is
+not required to answer in its main session. Codex remains optional with the
+same conditional wording as before. Record client name, version, launch method
+and artifact path for each; a client that is declared mandatory but cannot
+produce its revised evidence is still a failed gate item.
 
 **Q7 — purpose allow-list ownership.** The operator maintains it in node config
 (`A2A_L3_PURPOSES`); a new purpose is a config change, not a message. No question
