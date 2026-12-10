@@ -3,6 +3,11 @@
 Date: 2026-12-10. This is a status note, not a design revision and not a
 release statement.
 
+**Gate:** the v0.2 gate is **approved** on 2026-12-10. See
+`docs/design/GATE-APPROVAL.md`. The approval covers the gate only; 3B remains
+frozen until the post-gate design-host and captain-host soaks finish and a
+separate unfreeze decision is made.
+
 ## Where the design lives
 
 - `design/a2a-program-v0.1` is the canonical v0.2 design branch. It carries the
@@ -73,20 +78,15 @@ The v0.2 implementation exists on `impl/a2a-v0.2-s8b`:
 
 ## Gate position
 
-The gate is not closed. The open items are:
+The gate is **closed**: the owner approved the evidence package on 2026-12-10
+(`GATE-APPROVAL.md`). The open items are now post-gate:
 
-1. Q6: **revised on 2026-12-10** by the owner's written scope change in
-   `docs/design/Q6-SCOPE-CHANGE.md`. DSH must pass a full round trip; Hermes is
-   evidenced by the last-mile live-session injection; Claude Code is an accepted
-   vendor pull-only boundary; Grok is downgraded to asynchronous coordination.
-2. A4b: **closed** by the test-only ingress replay hook and the live PASS above.
-3. The post-gate soak has not run. The design places it **after** the gate:
-   candidate on the design host, then the captain host, 24 h each (48 h total).
-4. The last-mile negative tests are not fully run at the adapter layer. Replay,
-   busy queue and loop-guard paths are covered by A4b/A9 and the guard tests;
-   the adapter kill-after-PRESENTED and prompt-injection cases still need a live
-   adapter run. They are adapter hardening, not §3.5 gate items.
-5. Captain's written approval is absent.
+1. Design-host soak, 24 h, on the candidate.
+2. Captain-host soak, 24 h, after the design host.
+3. Separate 3B unfreeze and rollout decision after both soaks.
+4. The last-mile adapter negative tests that need a live adapter: the
+   kill-after-PRESENTED recovery and the prompt-injection tool-execution check.
+   These are adapter hardening, not gate items.
 
 ## Percentages
 
@@ -103,16 +103,11 @@ These are engineering estimates, not a claim that the gate is passed.
 
 ## Next actions
 
-1. Run A1-A10 on the integration candidate; A4a is flaky in the current run
-   and must be repeated on a fresh root. A6 passes after the daemon received the
-   bench L3 purpose allow-list.
-2. Run the last-mile adapter negative tests that need a live adapter.
-3. Obtain Captain's written approval of the evidence package; the gate is not
-   closed until then.
-4. After the gate, run the separate 24-hour plus 24-hour soak and request the
-   production/3B unfreeze approval.
+1. Back up the design host, deploy the candidate, and start the 24-hour soak;
+   one node at a time, with the previous binary kept for rollback.
+2. After the design host passes, do the same on the captain host.
+3. After both soaks, request the separate 3B unfreeze/rollout decision.
+4. Close the two adapter-level negative-test gaps before calling the adapters
+   production-grade.
 5. Backfill the missing stage, batch and slice reports, move the evidence into
    the design tree, and update the design README and program status.
-6. Keep the public tree English-only and free of cluster identifiers; the S5d
-   `check_english.py` gate is the model, but it must be ported after the
-   remaining live acknowledgement literals are accounted for.
