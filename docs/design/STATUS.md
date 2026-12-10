@@ -1,0 +1,112 @@
+# A2A status and design coverage
+
+Date: 2026-12-10. This is a status note, not a design revision and not a
+release statement.
+
+## Where the design lives
+
+- `design/a2a-program-v0.1` is the canonical v0.2 design branch. It carries the
+  program design (revision 20), the D2 addendum and decision papers, the review
+  and disposition records, and the v0.1 design corpus.
+- `main` carries the public v0.1 design snapshot, the last-mile note for the
+  Hermes and DSH adapters, and the public repository documentation.
+- `impl/a2a-v0.2-s8b` carries the v0.2 implementation, the D2 implementation,
+  and the S8b evidence. It is not merged into `main` and is not deployed.
+
+The three trees are not one tree. In particular, the v0.2 program documents are
+not on `main`, the last-mile note is not on the design branch, and the S8b
+evidence exists only on the implementation branch.
+
+## Design coverage
+
+Present:
+
+- `DESIGN.md`, `DESIGN-v2.md`, `CONVERGENCE.md` and the normative `SPEC.md`.
+- The staged v0.1 delivery reports, `STAGE-2` through `STAGE-7`.
+- `BATCH-5-REPORT.md` through `BATCH-36-REPORT.md`, with the batch rulings.
+- The v0.2 program design, revision 20, including ARCH-340, ARCH-341 and
+  ARCH-342, the D2 addendum, the D2 decision and Captain decisions, the review
+  outputs and the dispositions.
+- `principals.md`, `responder-daemon.md`, `responder-go-wiring.md`,
+  `a2a-data-boundary.md` and `architecture.md`.
+- The S8b evidence: A11 cases 1-22, 155 fixtures; A11 case 23 Go invariants;
+  the A1-A10 run; the live smoke on two responder nodes; the self-test and
+  mutation records.
+
+Not present, or incomplete:
+
+- `STAGE-1` is missing even though `STAGE-2` refers to stage 1, and
+  `BATCH-1` through `BATCH-4` are missing; the batch record starts at 5.
+- `BATCH-36-REPORT.md` is explicitly incomplete and stopped on blockers.
+- There are no S1, S2, S3 or S4 reports in the design tree; the v0.2 evidence
+  is concentrated in S5, S5b-S5d, S6, S8b and the evidence directory.
+- `docs/design/mcp-clients.md` is named by the program design but does not
+  exist.
+- `docs/design/evidence/` is on the implementation branch only.
+- The design README still calls the corpus complete, and the program status
+  note still says S1 is the only implemented slice. Both are stale.
+- `docs/spec-drift.md` is pinned to old code revisions and does not describe
+  the S1-S9 changes.
+
+## Implementation progress
+
+The v0.1 transport line is complete against its design: T1-T12 and the staged
+reports through STAGE-7, with the operator packet capture for T5 recorded.
+
+The v0.2 implementation exists on `impl/a2a-v0.2-s8b`:
+
+- S1 through S9a are implemented, including the seven-tool MCP surface, the
+  L3 send and receive paths, the responder test slices, and D2.
+- S9b: A11 cases 1-22 pass as 155 separate fixtures, 0 FAIL, 0 BLOCKED.
+- A11 case 23: the five Go invariants pass.
+- A1-A10: 12 PASS, 0 FAIL; A4b is BLOCKED in the live runner because the
+  runner has no peer TLS key. The daemon half is covered by the named Go test
+  `TestIngressReplaySameWrapper`, which runs in the responder CI job.
+- Live smoke: one A1 on each of the two deployed responder nodes, with their
+  real brains, roster, guard and transport, both PASS.
+- The responder CI job is green on the branch. The v0.2 tree has not passed
+  the full gate and has not been merged or deployed.
+
+## Gate position
+
+The gate is not closed. The open items are:
+
+1. Q6: four mandatory clients, each with a full round trip. Strict evidence is
+   currently DSH only, so the gate count is 1 of 4. Claude Code is recorded as a
+   vendor pull-only boundary; Grok is downgraded; the Hermes last-mile injection
+   is not the same as an MCP client round trip.
+2. A4b has a Go-test acceptance path, but the design's live A1-A11 gate item
+   still records BLOCKED. This needs an explicit Captain ruling or an ingress
+   replay hook.
+3. The 48-hour soak has not run.
+4. The five negative tests have not run.
+5. Captain's written approval is absent.
+
+## Percentages
+
+These are engineering estimates, not a claim that the gate is passed.
+
+- Design corpus present: about 85 percent. The core design and D2 record are
+  there; the missing stage, batch and slice reports are the rest.
+- v0.2 code and bench: about 85-90 percent. All named slices are implemented
+  and the A11 and A1-A10 evidence is strong.
+- Acceptance gate: about 50-60 percent. Q6, A4b, soak, negative tests and
+  approval remain.
+- Production deployment of v0.2: 0 percent. The 3B freeze has not been lifted.
+- Overall, treating code, gate and deployment separately: about 65-70 percent.
+
+## Next actions
+
+1. Create an integration branch from `main`, merge `impl/a2a-v0.2-s8b` into it,
+   and resolve the last-mile and program-document split before any merge to
+   `main`.
+2. Close Q6 with real client evidence, or record a Captain-approved scope
+   change per client.
+3. Decide A4b: accept the named Go test as the gate evidence, or add the
+   ingress replay hook and rerun the live case.
+4. Run the 48-hour soak and the five negative tests.
+5. Backfill the missing stage, batch and slice reports, move the evidence into
+   the design tree, and update the design README and program status.
+6. Keep the public tree English-only and free of cluster identifiers; the S5d
+   `check_english.py` gate is the model, but it must be ported after the
+   remaining live acknowledgement literals are accounted for.
