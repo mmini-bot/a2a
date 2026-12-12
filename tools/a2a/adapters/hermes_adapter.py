@@ -36,6 +36,8 @@ DEFAULT_GUARD = "python3 " + os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "memory", "a2a_mem.py")
 )
 PEER_WINDOW_SECONDS = 60 * 60
+# Upper bound on remembered reply links, so a long watch run stays bounded.
+SEEN_LIMIT = 2000
 TEXT_KINDS = ("msg.text", "text")
 NOT_FOUND = ("", "not_found", "notfound", "missing", "none", "unknown")
 
@@ -142,6 +144,10 @@ class Adapter:
         rows = [row for row in self.inbox(all_rows=True) if self.msg_id(row)]
         for row in rows:
             self.seen[self.msg_id(row)] = self.parent(row)
+        # Bounded memory: a long watch run must not grow the link map forever.
+        if len(self.seen) > SEEN_LIMIT:
+            for stale in list(self.seen)[: len(self.seen) - SEEN_LIMIT]:
+                self.seen.pop(stale, None)
         return rows
 
     @staticmethod
@@ -360,6 +366,9 @@ class Adapter:
             print(f"processed {msg_id} from {sender}", file=sys.stderr)
         except Exception:
             # A failed handoff must be visible, but never carries raw error text.
+            # When the failure is a claim mismatch the row belongs to another
+            # consumer; completing it would overwrite their outcome, so the write
+            # simply fails and is dropped here on purpose.
             try:
                 self.complete(msg_id, "failed", "adapter_error")
             except Exception:
@@ -431,8 +440,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="guard helper; a missing or failing helper denies (fail closed)")
     parser.add_argument("--db", default=os.environ.get("A2A_DB"),
                         help="database path passed to the guard helper")
+    # In-memory only: the window resets when the process restarts. Cross-run
+    # limiting is the guard helper's job, not this counter's.
     parser.add_argument("--peer-cap", type=int, default=20,
-                        help="max replies per peer per 60 minutes")
+                        help="max replies per peer per 60 minutes (in-memory, resets on restart)")
     parser.add_argument("--max-depth", type=int, default=3,
                         help="max in_reply_to thread depth that is answered")
     parser.add_argument("--dry-run", action="store_true")

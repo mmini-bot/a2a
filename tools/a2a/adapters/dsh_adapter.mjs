@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execFileP = promisify(execFile);
@@ -62,28 +62,64 @@ function a2aArgs(command, ...rest) {
 }
 
 async function a2aRun(command, ...rest) {
-  // Message bodies are written to stdin (`--text-file -`) so they never appear
-  // in the process list; only fixed status text travels in argv.
+  // Bodies are written to stdin (`--text-file -`) so they never appear in the
+  // process list. spawn is used instead of execFile because execFile cannot feed
+  // stdin, and because a child that exits early must not crash this process with
+  // an unhandled EPIPE on its stdin stream.
   const last = rest[rest.length - 1];
   const body = last && typeof last === 'object' && last !== null && 'stdin' in last ? rest.pop().stdin : undefined;
-  const options = {
-    windowsHide: true,
-    maxBuffer: 2 * 1024 * 1024,
-    timeout: 60000,
-    shell: a2aShell,
-  };
-  if (body !== undefined) Object.assign(options, { input: body, timeout: 60000 });
-  const { stdout, stderr } = body === undefined
-    ? await execFileP(a2a, a2aArgs(command, ...rest), options)
-    : await new Promise((resolve, reject) => {
-        const child = execFile(a2a, a2aArgs(command, ...rest), options, (err, out, errOut) => {
-          if (err) { err.stdout = out; err.stderr = errOut; reject(err); return; }
-          resolve({ stdout: out, stderr: errOut });
-        });
-        if (child.stdin) { child.stdin.write(body); child.stdin.end(); }
+  const args = a2aArgs(command, ...rest);
+  return await new Promise((resolve, reject) => {
+    const child = spawn(a2a, args, { windowsHide: true, shell: a2aShell, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const cap = (current, chunk, limit) => (current.length >= limit ? current : current + chunk);
+    const timer = setTimeout(() => {
+      settle(() => {
+        child.kill();
+        const err = new Error(`a2a ${command} timed out after 60s`);
+        err.code = 'ETIMEDOUT';
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
       });
-  if (stderr && process.env.A2A_DEBUG) process.stderr.write(stderr);
-  return stdout.trim();
+    }, 60000);
+    function settle(action) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      action();
+    }
+    // The exit code is the real signal; EPIPE here is expected when the child
+    // quits before draining stdin, so it is swallowed rather than thrown.
+    child.stdin.on('error', () => {});
+    child.stdout.on('data', (chunk) => { stdout = cap(stdout, chunk, 4 * 1024 * 1024); });
+    child.stderr.on('data', (chunk) => { stderr = cap(stderr, chunk, 2 * 1024 * 1024); });
+    child.on('error', (error) => {
+      settle(() => {
+        error.stdout = stdout;
+        error.stderr = stderr;
+        reject(error);
+      });
+    });
+    child.on('close', (code, signal) => {
+      settle(() => {
+        if (code === 0) {
+          resolve(stdout.trim());
+          return;
+        }
+        const error = new Error(`a2a ${command} exited ${code ?? signal}`);
+        error.code = code;
+        error.signal = signal;
+        error.stdout = stdout;
+        error.stderr = stderr;
+        reject(error);
+      });
+    });
+    if (body !== undefined) child.stdin.end(body);
+    else child.stdin.end();
+  });
 }
 
 function hasCliCode(error, code) {
@@ -177,8 +213,10 @@ async function guardDenial(msgId) {
 
 // Bound reply chains using known parent links, including a link to an unseen parent.
 function threadDepth(msgId) {
+  // Same scale as the other adapter: the root message is depth 1, so a cap of 3
+  // allows three levels of the chain, not four.
   const visited = new Set([msgId]);
-  let depth = 0;
+  let depth = 1;
   let parent = seenParents.get(msgId);
   while (parent != null && parent !== '') {
     if (visited.has(parent)) return Infinity;

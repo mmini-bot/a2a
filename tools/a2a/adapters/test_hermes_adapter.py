@@ -74,6 +74,22 @@ class DepthTests(unittest.TestCase):
         self.assertGreater(self.adapter.depth(row(in_reply_to="m-2")), 3)
 
 
+class DepthCapBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        self.adapter = adapter_mod.Adapter(make_args(max_depth=3))
+
+    def test_at_the_cap_is_allowed(self):
+        # root (m-2) -> m-1 -> m-0 is depth 3, which the cap of 3 allows.
+        self.adapter.seen = {"m-2": "m-1", "m-1": "m-0", "m-0": ""}
+        self.assertEqual(self.adapter.depth(row(msg_id="m-0")), 1)
+        self.adapter.seen = {"m-1": "m-0", "m-0": ""}
+        self.assertEqual(self.adapter.depth(row(msg_id="m-2", in_reply_to="m-1")), 3)
+
+    def test_over_the_cap_is_refused(self):
+        self.adapter.seen = {"m-1": "m-0", "m-0": "m-r", "m-r": ""}
+        self.assertGreater(self.adapter.depth(row(msg_id="m-3", in_reply_to="m-1")), 3)
+
+
 class PeerCapTests(unittest.TestCase):
     def setUp(self):
         self.adapter = adapter_mod.Adapter(make_args(peer_cap=2))
