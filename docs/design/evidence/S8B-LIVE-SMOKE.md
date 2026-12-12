@@ -7,8 +7,8 @@ Two nodes, one A1 each, run after the bench (2026-12-07T02:58-03:00+0800):
 
 | role | node | agent | responder host | responder source |
 |---|---|---|---|---|
-| sender A | mmega (172.200.50.7) | human `mark` | mmega | `/Users/mmega/a2a-responder` (LaunchAgent `com.a2a.responder`) |
-| sender B | mmini2 (172.200.50.6) | human `mark` | mmini2 | `/Users/mmini2/a2a-responder` (LaunchAgent `com.a2a.responder`) |
+| sender A | mmega (<SOAK_HOST>) | human `mark` | mmega | `<USER_HOME>/a2a-responder` (LaunchAgent `com.a2a.responder`) |
+| sender B | mmini2 (<SOAK_HOST>) | human `mark` | mmini2 | `<USER_HOME>/a2a-responder` (LaunchAgent `com.a2a.responder`) |
 
 The message is synthetic (a per-run token plus a question with a computable
 answer, `17*23`), the thread is throwaway, and no responder configuration was
@@ -58,7 +58,7 @@ answer_text        "S8B-MMINI2-C9E8AC — 391"
 verdict            PASS
 ```
 
-Receiver journal (mmini2, `/Users/mmini2/a2a-responder/state/journal.db`):
+Receiver journal (mmini2, `<USER_HOME>/a2a-responder/state/journal.db`):
 
 ```
 01a24cb9-a8f5-7144-86bc-aca56ebd6453|COMPLETED|done|

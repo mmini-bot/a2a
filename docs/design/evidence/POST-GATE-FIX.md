@@ -29,5 +29,5 @@ re-ran after that change: 155 PASS, 0 FAIL, 0 BLOCKED. The responder suite is
 75 tests, OK.
 
 The design-host 24-hour transport soak is now running (20 sends over 24 hours,
-health sampled every five minutes). Its records are in `/Users/mmini2/a2a-soak`
+health sampled every five minutes). Its records are in `<USER_HOME>/a2a-soak`
 on the design host; the separate silent watchdog reads them.

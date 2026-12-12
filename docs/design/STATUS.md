@@ -1,6 +1,6 @@
 # A2A status and design coverage
 
-Date: 2026-12-10. This is a status note, not a design revision and not a
+Date: 2026-12-13. This is a status note, not a design revision and not a
 release statement.
 
 **Gate:** the v0.2 gate is **approved** on 2026-12-10. See
@@ -8,19 +8,26 @@ release statement.
 frozen until the post-gate design-host and captain-host soaks finish and a
 separate unfreeze decision is made.
 
+**Integration:** on 2026-12-13 `integration/v0.2-gate` was fast-forwarded into
+`main` (70 commits, no conflicts), so `main` now carries the gate
+implementation and its evidence. The 3B freeze and the rollout decision are
+unchanged by that merge.
+
 ## Where the design lives
 
 - `design/a2a-program-v0.1` is the canonical v0.2 design branch. It carries the
   program design (revision 20), the D2 addendum and decision papers, the review
   and disposition records, and the v0.1 design corpus.
 - `main` carries the public v0.1 design snapshot, the last-mile note for the
-  Hermes and DSH adapters, and the public repository documentation.
-- `impl/a2a-v0.2-s8b` carries the v0.2 implementation, the D2 implementation,
-  and the S8b evidence. It is not merged into `main` and is not deployed.
+  Hermes and DSH adapters, the v0.2 gate implementation with its evidence
+  (merged from `integration/v0.2-gate` on 2026-12-13), and the public
+  repository documentation.
+- `impl/a2a-v0.2-s8b` carries the original v0.2 implementation, the D2
+  implementation, and the S8b evidence. Its content reached `main` through
+  `integration/v0.2-gate`.
 
-The three trees are not one tree. In particular, the v0.2 program documents are
-not on `main`, the last-mile note is not on the design branch, and the S8b
-evidence exists only on the implementation branch.
+The trees are still not identical. The v0.2 program documents remain on the
+design branch, and the design branch does not carry the last-mile note.
 
 ## Design coverage
 
@@ -73,8 +80,9 @@ The v0.2 implementation exists on `impl/a2a-v0.2-s8b`:
   to the daemon; it then passed. See `evidence/A1-A10-INTEGRATION.md`.
 - Live smoke: one A1 on each of the two deployed responder nodes, with their
   real brains, roster, guard and transport, both PASS.
-- The responder CI job is green on the branch. The v0.2 tree has not passed
-  the full gate and has not been merged or deployed.
+- The responder CI job is green on `integration/v0.2-gate`. That branch was
+  fast-forwarded into `main` on 2026-12-13 and is the alignment baseline for
+  the cluster binary rollout (see Deployment).
 
 ## Gate position
 
@@ -102,8 +110,19 @@ These are engineering estimates, not a claim that the gate is passed.
   and the A11 and A1-A10 evidence is strong.
 - Acceptance gate: about 50-60 percent. Q6, A4b, soak, negative tests and
   approval remain.
-- Production deployment of v0.2: 0 percent. The 3B freeze has not been lifted.
+- Production deployment of the gate implementation: partial. It runs on the
+  nodes listed under Deployment; 3B is still frozen and unshipped.
 - Overall, treating code, gate and deployment separately: about 65-70 percent.
+
+## Deployment
+
+The gate implementation runs on these nodes as of 2026-12-13: mmini (captain),
+mmini2 (mate), mmega (keeper), mintcontrol (bosun), plus daemons without a
+resident responder on mintcontrolbkp, grok, cage, legion, nuc5, xgody and nuc10.
+
+Binary provenance is uneven: only mmini, mmini2, mmega and mintcontrol report a
+commit; the other nodes report none. The alignment rollout rebuilds every node
+from the `main` head and is tracked in the cluster ticket ARCH-376.
 
 ## Next actions
 

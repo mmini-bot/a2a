@@ -107,7 +107,7 @@ while `inspect.getsource` shows the new file. That produced a false red during
 this slice (record appeared to run before `has`). Clearing the cache entry and
 re-running was the test: the tree is green. Reviewers editing this file in place
 should clear
-`~/Library/Caches/com.apple.python/Users/mmini2/work/a2a-s1/tools/responder/`
+`~/Library/Caches/com.apple.python/<USER_HOME>/work/a2a-s1/tools/responder/`
 before trusting a red.
 
 ## 7. Scope
