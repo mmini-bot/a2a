@@ -273,6 +273,52 @@ unrecognised value - including a malformed `custom:` - is refused with
 nobody can extend gets bypassed by miscategorising a request as `read`, which is
 the one outcome a policy is meant to prevent.
 
+
+**The holder's policy file.** Section 7 says the local policy is evaluated first. Its
+shape is part of the contract, because two implementations of the same fleet must read the
+same decisions out of the same file:
+
+```json
+{
+  "v": 1,
+  "datasets": {
+    "<dataset name>": {
+      "default": "refuse",
+      "rules": [
+        {"role": "steward", "purpose": ["read", "export"], "decision": "grant"},
+        {"role": "worker",  "purpose": ["read"],           "decision": "escalate"},
+        {"agent": "node-b/helper", "purpose": ["debug"],   "decision": "grant",
+         "max_window_s": 3600, "max_rows": 100}
+      ]
+    }
+  }
+}
+```
+
+- **First match wins**, in file order, and no later rule can widen an earlier one. Order
+  dependence is deliberate: "most specific wins" invites two rules of equal specificity,
+  and a policy whose answer depends on tie-breaking is not a policy.
+- **`default`** applies when nothing matches, and MUST be written; a dataset entry without
+  it is a bad policy file and the holder refuses every request for that dataset rather than
+  guessing. `default: "grant"` is legal and is a decision the operator takes knowingly.
+- **Matching keys**: `role` (a roster role), `agent` (`node/agent`), `dataset`. A rule with
+  no key matches nothing - it is written as a mistake and is refused at load.
+- **`decision`** is `grant`, `refuse` or `escalate`. Anything else is a bad policy file.
+- **`purpose`** is a list from section 7's vocabulary, or `["*"]` for any. There is no
+  implicit wildcard: a rule that omits `purpose` matches no request.
+- **Caps** (`max_window_s`, `max_rows`, `max_blobs`) narrow what a `grant` may authorize. A
+  request asking beyond a cap is escalated, never silently truncated: a truncated grant
+  hands over a smaller answer that looks like the whole one.
+- **The file is not signed by the protocol.** It is local configuration, owned by the
+  holder's operator. It is read at start-up and on change; a malformed file disables grants
+  for that node (fail closed) and is reported by `a2a doctor`.
+
+**What the policy does not decide.** It answers "may this role, for this dataset, for this
+purpose, be granted". It does not decide clearance (`delegation.Ledger` takes the data label
+and the worker's clearance as arguments and refuses when either is unknown), does not move
+data, and does not know whether a grant was already redeemed - that is the ledger's
+business. Keeping those apart is why a policy bug cannot silently widen a live grant.
+
 **Case A: the responder holds the data.**
 1. The holder decides on its own, from the requester's role, the dataset and
    the stated purpose: `grant`, `refuse` or `escalate` (to the human
