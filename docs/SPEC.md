@@ -398,6 +398,150 @@ Only for a host where a service genuinely cannot be installed:
   scheduler interval of latency.
 - Nothing in sections 1 to 10 depends on this mode.
 
+## Appendix B. Wire format
+
+Normative. Sections 1 to 9 define behaviour; this appendix defines the bytes. Two
+implementations that satisfy sections 1 to 9 and disagree here do not interoperate, and the
+symptom is usually "the signature does not verify" - a message that points at nothing.
+Everything below is stated as the reference implementation does it, and is checked against
+it.
+
+### B.1 Encoding
+
+| Value | Form |
+|---|---|
+| Ed25519 public key | `ed25519:` then lowercase hex of the 32 raw bytes |
+| X25519 public key | `x25519:` then lowercase hex of the 32 raw bytes |
+| SHA-256 digest | `sha256:` then lowercase hex of all 32 bytes |
+| Key id (fingerprint) | `sha256:` then lowercase hex of the **first 16 bytes** of SHA-256 over the raw public key (32 hex characters) |
+| Certificate pin | `sha256:` then lowercase hex of all 32 bytes of SHA-256 over `RawSubjectPublicKeyInfo` |
+| Signature | standard base64 with padding |
+| Nonce | lowercase hex of 16 random bytes (32 characters) |
+| Timestamp | RFC 3339 UTC with exactly three fractional digits: `2026-12-13T12:10:09.118Z` |
+
+Every JSON document that is hashed or signed is encoded with RFC 8785 (JCS). Member names are
+compared exactly: a document that repeats a member, or spells one in a different case, is
+refused rather than decoded leniently (section 5 says why that matters).
+
+### B.2 A2A-Auth
+
+One header on every peer request and every peer response:
+
+```
+A2A-Auth: node=<node id>; key=<signing key>; ts=<timestamp>; nonce=<nonce>; body=<digest>; target=<node id>[; req=<nonce>][; sel=<selector>]; sig=<signature>
+```
+
+- `node` is the sender's node id. `key` is the sender's signing public key in full
+  (`ed25519:<hex>`), not a key id.
+- `target` is the node id the message is addressed to. A receiver refuses a header whose
+  `target` is not itself.
+- `body` is `sha256:<hex>` over the request body; an empty body hashes the empty string.
+- `req` appears on responses only and carries the `nonce` of the request being answered.
+- `sel` is the selector string of B.2.2, empty when the request has none.
+- A reader splits the value on `;` and then each part on its first `=`. A missing required
+  member is an error, not a default.
+
+#### B.2.1 Signing input
+
+The signature covers twelve lines joined by a single `
+`, with no trailing newline. All
+twelve are always present; `req` and `sel` contribute an empty line when unused.
+
+```
+a2a-auth-v1
+<kind>
+<method>
+<path>
+<node>
+<key>
+<ts>
+<nonce>
+<body>
+<target>
+<req>
+<sel>
+```
+
+- `kind` is `req` for a request and `resp` for a response.
+- `method` is the HTTP method, uppercase: `GET`, `POST`, `PUT`.
+- `path` is the URL path only, **without** the query string - `/v1/blob/abc`, never
+  `/v1/blob/abc?offset=0`. Anything the query carries is bound through `sel` instead, so a
+  captured request whose offset was edited fails.
+
+#### B.2.2 Selector
+
+`sel` binds values that change what the server does but do not appear in the path: a session
+id, a resume offset, a byte range. It is built from ordered name/value pairs joined by `|`,
+each pair written `name=value`:
+
+```
+offset=1048576|session=5f3c9d...
+```
+
+A request with no such values signs the empty string. The receiver rebuilds the selector from
+the request it actually received and refuses the header if the two differ.
+
+### B.3 Roster document
+
+One JSON object. `schema` is always `1`. `roster_v` is absent or `1` for a v1 document, and
+`2` for a v2 document; a v2 document carries no `sig` member.
+
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `schema` | integer | yes | always `1` |
+| `roster_v` | integer | v2 only | `2`; absent means v1 |
+| `seq` | integer | yes | 1 on the first roster, otherwise previous `seq` + 1 |
+| `prev` | string | yes | see B.4; empty string on the first roster |
+| `issued_at` | timestamp | yes | when this version was signed |
+| `epoch` | integer | no | absent is 0; a recovery roster raises it |
+| `recovery` | boolean | no | absent is false |
+| `humans` | array of Human | no | |
+| `nodes` | array of Node | yes | sorted by `id` ascending |
+| `limits` | object | no | `sender_rps`, `sender_burst` |
+| `failover` | object | no | `signed_on`, `captain_last_seen`, `reason` |
+| `supersedes` | array of strings | no | both fork tips; v2 only |
+| `sig` | string | v1 only | the single coordinator signature |
+| `sigs` | array of Sig | v2 only | `{"key_id": <key id>, "sig": <signature>}`, sorted by `key_id` |
+
+`Node`:
+
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `id` | string | yes | the node id |
+| `role` | string | no | free text, never interpreted by the protocol |
+| `os` | string | no | free text |
+| `sign_key` | string | yes | `ed25519:<hex>` |
+| `enc_key` | string | yes | `x25519:<hex>` |
+| `tls_spki` | string | yes | the certificate pin (B.1) |
+| `listen` | array of strings | yes | `host:port`; an empty array means no listener |
+| `observers` | array of strings | no | |
+| `agents` | array of strings | no | the agent identities this node hosts |
+| `agent_keys` | object | no | agent name to `ed25519:<hex>` |
+
+`Human`: `id` (required), `display`, `home`, `sign_key`, all strings. `Limits`:
+`sender_rps`, `sender_burst`. `Failover`: `signed_on`, `captain_last_seen`, `reason`.
+`Sig`: `key_id`, `sig`.
+
+**Derived while signing, and therefore inside the signature.** The signer MUST sort `nodes`
+by `id` ascending and MUST write `listen` as `[]` - not `null`, not omitted - for a node with
+no listener. A verifier compares bytes: a document differing only in those two respects is a
+different document and will not verify.
+
+### B.4 Roster signing and chaining
+
+- **What a signature covers**: the document encoded with JCS, with the members `sig` and
+  `sigs` removed. Nothing else is removed - a signature never covers a signature.
+- **`prev`**: `sha256:<hex>` over the JCS encoding of the previous version **with `sig` and
+  `sigs` removed**, which is the same byte string that version's own signatures covered. It
+  is not a hash of the previous file as stored on disk: indentation and member order do not
+  enter it. On the first roster `prev` is the empty string.
+- **`seq`**: 1 on the first roster, otherwise the previous version's `seq` plus one.
+- **`issued_at`**: stamped when signing. It is signed, but section 2 is what defines how a
+  verifier may use it.
+- **Signature value**: Ed25519 over the byte string of the first bullet, encoded as in B.1.
+  A v2 roster carries one such signature per signing key in `sigs`; a v1 roster carries one
+  in `sig`.
+
 ## Superseded
 
 `DESIGN.md`, `DESIGN-v2.md` and `CONVERGENCE.md` are not part of this
