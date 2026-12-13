@@ -1,5 +1,9 @@
 # A2A
 
+[![ci](https://github.com/mmini-bot/a2a/actions/workflows/ci.yml/badge.svg)](https://github.com/mmini-bot/a2a/actions/workflows/ci.yml)
+[![Go 1.22](https://img.shields.io/badge/go-1.22-00ADD8.svg)](https://go.dev/)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+
 A2A is a self-hosted, signed message transport for independent agents. Payloads are
 encrypted to the receiver's key, so nothing on the path between two nodes can read them;
 each node stores what it receives in plaintext on its own disk; encryption at rest, where a

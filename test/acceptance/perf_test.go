@@ -78,6 +78,7 @@ func perfLatency(t *testing.T) []string {
 	text := strings.Repeat("x", 1024)
 
 	const rounds = 500
+	cpu0, rss0, resOK := perfSampleBoth(b)
 	samples := make([]time.Duration, 0, rounds)
 	for i := 0; i < rounds; i++ {
 		start := time.Now()
@@ -88,7 +89,7 @@ func perfLatency(t *testing.T) []string {
 			"ACCEPTED", "PROCESSED", "DONE")
 		samples = append(samples, time.Since(start))
 	}
-	return []string{
+	rows := []string{
 		"### S1 - single-message round trip (serial, 1 KiB, " + fmt.Sprint(rounds) + " messages)",
 		"",
 		"| metric | value |",
@@ -98,12 +99,21 @@ func perfLatency(t *testing.T) []string {
 		fmt.Sprintf("| p99 | %s |", perfPct(samples, 0.99)),
 		fmt.Sprintf("| max | %s |", perfPct(samples, 1.00)),
 		fmt.Sprintf("| throughput | %.1f msg/s |", float64(rounds)/perfSum(samples).Seconds()),
-		"",
+	}
+	if cpu1, rss1, ok := perfSampleBoth(b); resOK && ok {
+		delta := cpu1 - cpu0
+		rows = append(rows,
+			fmt.Sprintf("| CPU, both daemons | %.2f s |", delta),
+			fmt.Sprintf("| CPU per message | %.2f ms |", delta*1000/float64(rounds)),
+			fmt.Sprintf("| peak RSS | %d MiB / %d MiB |", rss0/1024, rss1/1024),
+		)
+	}
+	return append(rows, "",
 		"Serial: each round waits for the receiver's commit before the next send, so this is",
 		"latency, not capacity. Loopback: no real RTT, no packet loss, no TLS handshake per",
 		"message (the connection is reused).",
 		"",
-	}
+	)
 }
 
 // S3: blob transfer, which is what this fleet actually moves (snapshots, documents).
