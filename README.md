@@ -10,6 +10,10 @@ central relay in the middle.
 The normative contract is [`docs/SPEC.md`](docs/SPEC.md). Where this README and the
 specification disagree, the specification wins.
 
+Canonical source: [github.com/mmini-bot/a2a](https://github.com/mmini-bot/a2a).
+[gitee.com/mmini/a2a](https://gitee.com/mmini/a2a) is a read-only mirror; issues and
+pull requests belong on GitHub.
+
 ## Why A2A
 
 An agent that works alone is not the same as agents that work together. The hard part
