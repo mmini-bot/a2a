@@ -1,0 +1,359 @@
+//go:build !windows
+
+package acceptance
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Performance scenarios (ARCH-380). They are opt-in and slow, so a default
+// `go test ./...` never runs them:
+//
+//	A2A_PERF=1 go test ./test/acceptance -run TestPerformance -v -timeout 90m
+//	A2A_PERF_SCENARIOS=S1,S3    # subset
+//	A2A_PERF_OUT=report.md      # also write the table to a file
+//
+// A2A_BENCH is already taken: it selects a multi-host driver that is not built
+// yet, and setting it makes NewLocalBench fail on purpose.
+//
+// What these measure is the daemon, not the CLI: every call goes to the local
+// API over a keep-alive connection, so process start-up is not in the numbers.
+// Rounds are serial for latency and concurrent for throughput, and every
+// scenario states which one it is.
+const perfEnv = "A2A_PERF"
+
+func TestPerformance(t *testing.T) {
+	if os.Getenv(perfEnv) == "" {
+		t.Skipf("set %s=1 to run the performance scenarios; they start real daemons and take minutes", perfEnv)
+	}
+	want := map[string]bool{}
+	for _, s := range strings.Split(os.Getenv("A2A_PERF_SCENARIOS"), ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			want[s] = true
+		}
+	}
+	run := func(name string) bool { return len(want) == 0 || want[name] }
+
+	var blocks []string
+	if run("S1") {
+		blocks = append(blocks, perfLatency(t)...)
+	}
+	if run("S3") {
+		blocks = append(blocks, perfBlob(t)...)
+	}
+	if run("S5") {
+		blocks = append(blocks, perfBacklog(t)...)
+	}
+
+	report := strings.Join(blocks, "\n")
+	t.Logf("\n%s", report)
+	if p := os.Getenv("A2A_PERF_OUT"); p != "" {
+		if err := os.WriteFile(p, []byte(report+"\n"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+}
+
+// S1: one message at a time, send until the receiver has committed it. This is
+// the number an agent feels when it waits for an answer.
+func perfLatency(t *testing.T) []string {
+	t.Helper()
+	b := NewLocalBench(t, PairOptions{})
+	defer b.A.KillDaemon()
+	defer b.B.KillDaemon()
+	b.WaitReady()
+
+	c := &http.Client{Timeout: 60 * time.Second}
+	tokA := perfToken(t, b.A.Dir)
+	text := strings.Repeat("x", 1024)
+
+	const rounds = 500
+	samples := make([]time.Duration, 0, rounds)
+	for i := 0; i < rounds; i++ {
+		start := time.Now()
+		id := perfSend(t, c, b.A.API, tokA, map[string]any{
+			"to": "b", "kind": "msg.text", "text": text,
+		})
+		perfWaitState(t, c, b.A.API, tokA, id, 60*time.Second,
+			"ACCEPTED", "PROCESSED", "DONE")
+		samples = append(samples, time.Since(start))
+	}
+	return []string{
+		"### S1 - single-message round trip (serial, 1 KiB, " + fmt.Sprint(rounds) + " messages)",
+		"",
+		"| metric | value |",
+		"|---|---|",
+		fmt.Sprintf("| p50 | %s |", perfPct(samples, 0.50)),
+		fmt.Sprintf("| p95 | %s |", perfPct(samples, 0.95)),
+		fmt.Sprintf("| p99 | %s |", perfPct(samples, 0.99)),
+		fmt.Sprintf("| max | %s |", perfPct(samples, 1.00)),
+		fmt.Sprintf("| throughput | %.1f msg/s |", float64(rounds)/perfSum(samples).Seconds()),
+		"",
+		"Serial: each round waits for the receiver's commit before the next send, so this is",
+		"latency, not capacity. Loopback: no real RTT, no packet loss, no TLS handshake per",
+		"message (the connection is reused).",
+		"",
+	}
+}
+
+// S3: blob transfer, which is what this fleet actually moves (snapshots, documents).
+// The clock runs until the receiver reports the blob AVAILABLE, i.e. until every
+// chunk has arrived and the SHA-256 matched.
+func perfBlob(t *testing.T) []string {
+	t.Helper()
+	sizes := []struct {
+		name string
+		mb   int
+	}{
+		{"1 MiB", 1},
+		{"10 MiB", 10},
+		{"100 MiB", 100},
+	}
+	lines := []string{
+		"### S3 - blob transfer (one peer, one message at a time)",
+		"",
+		"| size | elapsed | MiB/s |",
+		"|---|---|---|",
+	}
+	for _, s := range sizes {
+		b := NewLocalBench(t, PairOptions{})
+		b.WaitReady()
+		c := &http.Client{Timeout: 30 * time.Minute}
+		tokA, tokB := perfToken(t, b.A.Dir), perfToken(t, b.B.Dir)
+
+		src := filepath.Join(b.Dir, fmt.Sprintf("blob-%d.bin", s.mb))
+		if err := perfWriteFile(t, src, s.mb<<20); err != nil {
+			t.Fatalf("write %s: %v", src, err)
+		}
+
+		start := time.Now()
+		id := perfSend(t, c, b.A.API, tokA, map[string]any{
+			"to": "b", "kind": "file", "attach": src,
+		})
+		perfWaitInboxState(t, c, b.B.API, tokB, id, 30*time.Minute, "AVAILABLE")
+		elapsed := time.Since(start)
+
+		lines = append(lines, fmt.Sprintf("| %s | %s | %.1f |",
+			s.name, elapsed.Round(time.Millisecond), float64(s.mb)/elapsed.Seconds()))
+
+		b.A.KillDaemon()
+		b.B.KillDaemon()
+	}
+	return append(lines, "",
+		"\"AVAILABLE\" is the receiver's own statement that every chunk arrived and the whole",
+		"blob hashed to the name it was sent under, so this is the end of the transfer, not",
+		"the first byte.",
+		"")
+}
+
+// S5: a peer goes away, messages pile up, the peer comes back. This is the
+// question an operator asks after an outage: how long until we are current.
+func perfBacklog(t *testing.T) []string {
+	t.Helper()
+	b := NewLocalBench(t, PairOptions{})
+	defer b.A.KillDaemon()
+	b.WaitReady()
+
+	c := &http.Client{Timeout: 120 * time.Second}
+	tokA := perfToken(t, b.A.Dir)
+	text := strings.Repeat("y", 1024)
+
+	// B is gone, so A cannot deliver and holds the messages.
+	b.B.KillDaemon()
+	time.Sleep(2 * time.Second)
+
+	const n = 200
+	ids := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		ids = append(ids, perfSend(t, c, b.A.API, tokA, map[string]any{
+			"to": "b", "kind": "msg.text", "text": text,
+		}))
+	}
+
+	// Let A notice that B is unreachable, so the backlog is real and not just a
+	// queue that has not been tried yet.
+	time.Sleep(3 * time.Second)
+
+	start := time.Now()
+	b.B.StartDaemon()
+	b.WaitReady()
+	deadline := time.Now().Add(10 * time.Minute)
+	for time.Now().Before(deadline) {
+		pending := 0
+		for _, id := range ids {
+			if st := perfState(t, c, b.A.API, tokA, id); st != "ACCEPTED" && st != "PROCESSED" && st != "DONE" {
+				pending++
+			}
+		}
+		if pending == 0 {
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	elapsed := time.Since(start)
+	return []string{
+		fmt.Sprintf("### S5 - %d messages queued while the peer was down", n),
+		"",
+		"| metric | value |",
+		"|---|---|",
+		fmt.Sprintf("| drain time after the peer returned | %s |", elapsed.Round(time.Millisecond)),
+		fmt.Sprintf("| rate | %.1f msg/s |", float64(n)/elapsed.Seconds()),
+		"",
+		"The drain is capped by the protocol's own limits (4 outbound sessions, batch caps),",
+		"so this number is a property of the design as much as of the machine.",
+		"",
+	}
+}
+
+// --- helpers -------------------------------------------------------------
+
+func perfToken(t *testing.T, dataDir string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dataDir, "run", "api.token"))
+	if err != nil {
+		t.Fatalf("read bearer in %s: %v", dataDir, err)
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func perfDo(t *testing.T, c *http.Client, method, url, tok string, body any, out any) int {
+	t.Helper()
+	var rdr io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		rdr = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, url, rdr)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, url, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if out != nil && len(raw) > 0 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			t.Fatalf("%s %s: decode %q: %v", method, url, raw, err)
+		}
+	}
+	return resp.StatusCode
+}
+
+func perfSend(t *testing.T, c *http.Client, api, tok string, req map[string]any) string {
+	t.Helper()
+	var resp struct {
+		MsgID string `json:"msg_id"`
+	}
+	code := perfDo(t, c, "POST", "http://"+api+"/local/v1/send", tok, req, &resp)
+	if code != http.StatusOK || resp.MsgID == "" {
+		t.Fatalf("send returned %d with msg_id %q", code, resp.MsgID)
+	}
+	return resp.MsgID
+}
+
+func perfState(t *testing.T, c *http.Client, api, tok, id string) string {
+	t.Helper()
+	var st struct {
+		State string `json:"state"`
+	}
+	code := perfDo(t, c, "GET", "http://"+api+"/local/v1/status?msg_id="+id, tok, nil, &st)
+	if code != http.StatusOK {
+		return fmt.Sprintf("HTTP%d", code)
+	}
+	return st.State
+}
+
+func perfWaitState(t *testing.T, c *http.Client, api, tok, id string, timeout time.Duration, states ...string) {
+	t.Helper()
+	want := map[string]bool{}
+	for _, s := range states {
+		want[s] = true
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if st := perfState(t, c, api, tok, id); want[st] {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("message %s did not reach %v within %s (last: %s)", id, states, timeout, perfState(t, c, api, tok, id))
+}
+
+func perfWaitInboxState(t *testing.T, c *http.Client, api, tok, id string, timeout time.Duration, want string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		var inbox []struct {
+			MsgID string `json:"msg_id"`
+			State string `json:"state"`
+		}
+		perfDo(t, c, "GET", "http://"+api+"/local/v1/inbox", tok, nil, &inbox)
+		for _, m := range inbox {
+			if m.MsgID == id && m.State == want {
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("message %s never reached %s on the receiver within %s", id, want, timeout)
+}
+
+func perfWriteFile(t *testing.T, path string, size int) error {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	// A repeating pattern: the store is content-addressed, so the bytes only need
+	// to be a size. Random data would cost more than the transfer being measured.
+	block := bytes.Repeat([]byte("a2a-perf"), 1<<17) // 1 MiB
+	for written := 0; written < size; {
+		n := len(block)
+		if size-written < n {
+			n = size - written
+		}
+		if _, err := f.Write(block[:n]); err != nil {
+			return err
+		}
+		written += n
+	}
+	return f.Sync()
+}
+
+func perfPct(s []time.Duration, p float64) time.Duration {
+	if len(s) == 0 {
+		return 0
+	}
+	cp := append([]time.Duration(nil), s...)
+	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+	idx := int(p * float64(len(cp)-1))
+	return cp[idx].Round(time.Microsecond)
+}
+
+func perfSum(s []time.Duration) time.Duration {
+	var total time.Duration
+	for _, d := range s {
+		total += d
+	}
+	return total
+}
