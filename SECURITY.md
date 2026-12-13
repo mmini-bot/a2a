@@ -16,6 +16,10 @@ sensitive data in a report. Redact them and describe their shape instead.
 
 ## Threat model
 
+The full model - trust boundary, adversary classes, a threat matrix naming the defence, its
+residual risk and where it is tested, and what is explicitly out of scope - is in
+[`docs/threat-model.md`](docs/threat-model.md). What follows is the short version.
+
 A2A assumes that each host and its local operating-system account are trusted. It
 protects messages between hosts; it does not protect a host whose kernel, root account or
 agent runtime is already compromised.

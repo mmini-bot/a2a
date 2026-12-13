@@ -204,6 +204,8 @@ A2A has not been through an independent security audit. See
 - [`docs/SPEC.md`](docs/SPEC.md) — normative protocol and requirements.
 - [`docs/architecture.md`](docs/architecture.md) — how the implementation is built.
 - [`docs/operations.md`](docs/operations.md) — install, roster, service and repair.
+- [`docs/threat-model.md`](docs/threat-model.md) — trust boundary, adversary classes, and
+  what each defence does not cover.
 - [`docs/adapters.md`](docs/adapters.md) — adapter shapes and runtime notes.
 - [`docs/design`](docs/design) — the design record and review history.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — build, test and contribution rules.
