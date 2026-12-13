@@ -281,7 +281,11 @@ class Adapter:
         data_dir = self.args.data_dir or "."
         db = self.args.db or os.path.join(data_dir, "a2a.db")
         try:
-            helper = shlex.split(self.args.guard_cmd)
+            # On Windows the guard command carries backslashed paths; shlex's
+            # POSIX mode treats the backslash as an escape and mangles them, so
+            # the helper never starts and every message is denied as
+            # "could not evaluate". Use non-POSIX splitting there.
+            helper = shlex.split(self.args.guard_cmd, posix=(os.name != "nt"))
             proc = run(
                 helper + ["guard", "--msg-id", msg_id,
                           "--data-dir", data_dir, "--db", db],
