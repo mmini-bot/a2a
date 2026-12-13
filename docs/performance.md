@@ -33,18 +33,27 @@ committed it. This is what an agent feels while it waits for an answer.
 
 | metric | value |
 |---|---|
-| p50 | 72.0 ms |
-| p95 | 93.9 ms |
-| p99 | 115.9 ms |
-| max | 282.5 ms |
-| serial throughput | 13.3 msg/s |
+| p50 | 74.1 ms |
+| p95 | 94.1 ms |
+| p99 | 116.0 ms |
+| max | 241.0 ms |
+| serial throughput | 12.9 msg/s |
+| CPU, both daemons | 4.39 s for 500 messages |
+| CPU per message | 8.78 ms |
+| resident memory | 11 MiB at start, 18 MiB at the end |
 
-**Where the 72 ms goes.** Not the network: this is loopback, where a round trip is
-microseconds. The cost is durability. `send` writes the outbox row and fsyncs before it
-returns, and the receive path commits the envelope (fsync, then the receipt) before it
-answers `accepted`. Several synchronous flushes per message, on a virtual disk, is the
-whole number. That is the commit rule in SPEC 3 being paid for honestly: a message that was
-acked survives a power cut.
+**Where the 74 ms goes.** Not the network and not the CPU. This is loopback, where a round
+trip is microseconds, and the two daemons together burn 8.78 ms of CPU per message - about
+12% of the wall time. The remaining ~88% is spent waiting, and what it waits for is
+durability: `send` writes the outbox row and fsyncs before it returns, and the receive path
+commits the envelope (fsync, then the receipt) before it answers `accepted`. Several
+synchronous flushes per message, on a virtual disk, is the whole number. That is the commit
+rule in SPEC 3 being paid for honestly: a message that was acked survives a power cut.
+
+The CPU figure also says what the ceiling is not: at 8.78 ms of CPU per message the pair
+could push roughly 110 messages a second on one core if nothing blocked, against the 12.9
+measured serially. The gap is I/O, not compute - which is the useful thing to know before
+anyone optimises the wrong layer.
 
 The tail matters more than the median for an interactive agent: p99 is 116 ms and the worst
 of 500 was 283 ms, which is one slow flush, not a pattern.
@@ -113,7 +122,8 @@ by the protocol's own limits (at most 4 outbound sessions, batch caps of 256 env
   than a pending task.
 - **Single stream for blobs.** Concurrent blob transfers from several peers are not
   measured.
-- **No CPU or memory figures yet.** The scenarios record wall time, not resource use.
+- **CPU and memory are measured for S1 only.** S3 and S5 report wall time; their resource use
+  is not sampled yet.
 - **The virtual disk is the dominant term in S1.** On a machine with a faster fsync, the
   latency should drop; on a slower one it will rise. The number to carry away is that
   latency tracks durability, not the network.
