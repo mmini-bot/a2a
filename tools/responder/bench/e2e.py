@@ -168,7 +168,10 @@ class Live:
         for node, data in (("a", self.a), ("b", self.b)):
             log = open(self.root / (node + "-daemon.log"), "ab")
             env = dict(os.environ)
-            env["A2A_TEST_INGRESS_REPLAY"] = "1"
+            # The replay hook is compiled into the binary, not switched on by an
+            # environment variable: pass --binary / A2A_BIN pointing at a build
+            # made with `go build -tags a2atest`. A production binary has no
+            # such route at all, and replay_ingress fails loudly instead.
             # A6 sends an L3 reference to the receiver. The daemon validates the
             # purpose at ingress, so the bench's allow-list must be on the daemon
             # too, not only in the responder environment.
@@ -301,9 +304,9 @@ class Live:
     def replay_ingress(self, msg_id):
         """Replay the stored signed envelope at B's ingress test hook.
 
-        The hook is only registered when the daemon was started with
-        A2A_TEST_INGRESS_REPLAY=1. The body is the exact wrapper the A4b case
-        needs; no peer TLS key is involved.
+        The hook exists only in a binary built with `go build -tags a2atest`;
+        a production build has no such route. The body is the exact wrapper the
+        A4b case needs; no peer TLS key is involved.
         """
         outbox = self.a / "state" / "outbox" / (msg_id + ".json")
         if not outbox.is_file():

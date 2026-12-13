@@ -82,14 +82,9 @@ func (n *Node) bindLocalAPI() (net.Listener, *http.Server, error) {
 	mux.HandleFunc("GET /local/v1/agents", n.local(n.apiAgents))
 	mux.HandleFunc("POST /local/v1/agents/keygen", n.local(n.apiAgentKeygen))
 	mux.HandleFunc("GET /local/v1/doctor", n.local(n.apiDoctor))
-	// Test-only ingress replay. A4b needs the exact signed wrapper to arrive
-	// three times at the point where the daemon accepts it. The production
-	// listener authenticates the peer before this layer, so a live bench has no
-	// peer TLS key to replay. This route is absent unless the bench process sets
-	// A2A_TEST_INGRESS_REPLAY=1; it is not part of the operator surface.
-	if os.Getenv("A2A_TEST_INGRESS_REPLAY") == "1" {
-		mux.HandleFunc("POST /local/v1/test/ingress", n.local(n.apiTestIngress))
-	}
+	// The A4b bench's replay route is compiled in only for bench builds
+	// (-tags a2atest), never for a shipping binary; see test_ingress.go.
+	registerTestIngress(mux, n)
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
 	return ln, srv, nil
 }
@@ -151,34 +146,6 @@ func (n *Node) handRunDirToOperator() {
 		}
 	}
 	n.log.Info("run/ belongs to the account that owns the data directory", "uid", uid, "gid", gid)
-}
-
-// apiTestIngress is POST /local/v1/test/ingress: the A4b bench's replay of
-// one exact signed wrapper after peer authentication. The route exists only
-// when A2A_TEST_INGRESS_REPLAY=1 and is bound to loopback with the normal local
-// bearer; it is not a production operation.
-func (n *Node) apiTestIngress(r *http.Request) (any, error) {
-	var req struct {
-		From     string          `json:"from"`
-		Attempt  int             `json:"attempt"`
-		SentAt   string          `json:"sent_at"`
-		Envelope json.RawMessage `json:"envelope"`
-	}
-	dec := json.NewDecoder(io.LimitReader(r.Body, 8<<20))
-	if err := dec.Decode(&req); err != nil {
-		return nil, apiErr(localapi.CodeBadRequest, "invalid replay body: %v", err)
-	}
-	if req.From == "" || len(req.Envelope) == 0 {
-		return nil, apiErr(localapi.CodeBadRequest, "from and envelope are required")
-	}
-	if req.Attempt <= 0 {
-		req.Attempt = 1
-	}
-	if req.SentAt == "" {
-		req.SentAt = ids.Now()
-	}
-	w := envelope.Wrapper{Attempt: req.Attempt, SentAt: req.SentAt, Envelope: req.Envelope}
-	return n.acceptInbound(req.From, w, pathPushedByPeer), nil
 }
 
 // apiKeys is GET /local/v1/keys: the retained-key view.

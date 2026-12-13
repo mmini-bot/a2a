@@ -19,10 +19,13 @@ python3 -m bench.e2e --root "$ROOT" \
   --case A4b
 ```
 
-The harness set `A2A_TEST_INGRESS_REPLAY=1` for the bench daemons. The route
-`POST /local/v1/test/ingress` is absent unless that variable is set; it takes
-the stored envelope and hands it to `acceptInbound` as if the peer had passed
-authentication. It is a test hook, not a production receive path.
+The bench binary was built with `go build -tags a2atest`. The route
+`POST /local/v1/test/ingress` exists only in that build — `internal/daemon/test_ingress.go`
+carries the `a2atest` build tag and a shipping binary compiles the no-op in
+`test_ingress_off.go` instead, so there is no environment variable an operator
+could set to open it. The route takes the stored envelope and hands it to
+`acceptInbound` as if the peer had passed authentication. It is a test hook,
+not a production receive path.
 
 ## Result
 
