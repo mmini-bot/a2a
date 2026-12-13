@@ -439,7 +439,9 @@ A2A-Auth: node=<node id>; key=<signing key>; ts=<timestamp>; nonce=<nonce>; body
 - `req` appears on responses only and carries the `nonce` of the request being answered.
 - `sel` is the selector string of B.2.2, empty when the request has none.
 - A reader splits the value on `;` and then each part on its first `=`. A missing required
-  member is an error, not a default.
+  member is an error, not a default. An unrecognised member is ignored rather than refused:
+  this header is extensible, and a member added later must not break a node that predates it.
+  Whitespace around a member name is not significant.
 
 #### B.2.1 Signing input
 
