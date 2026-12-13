@@ -1,0 +1,7 @@
+# The specification is the contract, and the architecture record explains why it
+# says what it says. A change to either one changes what every implementer must
+# build, so both need the maintainer's review before they land.
+/docs/SPEC.md           @mmini-bot
+/docs/architecture.md   @mmini-bot
+/docs/operations.md     @mmini-bot
+/.github/workflows/     @mmini-bot

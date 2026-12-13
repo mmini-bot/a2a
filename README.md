@@ -37,6 +37,25 @@ queue waiting for a third party to forward it.
 **A2A is a transport, not a chat product.** It does not decide what an agent should say.
 An adapter on each runtime turns inbox messages into work and answers back into messages.
 
+## When not to use this
+
+A2A needs at least one direction between two nodes to be reachable: a listening
+address you control, a port forward, or a tunnel. Two classes of deployment are
+out of scope today, and configuration does not change that:
+
+- **Serverless and egress-only platforms.** Lambda, Cloud Run, Fly Machines and
+  ordinary Kubernetes pods have no stable listening address and a public address
+  that changes per invocation. There is nowhere for a peer to connect.
+- **Networks you do not control.** Carrier NAT without a tunnel, and corporate
+  networks that drop inbound connections.
+
+A2A has no NAT traversal and no relay, on purpose (SPEC, D1: reachability is the
+network's problem). If you need one, run it as a separate piece in front; it is
+not part of this protocol.
+
+Two nodes on the same LAN, or one node with a public address, is the target case.
+`Before you deploy` below has the single command that settles it.
+
 ## What you get
 
 - **Signed envelopes** with Ed25519 node identities and an immutable, chained roster.

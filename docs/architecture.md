@@ -203,6 +203,15 @@ plaintext at rest except on the L3 authority host; the distribution path encrypt
 per-transfer key so a third party who later needs the file can be given the key, not the
 whole store.
 
+Resume does not depend on a transfer key surviving. The `.part` file holds plaintext, and
+`.part.json` holds only the committed offset, the chunk size, the sender and the message id -
+no key material and no key id, because none is needed: every push session begins by sealing a
+fresh random transfer key to the receiver's X25519 key as it is at that moment, so a rotation
+between two sessions costs nothing. What a rotation does cost is a sender that has not yet
+learned the new key: the unwrap fails and the push is refused with an error rather than
+accepted and mis-decrypted, and the committed offset is preserved, so the transfer finishes
+once the roster carries the new key.
+
 ## What A2A is not
 
 A2A carries messages. It is not a ticket system, and the old `ticket_*` semantics do not move
@@ -225,7 +234,7 @@ and no component whose absence stops delivery between two reachable hosts.
 - A Windows service unit; `a2a service` refuses on Windows. Linux and macOS are implemented.
 - Real cross-host operation: the automated acceptance suite runs two daemons on one machine
   over loopback. The binary has also been run on two physical hosts, once, by the operator
-  (`../STAGE-7.md`, the only evidence in this project from two machines). No automated test
+  (the operator's private runbook; it is not part of this repository, so nothing here links to it). No automated test
   runs across machines, and no NAT boundary has been crossed. macOS has been exercised by the
   operator, and its units are asserted, not loaded, by the test suite.
 - Approval traffic (`access.*`), which is slice 2.

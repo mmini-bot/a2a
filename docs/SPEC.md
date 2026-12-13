@@ -53,7 +53,16 @@ no relay exception, and no queue that waits for someone else to forward.
   On return, the Captain MUST install the Mate's latest roster before it
   signs again.
 - **Acceptance on every node:**
-  - Signed by the coordinator key.
+  - **Two signatures from distinct keys** of the roster key set (captain, mate,
+    recovery), each valid over the canonical form. A v2 roster carries no single
+    `sig` field, and signing refuses a set that names fewer than two keys, names
+    one key twice, or names a key outside the set.
+  - The one-signature path is v1 only, and it is a migration read rather than a
+    policy: a v1 roster (no `roster_v`, or `1`) is accepted while the node itself
+    still holds v1, and is refused outright by a node holding any v2 roster and by
+    a fresh node. A v1 document that carries an `epoch` or a `recovery` flag is
+    refused rather than read, so the exception cannot carry a v2 shape past the
+    two-signature rule.
   - `seq` is greater than the current one.
   - The `prev` chain verifies. Missing intermediate versions are fetched from
     the peer that offered the new one.
