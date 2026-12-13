@@ -60,7 +60,7 @@ func TestVerifyRawAndReceiptRefuseAliasedMembers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &Envelope{V: Version, MsgID: "m1", From: "a", To: "b", Kind: KindText,
+	e := &Envelope{V: Version, MsgID: "0192f1a0-0001-7000-8000-000000000001", From: "a", To: "b", Kind: KindText,
 		CreatedAt: "2026-01-01T00:00:00Z", Deadline: "2026-01-02T00:00:00Z", RosterSeq: 3,
 		PayloadHash: "sha256:00", KeyID: "k1"}
 	raw, err := Sign(e, sk)
