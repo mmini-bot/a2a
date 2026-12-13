@@ -253,6 +253,13 @@ function turnIdentity(...sources) {
 }
 
 // Require a matching identifier and reject events with a conflicting identifier.
+//
+// This is fail closed by design: when the client reports no turn/prompt id on
+// either side, nothing matches and the event is dropped, so capture ends by the
+// idle timeout instead of picking up a turn that may belong to someone else.
+// The cost is a slower path; the alternative is replying with another party's
+// answer. Verified against a live DSH session is still pending (no such session
+// on the machines this was written on) — revisit if real clients omit the id.
 function belongsToTurn(expected, actual) {
   let matched = false;
   for (const key of Object.keys(expected)) {

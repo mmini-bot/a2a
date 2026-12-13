@@ -298,9 +298,11 @@ class Adapter:
             "---\n"
             f"{body}\n"
         )
+        # The prompt travels through stdin (`--query-file -`), so message bodies
+        # never appear in the process list and nothing is shell-interpreted.
         cmd = [
             self.args.hermes,
-            "chat", "-q", framed, "-Q",
+            "chat", "--query-file", "-", "-Q",
             "--source", self.args.source,
         ]
         # Keep one durable session per peer. `--continue <name>` + `--create-if-missing`
@@ -314,7 +316,7 @@ class Adapter:
             cmd += ["--continue", name, "--create-if-missing"]
         if self.args.profile:
             cmd[1:1] = ["--profile", self.args.profile]
-        proc = run(cmd, timeout=self.args.agent_timeout)
+        proc = run(cmd, timeout=self.args.agent_timeout, stdin=framed)
         if proc.returncode != 0:
             raise RuntimeError((proc.stderr or proc.stdout or f"hermes exited {proc.returncode}").strip())
         answer = (proc.stdout or "").strip()
