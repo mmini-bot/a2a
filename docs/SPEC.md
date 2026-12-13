@@ -254,6 +254,25 @@ Definitions, all taken from the cluster roster:
 Only a holder (for its own datasets) or the Keeper may grant. Any other node
 that emits `access.decision` with `grant` is rejected by every holder.
 
+**Purpose.** A policy cannot match free text, so `purpose` is a closed vocabulary
+plus one escape hatch:
+
+| Value | Means |
+|---|---|
+| `read` | the requester wants to see the data to answer a question |
+| `export` | the requester wants a durable copy |
+| `share` | the requester will pass the data to a named third party |
+| `backup` | the requester is an archival process |
+| `audit` | the requester is examining access history, not the data |
+| `debug` | a bounded, short-lived inspection during an incident |
+| `custom:<slug>` | anything else, lowercase ASCII slug |
+
+A holder's policy file names the values it allows per role and per dataset. An
+unrecognised value - including a malformed `custom:` - is refused with
+`BAD_REQUEST`, not treated as `read`. `custom:` exists because a closed list that
+nobody can extend gets bypassed by miscategorising a request as `read`, which is
+the one outcome a policy is meant to prevent.
+
 **Case A: the responder holds the data.**
 1. The holder decides on its own, from the requester's role, the dataset and
    the stated purpose: `grant`, `refuse` or `escalate` (to the human
@@ -703,6 +722,112 @@ index of the first frame after a resume is `offset / chunk_size`, not 0. The sid
 no key material - a new session re-seals a new key - and it names the sender and the message
 it belongs to, so two senders of the same blob can never share a partial.
 
+### B.8 access.* payloads
+
+Slice 2, designed and not implemented. Unlike B.1-B.7, nothing below is read out of a
+running implementation: these are the shapes a slice-2 implementation must produce, derived
+from the procedures in sections 7 and 8. Where a field is stated here and implemented
+differently later, this appendix is what the implementation is wrong about.
+
+All eight kinds are ordinary envelopes (B.6) with `kind` set to the name below and the
+access payload carried as the encrypted payload. Every one is signed by the node that sends
+it; the approver exception is called out where it applies.
+
+**Shared fields.** `request_id` (UUIDv7) names one access request and is created by the
+requester; every later message carries it. `dataset` is the roster's dataset name.
+`scope_hash` is `sha256:<hex>` over the JCS encoding of `scope`, so a decision binds the
+exact scope it was made against and a widened scope is a different request.
+
+#### access.request
+
+| Field | Type | Meaning |
+|---|---|---|
+| `request_id` | UUIDv7 | new for this request |
+| `dataset` | string | what is being asked for |
+| `purpose` | string | section 7's vocabulary, or `custom:<slug>` |
+| `scope` | object | the requested slice: `fields`, `rows`, `window` |
+| `scope_hash` | string | hash of `scope` |
+| `wanted_by` | timestamp | when the requester needs it, optional |
+| `note` | string | free text for the human reviewer, optional |
+
+#### access.redirect
+
+The redirector must not re-sign the request, so it carries the original verbatim:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `request_id` | UUIDv7 | the original |
+| `redirected_by` | node id | who is forwarding |
+| `redirect_reason` | string | `not_holder` |
+| `request` | object | the original `access.request` payload, byte for byte |
+| `request_from` | string | the original sender's node id |
+| `request_agent` | string | the original sender's agent, optional |
+| `request_sig` | string | the original envelope's `sig` |
+
+The Keeper verifies `request_sig` against the roster entry for `request_from`, so it sees
+the real requester rather than the intermediary.
+
+#### access.decision
+
+| Field | Type | Meaning |
+|---|---|---|
+| `request_id` | UUIDv7 | |
+| `decision` | string | `grant`, `refuse` or `escalate` |
+| `decided_by` | node id | holder or Keeper; anything else is rejected |
+| `dataset`, `scope_hash` | | as in the request |
+| `reason` | string | for the operator, not for branching |
+| `grant` | object | present only when `decision` is `grant` |
+
+`grant`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `grant_id` | UUIDv7 | names this grant |
+| `holder` | node id | where it must be redeemed |
+| `requester` | object | `{node, agent}` it is bound to |
+| `not_before`, `not_after` | timestamp | validity window |
+
+A grant is single-use and is recorded in the holder's ledger keyed by `grant_id`.
+
+#### access.escalation
+
+| Field | Type | Meaning |
+|---|---|---|
+| `request_id` | UUIDv7 | |
+| `escalated_by` | node id | holder or Keeper |
+| `recommendation` | string | `grant` or `refuse` |
+| `reason` | string | why this needs a human |
+| `request` | object | the original request verbatim |
+
+#### access.approval
+
+Signed by the **approver key**, not a node key - this is the one kind whose signature does
+not verify against a roster node entry.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `approval_id` | UUIDv7 | |
+| `request_id` | UUIDv7 | |
+| `requester` | object | `{node, agent}` |
+| `dataset`, `scope_hash` | | as decided |
+| `holder` | node id | |
+| `decided_by_host` | node id | the holder or Keeper that escalated |
+| `decision` | string | `grant` or `refuse` |
+| `not_before`, `not_after` | timestamp | validity window when granted |
+| `reason` | string | optional |
+
+#### access.redeem, access.result, access.status
+
+| Kind | Fields | Notes |
+|---|---|---|
+| `access.redeem` | `request_id`, `grant_id`, `redeemed_by{node,agent}` | sent to the holder named in the grant; refused if the ledger already holds that `grant_id` as redeemed |
+| `access.result` | `request_id`, `outcome` (`granted`/`refused`/`expired`), `grant`, `data` (inline payload or `payload_refs`), `delivered` | the last message in the exchange |
+| `access.status` | `request_id`, `state`, `at`, `detail` | a progress notification; `state` uses section 7's names, and a redirect is never reported as a failure |
+
+**What a slice-2 implementation must not do**: refuse to forward (Case B), grant outside
+the local policy, forward without the original signature, or accept a `grant` from a node
+that is neither the holder nor the Keeper.
+
 ## Superseded
 
 `DESIGN.md`, `DESIGN-v2.md` and `CONVERGENCE.md` are not part of this
@@ -743,6 +868,21 @@ Each line: DESIGN-v2 (or CONVERGENCE) location, then what replaces it.
 
 ## Open items
 
-1. Sealing of the Keeper's store key for unattended start-up on the Keeper's OS (Keychain, DPAPI or systemd-creds).
-2. Purpose: free text only, or a fixed list of purpose codes for policy matching.
-4. Coordinator key rotation without a separate root (currently re-pin on every host, one at a time).
+Resolved since this list was written:
+- *How a Keeper encrypts at rest.* By the volume (section 5), which also answers how
+  the key is available at start-up: the OS unlocks the volume, not this binary. No
+  application-level store key exists, so there is nothing to seal. This removes the
+  former item 1 (sealing a Keeper store key) - the requirement moved to the
+  deployment rather than being deferred.
+- *When the Mate may treat the Captain as unavailable.* 30 minutes of `SILENT` as
+  measured by the Mate's own witness (section 2).
+- *Whether `purpose` is free text or a fixed list.* A closed vocabulary plus
+  `custom:<slug>`, defined in section 7. Free text cannot be matched by a policy, and
+  a list with no escape hatch gets bypassed by relabelling.
+
+Still open:
+
+1. Coordinator key rotation without a separate root. Today the answer is re-pinning on
+   every host, one at a time. A separate root key would remove the per-host step and
+   was deliberately rejected (section 1: one trust anchor, no root); the cost is that a
+   rotation is an operator procedure rather than a protocol operation.
