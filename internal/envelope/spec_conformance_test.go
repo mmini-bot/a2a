@@ -27,15 +27,18 @@ func TestSpecAppendixB6SignsTheDocumentMinusSig(t *testing.T) {
 	// A document with the members Appendix B.6 lists. Written as raw JSON so the
 	// test does not depend on this package's own encoder: the point is to feed it
 	// what the document describes.
+	// Numbers are float64 because JCS encodes JSON numbers as IEEE 754 doubles
+	// (RFC 8785); an int here is a Go type the canonicaliser does not accept, and
+	// that rejection is itself correct behaviour.
 	doc := map[string]any{
-		"v":            1,
+		"v":            float64(1),
 		"msg_id":       "0192f1a0-0001-7000-8000-000000000001",
 		"from":         "node-a",
 		"to":           "node-b",
 		"kind":         "msg.text",
 		"created_at":   "2026-12-13T12:00:00.000Z",
 		"deadline":     "2026-12-14T12:00:00.000Z",
-		"roster_seq":   1,
+		"roster_seq":   float64(1),
 		"payload_hash": "sha256:00",
 		"key_id":       keyID,
 		"sig":          "",
@@ -80,10 +83,10 @@ func TestSpecAppendixB6DoesNotSignTheSigMember(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc := map[string]any{
-		"v": 1, "msg_id": "0192f1a0-0002-7000-8000-000000000002",
+		"v": float64(1), "msg_id": "0192f1a0-0002-7000-8000-000000000002",
 		"from": "node-a", "to": "node-b", "kind": "msg.text",
 		"created_at": "2026-12-13T12:00:00.000Z", "deadline": "2026-12-14T12:00:00.000Z",
-		"roster_seq": 1, "payload_hash": "sha256:00",
+		"roster_seq": float64(1), "payload_hash": "sha256:00",
 		"key_id": "sha256:0102030405060708090a0b0c0d0e0f10",
 		"sig":    "",
 	}
