@@ -26,14 +26,14 @@ func mustRefuseRaw(t *testing.T, name, raw, want string) {
 }
 
 func TestParseRefusesWhatTheCanonicaliserRefuses(t *testing.T) {
-	good := `{"v":1,"msg_id":"m1","from":"a","to":"b","kind":"msg.text",` +
+	good := `{"v":1,"msg_id":"0192f1a0-0001-7000-8000-000000000001","from":"a","to":"b","kind":"msg.text",` +
 		`"created_at":"2026-01-01T00:00:00Z","deadline":"2026-01-02T00:00:00Z",` +
 		`"roster_seq":7,"payload_hash":"sha256:00","key_id":"k1","sig":""}`
 	e, err := Parse([]byte(good))
 	if err != nil {
 		t.Fatalf("the plain envelope was refused: %v", err)
 	}
-	if e.MsgID != "m1" || e.RosterSeq != 7 {
+	if e.MsgID != "0192f1a0-0001-7000-8000-000000000001" || e.RosterSeq != 7 {
 		t.Fatalf("the plain envelope decoded as %+v", e)
 	}
 	mustRefuseRaw(t, "a member name in another case", strings.Replace(good, `"msg_id"`, `"MSG_ID"`, 1),

@@ -22,7 +22,7 @@ func fuzzKeys() (ed25519.PrivateKey, ed25519.PublicKey) {
 
 func minimalEnvelope() *Envelope {
 	return &Envelope{
-		V: Version, MsgID: "m-0001", From: "node-a", To: "node-b", Kind: KindText,
+		V: Version, MsgID: "0192f1a0-0001-7000-8000-000000000001", From: "node-a", To: "node-b", Kind: KindText,
 		CreatedAt: "2026-01-01T00:00:00Z", Deadline: "2026-01-02T00:00:00Z",
 		RosterSeq: 7, PayloadHash: PayloadHash([]byte("hi")), KeyID: "k1",
 	}
@@ -31,10 +31,10 @@ func minimalEnvelope() *Envelope {
 // extendedEnvelope sets every optional member the schema has.
 func extendedEnvelope() *Envelope {
 	e := minimalEnvelope()
-	e.MsgID = "m-0002"
+	e.MsgID = "0192f1a0-0002-7000-8000-000000000002"
 	e.Kind = KindTask
 	e.FromAgent, e.ToAgent = "agent-x", "agent-y"
-	e.CorrelationID, e.InReplyTo = "c-1", "m-0001"
+	e.CorrelationID, e.InReplyTo = "c-1", "0192f1a0-0001-7000-8000-000000000001"
 	e.IdempotencyKey, e.Delegation = "idem-1", "deleg-1"
 	e.Payload = &Payload{Enc: EncScheme, RcptKey: "k2", CT: "AAECAwQFBgcICQoLDA0ODw==",
 		Size: 16, ContentType: "text/plain"}

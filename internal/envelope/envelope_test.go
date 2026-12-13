@@ -30,7 +30,7 @@ func TestSignVerifySealOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &Envelope{V: Version, MsgID: "m1", From: "a", To: "b", Kind: KindText,
+	e := &Envelope{V: Version, MsgID: "0192f1a0-0001-7000-8000-000000000001", From: "a", To: "b", Kind: KindText,
 		CreatedAt: "2026-11-26T00:00:00.000Z", Deadline: "2026-11-27T00:00:00.000Z",
 		Payload: p, PayloadHash: PayloadHash(plain), KeyID: "x"}
 	raw, err := Sign(e, sk)

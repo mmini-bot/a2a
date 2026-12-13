@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/jcs"
 )
 
@@ -227,9 +228,16 @@ func Parse(raw []byte) (*Envelope, error) {
 }
 
 // VerifyRaw checks the signature on raw envelope bytes.
+// VerifyRaw checks the signature on raw envelope bytes, and that the message id
+// is the UUIDv7 shape the dedupe table assumes. The id is checked here rather
+// than in Parse so that reading our own stored records stays tolerant: only what
+// arrives over the wire with a valid signature has to satisfy the shape.
 func VerifyRaw(raw []byte, pub ed25519.PublicKey) (*Envelope, error) {
 	e, err := Parse(raw)
 	if err != nil {
+		return nil, err
+	}
+	if err := ids.ValidateUUIDv7(e.MsgID); err != nil {
 		return nil, err
 	}
 	sig, err := base64.StdEncoding.DecodeString(e.Sig)
