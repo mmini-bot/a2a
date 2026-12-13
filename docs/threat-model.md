@@ -96,7 +96,7 @@ Each row names the defence and where it lives. "Residual" is what still gets thr
 |---|---|---|---|
 | Another local user reads keys or the store | The data directory is owned by the daemon's user; private keys are 0600 and never leave the host | Root, or anyone who can read that user's disk image, reads everything | SPEC 1; `docs/operations.md` (safe defaults) |
 | Another local process calls the local API | Bound to loopback; every call needs a bearer scoped to one principal | Any process running as the daemon's user can read the bearer | SPEC 3; `docs/operations.md` |
-| Someone reads the disk at rest | **Nothing in this implementation.** Every payload is plaintext in the data directory, including on a node a delegation grant names as Keeper - that role confers authority over a grant, it is not a mode the node runs in. `access.*` at-rest encryption is reserved for slice 2 and is unimplemented | **Everything is plaintext at rest.** Encryption, where a deployment needs it, must come from the volume (LUKS, BitLocker/DPAPI, systemd-creds). Stated in the README in the same words, because this row is what an adopter reads when deciding whether their disk is safe | SPEC 5 (At rest); README (Security posture); `internal/delegation` (Keeper is a grant field) |
+| Someone reads the disk at rest | **Nothing in the application.** Payloads are written plaintext into the data directory, on a Keeper as on any other node - the Keeper role confers authority over a grant, it is not a mode the node runs in. The defence is the volume: D8 is met by encrypting the filesystem the data directory sits on (FileVault, LUKS, BitLocker, systemd-creds), and a node named Keeper is expected to run on one | **Whatever the volume gives you.** On an encrypted volume, a disk removed from the machine is unreadable; on an unencrypted one every payload is readable. This is the row that decides whether a stolen disk is an incident, so the requirement is stated as a deployment obligation and not as a code flag | SPEC 5 (At rest); README (Security posture); `internal/delegation` (Keeper is a grant field) |
 | Someone reads the audit trail and rewrites it | Receipts are signed by the receiving node and stored verbatim; chained roster versions are content-addressed | A root attacker can delete a record; there is no external anchor or append-only store | SPEC 5 |
 | An agent that is allowed to read plaintext leaks it | Nothing: authentication says who sent what, not what may be read | **Explicitly out of scope** (SECURITY.md). A2A carries references, not the data | SECURITY.md |
 
@@ -114,7 +114,9 @@ These are not gaps that were missed. They are the price of the shape in the READ
 
 1. **No forward secrecy.** Payload and blob keys are derived against long-lived X25519 keys.
    A stolen private key decrypts history.
-2. **Plaintext at rest** on every host except `access.*` and the Keeper.
+2. **The application does not encrypt its store.** Encryption at rest is a volume property:
+   a node on an unencrypted filesystem writes readable payloads, and D8 is met by encrypting
+   that filesystem. `access.*` (slice 2) will add in-application encryption on top.
 3. **The operator can read everything.** This is not "encrypted against the admin"; the README
    says so in those words.
 4. **The coordinator key is a single trust anchor**, mitigated by three-layer custody and a

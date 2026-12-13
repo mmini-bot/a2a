@@ -86,12 +86,16 @@ Three layers, stated precisely, because they are often conflated:
 - **Payload**: the body is encrypted to the receiver's X25519 key with authenticated
   encryption, so a relay or any host in between only ever sees ciphertext.
 - **At rest**: a node stores decrypted payloads in its own data directory in plaintext,
-  which is what lets `inbox`, `audit` and local tooling work. **This implementation encrypts
-  nothing at rest.** A node that a delegation grant names as Keeper stores plaintext like
-  any other: the Keeper role is about who may obtain data through a grant, not a mode the
-  node runs in, and whole-directory encryption is not built. `access.*` payloads are
-  reserved for slice 2 and are not implemented here either. If a node must be encrypted at
-  rest today, encrypt the volume underneath it (LUKS, BitLocker/DPAPI, systemd-creds).
+  which is what lets `inbox`, `audit` and local tooling work. **The binary does not encrypt
+  the store**, and a node a delegation names as Keeper stores plaintext like any other -
+  the Keeper role is about who may obtain data through a grant, not a mode the node runs in.
+
+  That is a statement about the application, not about your disks. A node that must hold
+  data encrypted at rest meets that requirement by encrypting the volume underneath the
+  data directory - FileVault, LUKS, BitLocker, systemd-creds - and a node named Keeper is
+  expected to run on such a volume. Encryption is a deployment property here, so it is the
+  volume you configure, not a flag on this binary. `access.*` payloads, reserved for slice
+  2, will additionally require encryption at rest everywhere.
 
 So the honest summary is *encrypted to the receiver on the wire and at the trust
 boundary, plaintext inside the receiver's own data directory*. It is not "the operator

@@ -207,16 +207,21 @@ observed only within three probe intervals.
 - **Receipts:** stages `accepted`, `processed`, `outcome`, `rejected` and
   `expired`, each signed by the receiving node and stored verbatim in the
   sender's audit.
-- **At rest (D8):**
-  - Plaintext on every host. Slice 1 encrypts no payload at rest.
-  - `access.*` payloads MUST be encrypted at rest everywhere once slice 2
-    implements them. They are reserved and unimplemented today (sections 5 and 7).
-  - The Keeper of a delegation grant MUST NOT be read as a mode a node runs in:
-    being named Keeper gives a node the authority to answer a grant, and does not
-    encrypt its data directory. Whole-directory encryption for a Keeper is the D8
-    intent for slice 2 and is **not implemented**; until it is, a deployment that
-    needs it MUST encrypt the volume underneath the data directory (LUKS,
-    BitLocker/DPAPI, systemd-creds).
+- **At rest (D8):** the requirement is on the deployment, not on this binary.
+  - The application stores payloads in plaintext inside its data directory. It does
+    not encrypt them, and slice 1 has no at-rest encryption of its own.
+  - A node that must hold data encrypted at rest satisfies D8 by encrypting the
+    **volume** its data directory lives on - FileVault, LUKS, BitLocker, or
+    systemd-creds. That is the supported way to meet the requirement, and it is a
+    deployment property: nothing in the binary needs to know.
+  - A node the roster names as **Keeper** MUST run on such a volume. Being named
+    Keeper confers authority to answer a grant; it is not a mode the node runs in
+    and does not by itself encrypt anything. The Keeper's encryption obligation is
+    therefore met by the volume, and an operator who gives a Keeper plaintext disks
+    has not met D8.
+  - `access.*` payloads MUST be encrypted at rest everywhere once slice 2 implements
+    them. They are reserved and unimplemented today (sections 5 and 7); the volume
+    requirement above covers a Keeper until then.
 - **Location:** all state lives in the data directory on the internal system
   disk. The daemon MUST stop with `DATA_DIR_LOST` if that volume or its
   marker changes. It MUST NOT re-create an empty store.
