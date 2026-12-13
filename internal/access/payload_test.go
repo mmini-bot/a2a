@@ -34,14 +34,14 @@ func TestValidRequestID(t *testing.T) {
 	}
 	bad := []string{
 		"",
-		"m-0001",                                  // the shape our old fuzz used
-		"01a27037-bb50-442c-ae80-5b2b62b0bceb",    // version 4, not 7
-		"01A27037-BB50-742C-AE80-5B2B62B0BCEB",    // uppercase
-		"01a27037-bb50-742c-ce80-5b2b62b0bceb",    // variant bits not 10xx
-		"01a27037bb50742cae805b2b62b0bceb",        // no dashes
-		"01a27037-bb50-742c-ae80-5b2b62b0bce",     // one short
-		"01a27037-bb50-742c-ae80-5b2b62b0bcebb",   // one long
-		"01a27037-bb50-742c-ae80-5b2b62b0bceg",    // non-hex
+		"m-0001",                                // the shape our old fuzz used
+		"01a27037-bb50-442c-ae80-5b2b62b0bceb",  // version 4, not 7
+		"01A27037-BB50-742C-AE80-5B2B62B0BCEB",  // uppercase
+		"01a27037-bb50-742c-ce80-5b2b62b0bceb",  // variant bits not 10xx
+		"01a27037bb50742cae805b2b62b0bceb",      // no dashes
+		"01a27037-bb50-742c-ae80-5b2b62b0bce",   // one short
+		"01a27037-bb50-742c-ae80-5b2b62b0bcebb", // one long
+		"01a27037-bb50-742c-ae80-5b2b62b0bceg",  // non-hex
 	}
 	for _, id := range bad {
 		if ValidRequestID(id) {

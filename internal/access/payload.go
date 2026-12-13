@@ -106,13 +106,13 @@ type Request struct {
 // RequestSig is the original envelope's signature, which the Keeper verifies against
 // RequestFrom so it sees the requester and not the intermediary.
 type Redirect struct {
-	RequestID      string `json:"request_id"`
-	RedirectedBy   string `json:"redirected_by"`
-	RedirectReason string `json:"redirect_reason"`
+	RequestID      string  `json:"request_id"`
+	RedirectedBy   string  `json:"redirected_by"`
+	RedirectReason string  `json:"redirect_reason"`
 	Request        Request `json:"request"`
-	RequestFrom    string `json:"request_from"`
-	RequestAgent   string `json:"request_agent,omitempty"`
-	RequestSig     string `json:"request_sig"`
+	RequestFrom    string  `json:"request_from"`
+	RequestAgent   string  `json:"request_agent,omitempty"`
+	RequestSig     string  `json:"request_sig"`
 }
 
 // Decision is access.decision (B.8).

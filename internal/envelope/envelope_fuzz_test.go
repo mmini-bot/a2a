@@ -74,9 +74,9 @@ func fuzzCorpus(tb testing.TB) (ed25519.PublicKey, []knownDoc) {
 func FuzzVerify(f *testing.F) {
 	_, docs := fuzzCorpus(f)
 	min, ext := docs[0].raw, docs[1].raw
-	f.Add(min)                              // minimal valid
-	f.Add(ext)                              // every optional member set
-	f.Add(min[:len(min)/2])                 // truncated
+	f.Add(min)                                                                     // minimal valid
+	f.Add(ext)                                                                     // every optional member set
+	f.Add(min[:len(min)/2])                                                        // truncated
 	f.Add(append(append([]byte(nil), min[:len(min)-1]...), []byte(`,"zz":1}`)...)) // unknown member
 	f.Add([]byte(`{}`))
 
@@ -121,10 +121,10 @@ func FuzzVerify(f *testing.F) {
 func FuzzEnvelopeRoundTrip(f *testing.F) {
 	_, docs := fuzzCorpus(f)
 	n0, n1 := len(docs[0].raw), len(docs[1].raw)
-	f.Add(uint8(0), uint32(10), byte(0x01))     // inside a member name
-	f.Add(uint8(1), uint32(n1/2), byte(0x20))   // middle of the extended doc
-	f.Add(uint8(0), uint32(n0-8), byte(0x01))   // inside the signature
-	f.Add(uint8(0), uint32(n0-5), byte(0x01))   // last base64 char of the signature
+	f.Add(uint8(0), uint32(10), byte(0x01))   // inside a member name
+	f.Add(uint8(1), uint32(n1/2), byte(0x20)) // middle of the extended doc
+	f.Add(uint8(0), uint32(n0-8), byte(0x01)) // inside the signature
+	f.Add(uint8(0), uint32(n0-5), byte(0x01)) // last base64 char of the signature
 
 	pk, docs := fuzzCorpus(f)
 	f.Fuzz(func(t *testing.T, which uint8, pos uint32, delta byte) {
