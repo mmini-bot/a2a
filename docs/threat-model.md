@@ -1,7 +1,9 @@
 # Threat model
 
 Status: advisory. `docs/SPEC.md` is normative; where this file and the SPEC disagree,
-the SPEC wins. This file exists because the SPEC states its security properties one at a
+the SPEC wins. This file is inside the drift discipline: every claim below is checked against
+the SPEC and the code, and a mismatch is recorded in `docs/spec-drift.md` exactly as a SPEC
+mismatch would be. A security document that drifts is worse than a README that drifts. This file exists because the SPEC states its security properties one at a
 time, in eleven sections, and an operator deciding whether to trust A2A should not have to
 assemble them.
 
@@ -46,6 +48,9 @@ Each row names the defence and where it lives. "Residual" is what still gets thr
 | A message is replayed after delivery | Dedupe on (`from`, `msg_id`) until `deadline` + 120 s + 1 day; a redelivered id gets its first answer again | A replay after the dedupe window expires; the deadline makes this bounded in practice | SPEC 5 |
 | The same operation is executed twice | `idempotency_key` bound to plaintext, blobs, recipient and kind; a repeat with the same binding returns the original `msg_id`; a repeat with a different binding is refused with `409` | A sender that does not set a key gets no protection, by design | SPEC 5 |
 | A `msg_id` that is not the UUIDv7 the dedupe table assumes | Refused on the receive path (`VerifyRaw`), so a peer cannot collide its own ids and have a legitimate message swallowed | None known | `internal/ids.ValidateUUIDv7` |
+| A replayed request is accepted because the daemon restarted in between | The nonce set is durable: `state/nonces` is loaded at start-up and pruned in memory and on disk together. The daemon uses `NewDurableVerifier`; the in-memory `NewVerifier` exists for tests and tools, not for a running node | A restart re-opens nothing. The window stays the `ts` tolerance, 15 min | SPEC 3; `internal/auth`; `daemon.go` (NewDurableVerifier) |
+| The wall clock is stepped backwards so an expired window reopens | `state/nonces.floor` holds the highest time this node has observed, and verification uses the later of the wall clock and the floor; an unreadable floor is an error, never a fresh start | An attacker who can write the state directory can reset the floor, but that attacker already holds the keys | `internal/auth` (floor); `batch5_floor_test.go` |
+| A rostered peer delivers to a node it "should not be allowed to" | There is no delivery-authorisation matrix to bypass: the roster is the complete peer set, and every rostered node may address every other. What the receiver does enforce is that `from` is a rostered node, `from_agent` is one of that node's agents, the signature verifies against that agent's pinned key, and a host key is not sufficient once an agent key is pinned | A compromised peer can send to any node in the roster, as itself, for as long as it stays in the roster. Pair modes (`DUPLEX`, `I_DIAL`, `THEY_DIAL`) describe who can reach whom, not who may write to whom | SPEC 2, 4; `daemon/sync.go` (unknown_sender, unknown_agent, host_key_not_sufficient_for_agent) |
 | Identity is asserted by the transport, not the message | TLS identifies the hop by SPKI pin; the envelope identifies the sender. A mis-pinned or missing certificate fails the dial, it does not silently fall back | None known | SPEC 1, 3; `internal/roster` |
 
 ### 3.2 Confidentiality (A1, A2)
@@ -56,6 +61,7 @@ Each row names the defence and where it lives. "Residual" is what still gets thr
 | TLS is stripped or replaced by a MITM | Callers pin the peer's SPKI hash, taken from the signed roster, not from the presented chain | A host that is already compromised can substitute its own pin only by rewriting the roster, which needs two signatures (3.3) | SPEC 1, 3 |
 | An old payload is decrypted later from a stolen key | None: there is no ephemeral key agreement, so a stolen X25519 private key decrypts every payload ever sent to that node | **No forward secrecy.** Accepted: an always-online daemon cannot ratchet without a session store, and the SPEC does not claim it | SPEC 1, 5 |
 | A blob is read on the wire | Per-transfer key, sealed to the receiver's current X25519 key at session start; ChaCha20-Poly1305 per 1 MiB chunk | Same traffic analysis; same lack of forward secrecy | SPEC 6; `internal/blob`, `blobpush.go` |
+| A blob transfer is resumed after the receiver rotated its key | The partial holds plaintext and an offset, never ciphertext, and every push session re-seals a fresh transfer key to the receiver's key *as the sender currently knows it*. A sender that has not yet learned the new key fails to unwrap; the push is refused and the offset is kept | The transfer stalls until the roster carries the new key - it is neither lost nor mis-decrypted. A sender that never learns it retries until the deadline | SPEC 6; `blobpush.go`; `internal/blob` |
 | A third party needs a stored blob later | The per-transfer key can be handed over separately, so the store does not have to be opened | Whoever receives that key reads the file | SPEC 6 |
 
 ### 3.3 Roster integrity - the trust anchor (A2, A3, A6)
@@ -67,6 +73,7 @@ Each row names the defence and where it lives. "Residual" is what still gets thr
 | Two different rosters claim the same `seq` | Hard stop: both are refused, the current roster is kept, `ROSTER_FORK` is logged and the node stops accepting roster changes until an operator acts | A fork is visible but needs a human to resolve: this is deliberate | SPEC 2; `internal/roster` |
 | A v1 (single-signature) roster is used to bypass the two-signature rule | A node holding any v2 roster refuses v1 outright; a fresh node refuses it too; a v1 document carrying `epoch` or `recovery` is refused rather than read | A fleet that has never moved past v1 keeps the weaker rule, which is what a migration is | SPEC 2 |
 | The Mate signs a roster while the Captain is actually alive | Failover signing refuses while the active host is `UP` or `STALE`; it must carry `signed_on`, `captain_last_seen` and `reason`, and an unmeasured note must end with ` [unverified: no daemon verdict]` | A partition that looks like a death for longer than the STALE window (180-600 s) lets the Mate sign; the epoch rule then forces a bump on return | SPEC 2; `docs/operations.md` |
+| A retired key still verifies during the rotation window | A roster signed by a key being rotated away from is accepted for at most 24 hours from `key_rotation_start`, and refused after that. Retirement is performed by a signed roster, never by editing config | Those 24 hours are a live window: the old key still verifies a roster under rotation and still verifies stored history. If it leaked, the leak is usable exactly that long | SPEC 1, 2; `docs/architecture.md` (Key rotation); `roster/rotation.json` |
 | The coordinator key leaks | Three-layer custody: captain online copy, passphrase-encrypted Mate copy loaded only by `roster sign --failover`, offline backup; leak runbook bumps the epoch and re-pins every node | **This is a single point of trust.** Threshold signing (t-of-n) would remove it and is not implemented. Judged not worth the operational cost for a fleet of this size | SPEC 1, 2; `docs/operations.md` (If the key has leaked) |
 
 ### 3.4 Availability and resource exhaustion (A2, A3)

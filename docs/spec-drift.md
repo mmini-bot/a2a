@@ -9,6 +9,11 @@ wrong (it is silent, not contradicted). Where the implementation misses a
 requirement the SPEC states plainly, the code is what is wrong. Do not fix a
 SPEC gap by relaxing the code without saying so.
 
+Also in scope: `docs/threat-model.md`. Its rows assert what each defence covers and what it
+leaves open. Those assertions are checked the same way, and a row that overstates a defence
+is a drift row like any other. A security document that drifts is worse than a README that
+drifts, because it is what an auditor reads instead of the code.
+
 ## A. SPEC is silent, implementation is defensible: update the SPEC
 
 | # | What the code does | Where | SPEC should say |
