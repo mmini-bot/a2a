@@ -277,6 +277,61 @@ cat /var/lib/a2a/roster/rotation.json
 #                "seq":7,"at":"2026-11-30T20:04:12Z"}]}
 ```
 
+### If the key has leaked
+
+Rotation above assumes you still control the old key and can let it retire quietly. A leak
+is the opposite: someone else can sign rosters that look exactly as valid as yours. Treat
+it as an incident, not maintenance, and note that nothing in the protocol can revoke a
+signature after the fact — the defence is that every node checks the chain, and a rogue
+roster has to displace the real one on every node before it does anything.
+
+1. **Contain the key first.** Move the private key off any host the attacker may hold,
+   and stop the daemon on that host (`sudo launchctl bootout system/org.a2a.daemon` or
+   `sudo systemctl stop a2a`). An attacker who has the key file and the data directory
+   can also read the store, so assume the payloads on that host are disclosed.
+
+2. **Count what could have been signed.** Every roster carries `seq`, `prev` and a
+   signing timestamp. Anything you did not authorise appears as a `seq` you did not
+   increment, or as a fork. `a2a health` reports `roster_fork`; `a2a roster show
+   --data-dir <dir>` prints the chain as the daemon holds it. Compare against the seq you
+   last installed deliberately.
+
+3. **Re-anchor with the key you still control.** You need one signature from a key the
+   attacker does not have. That is either the Mate key (the normal two-signature flow), or
+   the recovery key if the Mate key is also suspect:
+
+```
+# Failover signing is the documented escape hatch when the Captain key cannot be trusted.
+a2a roster sign --in roster-unsigned.json --out signed.json \
+  --key /secure/coordinator-next.key --key-passphrase-file /secure/pp \
+  --failover --reason "captain key compromised 2026-12-13" \
+  --captain-last-seen 2026-12-13T08:00:00Z
+```
+
+   `--failover` refuses to run when the captain is reachable, when this host is the active
+   host, or when the reason is empty. If you cannot prove the captain is down, it refuses
+   unless you pass `--unverified-contact` — read that flag as "I accept that I may be
+   splitting the fleet", because two competing rosters at the same seq is exactly what the
+   fork check exists to catch.
+
+4. **Install the new chain on every node in the same window.** A node that keeps the old
+   roster is a node the attacker can still speak to. Then verify:
+   `cat <data-dir>/roster/rotation.json` shows the retirement, `a2a health` shows
+   `roster_fork: false` and the new `roster_seq`, and `a2a audit verify` reports zero
+   failures on every host.
+
+5. **Assume anything the old key signed is suspect.** Re-check every human or agent
+   approval that landed after the earliest possible compromise time (approvals are signed
+   by their own keys, but a rogue roster can re-map which key is authoritative). Rotate the
+   agent tokens issued in that window too — `a2a agent token` mints a bearer that the old
+   roster vouched for.
+
+There is no single root key independent of the coordinator, which is a deliberate trade:
+one key to protect, one ceremony to run. The cost is that "the coordinator key leaked" has
+no cheaper answer than the incident above. If you need to remove that single point, the
+supported path today is the Mate key held on a different host by a different person, which
+is what step 3 relies on.
+
    The record names the retired key, the successor, the first sequence the successor signed
    and the time. From that sequence on the old key signs nothing that becomes current, while
    it still verifies the stored history at and below the rotation. The record is written

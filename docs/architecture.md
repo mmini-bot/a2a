@@ -122,6 +122,29 @@ recorded epoch (or that epoch plus one if the offline recovery key signed it), i
 immediate successor of one tip, and follows the signer policy like any other roster. The
 resolution is recorded, the tip the node held is archived, and the marker is removed last.
 
+## Storage and crash safety
+
+State lives in `dataDir/state` as one JSON file per record. There is no database and no
+second writer: the daemon holds the single-instance lock, and offline tools open the store
+read-only.
+
+- **One record, one file, atomic.** A write creates a temporary file, fsyncs it, renames
+  it over the target, then fsyncs the directory. A crash leaves either the previous
+  content or the new content, never a half-written record. `internal/fsutil` performs the
+  directory sync per platform, and `InjectNoDirSync()` exists so the test suite can show
+  what happens when that syscall is unavailable rather than assuming it is there.
+- **The index is a cache.** The in-memory index is rebuilt by scanning the directory at
+  start-up; it is never a second source of truth.
+- **Cross-record operations are not transactional, deliberately.** A state change never
+  spans two records. Where a change also needs an audit line, the audit append happens
+  after the record is durable: a crash can lose the tail of the audit log, but it cannot
+  leave a record whose content contradicts the audit in a way that changes an answer. The
+  record wins.
+- **Losing the data directory stops the daemon.** `DATA_DIR_LOST` (SPEC 5) is raised when
+  the volume or its marker changes under a running node. The daemon refuses to re-create an
+  empty store, because an empty store at the expected path looks exactly like "every
+  message is gone" and would answer receipts from a node with no history.
+
 ## Delivery
 
 Messages live in the sender's outbox until the receiver has them. Two shapes, chosen per pair
