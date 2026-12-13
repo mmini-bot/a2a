@@ -91,9 +91,26 @@ by the protocol's own limits (at most 4 outbound sessions, batch caps of 256 env
 - **One machine, loopback, one day.** No real RTT, no packet loss, no MTU discovery, no
   TLS handshake per message (the connection is reused). Real WAN numbers will be worse and
   are not predicted here.
-- **Two nodes only.** Multi-peer scaling (2 / 5 / 10 peers) is not measured: it needs a
-  bench driver for more than two nodes, which does not exist yet. A two-node number is not
-  a fleet number, and this file will not pretend it is.
+- **Two nodes only, and this is the gap that matters most.** Multi-peer scaling
+  (2 / 5 / 10 peers at once) is not measured. A two-node number is not a fleet number, and
+  this file will not pretend it is.
+
+  *Why it is not measured yet.* This fleet is star-shaped and its traffic is sparse: a node
+  talks to a dozen peers at most, and messages arrive seconds to minutes apart. The scenario
+  that would expose the gap - ten peers pushing at the same instant - does not happen here,
+  so a number would describe a workload nobody has. The protocol also caps concurrent
+  outbound sessions at four (SPEC 3), which means the queueing behaviour at ten peers is a
+  property of the design rather than of the machine, and that is deliberate.
+
+  *Where the door is.* `test/acceptance/harness.go`, `NewLocalBench`, builds exactly two
+  hosts (`a` and `b`). Measuring more peers means adding a variant that builds N hosts and
+  a roster naming all of them; the scenario code in `perf_test.go` is written per-pair and
+  does not have to change.
+
+  *What would make it worth doing.* Any node whose `a2a peers` shows more than a handful of
+  warm peers together with a non-empty `backlog`, or a report of "messages arrive slowly
+  when that node is busy". Until one of those is observed, this stays a known gap rather
+  than a pending task.
 - **Single stream for blobs.** Concurrent blob transfers from several peers are not
   measured.
 - **No CPU or memory figures yet.** The scenarios record wall time, not resource use.
