@@ -274,9 +274,12 @@ async function injectAndCapture(sessionId, text) {
   const cfg = JSON.parse(fs.readFileSync(`${root}/config.json`, 'utf8'));
   const c = new NodeApiClient(arg('dsh-base', process.env.DSH_BASE_URL || cfg.dsh?.baseUrl));
 
-  // A session name does not establish ownership. Check correlation support before injecting.
-  if (!dedicatedSession && c.sessions.capabilities?.promptTurnId !== true &&
-      c.sessions.capabilities?.promptId !== true) {
+  // A session name does not establish ownership. When the client publishes a
+  // capability block, honour it; when it publishes none (the current live client
+  // returns null), do not reject outright — the prompt result decides below, and
+  // a shared session still fails closed when no identifier comes back.
+  const caps = c.sessions?.capabilities;
+  if (!dedicatedSession && caps && caps.promptTurnId !== true && caps.promptId !== true) {
     throw new Error('DSH client does not advertise prompt correlation. Use --dedicated-session only for an exclusive adapter session.');
   }
 
@@ -311,7 +314,12 @@ async function injectAndCapture(sessionId, text) {
         for (const part of parts) if (part?.type === 'text' && part.text) captured += part.text;
       }
       if (ev?.type === 'turn/error') throw new Error('DSH prompt turn failed');
-      if (ev?.type === 'turn/end') return captured.trim();
+      // The live client ends a turn with step/end (turn/end belongs to older
+      // builds). A step may end without any answer yet when tools ran, so only
+      // an end event after some text closes the capture.
+      if ((ev?.type === 'turn/end' || ev?.type === 'step/end') && captured.trim()) {
+        return captured.trim();
+      }
     }
     throw new Error('event stream ended before turn/end');
   } finally {
