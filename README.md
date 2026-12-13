@@ -1,9 +1,11 @@
 # A2A
 
-A2A is a self-hosted, signed, end-to-end encrypted message transport for independent
-agents. It lets agents on different harnesses, operating systems and networks address
-each other, deliver work, and return a signed answer without putting a central relay in
-the middle.
+A2A is a self-hosted, signed message transport for independent agents. Payloads are
+encrypted to the receiver's key, so nothing on the path between two nodes can read them;
+each node stores what it receives in plaintext on its own disk, with the Keeper
+encrypting its whole store. It lets agents on different harnesses, operating systems and
+networks address each other, deliver work, and return a signed answer without putting a
+central relay in the middle.
 
 The normative contract is [`docs/SPEC.md`](docs/SPEC.md). Where this README and the
 specification disagree, the specification wins.
@@ -45,6 +47,23 @@ An adapter on each runtime turns inbox messages into work and answers back into 
 - **Adapters**: a stdio MCP server (`a2a mcp`), a loopback HTTP relay, and
   runtime-specific last-mile adapters under [`tools/a2a/adapters`](tools/a2a/adapters).
 
+## Security posture
+
+Three layers, stated precisely, because they are often conflated:
+
+- **In transit**: peers speak over TLS with node identities pinned by the roster.
+- **Payload**: the body is encrypted to the receiver's X25519 key with authenticated
+  encryption, so a relay or any host in between only ever sees ciphertext.
+- **At rest**: a node stores decrypted payloads in its own data directory in plaintext,
+  which is what lets `inbox`, `audit` and local tooling work. The exception is `access.*`
+  payloads, which are encrypted at rest on every host, and the Keeper, which encrypts its
+  entire data directory. If you need every host to be encrypted at rest, run each node as
+  a Keeper.
+
+So the honest summary is *encrypted to the receiver on the wire and at the trust
+boundary, plaintext inside the receiver's own data directory*. It is not "the operator
+cannot read it": you are the operator.
+
 ## Quick start
 
 Requirements: Go 1.22 or newer. The build is pure Go; no C toolchain, database server or
@@ -79,6 +98,30 @@ A second node, a signed roster and a reachable listener are required before a re
 can receive the message. [`docs/operations.md`](docs/operations.md) walks through the
 complete install, roster ceremony and service setup. The quickest way to try the
 protocol without a second machine is `selftest`.
+
+### Before you deploy: check reachability
+
+A2A deliberately does not do NAT traversal or run a relay. Two nodes must be able to
+reach each other in **at least one direction** or they will never exchange a message,
+and the daemon will look healthy while the outbox fills up. Check this first, then
+install:
+
+```sh
+# 1. Is the port open from the other side? Run on node B against node A's address.
+nc -zv node-a.example.net 9410          # macOS/Linux
+Test-NetConnection node-a.example.net -Port 9410   # Windows
+
+# 2. Does the other node see you as reachable?
+./a2a peers --data-dir ./node-a          # look at MODE and VERDICT
+./a2a reach --data-dir ./node-a          # dial probe with the failure reason
+
+# 3. Only one direction open is fine. A row that says THEY_DIAL/UP means the peer
+#    dials you; messages you send wait in the outbox until the peer picks them up
+#    on its next poll, so latency is bounded by the peer's cadence, not yours.
+```
+
+If neither direction is reachable, no amount of retrying will help: fix the network
+(port forward, VPN, tunnel) or put both nodes behind the same reachable host first.
 
 ## How it works
 
