@@ -542,6 +542,150 @@ different document and will not verify.
   A v2 roster carries one such signature per signing key in `sigs`; a v1 roster carries one
   in `sig`.
 
+### B.5 Peer endpoints
+
+Every request below carries the A2A-Auth header of B.2; a request without one is refused
+before its body is read. Every one is on the peer listener, never on the local API. A body
+that exceeds the cap in section 3 is refused with `400` before it is read.
+
+#### B.5.1 POST /v1/sync
+
+Request:
+
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `from` | string | yes | the sender's node id |
+| `to` | string | yes | the receiver's node id |
+| `roster_seq` | integer | yes | the sender's current roster seq |
+| `envelopes` | array of Wrapper | yes | may be empty |
+| `acks` | array of Answer | yes | the sender's answers to what it received |
+| `roster_segment` | object | no | see below |
+
+Response adds `results` and may carry `roster_fork`:
+
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `from`, `to`, `roster_seq` | as above | yes | the receiver's own values |
+| `roster_fork` | boolean | no | true when the receiver holds a fork |
+| `results` | array of Answer | yes | one per envelope in the request, same order |
+| `envelopes` | array of Wrapper | yes | what the receiver offers back |
+| `roster_segment` | object | no | |
+
+`Wrapper`: `{"attempt": <integer>, "sent_at": <timestamp>, "envelope": <Envelope object>}`.
+`attempt` counts how many times the sender has offered this envelope.
+
+`Answer`: `{"msg_id": <string>, "status": <string>, "reason": <string>, "receipt": <Envelope object>}`.
+`status` is normative and has exactly three values:
+
+- `accepted` - committed and durable on the receiver. Terminal for the sender.
+- `retry` - nothing was recorded; the same envelope must be offered again later. Never
+  terminal.
+- `rejected` - final refusal. The reason string is for the operator, not for branching.
+
+`receipt` is present on the stages that produce one (section 5).
+
+`RosterSegment`: `{"from_seq": <integer>, "versions": [<roster document>, ...]}`. At most 8
+versions or 32 KiB; a segment over either cap is dropped on receipt and does **not** fail the
+exchange.
+
+#### B.5.2 POST /v1/probe
+
+Request: `{"from": <node id>, "roster_seq": <integer>}`.
+
+Response: `{"node", "incarnation", "version", "now", "uptime_s", "roster_seq", "roster_fork", "outbox_depth_by_peer", "oldest_pending_age_s", "seen_by"}`. `seen_by` maps a peer
+id to the timestamp this node last heard from it; `outbox_depth_by_peer` maps a peer id to
+how many envelopes this node still holds for it.
+
+#### B.5.3 GET /v1/roster/{seq}
+
+The roster document of exactly that seq (B.3), or `404` when this node does not hold it.
+
+#### B.5.4 Blob endpoints
+
+- `POST /v1/blob/session` - request `{"hash": <sha256:hex>, "msg_id": <string>}`; response
+  `{"session", "hash", "size", "chunk_size", "wrap"}`, where `wrap` is a `Payload` (B.6)
+  carrying the transfer key sealed to the receiver's X25519 key. Refused with `403` unless
+  the blob is referenced by an unexpired envelope addressed to that peer.
+- `GET /v1/blob/{hash}` - sent with `Range: bytes=<start>-`; the body is the frame stream of
+  B.7 beginning at that offset.
+- `POST /v1/blob/push` - request `{"hash", "msg_id", "size", "wrap"}`; response
+  `{"session", "offset", "done"}`. The `wrap` is sealed to the receiver's key by the sender.
+- `PUT /v1/blob/{hash}?offset=n` - body is the frame stream; response `{"offset", "done", "error"}`.
+
+### B.6 Envelope
+
+The signed document. Member order does not matter for verification, because the signature
+covers the JCS encoding, but a reader must not add members: an unknown member is refused.
+
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `v` | integer | yes | envelope version, `1` |
+| `msg_id` | string | yes | UUIDv7 (section 5) |
+| `from` | string | yes | sending node id |
+| `from_agent` | string | no | sending agent within that node |
+| `to` | string | yes | receiving node id |
+| `to_agent` | string | no | receiving agent |
+| `kind` | string | yes | `msg.text`, `msg.task`, `msg.reply`, `knowledge`, `file`, `receipt` |
+| `correlation_id` | string | no | caller's own grouping id |
+| `in_reply_to` | string | no | the `msg_id` this answers |
+| `idempotency_key` | string | no | see section 5 |
+| `created_at` | timestamp | yes | |
+| `deadline` | timestamp | yes | |
+| `roster_seq` | integer | yes | the roster the sender was using |
+| `delegation` | string | no | re-delegation record, section 7 |
+| `payload` | object | no | `Payload`, below |
+| `payload_hash` | string | yes | `sha256:<hex>` over the payload plaintext |
+| `payload_refs` | array of BlobRef | no | `{"hash", "size", "content_type", "name"}` |
+| `key_id` | string | yes | the key id the signature was made with |
+| `sig` | string | yes | base64 Ed25519 over B.6.1 |
+
+`Payload`: `{"enc": "x25519-hkdf-sha256-aes256gcm", "rcpt_key": <key id>, "ct": <base64 ciphertext>, "size": <integer plaintext length>, "content_type": <string>}`.
+
+#### B.6.1 Envelope signing input
+
+The JCS encoding of the document **with `sig` removed**. Only `sig` is removed - unlike a
+roster, an envelope has no `sigs`. The signature is Ed25519 over those bytes, base64, and
+`key_id` names the key that made it.
+
+### B.7 Blob transfer
+
+The store is content-addressed: `blobs/sha256/<first two hex>/<64 hex>`. A transfer moves a
+sequence of frames, each carrying one chunk of at most 1 MiB of plaintext.
+
+#### B.7.1 Frame
+
+```
++----------------+---------------------------+
+| 4-byte BE len  |  ciphertext (len bytes)    |
++----------------+---------------------------+
+```
+
+`len` is the length of the ciphertext that follows, which is the plaintext length plus the
+16-byte Poly1305 tag. A frame whose `len` exceeds `1 MiB + 16` is refused, not buffered.
+
+#### B.7.2 Key, nonce, and associated data
+
+- **Key**: 32 random bytes per transfer, generated by the side that serves the blob, and
+  handed over sealed to the receiver's X25519 key in `wrap` (B.6's `Payload`).
+- **Cipher**: ChaCha20-Poly1305.
+- **Nonce**: 12 bytes. The first 4 are zero; the last 8 are the chunk index as an unsigned
+  64-bit big-endian integer. The index starts at 0 and is not reset across a resume.
+- **Associated data**: the bytes of `a2a-blob-v1|`, then the blob's hash **as the string it
+  is written as** (`sha256:<hex>`, ASCII), then the chunk index as 8 bytes big-endian, then
+  the plaintext length of this chunk as 4 bytes big-endian.
+
+A chunk therefore cannot be moved to another blob, reordered, or truncated without failing
+authentication. The receiver MUST verify the whole file's SHA-256 against the name before the
+message becomes `AVAILABLE`.
+
+#### B.7.3 Resume
+
+The committed offset lives in `blobs/partial/<64 hex>.part.json` next to the partial
+plaintext. A resume starts at that offset and continues the chunk numbering from there: the
+index of the first frame after a resume is `offset / chunk_size`, not 0. The sidecar carries
+no key material - a new session re-seals a new key - and it names the sender and the message
+it belongs to, so two senders of the same blob can never share a partial.
+
 ## Superseded
 
 `DESIGN.md`, `DESIGN-v2.md` and `CONVERGENCE.md` are not part of this
