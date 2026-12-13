@@ -770,6 +770,37 @@ it belongs to, so two senders of the same blob can never share a partial.
 
 ### B.8 access.* payloads
 
+
+### Version requirement for access.* (decided 2026-12-13)
+
+`access.*` exists from slice 2 onward and is used **only in a fleet where every node runs a
+build that knows these kinds**. There is no capability negotiation, no per-peer feature
+flag, and no attempt to speak access to a node that does not understand it. Two nodes that
+disagree about the kinds they support are a version skew, not a protocol feature.
+
+This is a deliberate choice for a pre-1.0 protocol: a capability field in the roster would
+have to be invented, versioned, and carried forever to save an operator the cost of one
+coordinated upgrade. The upgrade is cheaper.
+
+**What an operator must do.** Upgrade the whole fleet to one build before using any
+`access.*` message. The failure mode when this is skipped is unhelpful in one direction:
+a slice-2 node sending `access.request` to a slice-1 node receives a refusal with an
+unknown-kind reason, which looks exactly like a typo. So:
+
+- A node that receives a kind it does not know **names the kind in the refusal** (it already
+  does), which is the one diagnostic available from the old build.
+- `a2a doctor` MUST report a roster in which nodes report different builds, because that is
+  the condition under which access traffic silently fails. Until doctor checks this, the
+  check is an operator step, and the command to run is the same one that already prints
+  per-node versions.
+- A sender MUST NOT retry an unknown-kind refusal as if it were a transport failure. It is
+  final: the peer will never accept that kind at that version.
+
+**Why not negotiate.** Slice 1 and slice 2 nodes can still exchange every slice-1 kind, so a
+mixed fleet is not broken - it simply has no access traffic. Given that, the useful thing is
+not a protocol handshake but an operator signal, and `doctor` is where this project already
+puts "your fleet is not in the state you think it is".
+
 Slice 2, designed and not implemented. Unlike B.1-B.7, nothing below is read out of a
 running implementation: these are the shapes a slice-2 implementation must produce, derived
 from the procedures in sections 7 and 8. Where a field is stated here and implemented

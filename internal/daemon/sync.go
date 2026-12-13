@@ -303,9 +303,13 @@ func (n *Node) handleSync(w http.ResponseWriter, r *http.Request, peerID string,
 // that this node cannot open the ciphertext at all - the key id the payload
 // names, so the answer and the audit can name it.
 type inboundVerdict struct {
-	reason        string
-	plain         []byte
-	keyID         string
+	reason string
+	plain  []byte
+	keyID  string
+	// kind is set when the reason is unknown_kind: the name the sender used.
+	// A slice-2 node talking to a slice-1 node looks exactly like a typo
+	// otherwise, so the one diagnostic an old build can give is worth carrying.
+	kind          string
 	undeliverable bool
 }
 
@@ -321,7 +325,7 @@ func (n *Node) validateInbound(peerID string, e *envelope.Envelope, raw []byte) 
 		return inboundVerdict{reason: "unsupported_version"}
 	}
 	if !envelope.ValidKind(e.Kind) {
-		return inboundVerdict{reason: "unknown_kind"}
+		return inboundVerdict{reason: "unknown_kind", kind: string(e.Kind)}
 	}
 	if reason, ok := n.checkEnvelopeSignature(e, raw); !ok {
 		// An ambiguous principal is a refusal of the identity that signed,
@@ -599,11 +603,18 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 		}
 		n.commitIn(rec)
 		ev := map[string]any{"side": "receiver", "event": event, "msg_id": e.MsgID, "peer": peerID, "reason": v.reason}
+		if v.kind != "" {
+			ev["kind"] = v.kind
+		}
 		if v.keyID != "" {
 			ev["key_id"] = v.keyID
 		}
 		n.audit(ev)
-		n.log.Warn("envelope not deliverable", "msg_id", e.MsgID, "peer", peerID, "reason", v.reason, "key_id", v.keyID)
+		if v.kind != "" {
+			n.log.Warn("envelope not deliverable", "msg_id", e.MsgID, "peer", peerID, "reason", v.reason, "kind", v.kind)
+		} else {
+			n.log.Warn("envelope not deliverable", "msg_id", e.MsgID, "peer", peerID, "reason", v.reason, "key_id", v.keyID)
+		}
 		return rec.Answer
 	}
 	plain := v.plain
