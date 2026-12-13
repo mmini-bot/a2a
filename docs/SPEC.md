@@ -205,9 +205,15 @@ observed only within three probe intervals.
   `expired`, each signed by the receiving node and stored verbatim in the
   sender's audit.
 - **At rest (D8):**
-  - Plaintext on every host, except `access.*` payloads, which MUST be
-    encrypted at rest everywhere.
-  - The Keeper MUST encrypt its entire data directory.
+  - Plaintext on every host. Slice 1 encrypts no payload at rest.
+  - `access.*` payloads MUST be encrypted at rest everywhere once slice 2
+    implements them. They are reserved and unimplemented today (sections 5 and 7).
+  - The Keeper of a delegation grant MUST NOT be read as a mode a node runs in:
+    being named Keeper gives a node the authority to answer a grant, and does not
+    encrypt its data directory. Whole-directory encryption for a Keeper is the D8
+    intent for slice 2 and is **not implemented**; until it is, a deployment that
+    needs it MUST encrypt the volume underneath the data directory (LUKS,
+    BitLocker/DPAPI, systemd-creds).
 - **Location:** all state lives in the data directory on the internal system
   disk. The daemon MUST stop with `DATA_DIR_LOST` if that volume or its
   marker changes. It MUST NOT re-create an empty store.

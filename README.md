@@ -2,8 +2,9 @@
 
 A2A is a self-hosted, signed message transport for independent agents. Payloads are
 encrypted to the receiver's key, so nothing on the path between two nodes can read them;
-each node stores what it receives in plaintext on its own disk, with the Keeper
-encrypting its whole store. It lets agents on different harnesses, operating systems and
+each node stores what it receives in plaintext on its own disk; encryption at rest, where a
+deployment needs it, comes from the volume (LUKS, BitLocker, systemd-creds) rather than from
+this implementation. It lets agents on different harnesses, operating systems and
 networks address each other, deliver work, and return a signed answer without putting a
 central relay in the middle.
 
@@ -81,10 +82,12 @@ Three layers, stated precisely, because they are often conflated:
 - **Payload**: the body is encrypted to the receiver's X25519 key with authenticated
   encryption, so a relay or any host in between only ever sees ciphertext.
 - **At rest**: a node stores decrypted payloads in its own data directory in plaintext,
-  which is what lets `inbox`, `audit` and local tooling work. The exception is `access.*`
-  payloads, which are encrypted at rest on every host, and the Keeper, which encrypts its
-  entire data directory. If you need every host to be encrypted at rest, run each node as
-  a Keeper.
+  which is what lets `inbox`, `audit` and local tooling work. **This implementation encrypts
+  nothing at rest.** A node that a delegation grant names as Keeper stores plaintext like
+  any other: the Keeper role is about who may obtain data through a grant, not a mode the
+  node runs in, and whole-directory encryption is not built. `access.*` payloads are
+  reserved for slice 2 and are not implemented here either. If a node must be encrypted at
+  rest today, encrypt the volume underneath it (LUKS, BitLocker/DPAPI, systemd-creds).
 
 So the honest summary is *encrypted to the receiver on the wire and at the trust
 boundary, plaintext inside the receiver's own data directory*. It is not "the operator

@@ -96,7 +96,7 @@ Each row names the defence and where it lives. "Residual" is what still gets thr
 |---|---|---|---|
 | Another local user reads keys or the store | The data directory is owned by the daemon's user; private keys are 0600 and never leave the host | Root, or anyone who can read that user's disk image, reads everything | SPEC 1; `docs/operations.md` (safe defaults) |
 | Another local process calls the local API | Bound to loopback; every call needs a bearer scoped to one principal | Any process running as the daemon's user can read the bearer | SPEC 3; `docs/operations.md` |
-| Someone reads the disk at rest | `access.*` payloads MUST be encrypted at rest everywhere; the Keeper MUST encrypt its whole data directory | **Everything else is plaintext at rest.** Accepted, and stated in the README: it makes `inbox`, `audit` and local tooling usable without a key ceremony | SPEC 5; README (Security posture) |
+| Someone reads the disk at rest | **Nothing in this implementation.** Every payload is plaintext in the data directory, including on a node a delegation grant names as Keeper - that role confers authority over a grant, it is not a mode the node runs in. `access.*` at-rest encryption is reserved for slice 2 and is unimplemented | **Everything is plaintext at rest.** Encryption, where a deployment needs it, must come from the volume (LUKS, BitLocker/DPAPI, systemd-creds). Stated in the README in the same words, because this row is what an adopter reads when deciding whether their disk is safe | SPEC 5 (At rest); README (Security posture); `internal/delegation` (Keeper is a grant field) |
 | Someone reads the audit trail and rewrites it | Receipts are signed by the receiving node and stored verbatim; chained roster versions are content-addressed | A root attacker can delete a record; there is no external anchor or append-only store | SPEC 5 |
 | An agent that is allowed to read plaintext leaks it | Nothing: authentication says who sent what, not what may be read | **Explicitly out of scope** (SECURITY.md). A2A carries references, not the data | SECURITY.md |
 
@@ -126,6 +126,13 @@ These are not gaps that were missed. They are the price of the shape in the READ
 7. **A roster fork stops the fleet and needs a human.** Fail-closed is chosen over automatic
    resolution.
 8. **No per-peer storage quota.** A fleet-sized attacker with valid keys can fill a disk.
+9. **On Windows the durability promise is weaker.** Windows has no call that flushes a
+   directory, so a write there reports `journal-only`: a crash may undo the last rename even
+   though the bytes reached the disk. The commit rule in SPEC 5 has no platform exception, and
+   this is the gap between the rule and what Windows can deliver. `a2a doctor` reports it as a
+   warning and does not refuse to run, because a journal-only platform is a fact about the OS,
+   not a fault in the node. A deployment that needs the full promise must run on a platform
+   that can sync a directory (Linux, macOS).
 
 ## 5. Not defended, out of scope
 
@@ -146,7 +153,7 @@ These are not gaps that were missed. They are the price of the shape in the READ
 | Roster needs two signatures, refuses v1 bypass, detects forks | `internal/roster` tests; acceptance `rosterv_two` |
 | Non-UUIDv7 message ids are refused | `internal/ids` validator matrix; `VerifyRaw` path |
 | Blob chunks cannot be reordered, truncated or moved between blobs | `internal/blob` tests; chunk AEAD AAD binds hash, index and length |
-| The ring keeps no third party | `T5` acceptance, run under `tcpdump` with a negative control |
+| The ring keeps no third party | `TestNoThirdPartyConnections` on every push: it reads the daemon's own connection record and refuses any outbound connection that is not a peer listener. `T5` is the stronger check - a real packet capture with a negative control - but needs root, so an operator runs it |
 | A live end-to-end round trip | `a2a selftest --ceremony` |
 | No CJK or internal identifiers leak into the public tree | `scripts/check_english.py` in CI |
 
