@@ -206,6 +206,8 @@ A2A has not been through an independent security audit. See
 - [`docs/operations.md`](docs/operations.md) — install, roster, service and repair.
 - [`docs/threat-model.md`](docs/threat-model.md) — trust boundary, adversary classes, and
   what each defence does not cover.
+- [`docs/performance.md`](docs/performance.md) — measured latency, blob throughput and
+  backlog drain, with the method to reproduce them.
 - [`docs/adapters.md`](docs/adapters.md) — adapter shapes and runtime notes.
 - [`docs/design`](docs/design) — the design record and review history.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — build, test and contribution rules.
