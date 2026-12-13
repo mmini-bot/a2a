@@ -171,7 +171,7 @@ func TestCiphertextWhoseKeyIsGoneIsReturnedAndAudited(t *testing.T) {
 	}
 	goneID := p.RcptKey
 	e := &envelope.Envelope{
-		V: envelope.Version, MsgID: "msg-gone-key", From: "a", To: "b", Kind: envelope.KindText,
+		V: envelope.Version, MsgID: "0192f1a0-0003-7000-8000-000000000003", From: "a", To: "b", Kind: envelope.KindText,
 		CreatedAt: ids.Format(time.Now()), Deadline: ids.Format(time.Now().Add(time.Hour)), RosterSeq: a.rs.Seq(),
 		Payload: p, PayloadHash: envelope.PayloadHash(plain), KeyID: a.keys.KeyID(),
 	}
