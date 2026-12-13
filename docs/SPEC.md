@@ -49,7 +49,10 @@ no relay exception, and no queue that waits for someone else to forward.
   It MUST refuse to sign while the active host is `UP` or `STALE` (STALE means
   heard from 180-600 s ago, which is not an absence); a note that does not rest
   on a measured silence MUST say so, by ending `reason` with
-  ` [unverified: no daemon verdict]`.
+  ` [unverified: no daemon verdict]`. Failover becomes legitimate only after the
+  Captain has been `SILENT` - not merely quiet - for 30 minutes as measured by the
+  Mate's own witness; a shorter silence is not an absence and MUST NOT be signed
+  as one.
   On return, the Captain MUST install the Mate's latest roster before it
   signs again.
 - **Acceptance on every node:**
@@ -737,5 +740,4 @@ Each line: DESIGN-v2 (or CONVERGENCE) location, then what replaces it.
 
 1. Sealing of the Keeper's store key for unattended start-up on the Keeper's OS (Keychain, DPAPI or systemd-creds).
 2. Purpose: free text only, or a fixed list of purpose codes for policy matching.
-3. When the Mate may treat the Captain as unavailable (proposed: Captain SILENT for 30 min on the Mate's witness).
 4. Coordinator key rotation without a separate root (currently re-pin on every host, one at a time).
