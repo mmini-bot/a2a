@@ -423,6 +423,13 @@ Every JSON document that is hashed or signed is encoded with RFC 8785 (JCS). Mem
 compared exactly: a document that repeats a member, or spells one in a different case, is
 refused rather than decoded leniently (section 5 says why that matters).
 
+JSON numbers are IEEE 754 double precision, as RFC 8785 requires. An integer that cannot be
+represented exactly as a double cannot appear in a signed document: the counters this protocol
+carries (`roster_seq`, `seq`, `size`, `chunk_size`) are far inside the exact range, but an
+implementation that keeps arbitrary-precision integers will produce a different canonical form
+and its signatures will not verify against anyone else's. This is a real way to fail rather
+than a theoretical one - it was found by writing a conformance test.
+
 ### B.2 A2A-Auth
 
 One header on every peer request and every peer response:
