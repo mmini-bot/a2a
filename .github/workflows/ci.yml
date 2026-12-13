@@ -57,6 +57,29 @@ jobs:
           go test -fuzz='^FuzzChunkAuth$' -fuzztime=20s ./internal/blob/
           go test -fuzz='^FuzzChunkSequence$' -fuzztime=20s ./internal/blob/
 
+  # End to end: these drive real a2a processes over loopback - two daemons, a
+  # signed roster, real stores. Nothing is mocked, so this is the only job that
+  # proves two nodes can actually exchange a message. Until it existed, "ci is
+  # green" meant "the packages compile and their units pass", which is a weaker
+  # claim than it sounds.
+  #
+  # T5 is skipped on purpose: it analyses a packet capture, and the runner can
+  # neither run tcpdump nor hold the capability on loopback. The SPEC lists it as
+  # an operator-run test; saying so here is better than a red job everyone learns
+  # to ignore.
+  acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: end-to-end tests
+        run: go test ./test/acceptance -skip 'T5' -count=1 -v
+
   # The repository is English only: prose in Markdown, comments, docstrings and
   # string literals. The checker reads `git ls-files`, so it covers every
   # tracked text file rather than a list of extensions someone must maintain.
