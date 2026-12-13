@@ -406,7 +406,7 @@ Each line: DESIGN-v2 (or CONVERGENCE) location, then what replaces it.
 5. v2 6.1, 7.1: one key per coordinator. One shared coordinator key, active on the Captain, failover copy on the Mate (D2, D7).
 6. v2 7.1: `roster_signer` field and roster authored with `a2a roster add`. Roster assembled from each node's `a2a init` entry in the unsigned roster (section 2).
 7. v2 6.5: admission via the signer's `a2a roster add`. Admission by adding the node's printed entry to the unsigned roster, then signing.
-8. v2 7.2 rule 1: accept rosters signed by the roster signer or the root. Accept rosters signed by the coordinator key from either host.
+8. v2 7.2 rule 1: accept rosters signed by the roster signer or the root. Accept rosters signed by the coordinator key from either host (this merges signer and root into one key; acceptance still requires two signatures from the key set - section 2).
 9. v2 7.2 rule 4: root-only roster fields. Removed.
 10. v2 7.3: per-coordinator signing rights and per-issuer announcement keys. One key; the issuing host is a field, not a key.
 11. v2 7.4: handover by moving `roster_signer`, or by root signature. The Mate signs with the same key, adding a `failover` note.
