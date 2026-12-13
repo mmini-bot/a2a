@@ -177,8 +177,13 @@ function isPlainText(row) {
   const types = fields.flatMap((value) => [
     value?.content_type, value?.contentType, value?.mime_type, value?.mimeType,
   ]).filter((value) => value != null);
+  // Compare the media type only: a real row carries "text/plain; charset=utf-8",
+  // so an exact string match would classify every ordinary message as binary and
+  // silently acknowledge it without a reply.
+  const isTextPlain = (value) => typeof value === 'string'
+    && value.split(';')[0].trim().toLowerCase() === 'text/plain';
   if (!['msg.text', 'text'].includes(row.kind) || types.length === 0 ||
-      !types.every((value) => typeof value === 'string' && value.trim().toLowerCase() === 'text/plain')) {
+      !types.every(isTextPlain)) {
     return false;
   }
   return !fields.some((value) => [
@@ -339,7 +344,9 @@ async function replyExists(replyKey) {
   }
   const status = JSON.parse(output);
   const state = String(status?.status ?? status?.state ?? status?.code ?? '').toUpperCase();
-  if (status?.found === false || state === 'NOT_FOUND') return false;
+  // `a2a status` answers an unknown key with {"status":404} and exit 0 on this
+  // build, which is "no reply recorded yet", not "unrecognized".
+  if (status?.found === false || state === 'NOT_FOUND' || status?.status === 404 || status?.code === 404) return false;
   if (status?.found === true || status?.msg_id || status?.message_id ||
       ['SENT', 'REPLIED', 'DELIVERED', 'ALREADY_SENT'].includes(state)) return true;
   throw new Error(`status returned an unrecognized result for ${replyKey}`);
