@@ -16,15 +16,18 @@ drifts, because it is what an auditor reads instead of the code.
 
 ## A. SPEC is silent, implementation is defensible: update the SPEC
 
+All seven rows below are closed. Each says where the SPEC now states the number or
+shape; the "Originally" text is kept so the row still explains what was missing.
+
 | # | What the code does | Where | SPEC should say |
 |---|---|---|---|
-| A1 | Steady-state sync batch is 256 envelopes or 8 MiB; request body cap 32 MiB | `internal/exchange/exchange.go:86-88` | §3 states only the first sync after a restart (64 envelopes / 1 MiB). Add the steady-state numbers and the body cap beside them, so the two are read together. |
-| A2 | Roster piggyback carries 8 versions / 32 KiB; exceeding it drops the piggyback and does not fail the exchange | `internal/roster`, `internal/exchange` | §2 says nothing about piggyback size. State the limit and that exceeding it is not an exchange failure. |
-| A3 | Path freshness: contact fresh 150 s, reach fresh 180 s; verdict UP within 180 s; STALE up to 600 s; `health` needs three probe intervals | `internal/pairmode/pairmode.go:28-33` | §4 talks about "recently" without seconds. The numbers are what operators see in `peers`; put them in. |
-| A4 | Three peer endpoints the SPEC does not list: `POST /v1/blob/session`, `POST /v1/blob/push`, `GET /v1/roster/{seq}` | `internal/daemon` | §3 and §6 must list the full peer surface; an unlisted endpoint is a protocol nobody can implement against. |
-| A5 | Exchange session timeout 20 s, idle 5 s | `internal/daemon` | §3. |
-| A6 | Deadline cap 7 days; local API default `127.0.0.1:7442` (SPEC 9 still shows a `<<IP>>` placeholder); exit codes 4/5/6/7/10; `DISK_LOW` is any failed outbox commit | `internal/pairmode`, `internal/localapi`, `internal/cli` | §5 and §9. An exit code table belongs in the SPEC: adapters branch on those numbers. |
-| A7 | Default data directory is a system path (`/var/lib/a2a` on Linux) | `internal/config` | §9 should name the default per OS, or say explicitly that the installer chooses and the CLI defaults are examples. |
+| A1 | **Closed in b027dc8**: §3 now states the steady-state batch cap (256 envelopes or 8 MiB) and the 32 MiB request-body cap beside the first-sync numbers, so the two are read together. Originally: Steady-state sync batch is 256 envelopes or 8 MiB; request body cap 32 MiB | `internal/exchange/exchange.go:86-88` | §3 states only the first sync after a restart (64 envelopes / 1 MiB). Add the steady-state numbers and the body cap beside them, so the two are read together. |
+| A2 | **Closed**: §2 states the piggyback cap (8 versions, 32 KiB) and that exceeding it drops the segment without failing the exchange; B.5.1 repeats it. Originally: Roster piggyback carries 8 versions / 32 KiB; exceeding it drops the piggyback and does not fail the exchange | `internal/roster`, `internal/exchange` | §2 says nothing about piggyback size. State the limit and that exceeding it is not an exchange failure. |
+| A3 | **Closed**: §4 carries the seconds - contact fresh 150 s, reach fresh 180 s, UP within 180 s, STALE to 600 s, three probe intervals for `health`. Originally: Path freshness: contact fresh 150 s, reach fresh 180 s; verdict UP within 180 s; STALE up to 600 s; `health` needs three probe intervals | `internal/pairmode/pairmode.go:28-33` | §4 talks about "recently" without seconds. The numbers are what operators see in `peers`; put them in. |
+| A4 | **Closed**: §3 lists the complete peer surface and B.5 gives every endpoint's request and response shape. Originally: Three peer endpoints the SPEC does not list: `POST /v1/blob/session`, `POST /v1/blob/push`, `GET /v1/roster/{seq}` | `internal/daemon` | §3 and §6 must list the full peer surface; an unlisted endpoint is a protocol nobody can implement against. |
+| A5 | **Closed**: §3 states the 20 s session bound and the 5 s idle close. Originally: Exchange session timeout 20 s, idle 5 s | `internal/daemon` | §3. |
+| A6 | **Closed**: §5 states the 1 s to 7 days deadline range, §9 names 127.0.0.1:7442 and carries the normative exit-code table. Originally: Deadline cap 7 days; local API default `127.0.0.1:7442` (SPEC 9 still shows a `<<IP>>` placeholder); exit codes 4/5/6/7/10; `DISK_LOW` is any failed outbox commit | `internal/pairmode`, `internal/localapi`, `internal/cli` | §5 and §9. An exit code table belongs in the SPEC: adapters branch on those numbers. |
+| A7 | **Closed**: §9 names the default data directory per OS. Originally: Default data directory is a system path (`/var/lib/a2a` on Linux) | `internal/config` | §9 should name the default per OS, or say explicitly that the installer chooses and the CLI defaults are examples. |
 | A8 | `DESIGN.md`, `DESIGN-v2.md`, `CONVERGENCE.md` are referenced by the SPEC and are not in this repository | `docs/SPEC.md` | Done in 7cc2b65: a note now says they are not part of the repository and the list exists for traceability. |
 
 ## B. SPEC states a requirement the code does not meet: change the code
