@@ -29,8 +29,7 @@ const MaxInlinePayload = 256 << 10
 // Kind is the envelope kind.
 type Kind string
 
-// Slice-1 kinds. The access.* kinds of SPEC 7 are reserved for slice 2 and
-// deliberately not declared here.
+// Slice-1 kinds.
 const (
 	KindText      Kind = "msg.text"
 	KindTask      Kind = "msg.task"
@@ -40,12 +39,53 @@ const (
 	KindReceipt   Kind = "receipt"
 )
 
+// Slice-2 kinds (SPEC 7, appendix B.8). They were reserved and undeclared until
+// slice 2; declaring them here is what makes a build a slice-2 build.
+//
+// There is no capability negotiation (SPEC 7, version requirement): a slice-1 node
+// meeting one of these refuses it as an unknown kind, and names the kind so an
+// operator can tell a version skew from a typo. That refusal is the intended
+// behaviour of a mixed fleet, not a bug to be smoothed over.
+const (
+	KindAccessRequest    Kind = "access.request"
+	KindAccessRedirect   Kind = "access.redirect"
+	KindAccessDecision   Kind = "access.decision"
+	KindAccessEscalation Kind = "access.escalation"
+	KindAccessApproval   Kind = "access.approval"
+	KindAccessRedeem     Kind = "access.redeem"
+	KindAccessResult     Kind = "access.result"
+	KindAccessStatus     Kind = "access.status"
+)
+
 // Slice1Kinds lists every kind a slice-1 node accepts.
 var Slice1Kinds = []Kind{KindText, KindTask, KindReply, KindKnowledge, KindFile, KindReceipt}
 
-// ValidKind reports whether k is a slice-1 kind.
+// Slice2Kinds lists the access.* kinds added in slice 2.
+var Slice2Kinds = []Kind{
+	KindAccessRequest, KindAccessRedirect, KindAccessDecision, KindAccessEscalation,
+	KindAccessApproval, KindAccessRedeem, KindAccessResult, KindAccessStatus,
+}
+
+// KnownKinds is every kind this build accepts: slice 1 plus slice 2.
+var KnownKinds = append(append([]Kind{}, Slice1Kinds...), Slice2Kinds...)
+
+// ValidKind reports whether k is a kind this build accepts. A slice-1 build had
+// the same function over Slice1Kinds alone; growing the set is how a node becomes
+// a slice-2 node.
 func ValidKind(k Kind) bool {
-	for _, s := range Slice1Kinds {
+	for _, s := range KnownKinds {
+		if s == k {
+			return true
+		}
+	}
+	return false
+}
+
+// IsAccessKind reports whether k is one of the access.* kinds. The daemon uses it
+// to decide whether an inbound envelope is a payload for an agent to read or a
+// control message the node handles itself.
+func IsAccessKind(k Kind) bool {
+	for _, s := range Slice2Kinds {
 		if s == k {
 			return true
 		}
