@@ -586,6 +586,21 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 		// returned above and is not audited twice.
 		n.auditL3Accepted(ls, req.FromAgent, to, e.MsgID)
 	}
+	// Who asked for this send. The caller's principal was known all along (the
+	// bearer names it) but never recorded, so "a node emitted twelve messages at
+	// once - who wrote them?" had no answer from the machine: audit.log carried
+	// the message and not the author. Fields only, no body, and the peer is not
+	// repeated from caller text: it is already resolved against the roster above.
+	n.st.Audit(map[string]any{
+		"side":       "sender",
+		"event":      "local_api_send",
+		"msg_id":     e.MsgID,
+		"peer":       to,
+		"kind":       string(kind),
+		"principal":  principalOf(r).Principal(),
+		"remote":     r.RemoteAddr,
+		"user_agent": r.UserAgent(),
+	})
 	n.wakePeer(to)
 	return &localapi.SendResponse{MsgID: e.MsgID, State: string(o.State), Deadline: e.Deadline, Path: n.pathInfo(to)}, nil
 }
