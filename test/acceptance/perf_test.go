@@ -270,16 +270,22 @@ func perfSend(t *testing.T, c *http.Client, api, tok string, req map[string]any)
 	return resp.MsgID
 }
 
+// perfState reads the sender's own row for one message. The endpoint answers
+// with a list (the same shape `a2a status` prints), so one id still arrives
+// wrapped in an array.
 func perfState(t *testing.T, c *http.Client, api, tok, id string) string {
 	t.Helper()
-	var st struct {
+	var rows []struct {
 		State string `json:"state"`
 	}
-	code := perfDo(t, c, "GET", "http://"+api+"/local/v1/status?msg_id="+id, tok, nil, &st)
+	code := perfDo(t, c, "GET", "http://"+api+"/local/v1/status?msg_id="+id, tok, nil, &rows)
 	if code != http.StatusOK {
 		return fmt.Sprintf("HTTP%d", code)
 	}
-	return st.State
+	if len(rows) == 0 {
+		return "ABSENT"
+	}
+	return rows[0].State
 }
 
 func perfWaitState(t *testing.T, c *http.Client, api, tok, id string, timeout time.Duration, states ...string) {
