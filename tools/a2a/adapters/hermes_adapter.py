@@ -29,7 +29,10 @@ from typing import Any, Iterable
 
 DEFAULT_A2A = "/usr/local/bin/a2a"
 DEFAULT_HERMES = "hermes"
-DEFAULT_SOURCE = "a2a"
+# The CLI validates this tag: "tool" is the documented value for third-party
+# integrations. An arbitrary tag ("a2a") makes every call fail with
+# invalid_params before the model is reached.
+DEFAULT_SOURCE = "tool"
 # The guard helper ships next to the adapter (tools/memory/a2a_mem.py) and is
 # a Python script, so the default is an interpreter plus a path, not a bare name.
 DEFAULT_GUARD = "python3 " + os.path.normpath(
@@ -202,7 +205,15 @@ class Adapter:
             return False
         if value.get("exists") is True or value.get("found") is True:
             return True
-        status = str(value.get("status") or value.get("state") or "").strip().lower()
+        # `a2a status` answers an unknown key with {"status":404} and exit 0.
+        # Reading that as "found" makes every message look already answered, so
+        # 404 (and its string form) must count as absent.
+        raw = value.get("status")
+        if isinstance(raw, int) and raw == 404:
+            return False
+        status = str(raw if raw is not None else value.get("state") or "").strip().lower()
+        if status in ("404", "not_found", "notfound"):
+            return False
         return status not in NOT_FOUND
 
     def send_reply(self, row: dict[str, Any], reply: str) -> bool:
