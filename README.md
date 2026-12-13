@@ -10,9 +10,12 @@ central relay in the middle.
 The normative contract is [`docs/SPEC.md`](docs/SPEC.md). Where this README and the
 specification disagree, the specification wins.
 
-Canonical source: [github.com/mmini-bot/a2a](https://github.com/mmini-bot/a2a).
-[gitee.com/mmini/a2a](https://gitee.com/mmini/a2a) is a read-only mirror; issues and
-pull requests belong on GitHub.
+Canonical source: [github.com/mmini-bot/a2a](https://github.com/mmini-bot/a2a) — every
+commit, tag and release lands there first.
+[gitee.com/mmini/a2a](https://gitee.com/mmini/a2a) is a read-only mirror, kept current by
+Gitee's pull-mirror integration; how that works, and what not to do, is in
+[Repository topology and mirroring](docs/operations.md#repository-topology-and-mirroring).
+Issues and pull requests belong on GitHub.
 
 ## Why A2A
 

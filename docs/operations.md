@@ -866,6 +866,51 @@ code.
 The rule in one sentence: **the daemon owns the files, the operator asks the daemon** - and if
 you find yourself chowning `state/` so a command works, the command is calling the wrong door.
 
+## Repository topology and mirroring
+
+Two repositories, one source of truth.
+
+| Repository | Role |
+|---|---|
+| [github.com/mmini-bot/a2a](https://github.com/mmini-bot/a2a) | **Canonical.** Every commit, tag and release lands here first. |
+| [gitee.com/mmini/a2a](https://gitee.com/mmini/a2a) | **Read-only mirror.** Kept current by Gitee's own pull-mirror integration. |
+
+How the mirror runs:
+
+- One mirror rule on Gitee pulls **GitHub -> Gitee**. Gitee creates the GitHub
+  webhook that fires it, so no one has to press a button after a push.
+- Gitee's shortest interval is about five minutes. A commit is not visible on
+  Gitee the moment it lands on GitHub.
+- Branches and tags travel; a GitHub Release is not re-created on Gitee.
+
+What operators must not do:
+
+- **Do not `git push gitee`.** Push to GitHub and let the mirror pull. A second
+  writer turns a mirror into a fork, and Gitee's own documentation warns that
+  bidirectional mirroring can lose commits.
+- **Do not commit through the Gitee web UI.** If something is wrong on Gitee, fix
+  it in the canonical repository and let the mirror re-pull.
+- **Do not put the mirror's credential in the repository.** The mirror authenticates
+  to GitHub with a fine-grained token scoped to this one repository (`Contents` and
+  `Webhooks`, read/write). It lives in the operators' credential custody — never in
+  a commit, an issue, a ticket or a chat log.
+
+When the mirror falls behind:
+
+1. Gitee -> the repository -> the settings entry in the top menu bar (the gear
+   icon; this console may be rendered in Chinese) -> the mirror row in the left
+   sidebar. That row is the mirror-management page. Confirm the rule still
+   exists, is enabled, and read its last-sync time.
+2. A rule that exists but never syncs is almost always an expired or revoked
+   token. Issue a new one scoped as above and paste it into the rule.
+3. Verify the repair from outside, without trusting the web UI:
+
+```sh
+git ls-remote https://github.com/mmini-bot/a2a refs/heads/main
+git ls-remote https://gitee.com/mmini/a2a refs/heads/main
+# both lines must report the same commit
+```
+
 ## 6. Everyday checks
 
 - `a2a health` and `a2a doctor` report this node's durability, the promise its records have:
