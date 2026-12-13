@@ -68,7 +68,7 @@ func TestPerformance(t *testing.T) {
 // the number an agent feels when it waits for an answer.
 func perfLatency(t *testing.T) []string {
 	t.Helper()
-	b := NewLocalBench(t, PairOptions{})
+	b := NewLocalBench(t, PairOptions{ListenA: true, ListenB: true})
 	defer b.A.KillDaemon()
 	defer b.B.KillDaemon()
 	b.WaitReady()
@@ -126,7 +126,7 @@ func perfBlob(t *testing.T) []string {
 		"|---|---|---|",
 	}
 	for _, s := range sizes {
-		b := NewLocalBench(t, PairOptions{})
+		b := NewLocalBench(t, PairOptions{ListenA: true, ListenB: true})
 		b.WaitReady()
 		c := &http.Client{Timeout: 30 * time.Minute}
 		tokA, tokB := perfToken(t, b.A.Dir), perfToken(t, b.B.Dir)
@@ -160,7 +160,7 @@ func perfBlob(t *testing.T) []string {
 // question an operator asks after an outage: how long until we are current.
 func perfBacklog(t *testing.T) []string {
 	t.Helper()
-	b := NewLocalBench(t, PairOptions{})
+	b := NewLocalBench(t, PairOptions{ListenA: true, ListenB: true})
 	defer b.A.KillDaemon()
 	b.WaitReady()
 
