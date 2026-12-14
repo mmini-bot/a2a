@@ -26,8 +26,10 @@
 package access
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -192,6 +194,103 @@ type Status struct {
 	State     string `json:"state"`
 	At        string `json:"at"`
 	Detail    string `json:"detail,omitempty"`
+}
+
+// Kinds are the eight access.* envelope kind strings (B.8). They live here as
+// strings rather than as envelope.Kind so this package does not depend on the
+// envelope package - the node knows both, and this package knows only what a
+// payload must look like.
+const (
+	KindRequest    = "access.request"
+	KindRedirect   = "access.redirect"
+	KindDecision   = "access.decision"
+	KindEscalation = "access.escalation"
+	KindApproval   = "access.approval"
+	KindRedeem     = "access.redeem"
+	KindResult     = "access.result"
+	KindStatus     = "access.status"
+)
+
+// ErrNotAccessKind is returned for a kind this package does not handle.
+var ErrNotAccessKind = errors.New("access: not an access kind")
+
+// ErrBadJSON is returned when a payload is not JSON, or carries a member this
+// package does not know.
+//
+// Unknown members are refused rather than ignored. A payload that carries a field
+// the receiver does not read is a field the sender and receiver disagree about, and
+// a signed document whose meaning depends on which side is reading it is exactly
+// what the signature was supposed to prevent. Adding a field is a protocol change,
+// not an additive convenience.
+var ErrBadJSON = errors.New("access: payload is not a well-formed access document")
+
+// Validate decodes plain as the payload for kind and runs that payload's checks.
+// It is the one entry point the receive path needs.
+func Validate(kind string, plain []byte) error {
+	decode := func(v any) error {
+		dec := json.NewDecoder(bytes.NewReader(plain))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(v); err != nil {
+			return fmt.Errorf("%w: %v", ErrBadJSON, err)
+		}
+		// One JSON document, nothing after it.
+		if dec.More() {
+			return fmt.Errorf("%w: trailing data after the document", ErrBadJSON)
+		}
+		return nil
+	}
+	switch kind {
+	case KindRequest:
+		var v Request
+		if err := decode(&v); err != nil {
+			return err
+		}
+		return v.ValidateRequest()
+	case KindRedirect:
+		var v Redirect
+		if err := decode(&v); err != nil {
+			return err
+		}
+		return v.Validate()
+	case KindDecision:
+		var v Decision
+		if err := decode(&v); err != nil {
+			return err
+		}
+		return v.Validate()
+	case KindEscalation:
+		var v Escalation
+		if err := decode(&v); err != nil {
+			return err
+		}
+		return v.Validate()
+	case KindApproval:
+		var v Approval
+		if err := decode(&v); err != nil {
+			return err
+		}
+		return v.Validate()
+	case KindRedeem:
+		var v Redeem
+		if err := decode(&v); err != nil {
+			return err
+		}
+		return v.Validate()
+	case KindResult:
+		var v Result
+		if err := decode(&v); err != nil {
+			return err
+		}
+		return v.Validate()
+	case KindStatus:
+		var v Status
+		if err := decode(&v); err != nil {
+			return err
+		}
+		return v.Validate()
+	default:
+		return fmt.Errorf("%w: %q", ErrNotAccessKind, kind)
+	}
 }
 
 // Validation errors. They are values so a caller can map them onto the node's

@@ -10,6 +10,7 @@ import (
 	"runtime/debug"
 	"time"
 
+	"github.com/mmini-bot/a2a/internal/access"
 	"github.com/mmini-bot/a2a/internal/auth"
 	"github.com/mmini-bot/a2a/internal/blob"
 	"github.com/mmini-bot/a2a/internal/envelope"
@@ -309,7 +310,12 @@ type inboundVerdict struct {
 	// kind is set when the reason is unknown_kind: the name the sender used.
 	// A slice-2 node talking to a slice-1 node looks exactly like a typo
 	// otherwise, so the one diagnostic an old build can give is worth carrying.
-	kind          string
+	kind string
+	// detail carries a validator's own words when the reason is not specific
+	// enough to act on (bad_access_payload). It goes to the audit, not to the
+	// receipt: the receipt names a reason, and a peer that sent a malformed
+	// document does not get to learn the receiver's internal wording.
+	detail        string
 	undeliverable bool
 }
 
@@ -390,6 +396,16 @@ func (n *Node) validateInbound(peerID string, e *envelope.Envelope, raw []byte) 
 	// and before any commit. Exactly the limit is accepted.
 	if len(plain) > envelope.MaxInlinePayload {
 		return inboundVerdict{reason: "payload_too_large"}
+	}
+	// An access.* payload is a control document: the node acts on it, so a
+	// malformed one must be refused here and not stored for something downstream
+	// to trip over. This is the only check slice 2 adds to the receive path, and
+	// it deliberately does not decide anything - whether a well-formed request is
+	// granted is policy, and whether a grant was used is the ledger.
+	if envelope.IsAccessKind(e.Kind) {
+		if err := access.Validate(string(e.Kind), plain); err != nil {
+			return inboundVerdict{reason: "bad_access_payload", kind: string(e.Kind), detail: err.Error()}
+		}
 	}
 	return inboundVerdict{plain: plain}
 }
@@ -605,6 +621,9 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 		ev := map[string]any{"side": "receiver", "event": event, "msg_id": e.MsgID, "peer": peerID, "reason": v.reason}
 		if v.kind != "" {
 			ev["kind"] = v.kind
+		}
+		if v.detail != "" {
+			ev["detail"] = v.detail
 		}
 		if v.keyID != "" {
 			ev["key_id"] = v.keyID

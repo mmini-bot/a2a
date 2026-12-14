@@ -92,6 +92,7 @@ var Commands = []Command{
 	{"keys", "5", "retained: encryption keys still usable, and when they expire", runKeys},
 	{"agent", "3", "keygen --agent <id> | list: the per-agent signing keys on this host | token --scope <principal>: mint a bearer", runAgent},
 	{"delegation", "7", "show <message-id>: the chain a message's data moved under", runDelegation},
+	{"access", "7", "request --to <node> --dataset <d> --purpose <p>: ask a holder for a dataset (slice 2)", runAccess},
 	{"roster", "2", "keygen | sign | install | rebaseline | show | verify", runRoster},
 	{"audit", "5", "verify | trace | export", runAudit},
 	{"health", "3", "exit non-zero if no peer has observed this host recently", runHealth},
