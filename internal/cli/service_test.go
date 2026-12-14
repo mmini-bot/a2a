@@ -31,6 +31,16 @@ import (
 // install can be read back and an uninstall can be seen to take effect. A fake
 // that answers "yes" to everything cannot tell the two apart (batch
 // twenty-two, items 5 and 6).
+// fakeServicePID is the pid the fake supervisor reports. It has to be one no process
+// on the test host can hold, because verifyProcess reads the real /proc/<pid> to check
+// what is running there: with a small number, the pid sometimes belonged to some
+// unrelated process (on CI it was the test binary itself) and the install test failed
+// with "the process pid 4242 runs .../cli.test, not the binary just installed".
+// 8388607 is above Linux's default pid_max (4194304) and macOS's maximum (99998), so
+// neither kernel can hand it out. A value inside the range would only be *usually*
+// free - which is the same flaky test with a smaller chance of firing.
+const fakeServicePID = 8388607
+
 type fakeServiceRunner struct {
 	calls  []string
 	bin    string
@@ -60,7 +70,7 @@ func (f *fakeServiceRunner) Run(name string, args ...string) (string, error) {
 	joined := strings.Join(append([]string{name}, args...), " ")
 	f.calls = append(f.calls, joined)
 	if f.loaded == nil {
-		f.loaded, f.active, f.pid = map[string]bool{}, map[string]bool{}, 4242
+		f.loaded, f.active, f.pid = map[string]bool{}, map[string]bool{}, fakeServicePID
 	}
 	domain := "user"
 	if (name == "systemctl" && !strings.Contains(joined, "--user")) || (name == "launchctl" && strings.Contains(joined, " system/")) {
