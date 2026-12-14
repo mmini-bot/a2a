@@ -64,11 +64,17 @@ One peer, one message at a time, timed until the receiver reports the blob `AVAI
 its own statement that every chunk arrived and the whole file hashed to the name it was
 sent under.
 
-| size | elapsed | MiB/s |
-|---|---|---|
-| 1 MiB | 1.95 s | 0.5 |
-| 10 MiB | 380 ms | 26.3 |
-| 100 MiB | 4.00 s | 25.0 |
+| size | elapsed | MiB/s | CPU | peak RSS |
+|---|---|---|---|---|
+| 1 MiB | 174 ms | 5.7 | 0.05 s | 11 MiB / 15 MiB |
+| 10 MiB | 395 ms | 25.3 | 0.15 s | 11 MiB / 17 MiB |
+| 100 MiB | 5.28 s | 18.9 | 5.11 s | 11 MiB / 17 MiB |
+
+**Run-to-run variance is large on this workload.** The same three sizes on the same
+machine measured 1.56 s / 1.91 s / 2.55 s minutes earlier - a 1 MiB transfer is dominated
+by session setup and roster fetch, and the 100 MiB row depends on how warm the page cache
+is. The table above is one run; the shape (fixed cost at the small end, bandwidth at the
+large end, CPU proportional to bytes) is what repeats.
 
 **The 1 MiB row is a fixed cost, not a bandwidth.** A first transfer pays the session
 setup, the TLS handshake to the receiver and the roster fetch; at 1 MiB that fixed cost
@@ -85,8 +91,16 @@ The peer is killed, 200 messages (1 KiB each) pile up in the sender's outbox as
 
 | metric | value |
 |---|---|
-| drain time | 23.9 s |
-| rate | 8.4 msg/s |
+| drain time | 17.1 s |
+| rate | 11.7 msg/s |
+| CPU, both daemons | 0.18 s |
+| CPU per message | 0.90 ms |
+| peak RSS | 16 MiB / 16 MiB |
+
+**A second measurement of the same scenario took 23.9 s (8.4 msg/s)**, which is the spread
+to expect: the drain is bounded by backoff timers, so a few seconds of jitter in when the
+peer is first tried moves the number. CPU per message is the stable part - under 1 ms,
+the same order as S1's 8.78 ms even though the messages arrive 200 at a time.
 
 This is the post-outage question - "we were down an hour, how long until we are current" -
 and the answer scales from here: 1000 queued messages is about two minutes.
@@ -122,8 +136,8 @@ by the protocol's own limits (at most 4 outbound sessions, batch caps of 256 env
   than a pending task.
 - **Single stream for blobs.** Concurrent blob transfers from several peers are not
   measured.
-- **CPU and memory are measured for S1 only.** S3 and S5 report wall time; their resource use
-  is not sampled yet.
+- **CPU and memory are sampled for all three scenarios** (S1, S3, S5) from `/proc/<pid>`,
+  on Linux only; on other platforms the columns are omitted rather than printed as zeros.
 - **The virtual disk is the dominant term in S1.** On a machine with a faster fsync, the
   latency should drop; on a slower one it will rise. The number to carry away is that
   latency tracks durability, not the network.

@@ -132,8 +132,8 @@ func perfBlob(t *testing.T) []string {
 	lines := []string{
 		"### S3 - blob transfer (one peer, one message at a time)",
 		"",
-		"| size | elapsed | MiB/s |",
-		"|---|---|---|",
+		"| size | elapsed | MiB/s | CPU | peak RSS |",
+		"|---|---|---|---|---|",
 	}
 	for _, s := range sizes {
 		b := NewLocalBench(t, PairOptions{ListenA: true, ListenB: true})
@@ -146,6 +146,7 @@ func perfBlob(t *testing.T) []string {
 			t.Fatalf("write %s: %v", src, err)
 		}
 
+		cpu0, rss0, resOK := perfSampleBoth(b)
 		start := time.Now()
 		id := perfSend(t, c, b.A.API, tokA, map[string]any{
 			"to": "b", "kind": "file", "attach": src,
@@ -153,8 +154,13 @@ func perfBlob(t *testing.T) []string {
 		perfWaitInboxState(t, c, b.B.API, tokB, id, 30*time.Minute, "AVAILABLE")
 		elapsed := time.Since(start)
 
-		lines = append(lines, fmt.Sprintf("| %s | %s | %.1f |",
-			s.name, elapsed.Round(time.Millisecond), float64(s.mb)/elapsed.Seconds()))
+		row := fmt.Sprintf("| %s | %s | %.1f |", s.name, elapsed.Round(time.Millisecond), float64(s.mb)/elapsed.Seconds())
+		if cpu1, rss1, ok := perfSampleBoth(b); resOK && ok {
+			// The blob is hashed by both sides and written to disk, so the CPU here is
+			// the whole transfer, not the socket work.
+			row += fmt.Sprintf(" %.2f s | %d MiB / %d MiB |", cpu1-cpu0, rss0/1024, rss1/1024)
+		}
+		lines = append(lines, row)
 
 		b.A.KillDaemon()
 		b.B.KillDaemon()
@@ -197,6 +203,11 @@ func perfBacklog(t *testing.T) []string {
 	start := time.Now()
 	b.B.StartDaemon()
 	b.WaitReady()
+	// Sampled after the restart, because B is a new process from here: its CPU
+	// counter starts at zero, so the delta is the drain and nothing else. start stays
+	// before the restart: the question this scenario asks is how long until we are
+	// current, which includes coming back, not just draining.
+	cpu0, rss0, resOK := perfSampleBoth(b)
 	deadline := time.Now().Add(10 * time.Minute)
 	for time.Now().Before(deadline) {
 		pending := 0
@@ -211,18 +222,27 @@ func perfBacklog(t *testing.T) []string {
 		time.Sleep(250 * time.Millisecond)
 	}
 	elapsed := time.Since(start)
-	return []string{
+	rows := []string{
 		fmt.Sprintf("### S5 - %d messages queued while the peer was down", n),
 		"",
 		"| metric | value |",
 		"|---|---|",
 		fmt.Sprintf("| drain time after the peer returned | %s |", elapsed.Round(time.Millisecond)),
 		fmt.Sprintf("| rate | %.1f msg/s |", float64(n)/elapsed.Seconds()),
+	}
+	if cpu1, rss1, ok := perfSampleBoth(b); resOK && ok {
+		rows = append(rows,
+			fmt.Sprintf("| CPU, both daemons | %.2f s |", cpu1-cpu0),
+			fmt.Sprintf("| CPU per message | %.2f ms |", (cpu1-cpu0)*1000/float64(n)),
+			fmt.Sprintf("| peak RSS | %d MiB / %d MiB |", rss0/1024, rss1/1024),
+		)
+	}
+	return append(rows,
 		"",
 		"The drain is capped by the protocol's own limits (4 outbound sessions, batch caps),",
 		"so this number is a property of the design as much as of the machine.",
 		"",
-	}
+	)
 }
 
 // --- helpers -------------------------------------------------------------
