@@ -924,12 +924,26 @@ not verify against a roster node entry.
 | Kind | Fields | Notes |
 |---|---|---|
 | `access.redeem` | `request_id`, `grant_id`, `redeemed_by{node,agent}` | sent to the holder named in the grant; refused if the ledger already holds that `grant_id` as redeemed |
-| `access.result` | `request_id`, `outcome` (`granted`/`refused`/`expired`), `grant`, `data` (inline payload or `payload_refs`), `delivered` | the last message in the exchange |
+| `access.result` | `request_id`, `outcome` (`granted`/`refused`/`expired`), `grant`, `data` (inline payload or `payload_refs`), `delivered`, `detail` | the last message in the exchange; `detail` explains a refusal the requester would otherwise have to guess at |
 | `access.status` | `request_id`, `state`, `at`, `detail` | a progress notification; `state` uses section 7's names, and a redirect is never reported as a failure |
 
+**Redeeming is where durable state changes.** The grant id in a redemption is checked
+against the holder's own record of what it issued, the redemption must come from the node
+the envelope names, only the node the grant names may spend it, and the ledger's record is
+created with `O_EXCL` so that of two concurrent redemptions exactly one wins. A grant that
+is refused is not marked spent; a grant whose redemption cannot be recorded is not
+honoured.
+
+**Slice 2 does not deliver data.** A successful redemption produces a result with
+`delivered: false` and no `data`. The wire format allows inline data or `payload_refs`;
+neither is designed yet - a ref needs a resolution mechanism and a lifetime, and inline
+data needs the 256 KiB boundary enforced where it is written. A build that claimed
+`delivered: true` without attaching anything would be worse than one that says plainly
+that the authorisation was honoured and nothing was sent.
+
 **What a slice-2 implementation must not do**: refuse to forward (Case B), grant outside
-the local policy, forward without the original signature, or accept a `grant` from a node
-that is neither the holder nor the Keeper.
+the local policy, forward without the original envelope, spend a grant twice, or accept a
+`grant` from a node that is neither the holder nor the Keeper.
 
 ## Superseded
 

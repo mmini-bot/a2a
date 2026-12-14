@@ -577,7 +577,9 @@ func (n *Node) answerAccessOnce(peerID string, w envelope.Wrapper) {
 	// A redirect is answered here too: it carries a request this node did not receive
 	// directly, and Case B is exactly the case where the Keeper's answer is owed to
 	// somebody other than the sender.
-	if e.Kind != envelope.KindAccessRequest && e.Kind != envelope.KindAccessRedirect {
+	switch e.Kind {
+	case envelope.KindAccessRequest, envelope.KindAccessRedirect, envelope.KindAccessRedeem:
+	default:
 		return
 	}
 	key, _, ok := n.encryptionKey(e.Payload.RcptKey)

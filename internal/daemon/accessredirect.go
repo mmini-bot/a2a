@@ -265,6 +265,7 @@ func (n *Node) answerRedirect(peerID string, e *envelope.Envelope, plain []byte)
 			"request_id", req.RequestID, "err", err.Error())
 		return
 	}
+	n.recordIssuedGrant(req, dec, red.RequestFrom, red.RequestAgent)
 	out, err := json.Marshal(dec)
 	if err != nil {
 		return

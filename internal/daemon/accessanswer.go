@@ -44,6 +44,10 @@ func (n *Node) answerAccessRequest(peerID string, e *envelope.Envelope, plain []
 		n.answerRedirect(peerID, e, plain)
 		return
 	}
+	if e.Kind == envelope.KindAccessRedeem {
+		n.answerRedeem(peerID, e, plain)
+		return
+	}
 	if e.Kind != envelope.KindAccessRequest {
 		return
 	}
@@ -122,6 +126,9 @@ func (n *Node) answerAccessRequest(peerID string, e *envelope.Envelope, plain []
 			"request_id", req.RequestID, "decision", dec.Decision, "err", err.Error())
 		return
 	}
+	// Recorded after validation: a grant this node would not send is not one it should
+	// be able to redeem later.
+	n.recordIssuedGrant(req, dec, e.From, e.FromAgent)
 	plainDec, err := json.Marshal(dec)
 	if err != nil {
 		n.log.Error("decision not encodable", "request_id", req.RequestID, "err", err.Error())
@@ -129,6 +136,27 @@ func (n *Node) answerAccessRequest(peerID string, e *envelope.Envelope, plain []
 	}
 	if err := n.enqueueNodeMessage(peerID, envelope.KindAccessDecision, plainDec); err != nil {
 		n.log.Error("decision not queued", "request_id", req.RequestID, "peer", peerID, "err", err.Error())
+	}
+}
+
+// recordIssuedGrant keeps the local copy of a grant this node signed. A redemption
+// names only the grant id, so this is what lets the holder distinguish its own grant
+// from an invented one. Failure is logged and the decision still goes out: a grant the
+// holder cannot look up will be refused at redemption, which is a worse outcome for
+// the requester than a decision not sent, but not worse than silently issuing nothing.
+func (n *Node) recordIssuedGrant(req access.Request, d access.Decision, requester, agent string) {
+	if d.Grant == nil {
+		return
+	}
+	nb, _ := ids.Parse(d.Grant.NotBefore)
+	na, _ := ids.Parse(d.Grant.NotAfter)
+	if err := n.st.PutIssuedGrant(store.IssuedGrant{
+		GrantID: d.Grant.GrantID, RequestID: req.RequestID, Holder: n.cfg.NodeID,
+		Requester: requester, Agent: agent, Dataset: req.Dataset, ScopeHash: req.ScopeHash,
+		NotBefore: nb, NotAfter: na,
+	}); err != nil {
+		n.log.Error("issued grant not recorded locally; a redemption of it will be refused",
+			"grant_id", d.Grant.GrantID, "request_id", req.RequestID, "err", err.Error())
 	}
 }
 

@@ -191,6 +191,10 @@ type Result struct {
 	Outcome   string `json:"outcome"` // granted | refused | expired
 	Grant     *Grant `json:"grant,omitempty"`
 	Delivered bool   `json:"delivered"`
+	// Detail explains a result the requester would otherwise have to guess at. It is
+	// receiver-facing wording about this exchange, not diagnostics: the internal reason
+	// a check failed stays in the holder's audit log.
+	Detail string `json:"detail,omitempty"`
 }
 
 // Status is access.status (B.8): a progress notification, never a failure report
