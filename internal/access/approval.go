@@ -32,6 +32,21 @@ type ApprovalSigned struct {
 	Sig           string    `json:"sig"`
 }
 
+// Validate checks an approval as it arrives. Shape only: whether the signature is
+// the right signature is a question for the roster and Verify.
+func (a ApprovalSigned) Validate() error {
+	if a.Sig == "" {
+		return errors.New("access: an approval without a signature is not an approval")
+	}
+	base := Approval{
+		ApprovalID: a.ApprovalID, RequestID: a.RequestID, Requester: a.Requester,
+		Dataset: a.Dataset, ScopeHash: a.ScopeHash, Holder: a.Holder,
+		DecidedByHost: a.DecidedByHost, Decision: a.Decision,
+		NotBefore: a.NotBefore, NotAfter: a.NotAfter, Reason: a.Reason,
+	}
+	return base.Validate()
+}
+
 // SigningBytes returns the canonical bytes an approval signature covers: the document
 // with `sig` empty, encoded as RFC 8785. A signature over a document that includes
 // its own signature cannot be checked, because the value being checked is the thing

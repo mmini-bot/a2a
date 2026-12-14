@@ -37,18 +37,26 @@ const defaultGrantWindow = time.Hour
 //     derived from the request, so a redelivery queues the same row and the store's
 //     duplicate check absorbs it.
 func (n *Node) answerAccessRequest(peerID string, e *envelope.Envelope, plain []byte, raw []byte) {
+	// A person's approval and a requester's redemption do not need this node to have
+	// a policy: one is somebody else's decision arriving, the other is spending a grant
+	// it already issued. Only the kinds this node decides itself need a policy to
+	// decide them with.
+	switch e.Kind {
+	case envelope.KindAccessApproval:
+		n.answerApproval(peerID, e, plain)
+		return
+	case envelope.KindAccessRedeem:
+		n.answerRedeem(peerID, e, plain)
+		return
+	case envelope.KindAccessRequest, envelope.KindAccessRedirect:
+	default:
+		return
+	}
 	if n.policy == nil {
 		return
 	}
 	if e.Kind == envelope.KindAccessRedirect {
 		n.answerRedirect(peerID, e, plain)
-		return
-	}
-	if e.Kind == envelope.KindAccessRedeem {
-		n.answerRedeem(peerID, e, plain)
-		return
-	}
-	if e.Kind != envelope.KindAccessRequest {
 		return
 	}
 	var req access.Request

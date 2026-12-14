@@ -567,18 +567,21 @@ func (n *Node) acceptInbound(peerID string, w envelope.Wrapper, path string) (an
 // replay. Everything validateInbound checks was already checked on the way in; this
 // only needs the plaintext.
 func (n *Node) answerAccessOnce(peerID string, w envelope.Wrapper) {
-	if n.policy == nil {
-		return
-	}
 	e, err := envelope.Parse(w.Envelope)
 	if err != nil {
 		return
 	}
-	// A redirect is answered here too: it carries a request this node did not receive
-	// directly, and Case B is exactly the case where the Keeper's answer is owed to
-	// somebody other than the sender.
+	// Which kinds need a policy is decided here rather than by a single nil check:
+	// a request is this node's own decision and needs a policy to make it, while an
+	// approval is somebody else's decision arriving and a redemption spends a grant
+	// this node already issued. Requiring a policy for those two would mean a node
+	// that escalated could not be told the answer.
 	switch e.Kind {
-	case envelope.KindAccessRequest, envelope.KindAccessRedirect, envelope.KindAccessRedeem:
+	case envelope.KindAccessRequest, envelope.KindAccessRedirect:
+		if n.policy == nil {
+			return
+		}
+	case envelope.KindAccessRedeem, envelope.KindAccessApproval:
 	default:
 		return
 	}

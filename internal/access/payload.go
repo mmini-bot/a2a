@@ -275,7 +275,10 @@ func Validate(kind string, plain []byte) error {
 		}
 		return v.Validate()
 	case KindApproval:
-		var v Approval
+		// ApprovalSigned, not Approval: the document on the wire carries the approver's
+		// signature, and the strict decoder refuses unknown fields - which is how the
+		// unsigned shape was caught refusing every real approval as a bad payload.
+		var v ApprovalSigned
 		if err := decode(&v); err != nil {
 			return err
 		}

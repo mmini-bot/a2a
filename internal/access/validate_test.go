@@ -36,11 +36,12 @@ func goodPayloads(t *testing.T) map[string][]byte {
 		KindEscalation: Escalation{
 			RequestID: realID, EscalatedBy: "holder-1", Recommendation: "grant", Request: req,
 		},
-		KindApproval: Approval{
+		KindApproval: ApprovalSigned{
 			ApprovalID: "01a27037-bb50-742c-ae80-5b2b62b0bcef", RequestID: realID,
 			Requester: Principal{Node: "node-b"}, Dataset: "ledger", ScopeHash: hash,
 			Holder: "holder-1", DecidedByHost: "holder-1", Decision: "grant",
 			NotBefore: "2026-12-14T00:00:00Z", NotAfter: "2026-12-14T01:00:00Z",
+			Sig: "c2ln",
 		},
 		KindRedeem: Redeem{RequestID: realID, GrantID: grant.GrantID, RedeemedBy: Principal{Node: "node-b"}},
 		KindResult: Result{RequestID: realID, Outcome: "granted", Grant: grant, Delivered: true},
