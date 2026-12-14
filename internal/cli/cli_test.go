@@ -8,11 +8,13 @@ import (
 )
 
 // The subcommand list is part of the deliverable; changing it must be deliberate.
-// `access` is the slice-2 addition (SPEC 7): the list grew by one, and it is the
-// only command slice 2 adds - granting is not something a CLI should be able to do
-// behind a policy's back.
+// `access` is the slice-2 addition (SPEC 7), and `approve` is the human's answer to an
+// escalation (SPEC 8) - the one command slice 2 adds that a machine is not meant to
+// run. It refuses without a terminal, so its presence in the list is not a way for an
+// agent to grant itself anything: a command that granted by policy would be that, and
+// no such command exists.
 func TestSubcommandList(t *testing.T) {
-	want := []string{"access", "ack", "agent", "audit", "blob", "complete", "daemon", "delegation", "doctor", "fleet", "health", "help",
+	want := []string{"access", "ack", "agent", "approve", "audit", "blob", "complete", "daemon", "delegation", "doctor", "fleet", "health", "help",
 		"inbox", "init", "keys", "mcp", "peers", "reach", "roster", "selftest", "send", "service", "status", "stop", "version", "whoami"}
 	if got := Names(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("subcommands = %v, want %v", got, want)
