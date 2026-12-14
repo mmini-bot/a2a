@@ -86,9 +86,30 @@ func newWirePair(t *testing.T) (*wireNode, *wireNode, *rotKeys, []byte) {
 		keys            *identity.Keys
 		entry           roster.Node
 	}
+	// freeAddr listens on :0, notes the port and closes, so the port is free again
+	// the instant it is returned. Two calls in a row can therefore be handed the
+	// SAME port - whichever node binds first wins and the second fails with
+	// 'address already in use'. That is a test fixture bug, not a product one, and
+	// it is what made CI fail intermittently with a different test named each run.
 	var nodes []*staged
+	var used []string
 	for _, id := range []string{"a", "b"} {
-		s := &staged{id: id, dir: t.TempDir(), listen: freeListen(t)}
+		var listen string
+		for attempt := 0; attempt < 50; attempt++ {
+			listen = freeListen(t)
+			taken := false
+			for _, u := range used {
+				if u == listen {
+					taken = true
+					break
+				}
+			}
+			if !taken {
+				break
+			}
+		}
+		used = append(used, listen)
+		s := &staged{id: id, dir: t.TempDir(), listen: listen}
 		cfg := &config.Config{
 			NodeID: id, Listen: s.listen, Advertise: "https://" + s.listen,
 			APIAddr:        "127.0.0.1:0",

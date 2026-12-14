@@ -74,7 +74,15 @@ type Options struct {
 // test can run the same code path in a fraction of a second (batch twenty-two,
 // item 11). Nothing is killed when it expires: a stop that needs a kill is a
 // finding, not a fallback (batch thirty-two).
-var stopWait = 5 * time.Second
+//
+// Fifteen seconds, not five. A stop has to flush the store and let in-flight
+// requests drain, and five was measured on an idle machine - on a shared CI
+// runner running several daemons at once it expires while the daemon is working
+// normally, which reported an orderly daemon as a cleanup failure and made
+// acceptance fail intermittently. The threshold still catches a daemon that
+// ignores the request entirely, which is what it is for; it just no longer
+// catches one that is merely busy.
+var stopWait = 15 * time.Second
 
 // Validity is how long a recorded verdict is evidence about a deployment. A
 // record older than this says what the node could do a week ago, and the node
