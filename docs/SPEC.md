@@ -301,8 +301,15 @@ same decisions out of the same file:
 - **`default`** applies when nothing matches, and MUST be written; a dataset entry without
   it is a bad policy file and the holder refuses every request for that dataset rather than
   guessing. `default: "grant"` is legal and is a decision the operator takes knowingly.
-- **Matching keys**: `role` (a roster role), `agent` (`node/agent`), `dataset`. A rule with
-  no key matches nothing - it is written as a mistake and is refused at load.
+- **Matching keys**: `role` (a roster role) and `agent` (`node/agent`). The dataset is the
+  key of the `datasets` object, not a field of a rule: a rule already lives inside one
+  dataset's list, and repeating the name inside the rule would let the two disagree about
+  which dataset it governs. A rule with neither key matches nothing, is written as a
+  mistake, and is refused at load.
+- **`role` matches case-insensitively; `agent` matches exactly.** Roles are labels an
+  operator types; agents are identity strings from the roster, and folding their case
+  would make `node-b/Helper` and `node-b/helper` the same agent, which is precisely the
+  confusion per-agent keys exist to prevent.
 - **`decision`** is `grant`, `refuse` or `escalate`. Anything else is a bad policy file.
 - **`purpose`** is a list from section 7's vocabulary, or `["*"]` for any. There is no
   implicit wildcard: a rule that omits `purpose` matches no request.
