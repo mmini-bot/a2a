@@ -848,13 +848,27 @@ The redirector must not re-sign the request, so it carries the original verbatim
 | `request_id` | UUIDv7 | the original |
 | `redirected_by` | node id | who is forwarding |
 | `redirect_reason` | string | `not_holder` |
-| `request` | object | the original `access.request` payload, byte for byte |
+| `request` | object | the original `access.request` payload, as the forwarder parsed it |
+| `request_envelope` | bytes | the original envelope, byte for byte (base64 in JSON) |
 | `request_from` | string | the original sender's node id |
 | `request_agent` | string | the original sender's agent, optional |
-| `request_sig` | string | the original envelope's `sig` |
 
-The Keeper verifies `request_sig` against the roster entry for `request_from`, so it sees
-the real requester rather than the intermediary.
+The Keeper verifies `request_envelope` against the roster entry for `request_from`, so it
+sees the real requester rather than the intermediary. The **whole envelope** travels, not
+its signature: a signature covers the envelope it was made over, so a redirect carrying
+the signature alone carries nothing anyone can check.
+
+**What a redirect cannot prove.** The original envelope is sealed to the forwarder, so the
+Keeper can open neither it nor the request inside it. It therefore takes the request
+*content* from the forwarder's plaintext `request`, and the request's *provenance* from the
+signature. A forwarder that alters the content while forwarding a genuine envelope is not
+detectable by any check available to the Keeper - the bytes that would prove it are
+encrypted to somebody else.
+
+This makes Case B rest on forwarders being honest members of the roster. That is a real
+trust assumption, not a gap that a better message format closes, and it is recorded in
+`docs/threat-model.md` as a residual risk. An operator who cannot accept it should ask
+requesters to address the Keeper directly rather than rely on redirection.
 
 #### access.decision
 

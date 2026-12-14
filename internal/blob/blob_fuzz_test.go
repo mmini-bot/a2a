@@ -88,12 +88,12 @@ func FuzzChunkAuth(f *testing.F) {
 }
 
 func FuzzChunkSequence(f *testing.F) {
-	f.Add(uint8(0), uint32(0))             // Valid two-frame transfer.
-	f.Add(uint8(1), uint32(0))             // Missing final frame.
-	f.Add(uint8(2), uint32(ChunkSize+20))  // Truncated at the second frame's header.
-	f.Add(uint8(3), uint32(0))             // Reordered frames.
-	f.Add(uint8(4), uint32(0))             // Duplicated first frame.
-	f.Add(uint8(5), uint32(0))             // Extra frame after the declared end.
+	f.Add(uint8(0), uint32(0))            // Valid two-frame transfer.
+	f.Add(uint8(1), uint32(0))            // Missing final frame.
+	f.Add(uint8(2), uint32(ChunkSize+20)) // Truncated at the second frame's header.
+	f.Add(uint8(3), uint32(0))            // Reordered frames.
+	f.Add(uint8(4), uint32(0))            // Duplicated first frame.
+	f.Add(uint8(5), uint32(0))            // Extra frame after the declared end.
 
 	first := blobFuzzPayload([]byte("timestamp,sensor,value\n"), 2)
 	last := []byte("2026-12-13T12:00:00Z,17,21.4\n")

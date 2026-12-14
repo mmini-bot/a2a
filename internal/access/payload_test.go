@@ -122,21 +122,22 @@ func TestRedirectCarriesTheOriginal(t *testing.T) {
 	req := Request{RequestID: realID, Dataset: "ledger", Purpose: "read", Scope: scope, ScopeHash: hash}
 
 	good := Redirect{
-		RequestID:      realID,
-		RedirectedBy:   "keeper-1",
-		RedirectReason: "not_holder",
-		Request:        req,
-		RequestFrom:    "node-b",
-		RequestSig:     "c2ln",
+		RequestID:       realID,
+		RedirectedBy:    "keeper-1",
+		RedirectReason:  "not_holder",
+		Request:         req,
+		RequestEnvelope: []byte(`{"v":1,"kind":"access.request"}`),
+		RequestFrom:     "node-b",
 	}
 	if err := good.Validate(); err != nil {
 		t.Fatalf("well-formed redirect rejected: %v", err)
 	}
-	// Without the original signature a redirector could speak as the requester.
-	noSig := good
-	noSig.RequestSig = "   "
-	if err := noSig.Validate(); !errors.Is(err, ErrNoSignature) {
-		t.Errorf("redirect without a signature: got %v want %v", err, ErrNoSignature)
+	// Without the original envelope a redirector could speak as the requester: a
+	// signature alone cannot be checked, because there is nothing to check it over.
+	noEnv := good
+	noEnv.RequestEnvelope = nil
+	if err := noEnv.Validate(); !errors.Is(err, ErrNoSignature) {
+		t.Errorf("redirect without an envelope: got %v want %v", err, ErrNoSignature)
 	}
 	// A redirect naming one request but carrying another is two different stories in
 	// one message; the Keeper would verify the signature over the wrong one.

@@ -571,7 +571,13 @@ func (n *Node) answerAccessOnce(peerID string, w envelope.Wrapper) {
 		return
 	}
 	e, err := envelope.Parse(w.Envelope)
-	if err != nil || e.Kind != envelope.KindAccessRequest {
+	if err != nil {
+		return
+	}
+	// A redirect is answered here too: it carries a request this node did not receive
+	// directly, and Case B is exactly the case where the Keeper's answer is owed to
+	// somebody other than the sender.
+	if e.Kind != envelope.KindAccessRequest && e.Kind != envelope.KindAccessRedirect {
 		return
 	}
 	key, _, ok := n.encryptionKey(e.Payload.RcptKey)
@@ -586,7 +592,7 @@ func (n *Node) answerAccessOnce(peerID string, w envelope.Wrapper) {
 			"msg_id", e.MsgID, "peer", peerID, "err", err.Error())
 		return
 	}
-	n.answerAccessRequest(peerID, e, plain)
+	n.answerAccessRequest(peerID, e, plain, w.Envelope)
 }
 
 // acceptInboundChecked is acceptInbound without the panic net. When this call

@@ -33,7 +33,6 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"strings"
 
 	"github.com/mmini-bot/a2a/internal/jcs"
 )
@@ -104,17 +103,24 @@ type Request struct {
 	Note      string `json:"note,omitempty"`
 }
 
-// Redirect is access.redirect (B.8). Request is the original payload byte for byte;
-// RequestSig is the original envelope's signature, which the Keeper verifies against
-// RequestFrom so it sees the requester and not the intermediary.
+// Redirect is access.redirect (B.8).
+//
+// RequestEnvelope is the original envelope byte for byte, and it is what makes the
+// redirect verifiable: a signature covers the whole envelope, so the Keeper can only
+// check one against the envelope it was made over. Carrying the signature alone - the
+// shape this started as - cannot be verified by anyone, because there is nothing to
+// verify it over. Request is the same document already parsed, for the convenience of
+// an implementation that wants to read it before verifying; it is not what is checked.
 type Redirect struct {
 	RequestID      string  `json:"request_id"`
 	RedirectedBy   string  `json:"redirected_by"`
 	RedirectReason string  `json:"redirect_reason"`
 	Request        Request `json:"request"`
-	RequestFrom    string  `json:"request_from"`
-	RequestAgent   string  `json:"request_agent,omitempty"`
-	RequestSig     string  `json:"request_sig"`
+	// RequestEnvelope is base64 in JSON ([]byte marshals that way), which keeps a
+	// signed document intact through a round trip that re-encodes everything else.
+	RequestEnvelope []byte `json:"request_envelope"`
+	RequestFrom     string `json:"request_from"`
+	RequestAgent    string `json:"request_agent,omitempty"`
 }
 
 // Decision is access.decision (B.8).
@@ -304,7 +310,7 @@ var (
 	ErrNoGrant      = errors.New("access: decision grants but carries no grant")
 	ErrStrayGrant   = errors.New("access: decision is not a grant but carries one")
 	ErrBadGrant     = errors.New("access: grant is incomplete")
-	ErrNoSignature  = errors.New("access: redirect carries no original signature")
+	ErrNoSignature  = errors.New("access: redirect carries no original envelope to verify")
 	ErrNotRequest   = errors.New("access: payload does not name a request")
 )
 
@@ -339,7 +345,7 @@ func (r Redirect) Validate() error {
 	if r.RedirectedBy == "" || r.RequestFrom == "" {
 		return ErrNotRequest
 	}
-	if strings.TrimSpace(r.RequestSig) == "" {
+	if len(r.RequestEnvelope) == 0 {
 		return ErrNoSignature
 	}
 	if r.Request.RequestID != r.RequestID {

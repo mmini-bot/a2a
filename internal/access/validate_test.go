@@ -27,7 +27,7 @@ func goodPayloads(t *testing.T) map[string][]byte {
 		KindRequest: req,
 		KindRedirect: Redirect{
 			RequestID: realID, RedirectedBy: "keeper-1", RedirectReason: "not_holder",
-			Request: req, RequestFrom: "node-b", RequestSig: "c2ln",
+			Request: req, RequestEnvelope: []byte(`{"v":1}`), RequestFrom: "node-b",
 		},
 		KindDecision: Decision{
 			RequestID: realID, Decision: "grant", DecidedBy: "holder-1",

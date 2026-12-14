@@ -15,11 +15,11 @@ import (
 func FuzzCanonicalize(f *testing.F) {
 	for _, s := range []string{
 		`{"b":1,"a":[1,2,{"c":null,"b":true}]}`,
-		`{"\u00e9":"\u00e9","\u65e5\u672c":"\u8a9e","k":"\u20ac"}`,   // BMP: escapes decode to real UTF-8 bytes
-		`{"😀":"\ud83d\ude00","\ud83d\ude00x":1}`,                 // astral, raw and escaped
-		`{"\uffff":1,"\ud83d\ude00":2,"a":3}`,                    // UTF-16 key order
-		`{"a":1,"\u0061":2}`,                                     // duplicate once unescaped
-		`"\u0000\b\f\n\r\t\"\\\/\u001f\u007f"`,                   // escapes
+		`{"\u00e9":"\u00e9","\u65e5\u672c":"\u8a9e","k":"\u20ac"}`, // BMP: escapes decode to real UTF-8 bytes
+		`{"😀":"\ud83d\ude00","\ud83d\ude00x":1}`,                   // astral, raw and escaped
+		`{"\uffff":1,"\ud83d\ude00":2,"a":3}`,                      // UTF-16 key order
+		`{"a":1,"\u0061":2}`,                                       // duplicate once unescaped
+		`"\u0000\b\f\n\r\t\"\\\/\u001f\u007f"`,                     // escapes
 		`[0,-0,1e2,100.0,9007199254740991,-9007199254740991,1.5e1,0.5,9007199254740992]`,
 		`[[[[[[[[[[]]]]]]]]]]`,
 		` {"a" : [ 1 , 2 ] } `,

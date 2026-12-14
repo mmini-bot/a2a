@@ -36,8 +36,12 @@ const defaultGrantWindow = time.Hour
 //   - It does not answer twice for the same request: the decision's message id is
 //     derived from the request, so a redelivery queues the same row and the store's
 //     duplicate check absorbs it.
-func (n *Node) answerAccessRequest(peerID string, e *envelope.Envelope, plain []byte) {
+func (n *Node) answerAccessRequest(peerID string, e *envelope.Envelope, plain []byte, raw []byte) {
 	if n.policy == nil {
+		return
+	}
+	if e.Kind == envelope.KindAccessRedirect {
+		n.answerRedirect(peerID, e, plain)
 		return
 	}
 	if e.Kind != envelope.KindAccessRequest {
@@ -57,6 +61,15 @@ func (n *Node) answerAccessRequest(peerID string, e *envelope.Envelope, plain []
 	if !ok {
 		n.log.Warn("access request from a node not in the roster; not answering",
 			"msg_id", e.MsgID, "peer", peerID)
+		return
+	}
+	// Case B (SPEC 7): a node that does not hold the dataset forwards the request
+	// instead of judging it. The policy file is what says a node holds a dataset, so
+	// "not in my policy" means "not mine to answer" - not "refuse". A refusal here
+	// would be this node answering for a dataset it knows nothing about, which is the
+	// misdirection the Keeper exists to absorb.
+	if !n.holdsDataset(req.Dataset) {
+		n.redirectAndTell(peerID, e, req, raw)
 		return
 	}
 	agent := ""

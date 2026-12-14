@@ -114,7 +114,17 @@ These are not gaps that were missed. They are the price of the shape in the READ
 
 1. **No forward secrecy.** Payload and blob keys are derived against long-lived X25519 keys.
    A stolen private key decrypts history.
-2. **The application does not encrypt its store.** Encryption at rest is a volume property:
+2. **A forwarder can misdescribe a request it forwards (slice 2).** In Case B a node
+   hands an access request to the Keeper. The Keeper checks the request's provenance
+   (the original envelope's signature, against the requester's roster key) but cannot
+   check its content: the envelope is sealed to the forwarder, and the Keeper holds no
+   key that opens it. A compromised forwarder can therefore forward a request that is
+   not the one it received. Accepted because no check available to the Keeper closes it -
+   the bytes that would prove the content are encrypted to somebody else - and because a
+   compromised roster member already holds the keys to speak as itself. An operator who
+   cannot accept it should have requesters address the Keeper directly. SPEC 7,
+   appendix B.8, and the Case B section state it in the same words.
+3. **The application does not encrypt its store.** Encryption at rest is a volume property:
    a node on an unencrypted filesystem writes readable payloads, and D8 is met by encrypting
    that filesystem. `access.*` (slice 2) will add in-application encryption on top.
 3. **The operator can read everything.** This is not "encrypted against the admin"; the README
