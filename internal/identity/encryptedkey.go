@@ -74,6 +74,17 @@ func EncryptedKeyFile(path string) (bool, error) {
 // written, and the file is created exclusively so an existing key is never
 // replaced.
 func GenerateCoordinatorKeyEncrypted(path string, passphrase []byte) (string, error) {
+	return generateEncryptedKey(path, passphrase)
+}
+
+// GenerateApproverKeyEncrypted writes a new Ed25519 approver key, encrypted under a
+// passphrase in the same format. The approver key is the human's (SPEC 8), not the
+// node's, and the file is the only place the private half ever lives.
+func GenerateApproverKeyEncrypted(path string, passphrase []byte) (string, error) {
+	return generateEncryptedKey(path, passphrase)
+}
+
+func generateEncryptedKey(path string, passphrase []byte) (string, error) {
 	if len(passphrase) == 0 {
 		return "", errors.New("an empty passphrase is not a passphrase")
 	}

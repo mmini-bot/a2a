@@ -41,6 +41,11 @@ const (
 type File struct {
 	V        int                `json:"v"`
 	Datasets map[string]Dataset `json:"datasets"`
+	// Approver is the node where the human who answers escalations sits (SPEC 8).
+	// A policy that escalates with no approver named has nowhere to send the
+	// question: the escalation is logged and audited, and no answer is expected.
+	// It is a node id, not a key - the key is pinned in the roster entry.
+	Approver string `json:"approver,omitempty"`
 }
 
 // Dataset is one dataset's rules. Default is mandatory: a dataset entry without it
@@ -65,6 +70,12 @@ type Rule struct {
 	// "" (absent) never matches. "*" matches any, and has to be typed - for role and
 	// agent as much as for purpose, because a wildcard that appears by omission is
 	// how a rule meant for one role becomes a rule for all of them.
+
+	// Recommendation is what this rule suggests to the human when it escalates:
+	// "grant" or "refuse". Empty means "refuse", because an escalation that carries
+	// no opinion should not read as a request for approval. It is ignored when the
+	// rule does not escalate.
+	Recommendation string `json:"recommendation,omitempty"`
 
 	// Caps narrow what a grant may authorise. A request asking beyond a cap is
 	// escalated, never silently truncated: a truncated grant hands over a smaller
@@ -158,6 +169,9 @@ type Ask struct {
 // Answer is the decision plus where it came from.
 type Answer struct {
 	Decision Decision
+	// Recommendation accompanies an escalate: what the rule suggests the human do.
+	// Empty reads as "refuse".
+	Recommendation string
 	// Why names the rule that produced this: "default", or "rule 3". An operator
 	// reading an audit wants to know which line of the file said no.
 	Why string
@@ -191,12 +205,18 @@ func (f *File) Decide(a Ask) Answer {
 			continue
 		}
 		ans := Answer{Decision: Decision(r.Decision), Why: fmt.Sprintf("rule %d", i)}
+		if ans.Decision == Escalate {
+			ans.Recommendation = r.Recommendation
+		}
 		if ans.Decision == Grant {
 			if cap := overCap(r, a.Request); cap != "" {
 				// Escalate, never truncate. Handing back a smaller answer that looks
 				// whole is the one outcome worse than a refusal.
 				ans.Decision = Escalate
 				ans.Capped = cap
+				// A request over a cap is escalated with no recommendation: the rule
+				// said grant, the cap says it is too much, and telling the human
+				// "recommend grant" would be this node arguing against its own cap.
 			}
 		}
 		return ans

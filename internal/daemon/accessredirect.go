@@ -244,6 +244,7 @@ func (n *Node) answerRedirect(peerID string, e *envelope.Envelope, plain []byte)
 		"dataset": req.Dataset, "decision": string(ans.Decision), "why": ans.Why,
 	})
 	if ans.Decision == policy.Escalate {
+		n.sendEscalation(peerID, e, req, ans, true)
 		return
 	}
 	dec := access.Decision{

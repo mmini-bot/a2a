@@ -89,6 +89,12 @@ type Node struct {
 	// agents whose keys have not been enrolled, and stop accepting it for an
 	// agent as soon as its own key is pinned.
 	AgentKeys map[string]string `json:"agent_keys,omitempty"`
+	// ApproverKey is the human approver's signing key, when this node is where
+	// that human sits (SPEC 8). It is separate from SignKey because it signs a
+	// different kind of thing: an approval is the person's decision, and the node
+	// key is the machine's. A node without one cannot approve anything, and an
+	// approval signed by any other key is not an approval.
+	ApproverKey string `json:"approver_key,omitempty"`
 }
 
 // AgentKey returns the signing key pinned for agent on this node, if one is.

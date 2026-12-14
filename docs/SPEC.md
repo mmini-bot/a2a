@@ -316,6 +316,14 @@ same decisions out of the same file:
   `"*"`, a rule written for one role would silently cover every role the day someone
   deleted the value.
 - **`decision`** is `grant`, `refuse` or `escalate`. Anything else is a bad policy file.
+- **`recommendation`** is `grant` or `refuse`, and is only read when the rule escalates.
+  Empty reads as `refuse`: an escalation that carries no opinion must not arrive looking
+  like a request for approval. A rule escalated because the request exceeded a cap
+  carries no recommendation - the rule said grant and its own cap says that is too much.
+- **`approver`** at the top level names the node where the human sits. A policy that
+  escalates without one has nobody to ask: the request is audited and no answer is
+  expected. A policy naming this node as its own approver is refused, because a host
+  escalating to itself is a loop rather than a question.
 - **`purpose`** is a list from section 7's vocabulary, or `["*"]` for any. There is no
   implicit wildcard: a rule that omits `purpose` matches no request.
 - **Caps** (`max_window_s`, `max_rows`, `max_blobs`) narrow what a `grant` may authorize. A

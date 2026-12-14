@@ -94,8 +94,9 @@ func (n *Node) answerAccessRequest(peerID string, e *envelope.Envelope, plain []
 	})
 
 	if ans.Decision == policy.Escalate {
-		// Left for a human. The audit line above is what an operator acts on: this
-		// request is open, and nothing has answered it.
+		// Left for a human: the escalation goes to the approver node, and nothing
+		// answers the requester until that person does.
+		n.sendEscalation(peerID, e, req, ans, false)
 		return
 	}
 
