@@ -552,8 +552,41 @@ func (n *Node) acceptInbound(peerID string, w envelope.Wrapper, path string) (an
 	// answered from dedupe, not a rejection, not a retry.
 	if !fresh.IsZero() {
 		n.noteRx(peerID, fresh)
+		// An access request is answered once, on first acceptance. `fresh` is what
+		// makes that true: a redelivery answered from dedupe leaves it zero.
+		n.answerAccessOnce(peerID, w)
 	}
 	return ans
+}
+
+// answerAccessOnce decrypts an access.request and hands it to the policy.
+//
+// It decrypts rather than calling validateInbound: validateInbound enforces the
+// anti-replay floor, and this envelope's nonce has just been consumed by the
+// acceptance that got us here, so asking it again would refuse every request as a
+// replay. Everything validateInbound checks was already checked on the way in; this
+// only needs the plaintext.
+func (n *Node) answerAccessOnce(peerID string, w envelope.Wrapper) {
+	if n.policy == nil {
+		return
+	}
+	e, err := envelope.Parse(w.Envelope)
+	if err != nil || e.Kind != envelope.KindAccessRequest {
+		return
+	}
+	key, _, ok := n.encryptionKey(e.Payload.RcptKey)
+	if !ok {
+		n.log.Warn("access request stored but its key is gone; not answering",
+			"msg_id", e.MsgID, "peer", peerID)
+		return
+	}
+	plain, err := envelope.Open(e.Payload, key)
+	if err != nil {
+		n.log.Warn("access request stored but not decryptable now; not answering",
+			"msg_id", e.MsgID, "peer", peerID, "err", err.Error())
+		return
+	}
+	n.answerAccessRequest(peerID, e, plain)
 }
 
 // acceptInboundChecked is acceptInbound without the panic net. When this call

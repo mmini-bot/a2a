@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -34,6 +35,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/localapi"
 	"github.com/mmini-bot/a2a/internal/pairmode"
 	"github.com/mmini-bot/a2a/internal/peerview"
+	"github.com/mmini-bot/a2a/internal/policy"
 	"github.com/mmini-bot/a2a/internal/probe"
 	"github.com/mmini-bot/a2a/internal/quota"
 	"github.com/mmini-bot/a2a/internal/roster"
@@ -111,6 +113,11 @@ type Node struct {
 	// re-delegations that rest on them (SPEC 7). The routing policy that would
 	// call it is not built; the accounting, its refusals and their audit are.
 	delegations *delegation.Ledger
+	// policy is this node's answer to an access.request (SPEC 7). It is nil when
+	// the operator has not written a policy file, and a nil policy means this node
+	// answers no access request at all - not that it answers "grant". Defaulting
+	// the other way would make a missing file the most permissive setting.
+	policy *policy.File
 	// agentKeys are the per-agent signing keys this host holds (batch
 	// nineteen, part B), loaded from keys/agent-<agent>.ed25519 and cached.
 	// agentKeyErrs remembers, per agent, a key that exists but cannot be bound
@@ -404,6 +411,19 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	// The ledger checks every authorisation against the roster it names, and
 	// the roster the node holds now (batch nineteen, item 1).
 	ledger.SetRosterFacts(rosterFactsAt{rs: rs})
+	// The holder's policy (SPEC 7). A missing file is not an error: a node that
+	// answers no access request is a normal node, and slice 1 nodes have no file.
+	// A file that exists and cannot be understood IS an error, and it disables
+	// grants rather than falling back to something nobody wrote - the node still
+	// starts, because refusing to boot over a policy typo would take the whole
+	// relay down with it, but it grants nothing and says so.
+	if pol, perr := policy.Load(filepath.Join(dataDir, "policy.json")); perr == nil {
+		n.policy = pol
+		logger.Info("access policy loaded", "datasets", len(pol.Datasets))
+	} else if !errors.Is(perr, fs.ErrNotExist) {
+		logger.Error("access policy is unusable; this node will answer no access request",
+			"path", filepath.Join(dataDir, "policy.json"), "err", perr.Error())
+	}
 	// A document the journal does not name is not authority (batch twenty,
 	// item 1), and a committed document whose file is gone is damage. Both are
 	// said out loud at start, not discovered later by an operator who cannot

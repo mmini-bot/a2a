@@ -310,6 +310,11 @@ same decisions out of the same file:
   operator types; agents are identity strings from the roster, and folding their case
   would make `node-b/Helper` and `node-b/helper` the same agent, which is precisely the
   confusion per-agent keys exist to prevent.
+- **`"*"` matches any value, and has to be typed**, for `role` and `agent` as much as for
+  `purpose`. Omitting a key is not a wildcard - it means the rule places no constraint
+  on that key, and at least one of the two keys must be present. Without the explicit
+  `"*"`, a rule written for one role would silently cover every role the day someone
+  deleted the value.
 - **`decision`** is `grant`, `refuse` or `escalate`. Anything else is a bad policy file.
 - **`purpose`** is a list from section 7's vocabulary, or `["*"]` for any. There is no
   implicit wildcard: a rule that omits `purpose` matches no request.

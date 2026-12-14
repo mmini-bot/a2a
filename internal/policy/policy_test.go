@@ -138,6 +138,22 @@ func TestBadPoliciesAreRefusedAtLoad(t *testing.T) {
 	}
 }
 
+func TestWildcardRoleMatchesEveryRole(t *testing.T) {
+	f := mustParse(t, `{"v":1,"datasets":{"d":{"default":"refuse","rules":[
+		{"role":"*","purpose":["read"],"decision":"grant"}]}}}`)
+	for _, role := range []string{"steward", "worker", ""} {
+		if a := f.Decide(Ask{Dataset: "d", Purpose: "read", Role: role}); a.Decision != Grant {
+			t.Errorf("role %q with a * rule = %v, want grant", role, a.Decision)
+		}
+	}
+	// An agent-only rule must not match a request that names no agent.
+	f2 := mustParse(t, `{"v":1,"datasets":{"d":{"default":"refuse","rules":[
+		{"agent":"node-b/helper","purpose":["read"],"decision":"grant"}]}}}`)
+	if a := f2.Decide(Ask{Dataset: "d", Purpose: "read"}); a.Decision != Refuse {
+		t.Errorf("agent rule matched a request with no agent: %v", a.Decision)
+	}
+}
+
 func TestDecideNeverGrantsADatasetTheFileDoesNotMention(t *testing.T) {
 	// A policy with a permissive default for one dataset must not leak to another.
 	f := mustParse(t, `{"v":1,"datasets":{"public":{"default":"grant"}}}`)

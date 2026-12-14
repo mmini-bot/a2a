@@ -62,6 +62,9 @@ type Rule struct {
 	Agent    string   `json:"agent,omitempty"`
 	Purpose  []string `json:"purpose,omitempty"`
 	Decision string   `json:"decision"`
+	// "" (absent) never matches. "*" matches any, and has to be typed - for role and
+	// agent as much as for purpose, because a wildcard that appears by omission is
+	// how a rule meant for one role becomes a rule for all of them.
 
 	// Caps narrow what a grant may authorise. A request asking beyond a cap is
 	// escalated, never silently truncated: a truncated grant hands over a smaller
@@ -117,7 +120,7 @@ func (d Dataset) validate(name string) error {
 	}
 	for i, r := range d.Rules {
 		if r.Role == "" && r.Agent == "" {
-			return fmt.Errorf("policy: dataset %q rule %d matches nothing; a rule needs role or agent", name, i)
+			return fmt.Errorf("policy: dataset %q rule %d matches nothing; a rule needs role or agent (use \"*\" for any)", name, i)
 		}
 		if len(r.Purpose) == 0 {
 			return fmt.Errorf("policy: dataset %q rule %d has no purpose; use [\"*\"] to mean any", name, i)
@@ -172,10 +175,16 @@ func (f *File) Decide(a Ask) Answer {
 		return Answer{Decision: Refuse, Why: "no such dataset in policy"}
 	}
 	for i, r := range d.Rules {
-		if r.Role != "" && !strings.EqualFold(r.Role, a.Role) {
+		// Absent means "no constraint from this key" - load-time validation
+		// guarantees at least one of the two is present, so a rule can never match
+		// everything by accident. "*" means any, and is matched before the comparison
+		// because EqualFold("*", "") is false and EqualFold("", "") is true: without
+		// the explicit empty check, an absent role would match a node that has no
+		// role, which is the widest possible reading of a narrow rule.
+		if r.Role != "" && r.Role != "*" && !strings.EqualFold(r.Role, a.Role) {
 			continue
 		}
-		if r.Agent != "" && r.Agent != a.Agent {
+		if r.Agent != "" && r.Agent != "*" && r.Agent != a.Agent {
 			continue
 		}
 		if !purposeMatches(r.Purpose, a.Purpose) {
