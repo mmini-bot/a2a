@@ -1,8 +1,5 @@
-// Package peerview holds the parts of a peer row that are read from the files
-// rather than measured by a running daemon (batch thirty-six): when mail from a
-// peer was last accepted, and the whole row as the daemonless file view gives
-// it. The daemon and the MCP adapter's file fallback both use it, so the field
-// has one definition.
+// Package peerview reads the time and delivery path of the newest accepted
+// mail from a peer. The daemon and the file view share this evidence.
 package peerview
 
 import (
@@ -19,21 +16,33 @@ import (
 	"github.com/mmini-bot/a2a/internal/store"
 )
 
-// LastRx is when the newest envelope from peer was accepted, as the inbox rows
-// those acceptances wrote record it (first_seen of a row that was accepted and
-// not rejected), or the zero time when no such row is retained. It is the
-// stored half of a peer row's last_rx: the daemon starts from it, and the
-// daemonless file view reads it. After that the running daemon's Node.noteRx
-// is the only writer, and it writes the same time the row records, so the two
-// never disagree. A row removed by inbox retention takes its time with it.
-func LastRx(rows []*store.InRecord, peer string) time.Time {
-	var last time.Time
+// PathPull identifies inbox mail collected on this node's own dial.
+const PathPull = "pull"
+
+// Reception keeps the time and delivery path of an accepted envelope together.
+type Reception struct {
+	At     time.Time
+	Pulled bool
+}
+
+// Observe keeps the newest acceptance. FirstSeen has millisecond precision.
+// If paths disagree at the same time, neither view can safely claim a pull.
+func (rx *Reception) Observe(next Reception) {
+	if next.At.After(rx.At) || (next.At.Equal(rx.At) && !next.Pulled) {
+		*rx = next
+	}
+}
+
+// LastRx returns the newest retained acceptance from peer, or the zero value
+// if there is none. Both the file view and a new daemon peer start here.
+func LastRx(rows []*store.InRecord, peer string) Reception {
+	var last Reception
 	for _, r := range rows {
 		if r.From != peer || r.Rejected || r.Answer.Status != store.AnswerAccepted {
 			continue
 		}
-		if t, err := ids.Parse(r.FirstSeen); err == nil && t.After(last) {
-			last = t
+		if t, err := ids.Parse(r.FirstSeen); err == nil {
+			last.Observe(Reception{At: t, Pulled: r.Path == PathPull})
 		}
 	}
 	return last
@@ -84,6 +93,8 @@ func FromFiles(dir string) ([]localapi.PathInfo, error) {
 			LastDialFailAgeS: -1,
 			LastContactAgeS:  -1,
 			LastRefusedAgeS:  -1,
+			LastRxAgeS:       AgeS(lastRx.At, now),
+			LastRxPulled:     lastRx.Pulled,
 		}
 		mode, reason := pairmode.Decide(ev)
 		row := localapi.PathInfo{
@@ -92,8 +103,8 @@ func FromFiles(dir string) ([]localapi.PathInfo, error) {
 			EvidenceAgeS: -1, Verdict: string(probe.Silent), Durability: st.Durability(),
 			Endpoints: []localapi.EndpointInfo{},
 		}
-		if !lastRx.IsZero() {
-			row.LastRx = ids.Format(lastRx)
+		if !lastRx.At.IsZero() {
+			row.LastRx = ids.Format(lastRx.At)
 		}
 		for _, listen := range rn.Listen {
 			row.Endpoints = append(row.Endpoints, localapi.EndpointInfo{Endpoint: listen})
@@ -115,10 +126,11 @@ func ReadFailure(dir string, err error) error {
 	return fmt.Errorf("cannot read the data directory %s: %v", dir, err)
 }
 
-// AgeS is the age of t in whole seconds, -1 for the zero time (never).
+// AgeS returns the reception age in whole seconds, or -1 for the zero time.
+// A clock rollback can put a recorded reception in the future.
 func AgeS(t, now time.Time) int64 {
 	if t.IsZero() {
 		return -1
 	}
-	return int64(now.Sub(t) / time.Second)
+	return max(0, int64(now.Sub(t)/time.Second))
 }

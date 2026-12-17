@@ -1103,7 +1103,7 @@ func (n *Node) pathInfo(id string) localapi.PathInfo {
 	pi := localapi.PathInfo{Peer: id, Mode: string(mode), Reason: p.modeReason, ModeSince: fmtTime(p.modeSince),
 		PeerListens: ev.PeerListens, SelfListens: ev.SelfListens, LastDialOK: fmtTime(p.lastDialOK),
 		LastDialFail: fmtTime(p.lastDialFail), LastRefused: fmtTime(p.lastRefused), LastError: p.lastErr,
-		LastErrorKind: p.lastErrKind, LastContact: fmtTime(p.lastContact), LastRx: fmtTime(p.lastRx), MsgsRx: p.msgsRx,
+		LastErrorKind: p.lastErrKind, LastContact: fmtTime(p.lastContact), LastRx: fmtTime(p.lastRx.At), MsgsRx: p.msgsRx,
 		PeerRosterSeq: p.peerRosterSeq, FirstContact: p.firstContactDone, Durability: n.st.Durability(),
 		QuotaRefused: p.quotaRefused, QuotaLastRefused: fmtTime(p.quotaLastRefused)}
 	latest := p.lastDialOK

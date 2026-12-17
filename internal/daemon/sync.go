@@ -19,6 +19,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/jcs"
 	"github.com/mmini-bot/a2a/internal/pairmode"
+	"github.com/mmini-bot/a2a/internal/peerview"
 	"github.com/mmini-bot/a2a/internal/roster"
 	"github.com/mmini-bot/a2a/internal/store"
 )
@@ -27,7 +28,7 @@ const (
 	pathPush         = "push"
 	pathPulledByPeer = "pulled-by-peer"
 	pathPushedByPeer = "pushed-by-peer"
-	pathPull         = "pull"
+	pathPull         = peerview.PathPull
 )
 
 // pendingFor returns envelopes to hand to peer in one exchange, within the
@@ -545,12 +546,12 @@ func (n *Node) acceptInbound(peerID string, w envelope.Wrapper, path string) (an
 			}
 		}
 	}()
-	var fresh time.Time
+	var fresh peerview.Reception
 	ans = n.acceptInboundChecked(peerID, w, path, &fresh)
 	// Received mail, recorded once, here, for both paths (pathPull and
 	// pathPushedByPeer): only a first acceptance counts - not a redelivery
 	// answered from dedupe, not a rejection, not a retry.
-	if !fresh.IsZero() {
+	if !fresh.At.IsZero() {
 		n.noteRx(peerID, fresh)
 		// An access request is answered once, on first acceptance. `fresh` is what
 		// makes that true: a redelivery answered from dedupe leaves it zero.
@@ -601,10 +602,9 @@ func (n *Node) answerAccessOnce(peerID string, w envelope.Wrapper) {
 }
 
 // acceptInboundChecked is acceptInbound without the panic net. When this call
-// committed and accepted the envelope it sets *fresh to the acceptance time
-// the row records (its first_seen), so the running daemon and a reader of the
-// files hold the same time.
-func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path string, fresh *time.Time) store.Answer {
+// committed and accepted the envelope it sets *fresh from the committed row.
+// A retry can keep an earlier attempt's first_seen and path.
+func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path string, fresh *peerview.Reception) store.Answer {
 	e, err := envelope.Parse(w.Envelope)
 	if err != nil {
 		return store.Answer{Status: "rejected", Reason: "malformed_envelope"}
@@ -705,7 +705,7 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 			if err := n.commitIn(rec); err != nil {
 				return n.retryAnswer(e.MsgID, peerID, "receipt record not stored: "+err.Error())
 			}
-			*fresh = rowTime(rec)
+			*fresh = rowReception(rec)
 			return rec.Answer
 		}
 		n.commitIn(rec)
@@ -807,18 +807,18 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 			"duplicate idempotency_key, original msg_id "+dupOf.MsgID+": "+detail)
 	}
 	if rec.Answer.Status == store.AnswerAccepted {
-		*fresh = rowTime(rec)
+		*fresh = rowReception(rec)
 	}
 	return rec.Answer
 }
 
-// rowTime is the acceptance time an inbox row records (first_seen); a row
-// whose time does not parse - none does, the daemon writes it - counts as now.
-func rowTime(r *store.InRecord) time.Time {
-	if t, err := ids.Parse(r.FirstSeen); err == nil {
-		return t
+// rowReception uses the inbox time, falling back to now for a malformed time.
+func rowReception(r *store.InRecord) peerview.Reception {
+	at, err := ids.Parse(r.FirstSeen)
+	if err != nil {
+		at = time.Now()
 	}
-	return time.Now()
+	return peerview.Reception{At: at, Pulled: r.Path == pathPull}
 }
 
 // fillAccepted sets the content, state and answer of the row for an envelope

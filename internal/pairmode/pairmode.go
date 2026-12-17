@@ -36,6 +36,9 @@ const (
 // Evidence is what this node has observed about a peer. Ages are in seconds,
 // -1 meaning never. Dial evidence comes from my probes and syncs to the peer;
 // contact evidence from authenticated requests the peer made to me.
+// LastRxAgeS and LastRxPulled describe the newest accepted envelope. They
+// inform only the reason. Mail can outlast dial history and does not count
+// as inbound contact.
 //
 // Two kinds of negative dial evidence are kept apart:
 //   - LastDialFailAgeS: I could not reach any advertised endpoint (refused,
@@ -49,6 +52,8 @@ type Evidence struct {
 	LastDialFailAgeS int64
 	LastContactAgeS  int64
 	LastRefusedAgeS  int64
+	LastRxAgeS       int64
+	LastRxPulled     bool
 }
 
 // ICanDial: the peer declares a listener and my dials work. With no evidence
@@ -93,10 +98,17 @@ func Decide(ev Evidence) (Mode, string) {
 		return NoPathDeclared, "neither side has a listen address"
 	}
 	i, they := ev.ICanDial(), ev.TheyDialMe()
+	mailWithoutContact := ev.LastContactAgeS < 0 && ev.LastRxAgeS >= 0
 	switch {
 	case i && they:
 		return Duplex, "my dials succeed and the peer dialled me recently"
 	case i:
+		if mailWithoutContact {
+			if ev.LastRxPulled {
+				return IDial, fmt.Sprintf("I receive mail from the peer on my dials (last received %s ago). No inbound dial recorded", age(ev.LastRxAgeS))
+			}
+			return IDial, fmt.Sprintf("I last received mail from the peer %s ago. No inbound dial recorded", age(ev.LastRxAgeS))
+		}
 		if ev.SelfListens {
 			return IDial, fmt.Sprintf("my dials succeed; no contact from the peer for %s", age(ev.LastContactAgeS))
 		}
@@ -106,6 +118,10 @@ func Decide(ev Evidence) (Mode, string) {
 	case they:
 		return TheyDial, fmt.Sprintf("%s; the peer dials me", ev.negative())
 	default:
+		if mailWithoutContact {
+			return NoPathMeasured, fmt.Sprintf("%s. No inbound dial recorded. Last mail from the peer arrived %s ago",
+				ev.negative(), age(ev.LastRxAgeS))
+		}
 		return NoPathMeasured, fmt.Sprintf("%s and no contact from the peer for %s",
 			ev.negative(), age(ev.LastContactAgeS))
 	}

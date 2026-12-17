@@ -194,11 +194,11 @@ type peer struct {
 	quotaLastRefused time.Time
 	quotaAuditAt     time.Time
 	quotaSinceAudit  int64
-	// Received mail from this sender (batch thirty-six). lastRx is when the
-	// newest envelope from it was accepted, by push or by our own pull; msgsRx
+	// Received mail from this sender (batch thirty-six). lastRx records when and
+	// how we accepted the newest envelope from this peer. msgsRx
 	// counts those acceptances since this daemon started. noteRx is the only
 	// writer; lastRx starts from the inbox rows (peerview.LastRx).
-	lastRx time.Time
+	lastRx peerview.Reception
 	msgsRx int64
 }
 
@@ -586,7 +586,7 @@ func (n *Node) ensurePeers() {
 			want[rn.ID] = true
 		}
 	}
-	// The received-mail time a new peer record starts from: the newest
+	// The received-mail evidence a new peer record starts from: the newest
 	// acceptance its inbox rows record, read once per call and outside n.mu.
 	n.mu.Lock()
 	missing := false
@@ -698,7 +698,8 @@ func (n *Node) evidenceLocked(p *peer, now time.Time) pairmode.Evidence {
 	}
 	ev := pairmode.Evidence{PeerListens: peerListens, LastDialOKAgeS: ageS(p.lastDialOK, now),
 		LastDialFailAgeS: ageS(p.lastDialFail, now), LastRefusedAgeS: ageS(p.lastRefused, now),
-		LastContactAgeS: ageS(p.lastContact, now)}
+		LastContactAgeS: ageS(p.lastContact, now), LastRxAgeS: peerview.AgeS(p.lastRx.At, now),
+		LastRxPulled: p.lastRx.Pulled}
 	if self, ok := n.rosterNode(n.cfg.NodeID); ok {
 		ev.SelfListens = len(self.Listen) > 0
 	}
@@ -777,16 +778,14 @@ func (n *Node) touchContact(id string) {
 // acceptInbound calls it once per fresh acceptance and never for a redelivery
 // answered from dedupe or for a rejection. It does not touch lastContact: an
 // envelope this node pulled is not the peer dialling this node.
-func (n *Node) noteRx(id string, at time.Time) {
+func (n *Node) noteRx(id string, rx peerview.Reception) {
 	p, ok := n.peer(id)
 	if !ok {
 		return
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if at.After(p.lastRx) {
-		p.lastRx = at
-	}
+	p.lastRx.Observe(rx)
 	p.msgsRx++
 	n.updateModeLocked(p, time.Now())
 }
