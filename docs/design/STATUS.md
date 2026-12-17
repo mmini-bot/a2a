@@ -1,7 +1,13 @@
 # A2A status and design coverage
 
-Date: 2026-12-13. This is a status note, not a design revision and not a
-release statement.
+Date: 2026-12-13; status updated 2026-12-17.
+
+> **Status update 2026-12-17:** the v0.2 gate was approved on 2026-12-10; the slice-2
+> implementation was deployed to all 11 nodes on 2026-12-15, and the fleet was converged
+> to `7e59480` on 2026-12-17. Q6 real-client evidence is complete (Hermes Agent, DSH,
+> Grok CLI, Claude Code). The older narrative below is retained as history; remaining
+> post-gate work is tracked in ARCH-384 (notably slice-2 data delivery, Windows/gtr9pro
+> signing and onboarding, advisor integration, and the DSH memory-card contract).
 
 **Gate:** the v0.2 gate is **approved** on 2026-12-10. See
 `docs/design/GATE-APPROVAL.md`. The approval covers the gate only; 3B remains

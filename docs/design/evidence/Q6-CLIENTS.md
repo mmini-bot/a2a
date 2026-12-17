@@ -46,6 +46,20 @@ Grok's main-session injection is not available at the required reliability;
 A2A transport and record visibility work. It is downgraded to asynchronous
 coordination and is not required to answer in its main session.
 
+## Update 2026-12-17 — real-client Q6 evidence complete
+
+The 2026-12-10 scope exceptions for Claude Code and Grok CLI were closed by real-client
+runs (ARCH-363, real MCP/CLI clients on throwaway two-node labs):
+
+- Claude Code (2.1.326): seven MCP tools, whoami, peers, inbox, ack, guard ALLOW,
+  send reply, complete → PASS. This is the pull-only MCP path; it does not claim
+  main-session injection.
+- Grok CLI (1.0.97): separate test identity `agent:grok/grok-cli` with `to_agent`
+  isolation → PASS. Main-session injection remains downgraded as recorded above.
+
+Together with Hermes Agent and DeepSeek Harness (above), all four Q6 clients now have
+real-client evidence.
+
 ## Codex — optional
 
 Not declared available for this gate. Recorded as optional, not passed.

@@ -184,7 +184,8 @@ observed only within three probe intervals.
   refused at send time with `400`; it is never clamped silently.
 - **Slice-1 kinds:** `msg.text`, `msg.task`, `msg.reply`, `knowledge`,
   `file`, `receipt`.
-- **Reserved for slice 2** (section 7): `access.request`, `access.redirect`,
+- **Slice-2 kinds** (section 7; implemented in the shipped slice-2 rollout):
+  `access.request`, `access.redirect`,
   `access.decision`, `access.escalation`, `access.approval`, `access.redeem`,
   `access.result`, `access.status`.
 - **Sender states:** `QUEUED`, `WAITING_PATH`, `IN_FLIGHT`, `ACCEPTED`,
@@ -219,9 +220,9 @@ observed only within three probe intervals.
     and does not by itself encrypt anything. The Keeper's encryption obligation is
     therefore met by the volume, and an operator who gives a Keeper plaintext disks
     has not met D8.
-  - `access.*` payloads MUST be encrypted at rest everywhere once slice 2 implements
-    them. They are reserved and unimplemented today (sections 5 and 7); the volume
-    requirement above covers a Keeper until then.
+  - `access.*` payloads MUST be encrypted at rest everywhere. The binary does not
+    encrypt payloads itself; the volume requirement above therefore applies to every
+    node that carries access traffic.
 - **Location:** all state lives in the data directory on the internal system
   disk. The daemon MUST stop with `DATA_DIR_LOST` if that volume or its
   marker changes. It MUST NOT re-create an empty store.
@@ -821,10 +822,10 @@ mixed fleet is not broken - it simply has no access traffic. Given that, the use
 not a protocol handshake but an operator signal, and `doctor` is where this project already
 puts "your fleet is not in the state you think it is".
 
-Slice 2, designed and not implemented. Unlike B.1-B.7, nothing below is read out of a
-running implementation: these are the shapes a slice-2 implementation must produce, derived
-from the procedures in sections 7 and 8. Where a field is stated here and implemented
-differently later, this appendix is what the implementation is wrong about.
+Slice 2 is implemented in this tree. Unlike B.1-B.7, the shapes below were written from
+the procedures in sections 7 and 8 before the slice-2 implementation; where a field is
+stated here and the implementation differs, the implementation is authoritative and the
+drift is recorded in `docs/spec-drift.md`. Slice 2 does not deliver data (see below).
 
 All eight kinds are ordinary envelopes (B.6) with `kind` set to the name below and the
 access payload carried as the encrypted payload. Every one is signed by the node that sends
