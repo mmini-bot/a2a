@@ -132,6 +132,24 @@ cannot read it": you are the operator.
 Requirements: Go 1.22 or newer. The build is pure Go; no C toolchain, database server or
 message broker is needed.
 
+Install the prebuilt binary if a release exists, or build from source otherwise:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mmini-bot/a2a/main/scripts/install.sh | sh
+a2a selftest --ceremony
+```
+
+`scripts/install.sh` downloads the matching release asset for this OS and architecture
+when one is published, verifies its `.sha256`, and falls back to a source build when Go is
+available. It accepts `--prefix DIR`, `--version TAG`, and `--from-source [DIR]`.
+
+A release tag triggers `.github/workflows/release.yml`, which builds and attaches the
+Linux, macOS and Windows binaries plus `.sha256` files to the GitHub release. The
+installer falls back to a source build until an asset exists; Gitee release assets are not
+yet published.
+
+To build directly from a checkout:
+
 ```sh
 CGO_ENABLED=0 go build -o a2a ./cmd/a2a
 ./a2a selftest --ceremony
@@ -173,7 +191,8 @@ Paste this into an agent that has shell access to a new host; every step names i
 check:
 
 > Install and verify A2A on this machine from https://github.com/mmini-bot/a2a.
-> 1) Clone the repo and run `CGO_ENABLED=0 go build -o /usr/local/bin/a2a ./cmd/a2a`.
+> 1) Install with `curl -fsSL https://raw.githubusercontent.com/mmini-bot/a2a/main/scripts/install.sh | sh`
+> (or clone the repo and run `CGO_ENABLED=0 go build -o /usr/local/bin/a2a ./cmd/a2a`).
 > 2) Run `a2a selftest --ceremony`; report the last line and stop if it is not PASS.
 > 3) For a real node: create the data directory, generate/join the signed roster,
 >    start `a2a daemon --data-dir <dir>` under this machine's service manager, then run
