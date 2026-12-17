@@ -1,8 +1,9 @@
 # Slice 2 data delivery: vault export tickets
 
-Status: proposed design, awaiting a product decision. It does not change the normative
-boundary in `a2a-data-boundary.md`: A2A carries requests, references and receipts, never
-the L3 value itself.
+Status: accepted design (Mark, 2026-12-18: option A, vault export tickets; TTL default
+10 minutes capped by the grant window; pickup endpoint on the secrets host). Implementation
+is tracked separately. It does not change the normative boundary in `a2a-data-boundary.md`:
+A2A carries requests, references and receipts, never the L3 value itself.
 
 ## Problem
 
@@ -195,20 +196,11 @@ would both make A2A a second L3 store. The must-fix items were incorporated abov
 - Extra acceptance tests for low-entropy hashes, fake vault, challenge replay, revoked
   grants, concurrent pickup and partial-stream cleanup.
 
-## Decision requested
+## Decision (resolved 2026-12-18)
 
-Choose the delivery path:
-
-- **A (recommended by Captain and Grok)**: vault export ticket as above; A2A stays
-  reference-only.
-- **B**: inline encrypted payload in `access.result`, requires reversing the
-  data-boundary rule and accepting A2A storage of ciphertext.
-- **C**: A2A blob transfer with per-transfer key, also requires reversing the data-boundary
-  rule.
-
-With A, confirm the default export ticket TTL (proposed 10 minutes, capped by the grant
-window) and name the host that runs the vault pickup endpoint (it must be the secrets
-host; if it is not the holder, say which node). No other decision is needed before
-implementation; default requester binding is node-level, with optional agent binding
-when agent signing keys exist.
+Mark selected **A**: vault export tickets as above; A2A stays reference-only. B and C are
+rejected. TTL default is 10 minutes, capped by the grant window. The pickup endpoint runs
+on the secrets host; if that is not the holder host, the holder must not parse or store
+L3 bytes. Default requester binding is node-level, with optional agent binding when agent
+signing keys exist. Implementation is tracked in the implementation ticket.
 
