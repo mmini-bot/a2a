@@ -190,7 +190,10 @@ type Result struct {
 	RequestID string `json:"request_id"`
 	Outcome   string `json:"outcome"` // granted | refused | expired
 	Grant     *Grant `json:"grant,omitempty"`
-	Delivered bool   `json:"delivered"`
+	// Export is the signed capability for a slice-2 vault pickup. It carries no
+	// data; Delivered stays false until the vault actually streams the bytes.
+	Export    *ExportTicket `json:"export,omitempty"`
+	Delivered bool          `json:"delivered"`
 	// Detail explains a result the requester would otherwise have to guess at. It is
 	// receiver-facing wording about this exchange, not diagnostics: the internal reason
 	// a check failed stays in the holder's audit log.
@@ -460,8 +463,28 @@ func (r Result) Validate() error {
 		if r.Grant == nil {
 			return ErrNoGrant
 		}
-		return r.Grant.validate()
+		if err := r.Grant.validate(); err != nil {
+			return err
+		}
+		if r.Export != nil {
+			if err := r.Export.Validate(); err != nil {
+				return err
+			}
+			if r.Export.RequestID != r.RequestID {
+				return fmt.Errorf("%w: export request_id does not match the result", ErrBadExport)
+			}
+			if r.Export.GrantID != r.Grant.GrantID {
+				return fmt.Errorf("%w: export grant_id does not match the grant", ErrBadExport)
+			}
+			if r.Delivered {
+				return fmt.Errorf("%w: an export ticket result must not claim delivered", ErrBadExport)
+			}
+		}
+		return nil
 	case "refused", "expired":
+		if r.Export != nil {
+			return fmt.Errorf("%w: a %s result must not carry an export ticket", ErrBadExport, r.Outcome)
+		}
 		return nil
 	default:
 		return ErrBadDecision
