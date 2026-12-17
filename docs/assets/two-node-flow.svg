@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 420" role="img" aria-labelledby="title desc">
+  <title id="title">Two-node A2A message flow</title>
+  <desc id="desc">Node A signs and encrypts a message for Node B, sends it directly over pinned TLS, receives a receipt, and Node B answers.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#38bdf8"/>
+    </marker>
+  </defs>
+  <rect width="920" height="420" fill="#0b1220"/>
+  <text x="32" y="48" fill="#e2e8f0" font-family="ui-sans-serif,system-ui,sans-serif" font-size="22" font-weight="600">A2A: two nodes, no broker</text>
+  <text x="32" y="74" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13">a2a send  --from-agent captain  --to mate  --text "hello"</text>
+
+  <rect x="48" y="120" width="260" height="210" rx="14" fill="#111c33" stroke="#334155" stroke-width="2"/>
+  <text x="72" y="154" fill="#f8fafc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="18" font-weight="600">Node A (sender)</text>
+  <text x="72" y="184" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">Ed25519 sign</text>
+  <text x="72" y="206" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">X25519 encrypt to B</text>
+  <text x="72" y="228" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">spool outbox (durable)</text>
+  <text x="72" y="250" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">idempotency key</text>
+  <text x="72" y="288" fill="#38bdf8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">a2a outbox / receipts</text>
+
+  <rect x="612" y="120" width="260" height="210" rx="14" fill="#111c33" stroke="#334155" stroke-width="2"/>
+  <text x="636" y="154" fill="#f8fafc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="18" font-weight="600">Node B (receiver)</text>
+  <text x="636" y="184" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">verify signature + roster</text>
+  <text x="636" y="206" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">decrypt payload</text>
+  <text x="636" y="228" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">dedupe by message id</text>
+  <text x="636" y="250" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">ack / process / answer</text>
+  <text x="636" y="288" fill="#38bdf8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">a2a inbox / processed</text>
+
+  <line x1="312" y1="164" x2="604" y2="164" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="458" y="152" text-anchor="middle" fill="#e2e8f0" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13">signed + encrypted envelope</text>
+
+  <line x1="604" y1="194" x2="312" y2="194" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="458" y="184" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">receipt: accepted</text>
+
+  <line x1="312" y1="236" x2="604" y2="236" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="458" y="224" text-anchor="middle" fill="#e2e8f0" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13">reply envelope</text>
+
+  <line x1="604" y1="266" x2="312" y2="266" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="458" y="257" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">outcome: done</text>
+
+  <text x="460" y="380" text-anchor="middle" fill="#94a3b8" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13">Direct peer-to-peer over pinned TLS. No broker, no shared folder, no relay required.</text>
+</svg>

@@ -42,6 +42,8 @@ queue waiting for a third party to forward it.
 **A2A is a transport, not a chat product.** It does not decide what an agent should say.
 An adapter on each runtime turns inbox messages into work and answers back into messages.
 
+![A2A two-node flow](docs/assets/two-node-flow.svg)
+
 ## Why Go
 
 A2A's CPU budget is TLS handshakes, Ed25519 signatures and AEAD encryption: Go and Rust
