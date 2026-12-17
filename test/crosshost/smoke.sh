@@ -150,13 +150,17 @@ else:
 set -u
 to="$TO"; n="$N"; bin="$BIN"
 # ARCH-383: a send names its sender; the CLI uses that agent's bearer.
-agent=$($bin agent list 2>/dev/null | awk 'NR==2 {print $1}')
+# On nodes where the data directory is root-only (Linux), the plain CLI cannot
+# read the bearer: use sudo when the ssh user has it.
+A="$bin"
+if [ "$(id -u)" != 0 ] && sudo -n true 2>/dev/null; then A="sudo -n $bin"; fi
+agent=$($A agent list 2>/dev/null | awk 'NR==2 {print $1}')
 ids=''
 for i in $(seq 1 "$n"); do
   if [ -n "$agent" ]; then
-    id=$($bin send --from-agent "$agent" --to "$to" --text "crosshost $i" 2>/dev/null | tail -1)
+    id=$($A send --from-agent "$agent" --to "$to" --text "crosshost $i" 2>/dev/null | tail -1)
   else
-    id=$($bin send --to "$to" --text "crosshost $i" 2>/dev/null | tail -1)
+    id=$($A send --to "$to" --text "crosshost $i" 2>/dev/null | tail -1)
   fi
   [ -n "$id" ] && ids="$ids $id"
 done
@@ -164,7 +168,7 @@ sleep 4
 # One collapsed JSON array per line: the status endpoint pretty-prints, and shaping
 # that remotely needs quoting this script cannot afford.
 for id in $ids; do
-  $bin status "$id" --json 2>/dev/null | tr -d '\n'
+  $A status "$id" --json 2>/dev/null | tr -d '\n'
   echo
 done
 REMOTE
