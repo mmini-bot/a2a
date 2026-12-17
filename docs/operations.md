@@ -46,6 +46,93 @@ anyone. Use a normal local file system.
 Each node also needs a port you can open for its listener (only if that node has one) and
 a loopback port for the local API.
 
+### Windows Firewall
+
+On Windows, `a2a doctor` reports `warn` and skips the firewall check when the
+peer listener binds only to loopback. For a remote listener it reads the
+effective rules and settings with `Get-NetFirewallRule -PolicyStore ActiveStore`
+and `Get-NetFirewallProfile -PolicyStore ActiveStore`. It checks the configured
+TCP port on each active network profile and makes no firewall changes.
+
+- A confirmed inbound block produces `fail` even if another rule is uncertain.
+  Review the block first. A normal allow cannot override it.
+- If an allow is definitely missing, doctor reports `fail` and suggests a
+  PowerShell command only for missing profiles that accept local rules.
+  Uncertainty on Private, for example, cannot hide a missing Public allow.
+  A block on one profile does not hide a missing allow on another: doctor
+  reports both and the command covers only the profiles that are not blocked.
+  Replace `<cluster-subnet>` with the cluster CIDR, such as `192.0.2.0/24`.
+  Keep the remote address restriction in place.
+- Doctor tracks what it cannot evaluate separately for allows and blocks.
+  A rule it cannot evaluate only matters in its own direction. An unreadable
+  allow never downgrades a `pass` that confirmed allows already support, and
+  an unreadable block never turns a confirmed missing allow into `unknown`
+  (the `fail` then notes that the block could not be checked). An unreadable
+  allow with no confirmed allow, or an unreadable block beside confirmed
+  allows, gives `unknown`. When one field of a rule row cannot be read, doctor
+  still uses the row's `Action` if that field is readable, so a malformed
+  allow row only affects allow uncertainty and a malformed block row only
+  affects block uncertainty. Only an unreadable or unfamiliar `Action` counts
+  as both.
+- Rules for a Windows service apply only when the daemon runs as that
+  service. The daemon service is named `a2a`. Only the daemon process can tell
+  how it runs, so `a2a doctor` takes the answer from the daemon when one
+  answers the request (a service under the Service Control Manager, or a
+  foreground `a2a daemon`). If no daemon answers and doctor reads the files
+  itself, the execution context is unknown. In that case an allow or block rule
+  for service `a2a` is uncertain, so it never produces a `pass`, and an
+  unconfirmed service block is not reported as a confirmed block. A service
+  rule whose protocol or local port does not match the listener is irrelevant
+  whatever the context, so it never hides a missing allow on another profile.
+  Rules for any
+  other service never apply. Run `a2a doctor` against the running daemon for a
+  definite answer.
+- Rules limited to a dynamic transport (`DynamicTarget` other than `Any`, such
+  as `ProximitySharing` or `WifiDirectDevices`) are not ordinary TCP coverage.
+  Doctor reads the condition from `Get-NetFirewallPortFilter`. Such an allow
+  cannot produce a `pass`, and such a block beside an allow gives `unknown`.
+  A missing or unfamiliar value is also uncertain.
+- `AllowInboundRules=False` disables inbound rules. With
+  `AllowLocalFirewallRules=False`, local rules are ignored but an enforced
+  Group Policy allow can still cover the port. If policy prevents a local
+  repair, ask the policy administrator to review that profile. Doctor omits
+  it from the command. Disabled firewalls and unresolved settings can yield
+  `unknown`.
+- A `pass` requires enabled inbound allows covering all active profiles with
+  `PrimaryStatus OK` and `EnforcementStatus Full`, as the daemon runs. For a
+  foreground daemon, service-specific rules (including those for service `a2a`)
+  are ignored. For the daemon service they count.
+
+To verify a subnet-scoped repair, set `A2A_FIREWALL_TRUSTED_SUBNETS` to the
+complete comma-separated list of expected peer source networks. Use IPv4 or
+IPv6 network CIDRs, with `/32` or `/128` for a single host. This PowerShell
+example sets two networks for a foreground daemon or offline doctor run.
+
+```powershell
+$env:A2A_FIREWALL_TRUSTED_SUBNETS = '192.0.2.0/24,198.51.100.7/32'
+```
+
+When the daemon is running, it answers doctor requests. Set the variable in
+the daemon or service environment and restart it to pick up changes. The
+variable affects only this check. It grants no access and does not change
+the suggested command. Rerun `a2a doctor` after the repair.
+
+On each profile, the combined allows must cover every listed network.
+A gap fails the check, as does a confirmed block overlapping any listed
+address. An unset or invalid list (including a CIDR with host bits set)
+leaves restricted peer addresses uncertain. Address keywords such as
+`LocalSubnet` also remain uncertain.
+
+Doctor compares local IPs and CIDRs with a specific bind IP. A wildcard or
+hostname bind leaves a local address restriction uncertain. Source port,
+interface, IPsec authentication or encryption, and user or machine identity
+restrictions can also produce `unknown`. Doctor reads these security conditions
+with `Get-NetFirewallSecurityFilter`. If a filter lookup fails or the query
+exceeds 45 seconds, doctor reports `unknown`. Doctor accepts a one-element list
+in the PowerShell output as either a list or a single value. Verify the effective rules on
+Windows and test from a peer with `Test-NetConnection 192.0.2.11 -Port 9410`
+using the advertised address and port. Keep the local API on loopback.
+
 ## 3. Install a node
 
 On the node, as the account that will run the daemon:

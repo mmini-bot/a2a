@@ -80,7 +80,13 @@ type StartRecord struct {
 
 // Run performs every check against dataDir. version is the running binary's
 // version, as `a2a version` would print it.
-func Run(dataDir, version string) *Report {
+func Run(dataDir, version string) *Report { return run(dataDir, version, false) }
+
+// RunInDaemon is Run for the daemon process answering a doctor request. Only
+// that process knows whether the daemon runs as a Windows service.
+func RunInDaemon(dataDir, version string) *Report { return run(dataDir, version, true) }
+
+func run(dataDir, version string, inDaemon bool) *Report {
 	rep := &Report{Checks: []Check{}}
 	cfg, err := config.Load(dataDir)
 	if err != nil {
@@ -107,6 +113,9 @@ func Run(dataDir, version string) *Report {
 	checkAgentKeys(rep, cfg, dataDir, rs)
 	checkRosterChain(rep, rs)
 	checkEndpoints(rep, dataDir, rs)
+	if cfg != nil && cfg.Listen != "" {
+		checkListener(rep, cfg.Listen, inDaemon)
+	}
 	checkDurability(rep)
 	checkStoreIndex(rep, dataDir)
 	checkInboxBacklog(rep, dataDir, cfg)

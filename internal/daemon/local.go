@@ -207,7 +207,7 @@ func (n *Node) apiDoctor(r *http.Request) (any, error) {
 	if version == "" {
 		version = n.version
 	}
-	return doctor.Run(n.dataDir, version), nil
+	return doctor.RunInDaemon(n.dataDir, version), nil
 }
 
 // apiStop is POST /local/v1/stop: the daemon performs the same orderly stop
