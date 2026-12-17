@@ -47,49 +47,72 @@ holder's single-use ledger checks stay unchanged. On a valid `access.redeem`:
    configured and healthy. If it is not, the result is `outcome=granted, delivered=false`
    with a `vault_unavailable` detail and the grant is **not** spent, so the requester can
    retry after the vault returns.
-3. After the ledger commits, the holder builds an export ticket and sends it in
-   `access.result`. The ticket is not a copy of the data:
+3. The holder builds an export ticket and commits it together with the ledger redemption
+   and the outbox `access.result` row in one durable transaction. A crash before the commit
+   spends nothing; a crash after it leaves a retryable outbox result and no lost-ticket gap.
+   The ticket is not a copy of the data:
 
    | field | purpose |
    |---|---|
    | `export_id` | random UUIDv7; the vault's idempotency and single-use key |
    | `request_id`, `grant_id` | links back to the signed request and the holder's ledger entry |
-   | `holder`, `requester` | node ids (requester may narrow to an agent) |
-   | `dataset`, `scope_hash` | the exact authorised slice |
-   | `sha256`, `size`, `content_type` | what the vault will stream |
+   | `holder`, `requester` | node ids; optional `requester.agent` narrows it further |
+   | `dataset`, `scope_hash` | the exact authorised slice (reference-level metadata; keep out of logs, memory and prompts) |
+   | `size`, `content_type` | shape of what the vault will stream (omit if policy treats them as sensitive) |
+   | `grant_not_after` | the grant's own expiry, so the vault does not trust only the ticket TTL |
    | `issued_at`, `expires_at` | short validity window |
+   | `aud` | the intended vault id/endpoint; a ticket for another vault is refused |
+   | `kid` | holder signing key id, for rotation and revocation |
    | `nonce` | uniqueness for the signature |
-   | `holder_sig` | signature by the holder's roster key over the whole ticket |
+   | `holder_sig` | canonical-encoding signature by the holder's roster key over the whole ticket |
 
    `expires_at` is the sooner of the grant's `not_after` and a configured short TTL
    (proposed default: 10 minutes). The ticket contains no L3 value and no vault secret.
+   It deliberately carries **no content hash**: a raw `sha256` of a short password or
+   credential is an offline guessing oracle in a stored A2A message. The vault returns
+   the content digest over the authenticated pickup channel instead, and the requester
+   verifies the stream against that.
 
 4. `access.result` carries the ticket in a dedicated `export` object (or a documented
    `data` reference variant) and keeps `delivered=false`. `delivered` continues to mean
    "bytes were attached to this result". The presence of `export` means "authorised for
-   pickup"; clients must not report success until the vault fetch completes.
+   pickup"; clients must not report success until the vault fetch completes. A repeated
+   `access.redeem` from the same requester for an unexpired, still-undelivered exchange
+   returns the original result/ticket and never mints a second `export_id`.
 
 ### 2. Pickup at the vault
 
-The vault exposes a single pickup endpoint on the holder host (or on the holder's
-designated secrets host). It requires both the ticket and proof that the caller is the
-requester node:
+The vault exposes a single pickup endpoint on the secrets host that holds the vault (if
+that is not the holder host, the holder does not parse or store L3 bytes). It requires
+both the ticket and proof that the caller is the requester:
 
-1. The requester node authenticates to the vault with its node identity (TLS pinned to the
-   cluster trust material, or a signed challenge over the ticket digest and nonce). The
-   authenticated node must equal `ticket.requester.node`.
-2. The vault verifies `holder_sig` against the roster key for `ticket.holder`, checks the
-   holder is authorised for the dataset, checks `expires_at` against its own clock and
-   the grant window, checks the digest/size against the stored dataset, and checks
-   `export_id` has not been consumed.
-3. The vault streams the exact authorised slice over the authenticated connection directly
-   to the requester's chosen destination. It does not write a copy under the A2A data
-   directory. The requester verifies `sha256` and `size` and deletes any partial file on
+1. **Mutual authentication.** The requester authenticates the vault (pinned TLS/SPKI of
+   the vault host), so a fake pickup endpoint cannot receive the stream. The vault
+   authenticates the requester by proof of possession of the node key: mTLS, or a
+   one-time challenge signed over the ticket digest, `export_id`, nonce and challenge.
+   A signed challenge must be fresh (single-use, bounded clock skew) so replay fails.
+   The authenticated node must equal `ticket.requester.node`. If `requester.agent` is set,
+   the caller must also prove that agent identity (or the ticket is refused when the
+   deployment has no agent signing keys); the default is node-bound.
+2. **Ticket and grant checks.** The vault verifies `holder_sig` using canonical encoding
+   and `kid` against the roster key for `ticket.holder`, checks `aud` equals itself,
+   checks the holder is authorised for the dataset, checks `expires_at` and
+   `grant_not_after` against its own clock (bounded clock skew, fail closed), and checks
+   the grant has not been revoked. The vault must have an authoritative answer for the
+   grant window/revocation (local ledger copy or a holder query); if it cannot reach that
+   authority, it refuses.
+3. **Consume before output.** The vault atomically marks `export_id` consumed in durable
+   storage **before** opening the output stream or sending the first byte. A crash after
+   the mark leaves the ticket spent (fail closed); a second fetch, including after a vault
+   restart, is refused and audited as a replay.
+4. **Stream.** The vault streams the exact authorised slice over the authenticated
+   connection directly to the requester's chosen destination. It does not write a copy
+   under the A2A data directory. The vault supplies the content digest and size over the
+   authenticated channel; the requester verifies them and deletes any partial file on
    mismatch.
-4. The vault records an audit event (who, request, grant, export id, bytes, outcome, time;
-   no content). The export id is consumed when the first byte is served; a second fetch is
-   refused and audited as a replay. A failed attempt before any byte is served may be
-   retried until expiry, subject to a small bounded retry count.
+5. **Audit.** The vault records who, request, grant, export id, bytes, outcome and time
+   (no content). A failure before any byte is served may be retried only if the consume
+   mark was not committed; once committed, the ticket is dead.
 
 ### 3. Nothing else resolves a handle
 
@@ -106,18 +129,24 @@ requester node:
 
 - **Two concurrent redemptions**: unchanged: exactly one wins the ledger `O_EXCL`; only
   the winner gets a ticket.
-- **Crash after ledger commit, before result send**: the grant is spent; the ticket is
-  not in the outbox. The requester must create a new request/grant. This is explicit and
-  fail-closed, not silently retried.
-- **Crash after result send**: the requester has a valid ticket until `expires_at`; the
-  vault's idempotency entry lets a retry before first byte succeed once. After consumption
-  the ticket is dead.
+- **Crash before the atomic commit**: nothing is spent and no ticket exists.
+- **Crash after the atomic commit, before delivery**: the ticket and outbox result are
+  both durable, so the result is retried normally; there is no lost-ticket gap.
+- **Result lost after delivery**: a repeated `access.redeem` from the same requester for
+  the same unexpired exchange returns the original `export_id`/result and does not spend
+  a second grant or mint a second ticket.
+- **Vault health check race**: the pre-commit health check is not atomic; the vault may
+  still fail afterward. Failure never falls back to inline data or A2A blobs.
 - **Vault unavailable at pickup**: no fallback to inline or A2A blob. The ticket expires;
   the requester re-requests.
-- **Grant expires before pickup**: the ticket's `expires_at` is capped by the grant, so it
-  expires with the grant; the vault refuses it.
-- **Tampered ticket or wrong requester**: signature/identity check fails before any bytes
-  are read, audited with a stable reason code.
+- **Grant expires or is revoked before pickup**: the vault checks `grant_not_after` and
+  revocation independently; it refuses even if the ticket TTL has not elapsed.
+- **Concurrent pickup**: the vault's durable consume mark is the single winner before any
+  byte is written; the loser is refused and audited.
+- **Stream interrupted after consume**: the requester deletes the partial file; the vault
+  keeps the ticket consumed and audits the failure.
+- **Tampered ticket, wrong audience, or wrong requester**: signature/identity/audience
+  check fails before any bytes are read, audited with a stable reason code.
 - **Digest mismatch**: the vault aborts the stream; the requester deletes the partial file
   and records a local failure.
 
@@ -125,27 +154,61 @@ requester node:
 
 1. Happy path with a test vault: request -> grant -> redeem -> result carries ticket,
    `delivered=false` -> requester authenticates and fetches -> digest matches; A2A data
-   directory, journal, memory database and logs contain no plaintext canary.
+   directory, journal, memory database, logs and prompts contain no plaintext canary.
 2. Boundary: `a2a blob`/attachment endpoints reject an export reference; `request`/`result`
    payloads contain no inline L3 value; `a2a-data-boundary` scanner checks pass.
-3. Replay: second pickup is refused and audited; concurrent pickup has one winner.
-4. Identity: a different node cannot use the ticket even with the ticket bytes.
-5. Expiry: a ticket past `expires_at` or past the grant `not_after` is refused; an expired
-   grant cannot issue a ticket.
-6. Vault unavailable before redemption: grant is not spent and the result says so.
-7. Vault failure during fetch: no partial file remains; audit records the outcome.
-8. Crash between ledger commit and result send leaves no ticket and spends the grant.
+3. Replay: second pickup is refused and audited; a vault restart still refuses a consumed
+   `export_id`.
+4. Identity: a different node cannot use the ticket even with the ticket bytes; if the
+   ticket is agent-bound, another agent on the same node also fails.
+5. Mutual authentication: a fake vault is rejected before any bytes are sent; a replayed
+   signed challenge fails.
+6. Expiry/revocation: a ticket past `expires_at` or past `grant_not_after`, or a revoked
+   grant, is refused; an expired grant cannot issue a ticket.
+7. Low-entropy canary: its hash does not appear in A2A storage, logs, memory or prompts.
+8. Vault unavailable before redemption: grant is not spent and the result says so.
+9. Vault failure during fetch: no partial file remains; audit records the outcome.
+10. Crash before atomic commit leaves nothing spent; crash after it leaves a retryable
+    result.
+11. Result lost after delivery: repeated redeem returns the same ticket and no second
+    ticket/export exists.
+12. Concurrent pickup before any byte is emitted has exactly one winner.
+13. Integrity: tampering any signed field or audience mismatch is refused and audited
+    before bytes are read; a stream interrupted after the first byte leaves no partial
+    file and the ticket cannot be reused.
+
+## Grok review (2026-12-18)
+
+Grok reviewed this design and the data-boundary document. Verdict: **choose A**; B and C
+would both make A2A a second L3 store. The must-fix items were incorporated above:
+
+- Requester proves possession of the node key and authenticates the vault (mutual auth,
+  fresh challenge).
+- Consume `export_id` atomically and durably before output; survive vault restart.
+- Do not put raw content hashes of low-entropy data in an A2A-stored ticket; deliver the
+  digest on the authenticated pickup channel.
+- Vault checks the grant window and revocation independently, with bounded clock skew.
+- Explicit node/agent binding and confirmation that the pickup endpoint runs on the
+  secrets host.
+- Atomic ticket + ledger + outbox commit; idempotent result retrieval without a second
+  ticket; accept the pre-commit health-check race as fail-closed.
+- Extra acceptance tests for low-entropy hashes, fake vault, challenge replay, revoked
+  grants, concurrent pickup and partial-stream cleanup.
 
 ## Decision requested
 
 Choose the delivery path:
 
-- **A (recommended)**: vault export ticket as above; A2A stays reference-only.
+- **A (recommended by Captain and Grok)**: vault export ticket as above; A2A stays
+  reference-only.
 - **B**: inline encrypted payload in `access.result`, requires reversing the
   data-boundary rule and accepting A2A storage of ciphertext.
 - **C**: A2A blob transfer with per-transfer key, also requires reversing the data-boundary
   rule.
 
 With A, confirm the default export ticket TTL (proposed 10 minutes, capped by the grant
-window) and that the vault pickup endpoint runs on the holder host (or name the secrets
-host if it is a different node). No other decision is needed before implementation.
+window) and name the host that runs the vault pickup endpoint (it must be the secrets
+host; if it is not the holder, say which node). No other decision is needed before
+implementation; default requester binding is node-level, with optional agent binding
+when agent signing keys exist.
+
