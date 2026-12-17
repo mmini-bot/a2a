@@ -42,6 +42,32 @@ queue waiting for a third party to forward it.
 **A2A is a transport, not a chat product.** It does not decide what an agent should say.
 An adapter on each runtime turns inbox messages into work and answers back into messages.
 
+## Why Go
+
+A2A's CPU budget is TLS handshakes, Ed25519 signatures and AEAD encryption: Go and Rust
+use equally optimized libraries there, so a rewrite buys single-digit percentages, not
+multiples. The operational shape is the opposite: a2a runs on a mixed fleet of macOS,
+Linux and Windows hosts and must cross-build as a static binary. Go does that with
+`CGO_ENABLED=0 go build`; Rust needs per-target toolchains and linkers. The code is also
+reviewed by a small set of agents, and Go's standard library covers HTTP, TLS, crypto and
+JSON without a large dependency stack. If a future workload becomes CPU-bound, extract
+that hotspot into a helper process rather than rewriting the transport.
+
+## Why not SSH, a message queue, a shared folder, or a VPN
+
+- **SSH/scp scripts**: SSH is a human shell and file copy tool. It gives no message id,
+  receipt, retry, dedupe, signed sender roster, or audit trail; every pair of agents needs
+  its own brittle script.
+- **Message queues (NATS/Redis/Kafka)**: a broker is a central process that sees routing
+  metadata and usually payloads, and becomes a single point of trust and availability.
+  A2A nodes exchange signed, encrypted envelopes directly and keep the record on both
+  ends.
+- **Shared folders or cloud drives**: there is no delivery state, expiry, replay
+  protection or cross-network reachability, and concurrent writers become the protocol.
+- **Tailscale/WireGuard or a VPN**: these solve reachability, not identity, signing,
+  idempotency, receipts or audit. They are complementary: run A2A over a VPN when the
+  network needs one.
+
 ## When not to use this
 
 A2A needs at least one direction between two nodes to be reachable: a listening
@@ -141,6 +167,41 @@ can receive the message. [`docs/operations.md`](docs/operations.md) walks throug
 complete install, roster ceremony and service setup. The quickest way to try the
 protocol without a second machine is `selftest`.
 
+### One prompt for an agent
+
+Paste this into an agent that has shell access to a new host; every step names its own
+check:
+
+> Install and verify A2A on this machine from https://github.com/mmini-bot/a2a.
+> 1) Clone the repo and run `CGO_ENABLED=0 go build -o /usr/local/bin/a2a ./cmd/a2a`.
+> 2) Run `a2a selftest --ceremony`; report the last line and stop if it is not PASS.
+> 3) For a real node: create the data directory, generate/join the signed roster,
+>    start `a2a daemon --data-dir <dir>` under this machine's service manager, then run
+>    `a2a doctor --data-dir <dir>` and `a2a whoami --data-dir <dir>`.
+> Report the doctor summary, node id, and listen address. Do not invent keys or roster
+> entries, do not copy a private key off the host, and stop and ask before opening a
+> firewall port or exposing the listener.
+
+### Two-node demo
+
+On a single machine, the whole transport can be exercised without a second host:
+
+```sh
+CGO_ENABLED=0 go build -o a2a ./cmd/a2a
+./a2a selftest --ceremony
+```
+
+For two real hosts, follow the roster ceremony in
+[`docs/operations.md`](docs/operations.md), install the same binary (or build the same
+tag) on both, and verify with:
+
+```sh
+./a2a doctor --data-dir <dir>
+./a2a peers --data-dir <dir>
+./a2a send --data-dir <dir> --from-agent <id> --to <peer> --text "hello"
+./a2a status --data-dir <dir>
+```
+
 ### Before you deploy: check reachability
 
 A2A deliberately does not do NAT traversal or run a relay. Two nodes must be able to
@@ -214,6 +275,18 @@ in the daemon.
 
 A2A has not been through an independent security audit. See
 [`SECURITY.md`](SECURITY.md) for the threat model and how to report a problem.
+
+What it protects: sender impersonation (signed roster and message signatures), tampering
+(envelope signatures), eavesdropping in transit (recipient-key encryption), replay and
+duplicate delivery (message ids, deadlines, idempotency keys), and single-point trust (no
+relay or broker).
+
+What it does not protect: metadata visibility (a peer or network observer can see that
+two nodes exchanged bytes and roughly when), a compromised host (received payloads are
+stored in plaintext in the data directory, so use volume encryption), traffic-analysis
+resistance, or NAT traversal. It is not a multi-tenant service and it is not a secrets
+store. The slice-2 access workflow does not yet deliver the requested data
+(`access.result` reports `delivered=false`); it records requests, approvals and grants.
 
 ## Documentation
 
