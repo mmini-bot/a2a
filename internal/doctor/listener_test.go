@@ -216,7 +216,7 @@ func TestWindowsFirewallEnforcementAccepted(t *testing.T) {
 }
 
 func TestWindowsFirewallEnforcement(t *testing.T) {
-	for _, status := range []string{"LocalFirewallRulesDisallowed", "NotTargetPlatform", "InterfaceResolutionEmpty", "LocalAddressResolutionEmpty", "Full,OptimizedOut", "Unrecognised", "", "ProfileInactive"} {
+	for _, status := range []string{"LocalFirewallRulesDisallowed", "NotTargetPlatform", "InterfaceResolutionEmpty", "LocalAddressResolutionEmpty", "Full,OptimizedOut", "Unrecognised", "", "ProfileInactive", "Enforced,NotTargetPlatform", "Full,LocalFirewallRulesDisallowed", "Enforced,ProfileInactive,Unexpected"} {
 		t.Run(status, func(t *testing.T) {
 			var rep Report
 			checkWindowsListener(&rep, "192.0.2.11:9410", contextForeground, func() ([]byte, error) {

@@ -429,8 +429,9 @@ func enforcementEffective(status string) bool {
 		switch strings.TrimSpace(flag) {
 		case "Full", "Enforced":
 			effective = true
-		case "OptimizedOut", "Disabled", "Duplicate",
-			"NoDynamicTransport", "NoLocalPort", "NoRemoteAddress":
+		case "ProfileInactive":
+			// Reported alongside Enforced when one profile is inactive.
+		default:
 			return false
 		}
 	}
