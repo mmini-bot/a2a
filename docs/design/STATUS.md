@@ -46,7 +46,7 @@ Present:
   ARCH-342, the D2 addendum, the D2 decision and Captain decisions, the review
   outputs and the dispositions.
 - `principals.md`, `responder-daemon.md`, `responder-go-wiring.md`,
-  `a2a-data-boundary.md` and `architecture.md`.
+  `a2a-data-boundary.md`, `advisors-via-warden.md` and `architecture.md`.
 - The S8b evidence: A11 cases 1-22, 155 fixtures; A11 case 23 Go invariants;
   the A1-A10 run; the live smoke on two responder nodes; the self-test and
   mutation records.
