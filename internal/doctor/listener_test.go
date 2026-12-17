@@ -188,8 +188,22 @@ func TestWindowsFirewallFilters(t *testing.T) {
 	}
 }
 
+func TestWindowsFirewallEnforcementAccepted(t *testing.T) {
+	for _, status := range []string{"Full", "Enforced", "ProfileInactive,Enforced"} {
+		t.Run(status, func(t *testing.T) {
+			var rep Report
+			checkWindowsListener(&rep, "192.0.2.11:9410", contextForeground, func() ([]byte, error) {
+				return []byte(policyFixture(t, "Private", ruleFixture("EnforcementStatus", status))), nil
+			})
+			if c := rep.Checks[1]; c.Status != Pass {
+				t.Fatalf("effective rule must pass: %+v", c)
+			}
+		})
+	}
+}
+
 func TestWindowsFirewallEnforcement(t *testing.T) {
-	for _, status := range []string{"LocalFirewallRulesDisallowed", "NotTargetPlatform", "InterfaceResolutionEmpty", "LocalAddressResolutionEmpty", "Full,OptimizedOut", "Unrecognised", ""} {
+	for _, status := range []string{"LocalFirewallRulesDisallowed", "NotTargetPlatform", "InterfaceResolutionEmpty", "LocalAddressResolutionEmpty", "Full,OptimizedOut", "Unrecognised", "", "ProfileInactive"} {
 		t.Run(status, func(t *testing.T) {
 			var rep Report
 			checkWindowsListener(&rep, "192.0.2.11:9410", contextForeground, func() ([]byte, error) {

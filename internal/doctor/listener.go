@@ -409,10 +409,27 @@ func (r firewallRule) checkRestrictions() error {
 	if r.InterfaceAlias != "Any" || r.InterfaceType != "Any" {
 		return fmt.Errorf("cannot confirm interface for %s rule with InterfaceAlias %q and InterfaceType %q", r.Action, r.InterfaceAlias, r.InterfaceType)
 	}
-	if r.PrimaryStatus != "OK" || r.EnforcementStatus != "Full" {
+	if r.PrimaryStatus != "OK" || !enforcementEffective(r.EnforcementStatus) {
 		return fmt.Errorf("cannot confirm enforcement of inbound %s rule (PrimaryStatus %q, EnforcementStatus %q)", r.Action, r.PrimaryStatus, r.EnforcementStatus)
 	}
 	return nil
+}
+
+// NetSecurity reports EnforcementStatus as a list of flags. Current Windows
+// returns "Enforced" (sometimes paired with "ProfileInactive"); fixtures and
+// some versions use "Full". A negative flag means the rule is not active.
+func enforcementEffective(status string) bool {
+	effective := false
+	for _, flag := range strings.Split(status, ",") {
+		switch strings.TrimSpace(flag) {
+		case "Full", "Enforced":
+			effective = true
+		case "OptimizedOut", "Disabled", "Duplicate",
+			"NoDynamicTransport", "NoLocalPort", "NoRemoteAddress":
+			return false
+		}
+	}
+	return effective
 }
 
 // Only a concrete bind IP can be compared with a list of IPs and CIDRs.
