@@ -21,6 +21,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/mmini-bot/a2a/internal/agenttok"
 	"github.com/mmini-bot/a2a/internal/audit"
 	"github.com/mmini-bot/a2a/internal/config"
 	"github.com/mmini-bot/a2a/internal/daemon"
@@ -284,6 +285,7 @@ func runSend(args []string, stdout, stderr io.Writer) error {
 	fs.BoolVar(&req.RequirePath, "require-path", false, "fail (exit 3) instead of WAITING_PATH")
 	fs.StringVar(&req.Attach, "attach", "", "file to send as a blob (kind defaults to file)")
 	fs.StringVar(&req.DataClass, "data-class", "", "declared payload class: L0, L1, L2 or L3 (L3 sends a reference document only)")
+	fs.BoolVar(&req.AllowLongText, "allow-long-text", false, "send text over 8 KiB inline (last-mile receivers may truncate it; prefer --attach or a short text with a pointer)")
 	deadline := fs.Duration("deadline", 24*time.Hour, "deadline, e.g. 60s, 2h")
 	if _, err := parse(fs, args); err != nil {
 		return err
@@ -318,6 +320,34 @@ func runSend(args []string, stdout, stderr io.Writer) error {
 	c, err := clientWithToken(*dd, *tokenFile)
 	if err != nil {
 		return err
+	}
+	// ARCH-383: a send names its sender so from_agent is never left as the
+	// legacy operator. A scoped bearer (agent or human) already names one;
+	// without --token-file, --from-agent selects that bearer under
+	// run/agents or run/humans. The operator bearer cannot send as anyone
+	// else (AGENT_SCOPE), so it is not a fallback.
+	if *tokenFile == "" {
+		name := strings.TrimSpace(req.FromAgent)
+		if name == "" {
+			return usageErr("--from-agent is required (or pass --token-file): name the agent or human sending the message")
+		}
+		if !agenttok.ValidAgent(name) && !agenttok.ValidHumanID(name) {
+			return usageErr("--from-agent %q is not a usable agent or human id", name)
+		}
+		for _, scope := range []string{"agents", "humans"} {
+			cand := filepath.Join(*dd, "run", scope, name+".token")
+			if st, serr := os.Stat(cand); serr == nil && !st.IsDir() {
+				*tokenFile = cand
+				break
+			}
+		}
+		if *tokenFile == "" {
+			return usageErr("no bearer for --from-agent %q under %s/run/{agents,humans}: pass --token-file or check `a2a agent list`", name, *dd)
+		}
+		c, err = clientWithToken(*dd, *tokenFile)
+		if err != nil {
+			return err
+		}
 	}
 	if req.Attach != "" {
 		c.HTTP.Timeout = 10 * time.Minute // the daemon hashes and stores the file first

@@ -149,9 +149,15 @@ else:
 '
 set -u
 to="$TO"; n="$N"; bin="$BIN"
+# ARCH-383: a send names its sender; the CLI uses that agent's bearer.
+agent=$($bin agent list 2>/dev/null | awk 'NR==2 {print $1}')
 ids=''
 for i in $(seq 1 "$n"); do
-  id=$($bin send --to "$to" --text "crosshost $i" 2>/dev/null | tail -1)
+  if [ -n "$agent" ]; then
+    id=$($bin send --from-agent "$agent" --to "$to" --text "crosshost $i" 2>/dev/null | tail -1)
+  else
+    id=$($bin send --to "$to" --text "crosshost $i" 2>/dev/null | tail -1)
+  fi
   [ -n "$id" ] && ids="$ids $id"
 done
 sleep 4

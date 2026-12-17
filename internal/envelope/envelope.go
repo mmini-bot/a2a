@@ -26,6 +26,14 @@ const Version = 1
 // MaxInlinePayload is the inline payload limit (SPEC 5).
 const MaxInlinePayload = 256 << 10
 
+// MaxInlineText is the dispatch convention for a message's text (ARCH-383).
+// The wire limit is MaxInlinePayload; this is the smaller size above which a
+// text body is almost always a mis-delivery, because last-mile consumers such
+// as grok's routine delivery path truncate long text silently while the wire
+// receipt still says processed. The local API refuses text above it unless the
+// sender passes --allow-long-text, and names the attachment channel instead.
+const MaxInlineText = 8 << 10
+
 // Kind is the envelope kind.
 type Kind string
 

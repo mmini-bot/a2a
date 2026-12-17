@@ -761,9 +761,15 @@ a2a daemon --data-dir /var/lib/a2a
   installed, verified roster does not name and prints the list `a2a roster agents
   --json` does name; the secret is written to the file and never printed. A running
   daemon loads its bearers at start-up, so restart the service after minting.
-  `a2a send` derives `from_agent` from the bearer; `--from-agent` must agree or the
-  send is refused with `AGENT_SCOPE`. `run/api.token` remains the legacy `operator`
-  bearer and is unchanged.
+  `a2a send` names its sender: with no `--token-file`, `--from-agent <id>` is
+  required and selects that agent's or human's bearer under `run/agents` or
+  `run/humans`. A scoped bearer still derives `from_agent`; a disagreeing
+  `--from-agent` is refused with `AGENT_SCOPE`, and the legacy `operator` bearer
+  is not a fallback for an unnamed send.
+  Inline text above 8 KiB is refused with `TOO_LARGE` unless the sender passes
+  `--allow-long-text`: route long payloads through an attachment (`--attach` or
+  `attach_data` with a short text), because a last-mile consumer may truncate
+  long text while its receipt still says processed (ARCH-383).
 - `a2a health` prints `rotation_pending` while a key rotation has not reached the signed
   roster: the key id the roster still names, when that key was retired (the rotation's start)
   and the deadline 24 hours later. Inside that window the node starts with a warning;

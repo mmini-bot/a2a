@@ -128,8 +128,13 @@ In another terminal, check the node and use the CLI:
 ```sh
 ./a2a doctor --data-dir ./node-a
 ./a2a inbox --data-dir ./node-a --json
-./a2a send --data-dir ./node-a --to node-b --text "hello from node-a"
+./a2a send --data-dir ./node-a --from-agent <your-id> --to node-b --text "hello from node-a"
 ```
+
+A send names its sender: `--from-agent <id>` uses that agent's or human's bearer under
+`run/agents` or `run/humans` (mint one with `a2a agent token --scope ...` once the roster
+names it), or pass `--token-file <path>` directly. Text above 8 KiB is refused unless you
+pass `--allow-long-text`; send long payloads as an attachment with a short text instead.
 
 A second node, a signed roster and a reachable listener are required before a real peer
 can receive the message. [`docs/operations.md`](docs/operations.md) walks through the

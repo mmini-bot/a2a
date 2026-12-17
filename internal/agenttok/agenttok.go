@@ -159,6 +159,10 @@ var (
 	nodeIDRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 )
 
+// ValidHumanID reports whether id has the shape of a human principal id
+// (lowercase letters, digits, dash, underscore; 2-32 characters).
+func ValidHumanID(id string) bool { return humanIDRe.MatchString(id) }
+
 // ParseScope reads one of the three scope forms:
 //
 //	operator

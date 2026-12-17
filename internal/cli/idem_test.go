@@ -97,9 +97,36 @@ func TestSendIdemFlagMergesRetries(t *testing.T) {
 func cliSend(t *testing.T, dd string, args ...string) (int, string, string) {
 	t.Helper()
 	var out, errb strings.Builder
-	all := append([]string{"send", "--data-dir", dd}, args...)
+	all := append([]string{"send", "--data-dir", dd, "--from-agent", "cli"}, args...)
 	code := Run(all, &out, &errb)
 	return code, out.String(), errb.String()
+}
+
+// ARCH-383: a send names its sender. Without --from-agent or --token-file the
+// CLI refuses with a usage error and names the flag; it must not fall back to
+// the legacy operator bearer.
+func TestSendRequiresFromAgent(t *testing.T) {
+	f := buildDoctorFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- daemon.Run(ctx, f.dd, Version, io.Discard) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	waitForAPI(t, f.dd)
+
+	var out, errb strings.Builder
+	code := Run([]string{"send", "--data-dir", f.dd, "--to", "b", "--text", "hello"}, &out, &errb)
+	if code != ExitUsage {
+		t.Fatalf("send without --from-agent: exit %d, want %d (stdout %q stderr %q)", code, ExitUsage, out.String(), errb.String())
+	}
+	if !strings.Contains(errb.String(), "--from-agent") {
+		t.Fatalf("refusal does not name --from-agent: %q", errb.String())
+	}
+	if n := len(outboxFiles(t, f.dd)); n != 0 {
+		t.Fatalf("%d outbox files after a refused send, want 0", n)
+	}
 }
 
 func waitForAPI(t *testing.T, dd string) {

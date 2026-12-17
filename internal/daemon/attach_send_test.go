@@ -204,7 +204,8 @@ func TestSendAttachDataAtMaxBytesIsAccepted(t *testing.T) {
 }
 
 // A maximum attachment may travel beside a maximum text field, even when every
-// text byte JSON-escapes to six.
+// text byte JSON-escapes to six. Text this size is explicit: in normal use the
+// dispatch convention limit (ARCH-383) refuses text above 8 KiB.
 func TestSendMaxAttachWithMaxEscapedText(t *testing.T) {
 	a, _ := l3Cluster(t)
 	data := make([]byte, attach.MaxBytes)
@@ -212,7 +213,7 @@ func TestSendMaxAttachWithMaxEscapedText(t *testing.T) {
 	resp, err := sendL3(t, a, localapi.SendRequest{
 		To: "b", Kind: "file", Text: text,
 		AttachData: base64.StdEncoding.EncodeToString(data),
-		AttachName: "max.bin",
+		AttachName: "max.bin", AllowLongText: true,
 	})
 	if err != nil {
 		t.Fatalf("max attachment with max escaped text: %v", err)

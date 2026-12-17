@@ -406,6 +406,10 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 		return nil, apiErr(localapi.CodeBadRequest, "kind file needs --attach <path> or attach_data")
 	case len(req.Text) > envelope.MaxInlinePayload:
 		return nil, apiErr(localapi.CodeTooLarge, "payload %d bytes exceeds the 256 KiB inline limit", len(req.Text))
+	case !req.AllowLongText && len(req.Text) > envelope.MaxInlineText:
+		return nil, apiErr(localapi.CodeTooLarge,
+			"message text is %d bytes, above the %d-byte inline convention (ARCH-383): put the payload in an attachment (--attach or attach_data) and keep the text short; pass --allow-long-text only when the receiver reads the full stored message",
+			len(req.Text), envelope.MaxInlineText)
 	}
 	// The peer is resolved before the payload is classified, so that a refusal
 	// never writes a caller-supplied `to` into the audit log (only a roster id

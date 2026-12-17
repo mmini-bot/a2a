@@ -93,6 +93,11 @@ type SendRequest struct {
 	// L3 selects the reference-only branch; declared L0-L2 do not switch it
 	// off for a marker body or a reply in an L3 thread.
 	DataClass string `json:"data_class,omitempty"`
+	// AllowLongText lets Text exceed envelope.MaxInlineText. The wire limit is
+	// still envelope.MaxInlinePayload; this only opts out of the dispatch
+	// convention that text over 8 KiB should travel as an attachment, and is
+	// for a receiver known to read the whole stored message.
+	AllowLongText bool `json:"allow_long_text,omitempty"`
 }
 
 // GrantRequest is POST /local/v1/delegation/grant: the signed bytes of a Keeper

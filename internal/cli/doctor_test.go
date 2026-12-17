@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mmini-bot/a2a/internal/agenttok"
 	"github.com/mmini-bot/a2a/internal/daemon"
 	"github.com/mmini-bot/a2a/internal/enckeys"
 	"github.com/mmini-bot/a2a/internal/identity"
@@ -74,6 +75,10 @@ func buildDoctorFixture(t *testing.T) *doctorFixture {
 		"--mate-key", "ed25519:" + hexOf(matePub)}, &out, &errb); code != ExitOK {
 		t.Fatalf("init: exit %d, stderr %q", code, errb.String())
 	}
+	// A send names its sender (ARCH-383): give the fixture an agent bearer.
+	if _, err := agenttok.Mint(dd, agenttok.Scope{Kind: agenttok.KindAgent, ID: "a/cli"}); err != nil {
+		t.Fatalf("mint cli agent bearer: %v", err)
+	}
 	var self roster.Node
 	if err := json.Unmarshal(out.Bytes(), &self); err != nil {
 		t.Fatal(err)
@@ -85,6 +90,7 @@ func buildDoctorFixture(t *testing.T) *doctorFixture {
 	url, stop := tlsEndpoint(t, keys.TLS)
 	t.Cleanup(stop)
 	self.Listen = []string{url}
+	self.Agents = []string{"cli"}
 
 	other := roster.Node{ID: "b", SignKey: "ed25519:" + hexOf(pubOf(t)), EncKey: encKeyString(t), Listen: []string{}}
 	raw, err := roster.Sign(&roster.Roster{Nodes: []roster.Node{self, other}},

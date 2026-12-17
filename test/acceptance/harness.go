@@ -75,6 +75,21 @@ type Host struct {
 
 // Run executes the a2a CLI against this host's data directory.
 func (h *Host) Run(args ...string) (string, string, int) {
+	// ARCH-383: a send names its sender. The fixture gives every host one
+	// roster-named agent ("<name>-cli") and its bearer, so a bare send in a
+	// test does not fail on the missing --from-agent.
+	if len(args) > 0 && args[0] == "send" {
+		named := false
+		for _, a := range args {
+			if a == "--from-agent" || strings.HasPrefix(a, "--from-agent=") ||
+				a == "--token-file" || strings.HasPrefix(a, "--token-file=") {
+				named = true
+			}
+		}
+		if !named {
+			args = append(append([]string{}, args...), "--from-agent", h.Name+"-cli")
+		}
+	}
 	cmd := exec.Command(binPath, args...)
 	cmd.Env = append(os.Environ(), "A2A_DATA_DIR="+h.Dir)
 	var so, se bytes.Buffer
@@ -339,14 +354,20 @@ func NewLocalBench(t *testing.T, o PairOptions) *Bench {
 	var nodes []json.RawMessage
 	for _, n := range []string{"a", "b"} {
 		e, _ := os.ReadFile(filepath.Join(dir, n+".entry.json"))
-		if o.MCPAgent {
+		{
 			// The agent must be in the signed roster before a bearer can be
 			// minted for it (a2a agent token checks the installed roster).
+			// Every host gets a cli agent for sends (ARCH-383); the MCP tests
+			// add their own agent on top.
 			var entry map[string]any
 			if err := json.Unmarshal(e, &entry); err != nil {
 				t.Fatalf("read entry for %s: %v", n, err)
 			}
-			entry["agents"] = []string{n + "-mcp"}
+			agents := []string{n + "-cli"}
+			if o.MCPAgent {
+				agents = append(agents, n+"-mcp")
+			}
+			entry["agents"] = agents
 			if e, err = json.Marshal(entry); err != nil {
 				t.Fatalf("add agent to entry for %s: %v", n, err)
 			}
@@ -368,6 +389,7 @@ func NewLocalBench(t *testing.T, o PairOptions) *Bench {
 		if o.MCPAgent {
 			h.MCPToken, h.MCPPrincipal = h.MintAgentBearer(t, h.Name+"-mcp")
 		}
+		h.MintAgentBearer(t, h.Name+"-cli")
 	}
 	b.A.StartDaemon()
 	b.B.StartDaemon()
