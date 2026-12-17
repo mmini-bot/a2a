@@ -1,5 +1,13 @@
 # A2A: a direct, relay-free message layer for a heterogeneous agent fleet
 
+> Historical design draft, kept for the reasoning and the decision record. It is
+> not the current description of the system: the normative contract is
+> `docs/SPEC.md`, and the encryption posture as implemented (payloads encrypted
+> to the receiver, plaintext on every host's disk except `access.*` and the
+> Keeper) is stated in the README's "Security posture" section. Phrases like
+> "end-to-end encrypted" below belong to this v0.1 draft, not to the shipped at-rest
+> behaviour.
+
 Status: design proposal, for operator decision
 Scope: 4 to 16 hosts (11 today), Linux / macOS / Windows, no broker, no mesh, no cluster manager
 Format: plain ASCII markdown. Code fragments are illustrative only.
