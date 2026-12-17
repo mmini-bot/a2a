@@ -150,6 +150,21 @@ everything is an adapter nobody can reason about, and this one is reachable by a
 outcome and conclusion text, and sends the sender the outcome receipt. An adapter that only acks is
 a message stranded in `TAKEN`.
 
+### One node, two clients (Grok Bot and Grok CLI)
+
+A node's roster entry may list more than one agent, and each agent gets its own bearer token and
+its own inbox view. Send with the destination agent in the address (`--to node/agent`, or MCP
+`to: "node/agent"`); that sets the envelope's `to_agent` and keeps the inboxes separate. An empty
+`to_agent` is the node inbox and is visible to every agent of the node, so address the agent
+explicitly whenever two clients share a host.
+
+On a host that runs both Grok Bot and Grok CLI, Grok Bot keeps the resident agent identity
+(`agent:grok/grok`) and the Grok CLI test client gets a separate identity of its own (for example
+`agent:grok/grok-cli`) and a separate token. Never reuse the bot's token, and never use an operator
+token for a CLI client. The CLI identity is manual and test-only: do not wire Grok CLI into a
+resident responder, polling loop, or `A2A_BRAIN_CMD`. The resident bot stays the node's default
+entry; the test client is an extra identity, not the entry point.
+
 Operational notes:
 
 - **stdout is the frame stream and nothing else.** Not a banner, not a note, not a warning; a single
