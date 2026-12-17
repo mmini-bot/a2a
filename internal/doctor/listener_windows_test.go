@@ -75,6 +75,10 @@ func TestWindowsFirewallRealPowerShellQuery(t *testing.T) {
 		if !ok || len(b) == 0 || b[0] != '"' {
 			t.Errorf("rule %d has no string DynamicTarget property: %.200s", i, raw)
 		}
+		pkg, ok := fields["PackageFamilyName"]
+		if !ok || len(pkg) == 0 || pkg[0] != '"' {
+			t.Errorf("rule %d has no string PackageFamilyName property: %.200s", i, raw)
+		}
 		// DynamicTarget is deliberately not required: built-in rules such as
 		// Network Discovery (Teredo) and Wi-Fi Direct have a null DynamicTarget,
 		// which the query serializes as "". The classifier treats an empty or

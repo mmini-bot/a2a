@@ -75,6 +75,7 @@ $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore | ForEach-Object {
         $row.LocalPort = $port[0].LocalPort -join ','
         $row.RemotePort = $port[0].RemotePort -join ','
         $row.DynamicTarget = [string]$port[0].DynamicTarget
+        $row.PackageFamilyName = [string]$rule.PackageFamilyName
         $row.LocalAddress = $address[0].LocalAddress -join ','
         $row.RemoteAddress = $address[0].RemoteAddress -join ','
         $row.InterfaceAlias = $iface[0].InterfaceAlias -join ','

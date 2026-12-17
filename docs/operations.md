@@ -56,6 +56,8 @@ TCP port on each active network profile and makes no firewall changes.
 
 - A confirmed inbound block produces `fail` even if another rule is uncertain.
   Review the block first. A normal allow cannot override it.
+- A rule scoped to a packaged app (`PackageFamilyName` non-empty) does not
+  cover this daemon, even when its port and address filters are `Any`.
 - If an allow is definitely missing, doctor reports `fail` and suggests a
   PowerShell command only for missing profiles that accept local rules.
   Uncertainty on Private, for example, cannot hide a missing Public allow.

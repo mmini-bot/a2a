@@ -56,7 +56,7 @@ type firewallRule struct {
 	Authentication, Encryption           string
 	LocalUser, RemoteUser, RemoteMachine string
 	Protocol, LocalPort, RemotePort      string
-	DynamicTarget                        string
+	DynamicTarget, PackageFamilyName     string
 	Program, Package, Service            string
 	LocalAddress, RemoteAddress          string
 	InterfaceAlias, InterfaceType        string
@@ -319,6 +319,11 @@ func (policy firewallPolicy) evaluateRules(active []string, port uint64, exe str
 // An unrecognised filter could hide either an allow or a block.
 func (r firewallRule) matchesListener(port uint64, exe string, ctx daemonContext) (bool, error) {
 	if r.Enabled == "False" || r.Direction == "Outbound" {
+		return false, nil
+	}
+	if r.PackageFamilyName != "" {
+		// Packaged-app rules (Allow-ServerCapability) have Any/Any filters
+		// but apply only inside an app container, never to this daemon.
 		return false, nil
 	}
 	if r.Enabled != "True" || r.Direction != "Inbound" || (r.Action != "Allow" && r.Action != "Block") {

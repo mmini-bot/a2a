@@ -19,7 +19,8 @@ func ruleFixture(overrides ...string) map[string]string {
 		"PrimaryStatus": "OK", "EnforcementStatus": "Full", "PolicyStoreSourceType": "Local",
 		"Authentication": "NotRequired", "Encryption": "NotRequired",
 		"LocalUser": "Any", "RemoteUser": "Any", "RemoteMachine": "Any",
-		"Protocol": "TCP", "LocalPort": "9410", "RemotePort": "Any", "DynamicTarget": "Any",
+		"PackageFamilyName": "",
+		"Protocol":          "TCP", "LocalPort": "9410", "RemotePort": "Any", "DynamicTarget": "Any",
 		"Program": "Any", "Package": "Any", "Service": "Any",
 		"LocalAddress": "Any", "RemoteAddress": "Any", "InterfaceAlias": "Any", "InterfaceType": "Any",
 	}
@@ -185,6 +186,18 @@ func TestWindowsFirewallFilters(t *testing.T) {
 				t.Fatalf("got %+v, want %s and repair only for missing coverage", c, tc.status)
 			}
 		})
+	}
+}
+
+func TestWindowsFirewallPackagedAppRuleIgnored(t *testing.T) {
+	var rep Report
+	rule := ruleFixture("Profile", "Any", "PackageFamilyName", "SomeApp_1234567890abc")
+	checkWindowsListener(&rep, "192.0.2.11:9410", contextForeground, func() ([]byte, error) {
+		return []byte(policyFixture(t, "Private", rule)), nil
+	})
+	c := rep.Checks[1]
+	if c.Status != Fail || !strings.Contains(c.Detail, "New-NetFirewallRule") {
+		t.Fatalf("packaged-app allow must not cover the daemon: %+v", c)
 	}
 }
 
