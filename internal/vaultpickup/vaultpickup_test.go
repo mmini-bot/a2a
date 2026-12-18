@@ -151,10 +151,14 @@ func TestPickupHappyPathDigestAndNoContentInAudit(t *testing.T) {
 	if err != nil || string(raw) != canary {
 		t.Fatalf("downloaded %q err=%v", raw, err)
 	}
+	canaryHash := hex.EncodeToString(sha256Sum([]byte(canary)))
 	for _, ev := range f.audit {
 		b, _ := json.Marshal(ev)
 		if strings.Contains(string(b), canary) {
 			t.Fatalf("audit contains dataset content: %s", b)
+		}
+		if strings.Contains(string(b), canaryHash) {
+			t.Fatalf("audit contains the low-entropy content digest: %s", b)
 		}
 	}
 	// The consume record is durable on disk and holds metadata only.

@@ -146,13 +146,15 @@ a2a selftest --ceremony
 ```
 
 `scripts/install.sh` downloads the matching release asset for this OS and architecture
-when one is published, verifies its `.sha256`, and falls back to a source build when Go is
-available. It accepts `--prefix DIR`, `--version TAG`, and `--from-source [DIR]`.
+when one is published and verifies its required `.sha256`; a missing checksum file or a
+mismatch refuses the install (it never falls back to an unverified binary). A source build
+is used only when no asset exists and Go is available; with `--version TAG` the source
+fallback clones that tag. It accepts `--prefix DIR`, `--version TAG`, and `--from-source DIR`.
 
 A release tag triggers `.github/workflows/release.yml`, which builds and attaches the
 Linux, macOS and Windows binaries plus `.sha256` files to the GitHub release. The
-installer falls back to a source build until an asset exists; Gitee release assets are not
-yet published.
+separate vault pickup service (`cmd/a2a-vaultpickup`) is built and documented separately;
+Gitee release assets are not yet published.
 
 To build directly from a checkout:
 
@@ -161,15 +163,16 @@ CGO_ENABLED=0 go build -o a2a ./cmd/a2a
 ./a2a selftest --ceremony
 ```
 
-`selftest --ceremony` runs the full roster ceremony and a two-daemon loopback exchange in
-a throwaway directory. It is the quickest way to see the transport working end to end.
+`selftest --ceremony` runs the full roster ceremony and a three-daemon loopback exchange in
+a throwaway directory. It is the quickest way to see the transport working end to end; check
+the process exit status or the final `verdict: PASS` line.
 
-For a real node, create the data directory and start the daemon:
+For a real node, a fresh node cannot start from `init` alone: it needs a signed v2 roster
+(with Captain and Mate keys) installed before `a2a daemon`. Follow the complete first-node
+ceremony in [`docs/operations.md`](docs/operations.md); after the roster is installed the
+node runs with:
 
 ```sh
-./a2a roster keygen --out ./coordinator.key
-./a2a init --data-dir ./node-a --node node-a \
-  --coordinator-key ed25519:<public-key-from-keygen>
 ./a2a daemon --data-dir ./node-a
 ```
 
@@ -241,7 +244,7 @@ Test-NetConnection node-a.example.net -Port 9410   # Windows
 
 # 2. Does the other node see you as reachable?
 ./a2a peers --data-dir ./node-a          # look at MODE and VERDICT
-./a2a reach --data-dir ./node-a          # dial probe with the failure reason
+./a2a reach --data-dir ./node-a node-b   # dial probe with the failure reason
 
 # 3. Only one direction open is fine. A row that says THEY_DIAL/UP means the peer
 #    dials you; messages you send wait in the outbox until the peer picks them up
@@ -267,8 +270,9 @@ the local API. The wire protocol carries signed envelopes and receipts; the appl
 payload is encrypted to the peer.
 
 The transport does not require a central service. Two hosts measure which direction
-works and use that direction. If neither direction works, `send` fails with
-`UNROUTABLE`; A2A does not silently queue work for a third party.
+works and use that direction. No declared path is refused with `UNROUTABLE`; a declared but
+currently unreachable path queues as `WAITING_PATH` unless `--require-path` is supplied.
+A2A does not silently queue work for a third party.
 
 ## Adapters
 
@@ -362,7 +366,11 @@ Known limitations in this release:
 - `a2a` does not provide NAT traversal, a relay, or application-level encryption at rest;
   use a reachable address/VPN and volume encryption where the deployment requires it.
 - The slice-2 vault pickup service is a separate command (`a2a-vaultpickup`) and must be
-  configured on the secrets host; the A2A daemon alone does not serve dataset bytes.
+  built/configured on the secrets host; the A2A daemon alone does not serve dataset bytes.
+  The CLI currently exposes `a2a access request` but no requester pickup command; grants
+  require `vault.url`, `vault.aud` and a pinned vault TLS key, and requests are node-bound.
+  If the vault is not configured or unhealthy, redemption returns `granted` with
+  `vault_unavailable`, `delivered=false`, and leaves the grant unspent so it can be retried.
 
 The project is deliberately small: one static binary, two vendored Go modules, and no
 external service. Bugs and design feedback are welcome through the issue tracker.

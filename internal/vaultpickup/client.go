@@ -181,14 +181,17 @@ func (c *Client) Fetch(ctx context.Context, t access.ExportTicket, dest string) 
 	wantDigest := resp.Header.Get("X-A2A-Export-Sha256")
 	wantSize := resp.Header.Get("X-A2A-Export-Size")
 	wantID := resp.Header.Get("X-A2A-Export-Id")
-	if wantID != "" && wantID != t.ExportID {
-		return "", 0, &PickupError{Code: "wrong_export_id", Message: "vault answered with another export id"}
+	if wantID != t.ExportID {
+		return "", 0, &PickupError{Code: "wrong_export_id", Message: "vault did not name this export id"}
 	}
 	if !strings.HasPrefix(wantDigest, "sha256:") {
 		return "", 0, &PickupError{Code: "missing_digest", Message: "vault did not supply a sha256 digest"}
 	}
 	if wantSize == "" {
 		return "", 0, &PickupError{Code: "missing_size", Message: "vault did not supply a size"}
+	}
+	if t.Size > 0 && wantSize != fmt.Sprintf("%d", t.Size) {
+		return "", 0, &PickupError{Code: "size_mismatch", Message: "vault size does not match the signed ticket size"}
 	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
 		return "", 0, err

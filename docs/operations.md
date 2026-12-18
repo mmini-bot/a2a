@@ -21,9 +21,9 @@ instead of repeating it; every command accepts both.
   one direction; if neither direction works, `send` fails and nothing is queued.
 - NOT multi-tenant. One data directory is one node identity.
 - One unit per host, installed by this binary: `a2a service install` writes a systemd unit
-  (Linux) or a launchd plist (macOS), hands it to the supervisor and keeps the daemon
-  running across reboots (section 5). There is nothing to write by hand and no separate
-  installer package.
+  (Linux), a launchd plist (macOS), or a Windows SCM service (`--system`, Windows), hands it
+  to the supervisor and keeps the daemon running across reboots (section 5). There is
+  nothing to write by hand and no separate installer package.
 
 ## 2. Before you start
 
@@ -392,7 +392,7 @@ roster has to displace the real one on every node before it does anything.
 ```
 # Failover signing is the documented escape hatch when the Captain key cannot be trusted.
 a2a roster sign --in roster-unsigned.json --out signed.json \
-  --key /secure/coordinator-next.key --key-passphrase-file /secure/pp \
+  --key /secure/coordinator-next.key --mate-key /secure/mate.key \
   --failover --reason "captain key compromised 2026-12-13" \
   --captain-last-seen 2026-12-13T08:00:00Z
 ```
@@ -609,7 +609,8 @@ The marker is the daemon's own statement that the unit should be running. The da
 it at every start that gets both listeners up, `service install` writes it before the first
 bootstrap, and the daemon removes it when it stops on purpose:
 
-- a requested stop (exit 0) removes it, so `service stop` is not a restart loop;
+- a requested stop (exit 0) removes it, so stopping the daemon (`a2a stop` or the
+  platform supervisor's stop command; there is no `a2a service stop`) is not a restart loop;
 - a **configuration refusal (exit 78) removes it**, so a broken unit stays stopped instead of
   becoming a throttled crash loop nobody reads. It also records the reason in
   `<data-dir>/run/config_refusal.json`, which `service status` prints;
@@ -1246,7 +1247,9 @@ What changes with this build, before you replace a binary:
 Order of work: stop the daemon, replace the binary, start it, then run `a2a doctor` first -
 it is the gate. With the unit installed, restart it the supervisor's way instead of by hand:
 `sudo systemctl restart a2a` on Linux, or on macOS
-`sudo launchctl kickstart -k system/org.a2a.daemon`. Then `a2a service status` must say
+`sudo launchctl kickstart -k system/org.a2a.daemon`. On Windows the service is
+machine-wide: from an administrator prompt use `sc stop a2a` then `sc start a2a` (the
+`--system` install is required). Then `a2a service status` must say
 `reachable: yes` again. If `roster_chain` fails because the signed form changed (it prints both
 hashes), stop the daemon again and run one `a2a roster rebaseline` with the reason recorded
 (section 4a), then start the daemon and re-run `a2a doctor`; it must pass before you leave
@@ -1259,11 +1262,11 @@ watch `a2a peers` before moving to the next.
 ## 10. Running the acceptance suite
 
 The suite builds its own binary, signs a fresh roster and runs two daemons on loopback. It
-needs no configuration:
+needs no configuration; skip T5 because it needs a packet capture:
 
 ```
 cd <module root>
-go test ./test/acceptance -count=1
+go test ./test/acceptance -count=1 -skip '^TestT5NoThirdParty$'
 ```
 
 T5 needs packets, and cannot capture them itself: it reads the file named by `A2A_PCAP`.
@@ -1280,8 +1283,7 @@ cd <module root> && A2A_PCAP=/tmp/a2a-t5.pcap A2A_FAULT_THIRD_PARTY=1 go test ./
 sudo rm -f /tmp/a2a-t5.pcap
 ```
 
-The capture file must be readable by the account that runs the test. Test-only faults, for
-reproducing one behaviour on purpose, are listed in `README.md`.
+The capture file must be readable by the account that runs the test.
 
 ## 11. Not built yet
 

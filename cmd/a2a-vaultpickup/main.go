@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/access"
+	"github.com/mmini-bot/a2a/internal/secretfile"
 	"github.com/mmini-bot/a2a/internal/vaultpickup"
 )
 
@@ -87,12 +88,17 @@ func main() {
 	if err != nil {
 		log.Fatalf("roster: %v", err)
 	}
-	auditFile, err := os.OpenFile(*auditPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		log.Fatalf("audit: %v", err)
+	if _, statErr := os.Stat(*auditPath); os.IsNotExist(statErr) {
+		if _, err := secretfile.CreateExclusive(*auditPath, nil, 0o600, secretfile.Key); err != nil && !os.IsExist(err) {
+			log.Fatalf("audit: %v", err)
+		}
 	}
 	if err := os.Chmod(*auditPath, 0o600); err != nil {
 		log.Fatalf("audit chmod: %v", err)
+	}
+	auditFile, err := os.OpenFile(*auditPath, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		log.Fatalf("audit: %v", err)
 	}
 	defer auditFile.Close()
 	audit := func(ev map[string]any) {
