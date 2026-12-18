@@ -163,7 +163,7 @@ func (c *Client) Fetch(ctx context.Context, t access.ExportTicket, dest string) 
 	if err != nil {
 		return "", 0, err
 	}
-	sig := base64.StdEncoding.EncodeToString(ed25519.Sign(c.Key, ProofBytes(t.ExportID, t.Nonce, ch)))
+	sig := base64.StdEncoding.EncodeToString(ed25519.Sign(c.Key, ProofBytes(t.ExportID, t.Nonce, ch, t.HolderSig)))
 	body, _ := json.Marshal(pickupRequest{Ticket: t, Challenge: ch, RequesterSig: sig})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/v1/pickup", bytes.NewReader(body))
 	if err != nil {

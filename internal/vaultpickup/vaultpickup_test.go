@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/access"
+	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
 )
 
@@ -90,7 +91,7 @@ func (f *fixture) ticket(t *testing.T) access.ExportTicket {
 		GrantNotAfter: ids.Format(now.Add(time.Hour)),
 		IssuedAt:      ids.Format(now),
 		ExpiresAt:     ids.Format(now.Add(10 * time.Minute)),
-		Aud:           "vault-test", KID: "holder/1", Nonce: "nonce-1",
+		Aud:           "vault-test", KID: identity.Fingerprint(f.holderPub), Nonce: "nonce-1",
 	}
 	if err := tk.Sign(f.holderPriv); err != nil {
 		t.Fatal(err)
@@ -374,7 +375,7 @@ func TestPickupChallengeIsSingleUse(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&cr); err != nil {
 		t.Fatal(err)
 	}
-	sig := base64.StdEncoding.EncodeToString(ed25519.Sign(f.reqPriv, ProofBytes(tk.ExportID, tk.Nonce, cr.Challenge)))
+	sig := base64.StdEncoding.EncodeToString(ed25519.Sign(f.reqPriv, ProofBytes(tk.ExportID, tk.Nonce, cr.Challenge, tk.HolderSig)))
 	body, _ := json.Marshal(pickupRequest{Ticket: tk, Challenge: cr.Challenge, RequesterSig: sig})
 	post := func() *http.Response {
 		r, err := hc.Post(srv.URL+"/v1/pickup", "application/json", strings.NewReader(string(body)))

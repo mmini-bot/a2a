@@ -97,7 +97,8 @@ both the ticket and proof that the caller is the requester:
 1. **Mutual authentication.** The requester authenticates the vault (pinned TLS/SPKI of
    the vault host), so a fake pickup endpoint cannot receive the stream. The vault
    authenticates the requester by proof of possession of the node key: mTLS, or a
-   one-time challenge signed over the ticket digest, `export_id`, nonce and challenge.
+   one-time challenge signed over `export_id`, nonce, challenge and the ticket's
+   `holder_sig` (binding the proof to the exact signed ticket).
    A signed challenge must be fresh (single-use, bounded clock skew) so replay fails.
    The authenticated node must equal `ticket.requester.node`. The default is node-bound.
    Agent-bound tickets are currently refused fail-closed (`agent_binding_unsupported`) until

@@ -11,7 +11,6 @@ package main
 
 import (
 	"crypto/ed25519"
-	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -24,17 +23,16 @@ import (
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/access"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/roster"
 	"github.com/mmini-bot/a2a/internal/secretfile"
 	"github.com/mmini-bot/a2a/internal/vaultpickup"
 )
 
-type rosterFile struct {
-	Nodes []rosterNode `json:"nodes"`
-}
-
-type rosterNode struct {
-	ID      string `json:"id"`
-	SignKey string `json:"sign_key"`
+type configFile struct {
+	CoordinatorKey string `json:"coordinator_key"`
+	MateKey        string `json:"mate_key"`
+	RecoveryKey    string `json:"recovery_key"`
 }
 
 type issuedGrant struct {
@@ -44,22 +42,63 @@ type issuedGrant struct {
 	Requester string    `json:"requester"`
 	Dataset   string    `json:"dataset"`
 	ScopeHash string    `json:"scope_hash"`
+	NotBefore time.Time `json:"not_before"`
 	NotAfter  time.Time `json:"not_after"`
 }
 
-func loadKeys(path string) (map[string]ed25519.PublicKey, error) {
-	raw, err := os.ReadFile(path)
+func parsePinnedKey(s string) (ed25519.PublicKey, error) {
+	b, err := identity.ParseSignKey(strings.TrimSpace(s))
 	if err != nil {
 		return nil, err
 	}
-	var rf rosterFile
-	if err := json.Unmarshal(raw, &rf); err != nil {
-		return nil, err
+	return ed25519.PublicKey(b), nil
+}
+
+// loadVerifiedRosterKeys verifies roster/current.json with the pinned
+// coordinator/mate/recovery keys from config.json and the rotation records in
+// the node's roster store. It never trusts an unsigned roster snapshot.
+func loadVerifiedRosterKeys(dataDir string) (map[string]ed25519.PublicKey, error) {
+	rawCfg, err := os.ReadFile(filepath.Join(dataDir, "config.json"))
+	if err != nil {
+		return nil, fmt.Errorf("config.json: %w", err)
+	}
+	var cfg configFile
+	if err := json.Unmarshal(rawCfg, &cfg); err != nil {
+		return nil, fmt.Errorf("config.json: %w", err)
+	}
+	kr := roster.Keyring{}
+	if cfg.CoordinatorKey != "" {
+		kr.Captain, err = parsePinnedKey(cfg.CoordinatorKey)
+		if err != nil {
+			return nil, fmt.Errorf("coordinator_key: %w", err)
+		}
+	}
+	if cfg.MateKey != "" {
+		kr.Mate, err = parsePinnedKey(cfg.MateKey)
+		if err != nil {
+			return nil, fmt.Errorf("mate_key: %w", err)
+		}
+	}
+	if cfg.RecoveryKey != "" {
+		kr.Recovery, err = parsePinnedKey(cfg.RecoveryKey)
+		if err != nil {
+			return nil, fmt.Errorf("recovery_key: %w", err)
+		}
+	}
+	if len(kr.Captain) == 0 && len(kr.Mate) == 0 && len(kr.Recovery) == 0 {
+		return nil, fmt.Errorf("config.json pins no roster verification keys")
+	}
+	st, err := roster.OpenStoreReadOnly(dataDir, kr)
+	if err != nil {
+		return nil, fmt.Errorf("verified roster: %w", err)
+	}
+	r, _ := st.Current()
+	if r == nil {
+		return nil, fmt.Errorf("verified roster: no current roster")
 	}
 	keys := map[string]ed25519.PublicKey{}
-	for _, n := range rf.Nodes {
-		k := strings.TrimPrefix(n.SignKey, "ed25519:")
-		b, err := hex.DecodeString(k)
+	for _, n := range r.Nodes {
+		b, err := identity.ParseSignKey(n.SignKey)
 		if err != nil || len(b) != ed25519.PublicKeySize {
 			return nil, fmt.Errorf("roster node %q has an invalid sign_key", n.ID)
 		}
@@ -74,7 +113,8 @@ func main() {
 	key := flag.String("key", "", "TLS private key PEM file")
 	aud := flag.String("aud", "mmega-l3-vault", "vault audience id")
 	consumeDir := flag.String("consume-dir", "", "durable export_id consume directory")
-	rosterPath := flag.String("roster", "/Users/mmega/a2a-node/roster/current.json", "signed roster snapshot")
+	dataDir := flag.String("data-dir", "/Users/mmega/a2a-node", "A2A node data directory (config.json and verified roster)")
+	_ = flag.String("roster", "/Users/mmega/a2a-node/roster/current.json", "deprecated; roster is loaded and verified from --data-dir")
 	grantsDir := flag.String("grants-dir", "/Users/mmega/a2a-node/state/grants", "holder A2A grants directory")
 	auditPath := flag.String("audit", "/Users/mmega/.hermes/logs/l3-vault-pickup-audit.jsonl", "append-only audit log")
 	l3helper := flag.String("l3-helper", "/Users/mmega/.hermes/scripts/l3-io.py", "L3 root helper path")
@@ -84,7 +124,7 @@ func main() {
 	if *cert == "" || *key == "" || *consumeDir == "" {
 		log.Fatal("-cert, -key and -consume-dir are required")
 	}
-	keys, err := loadKeys(*rosterPath)
+	keys, err := loadVerifiedRosterKeys(*dataDir)
 	if err != nil {
 		log.Fatalf("roster: %v", err)
 	}
@@ -129,6 +169,12 @@ func main() {
 			if g.GrantID != t.GrantID || g.RequestID != t.RequestID || g.Holder != t.Holder ||
 				g.Requester != t.Requester.Node || g.Dataset != t.Dataset || g.ScopeHash != t.ScopeHash {
 				return "grant_mismatch"
+			}
+			if _, err := os.Stat(filepath.Join(*grantsDir, t.GrantID+".json.revoked")); err == nil {
+				return "grant_revoked"
+			}
+			if !g.NotBefore.IsZero() && now.Before(g.NotBefore) {
+				return "grant_not_yet_valid"
 			}
 			if !g.NotAfter.IsZero() && now.After(g.NotAfter) {
 				return "grant_expired"
