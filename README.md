@@ -44,6 +44,8 @@ An adapter on each runtime turns inbox messages into work and answers back into 
 
 ![A2A two-node flow](docs/assets/two-node-flow.svg)
 
+![60-second selftest demo](docs/assets/demo-selftest-60s.gif)
+
 ## Why Go
 
 A2A's CPU budget is TLS handshakes, Ed25519 signatures and AEAD encryption: Go and Rust
@@ -122,8 +124,10 @@ Three layers, stated precisely, because they are often conflated:
   data encrypted at rest meets that requirement by encrypting the volume underneath the
   data directory - FileVault, LUKS, BitLocker, systemd-creds - and a node named Keeper is
   expected to run on such a volume. Encryption is a deployment property here, so it is the
-  volume you configure, not a flag on this binary. `access.*` payloads, reserved for slice
-  2, will additionally require encryption at rest everywhere.
+  volume you configure, not a flag on this binary. `access.*` payloads carry signed
+  references and short-lived export tickets only; L3 bytes stay in the vault and are
+  fetched directly from the vault with a one-time ticket (see
+  [`docs/design/slice2-data-delivery.md`](docs/design/slice2-data-delivery.md)).
 
 So the honest summary is *encrypted to the receiver on the wire and at the trust
 boundary, plaintext inside the receiver's own data directory*. It is not "the operator
