@@ -229,13 +229,19 @@ task was done beyond the outcome a handler records, and does not know what a mes
 node that is down costs its own queue, not the fleet's: there is no relay through a third party
 and no component whose absence stops delivery between two reachable hosts.
 
-## What is not built yet
+## Known limits and not built yet
 
-- A Windows service unit; `a2a service` refuses on Windows. Linux and macOS are implemented.
-- Real cross-host operation: the automated acceptance suite runs two daemons on one machine
-  over loopback. The binary has also been run on two physical hosts, once, by the operator
-  (the operator's private runbook; it is not part of this repository, so nothing here links to it). No automated test
-  runs across machines, and no NAT boundary has been crossed. macOS has been exercised by the
-  operator, and its units are asserted, not loaded, by the test suite.
-- Approval traffic (`access.*`), which is slice 2.
-- Windows service installation (the unit is specified; the installer is not written).
+- Automated cross-host testing: the automated acceptance suite still runs daemons on one
+  host over loopback. `test/crosshost/smoke.sh` is a real two-host smoke procedure for an
+  operator, with safe manual fault-injection guidance in `test/crosshost/README.md`; it is
+  not part of CI, and no NAT boundary has been crossed.
+- Slice-2 data delivery is a contract, not an inline payload path: the access approval flow
+  and export-ticket/vault-pickup contract are implemented, but `access.result` still has
+  `delivered=false`; inline data and `payload_refs` are not designed or delivered.
+  `cmd/a2a-vaultpickup` is built and documented separately and is not in the default `a2a`
+  release asset list.
+- Windows service support is implemented (`a2a service`), but Windows release binaries are
+  unsigned while SignPath onboarding is pending; managed Windows hosts with Device Guard or
+  SAC can block the unsigned binary.
+- Optional relay/hub, broadcast, cross-node scoped credentials, and a public A2A gateway
+  are proposed in an open review and are not part of this tree.
