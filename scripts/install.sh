@@ -57,7 +57,9 @@ install_file() {
 
 download_release() {
   asset="a2a-${OS}-${ARCH}${EXT}"
-  if [ "$VERSION" = latest ]; then
+  if [ -n "${A2A_RELEASE_BASE:-}" ]; then
+    base="${A2A_RELEASE_BASE%/}"
+  elif [ "$VERSION" = latest ]; then
     base="https://github.com/mmini-bot/a2a/releases/latest/download"
   else
     base="https://github.com/mmini-bot/a2a/releases/download/${VERSION}"
