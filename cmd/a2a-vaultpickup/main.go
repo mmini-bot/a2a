@@ -134,7 +134,19 @@ func main() {
 			// straight to the authenticated requester over TLS.
 			cmd := exec.Command("/usr/bin/sudo", "-n", "/usr/bin/python3", *l3helper, "get_account", *service)
 			out, err := cmd.Output()
-			if err != nil || len(out) == 0 || strings.HasPrefix(strings.TrimSpace(string(out)), "{") {
+			if err != nil {
+				log.Printf("l3 helper failed: %v", err)
+				if ee, ok := err.(*exec.ExitError); ok {
+					log.Printf("l3 helper stderr: %s", strings.TrimSpace(string(ee.Stderr)))
+				}
+				return nil, false
+			}
+			if len(out) == 0 {
+				log.Printf("l3 helper returned empty output")
+				return nil, false
+			}
+			if strings.HasPrefix(strings.TrimSpace(string(out)), "{") {
+				log.Printf("l3 helper returned error json: %s", strings.TrimSpace(string(out)))
 				return nil, false
 			}
 			return out, true
