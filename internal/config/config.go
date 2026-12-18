@@ -40,6 +40,17 @@ func DefaultDataDir(goos string) string {
 // Current returns DefaultDataDir for the running OS.
 func Current() string { return DefaultDataDir(runtime.GOOS) }
 
+// VaultConfig names the secrets-host pickup endpoint that can turn a signed
+// export ticket into bytes. URL is the vault base URL and Aud is the audience
+// string a ticket for that vault carries; both must be set before a holder can
+// issue an export ticket. TTLSeconds is the short ticket lifetime (default 10m),
+// always capped by the grant's own NotAfter.
+type VaultConfig struct {
+	URL        string `json:"url,omitempty"`
+	Aud        string `json:"aud,omitempty"`
+	TTLSeconds int    `json:"ttl_seconds,omitempty"`
+}
+
 // Config is dataDir/config.json, written once by `a2a init`.
 type Config struct {
 	NodeID string `json:"node_id"`
@@ -85,8 +96,12 @@ type Config struct {
 	// because a node that is asked continuously can afford a short one and a
 	// pure worker can use the deadline itself (batch twenty-four, item B).
 	InboxBacklogWarn string `json:"inbox_backlog_warn,omitempty"`
-	Marker           string `json:"marker"`
-	Volume           string `json:"volume"`
+	// Vault is the optional slice-2 export pickup endpoint. Empty means this
+	// holder cannot issue export tickets: a redeem answers vault_unavailable and
+	// does not spend the grant (fail closed, SPEC 7 / slice-2 decision A).
+	Vault  VaultConfig `json:"vault,omitempty"`
+	Marker string      `json:"marker"`
+	Volume string      `json:"volume"`
 }
 
 // Keyring returns the roster keys this node pins: the coordinator (captain)

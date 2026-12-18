@@ -25,6 +25,12 @@ type Redemption struct {
 	RedeemedBy string    `json:"redeemed_by"`
 	Agent      string    `json:"agent,omitempty"`
 	At         time.Time `json:"at"`
+	// Export is the signed vault export ticket issued in the same single-use
+	// commit, stored as raw JSON so this package stays independent of access.
+	// It is empty for a pre-slice-2 redemption. Keeping it in the grant file
+	// makes the O_EXCL write the one durable commit point: a retry of the same
+	// redeem can return the original ticket without spending a second grant.
+	Export json.RawMessage `json:"export,omitempty"`
 }
 
 // ErrAlreadyRedeemed is returned when the grant's file already exists.

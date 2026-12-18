@@ -1,15 +1,34 @@
 package daemon
 
 import (
+	"crypto/ed25519"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/access"
+	"github.com/mmini-bot/a2a/internal/config"
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/store"
 )
+
+// withHealthyVault configures b to use a local test vault whose /health is 200.
+func withHealthyVault(t *testing.T, b *wireNode) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	b.cfg.Vault = config.VaultConfig{URL: srv.URL, Aud: "vault-test"}
+}
 
 // redeemFor builds the access.redeem a requester sends after being granted.
 func redeemFor(t *testing.T, requestID, grantID, node string) []byte {
@@ -48,6 +67,7 @@ func grantedID(t *testing.T, a, b *wireNode) (requestID, grantID string) {
 // the node it names, is spent and answered with a result.
 func TestRedeemSpendsTheGrant(t *testing.T) {
 	a, b, _, _ := newWirePair(t)
+	withHealthyVault(t, b)
 	requestID, grantID := grantedID(t, a, b)
 
 	raw := redeemFor(t, requestID, grantID, a.cfg.NodeID)
@@ -68,23 +88,45 @@ func TestRedeemSpendsTheGrant(t *testing.T) {
 		t.Errorf("outcome = %q, want granted", res.Outcome)
 	}
 	// This build attaches no data, and says so rather than leaving the field to be
-	// misread as "delivered but empty".
+	// misread as "delivered but empty". It carries an export capability instead.
 	if res.Delivered {
 		t.Error("result claims data was delivered, but this build attaches none")
 	}
+	if res.Export == nil {
+		t.Fatal("result carries no export ticket")
+	}
+	if err := res.Export.Validate(); err != nil {
+		t.Fatalf("export ticket does not validate: %v", err)
+	}
+	pub := b.keys.Sign.Public().(ed25519.PublicKey)
+	if !res.Export.Verify(pub) {
+		t.Error("export ticket signature does not verify with the holder key")
+	}
+	if res.Export.Holder != b.cfg.NodeID || res.Export.Requester.Node != a.cfg.NodeID {
+		t.Errorf("ticket parties = holder %q requester %q", res.Export.Holder, res.Export.Requester.Node)
+	}
+	if res.Export.Aud != "vault-test" || res.Export.Dataset == "" || res.Export.ScopeHash == "" {
+		t.Errorf("ticket metadata incomplete: aud=%q dataset=%q scope=%q", res.Export.Aud, res.Export.Dataset, res.Export.ScopeHash)
+	}
+	ticketRaw, _ := json.Marshal(res.Export)
+	if strings.Contains(string(ticketRaw), `"sha256"`) {
+		t.Error("export ticket must not carry a content hash")
+	}
 }
 
-// TestRedeemTwiceIsRefused is single-use. The second presentation must not produce a
-// second grant, and must say why.
-func TestRedeemTwiceIsRefused(t *testing.T) {
+// TestRedeemTwiceReturnsOriginalTicket is idempotent retry: the same requester
+// replaying the same redeem gets the original unexpired ticket and no second
+// ticket is minted. A different requester is still refused (below).
+func TestRedeemTwiceReturnsOriginalTicket(t *testing.T) {
 	a, b, _, _ := newWirePair(t)
+	withHealthyVault(t, b)
 	requestID, grantID := grantedID(t, a, b)
 
 	raw := redeemFor(t, requestID, grantID, a.cfg.NodeID)
 	if status, _ := principalSync(t, a, b, signAccess(t, a, b, envelope.KindAccessRedeem, raw)); status != 200 {
 		t.Fatalf("first redeem not accepted")
 	}
-	// A different envelope, same grant: the second use is refused by the ledger.
+	// A different envelope, same grant, same requester: return the original result.
 	raw2 := redeemFor(t, requestID, grantID, a.cfg.NodeID)
 	if status, _ := principalSync(t, a, b, signAccess(t, a, b, envelope.KindAccessRedeem, raw2)); status != 200 {
 		t.Fatalf("second redeem not accepted at the door")
@@ -93,15 +135,78 @@ func TestRedeemTwiceIsRefused(t *testing.T) {
 	if len(results) != 2 {
 		t.Fatalf("queued %d results, want 2 (one per presentation)", len(results))
 	}
-	if got := decodeResult(t, results[0], a); got.Outcome != "granted" {
-		t.Errorf("first result = %q, want granted", got.Outcome)
+	first := decodeResult(t, results[0], a)
+	if first.Outcome != "granted" || first.Export == nil {
+		t.Fatalf("first result outcome=%q export=%v, want granted with ticket", first.Outcome, first.Export != nil)
 	}
 	second := decodeResult(t, results[1], a)
-	if second.Outcome != "refused" {
-		t.Fatalf("second result = %q, want refused", second.Outcome)
+	if second.Outcome != "granted" {
+		t.Fatalf("second result = %q, want granted (idempotent retry)", second.Outcome)
 	}
-	if second.Detail == "" {
-		t.Error("a refusal with no detail leaves the requester unable to act on it")
+	if second.Export == nil || second.Export.ExportID != first.Export.ExportID {
+		t.Fatalf("idempotent retry minted a different ticket: first=%v second=%v", first.Export, second.Export)
+	}
+}
+
+// TestRedeemVaultUnavailableDoesNotSpend: without a healthy configured vault the
+// holder does not spend the grant and tells the requester it can retry.
+func TestRedeemVaultUnavailableDoesNotSpend(t *testing.T) {
+	a, b, _, _ := newWirePair(t)
+	// Deliberately no vault configured: fail closed without spending.
+	requestID, grantID := grantedID(t, a, b)
+
+	raw := redeemFor(t, requestID, grantID, a.cfg.NodeID)
+	if status, _ := principalSync(t, a, b, signAccess(t, a, b, envelope.KindAccessRedeem, raw)); status != 200 {
+		t.Fatalf("redeem not accepted at the door")
+	}
+	results := queuedOfKind(b, envelope.KindAccessResult)
+	if len(results) != 1 {
+		t.Fatalf("queued %d results, want 1", len(results))
+	}
+	got := decodeResult(t, results[0], a)
+	if got.Outcome != "granted" {
+		t.Fatalf("outcome = %q, want granted with vault_unavailable detail", got.Outcome)
+	}
+	if got.Export != nil {
+		t.Fatal("vault_unavailable result must not carry an export ticket")
+	}
+	if got.Detail != vaultUnavailableDetail {
+		t.Fatalf("detail = %q, want %q", got.Detail, vaultUnavailableDetail)
+	}
+	if _, spent := b.st.GrantRedeemed(grantID); spent {
+		t.Fatal("vault_unavailable still marked the grant spent")
+	}
+}
+
+// TestRedeemRetryAfterVaultRestored: a grant left unspent by vault_unavailable can
+// be redeemed for a ticket once the vault health endpoint returns.
+func TestRedeemRetryAfterVaultRestored(t *testing.T) {
+	a, b, _, _ := newWirePair(t)
+	requestID, grantID := grantedID(t, a, b)
+
+	raw := redeemFor(t, requestID, grantID, a.cfg.NodeID)
+	if status, _ := principalSync(t, a, b, signAccess(t, a, b, envelope.KindAccessRedeem, raw)); status != 200 {
+		t.Fatalf("first redeem not accepted")
+	}
+	first := decodeResult(t, queuedOfKind(b, envelope.KindAccessResult)[0], a)
+	if first.Detail != vaultUnavailableDetail {
+		t.Fatalf("first detail = %q, want vault_unavailable", first.Detail)
+	}
+	withHealthyVault(t, b)
+	raw2 := redeemFor(t, requestID, grantID, a.cfg.NodeID)
+	if status, _ := principalSync(t, a, b, signAccess(t, a, b, envelope.KindAccessRedeem, raw2)); status != 200 {
+		t.Fatalf("retry redeem not accepted")
+	}
+	results := queuedOfKind(b, envelope.KindAccessResult)
+	if len(results) != 2 {
+		t.Fatalf("queued %d results, want 2", len(results))
+	}
+	second := decodeResult(t, results[1], a)
+	if second.Outcome != "granted" || second.Export == nil {
+		t.Fatalf("retry after vault restored: outcome=%q export=%v", second.Outcome, second.Export != nil)
+	}
+	if _, spent := b.st.GrantRedeemed(grantID); !spent {
+		t.Fatal("successful retry did not spend the grant")
 	}
 }
 

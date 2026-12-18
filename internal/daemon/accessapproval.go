@@ -114,7 +114,7 @@ func (n *Node) answerApproval(peerID string, e *envelope.Envelope, plain []byte)
 			"side": "escalated", "event": "approval_denied",
 			"request_id": a.RequestID, "approver_node": peerID,
 		})
-		n.sendResult(a.Requester.Node, a.RequestID, "refused", nil, "the approver denied the request")
+		n.sendResult(a.Requester.Node, a.RequestID, "refused", nil, "the approver denied the request", nil)
 		return
 	}
 
