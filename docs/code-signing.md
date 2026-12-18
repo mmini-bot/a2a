@@ -11,14 +11,16 @@ binaries are not signed, and binaries from other projects are never signed with 
 subscription. Each signing request is approved manually before SignPath signs the
 artifact, and the signed artifact is the one attached to the GitHub release.
 
-The signed artifacts carry the project name `a2a` and the release version in their
-Windows file metadata.
+Before signing is enabled, the Windows release build must carry the project name
+`a2a` and the release version in its Windows file metadata, as required by SignPath's
+artifact configuration. The current v0.2.0 Windows binary does not have those version
+resources yet; adding them is a prerequisite for the signed release.
 
 ## Team roles
 
 - **Authors / committers**: the repository maintainers with write access, currently
-  [`@mmini-bot`](https://github.com/mmini-bot). Changes land through reviewed pull
-  requests on `main`.
+  [`@mmini-bot`](https://github.com/mmini-bot). Changes are normally proposed as pull
+  requests and reviewed by a team member before they are merged into `main`.
 - **Reviewers**: the repository maintainers and the compliance reviewer (Grok), who
   reviews changes before merge. A change proposed by a non-committer is reviewed by a
   team member before it is merged.
