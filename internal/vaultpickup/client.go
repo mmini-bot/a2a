@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/access"
+	"github.com/mmini-bot/a2a/internal/secretfile"
 )
 
 // PickupError is a stable vault refusal returned over the pickup channel.
@@ -188,8 +189,12 @@ func (c *Client) Fetch(ctx context.Context, t access.ExportTicket, dest string) 
 		return "", 0, err
 	}
 	tmp := dest + ".part-" + fmt.Sprintf("%d", time.Now().UnixNano())
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if _, err := secretfile.CreateExclusive(tmp, nil, 0o600, secretfile.Key); err != nil {
+		return "", 0, err
+	}
+	f, err := os.OpenFile(tmp, os.O_WRONLY, 0)
 	if err != nil {
+		_ = os.Remove(tmp)
 		return "", 0, err
 	}
 	cleanup := true

@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/access"
+	"github.com/mmini-bot/a2a/internal/secretfile"
 )
 
 // ProofPrefix is the domain separator for the requester's challenge signature.
@@ -338,32 +339,21 @@ var errAlreadyConsumed = errors.New("vaultpickup: export already consumed")
 func (s *Server) consume(ev map[string]any, t access.ExportTicket, now time.Time) error {
 	// export_id is validated as a UUIDv7, so it cannot contain a path separator.
 	path := filepath.Join(s.consumeDir, t.ExportID+".json")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if errors.Is(err, os.ErrExist) {
-		return errAlreadyConsumed
-	}
-	if err != nil {
-		return err
-	}
-	body, _ := json.Marshal(map[string]any{
+	body, err := json.Marshal(map[string]any{
 		"export_id": t.ExportID, "request_id": t.RequestID, "grant_id": t.GrantID,
 		"holder": t.Holder, "requester": t.Requester.Node, "dataset": t.Dataset,
 		"consumed_at": now.Format(time.RFC3339Nano),
 	})
-	if _, err := f.Write(body); err != nil {
-		f.Close()
-		_ = os.Remove(path)
+	if err != nil {
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		_ = os.Remove(path)
+	if _, err := secretfile.CreateExclusive(path, body, 0o600, secretfile.Key); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return errAlreadyConsumed
+		}
 		return err
 	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(path)
-		return err
-	}
+	_ = ev
 	s.audit(map[string]any{
 		"event": "vault_export_consumed", "export_id": t.ExportID, "request_id": t.RequestID,
 		"grant_id": t.GrantID, "holder": t.Holder, "requester": t.Requester.Node,

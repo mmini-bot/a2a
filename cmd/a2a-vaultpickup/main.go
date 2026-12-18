@@ -87,7 +87,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("roster: %v", err)
 	}
-	auditFile, err := os.OpenFile(*auditPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	auditFile, err := os.OpenFile(*auditPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		log.Fatalf("audit: %v", err)
 	}
