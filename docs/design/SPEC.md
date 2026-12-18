@@ -4,8 +4,10 @@ Status: normative. Where this file and DESIGN.md, DESIGN-v2.md or
 CONVERGENCE.md differ, this file wins; each difference is listed under
 "Superseded". MUST, MUST NOT and MAY carry their RFC 2119 meaning.
 Precondition (D1): two hosts that exchange messages can reach each other in at
-least one direction. Making that true is the network's job. A2A has no relay,
-no relay exception, and no queue that waits for someone else to forward.
+least one direction. Making that true is the network's job. Relay is optional
+and off by default. While it is off, A2A has no relay and no queue that waits
+for someone else to forward. The normative text for the optional hub, broadcast,
+the public A2A gateway, and agent credentials is `docs/SPEC.md`.
 
 ## 1. Identity and keys
 
@@ -329,7 +331,7 @@ no relay exception, and no queue that waits for someone else to forward.
 | I_DIAL | Only I can dial | I push at once, and I sync every 30 s to collect. |
 | THEY_DIAL | Only they can dial | I hold my messages. They collect on their 30 s sync. |
 | NO_PATH (declared) | Neither has a listen address | Precondition violated. `send` fails with `UNROUTABLE` (exit 3). Nothing is queued. |
-| NO_PATH (measured) | Listen address exists, probes failing | `WAITING_PATH` in the sender's own outbox until the deadline (default 24 h). The message is never handed to another host. |
+| NO_PATH (measured) | Listen address exists, probes failing | `WAITING_PATH` in the sender's own outbox until the deadline (default 24 h). While relay is off, the message is never handed to another host. |
 
 The mode is computed from the roster's listen addresses together with the
 node's own probe and contact history. `a2a peers`, `a2a reach` and

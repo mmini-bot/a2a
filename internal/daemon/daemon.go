@@ -25,11 +25,13 @@ import (
 	"github.com/mmini-bot/a2a/internal/agenttok"
 	"github.com/mmini-bot/a2a/internal/auth"
 	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/credential"
 	"github.com/mmini-bot/a2a/internal/delegation"
 	"github.com/mmini-bot/a2a/internal/enckeys"
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/exchange"
 	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/hub"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/localapi"
@@ -153,6 +155,18 @@ type Node struct {
 	// attach holds the resolved A2A_ATTACH_ROOT roots for operator path
 	// attachments. Empty means path attachments are disabled.
 	attach attachPolicy
+	// hub is set only when this node is the configured hub. Relay defaults off,
+	// and a node that is not the hub leaves this nil.
+	hub *hub.Mailbox
+	// creds holds scoped credentials this node issued for other nodes' agents.
+	// It is separate from the vault grant store.
+	creds *credential.Store
+	// gw is the public A2A gateway. Nil unless google_a2a.listen is set.
+	gw *http.Server
+	// lastSweep is the previous sweeper tick, used to notice a wake from sleep
+	// in this same process. hubLast is the last hub deposit and fetch pass.
+	lastSweep time.Time
+	hubLast   time.Time
 
 	ctx   context.Context
 	wg    sync.WaitGroup
@@ -277,6 +291,9 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	if err := config.CheckLocal(dataDir, cfg); err != nil {
 		return cfgErr(err)
 	}
+	if err := validateOptionalConfig(cfg); err != nil {
+		return cfgErr(err)
+	}
 	// run/ is the one directory a start has to write before anything else: it
 	// holds the lock, the local API address and the run record. `a2a init`
 	// creates it, but a data directory restored from a backup, or one whose
@@ -364,6 +381,26 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 		attach: nodeAttachPolicy(logger),
 	}
 	n.conns.log = logger
+	cs, err := credential.Open(filepath.Join(dataDir, "state", "credentials"))
+	if err != nil {
+		return cfgErr(fmt.Errorf("credentials: %w", err))
+	}
+	n.creds = cs
+	if cfg.Relay.Enabled && cfg.Relay.Hub == cfg.NodeID {
+		mb, err := hub.Open(filepath.Join(dataDir, "state", "hub"))
+		if err != nil {
+			return cfgErr(fmt.Errorf("hub mailbox: %w", err))
+		}
+		n.hub = mb
+		logger.Info("this node is the optional hub", "hub", cfg.NodeID,
+			"detail", "envelopes are stored sealed and are not decrypted")
+	} else if cfg.Relay.Enabled {
+		logger.Info("relay enabled", "hub", cfg.Relay.Hub,
+			"detail", "this node deposits and fetches sealed envelopes; it does not decrypt them")
+	} else {
+		logger.Info("relay disabled",
+			"detail", "messages stay in this node's outbox; while this process is asleep nobody delivers them")
+	}
 	if n.blobs.faultChunk >= 0 {
 		logger.Warn("test fault armed", "fault", "corrupt_blob_chunk", "chunk", n.blobs.faultChunk)
 	}
@@ -495,6 +532,17 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	// listener. The CLI idem test exposed it under load (ARCH-341 S5c).
 	n.ensurePeers()
 
+	// The public gateway is bound before the start is published. A bad token
+	// file or a busy port is a configuration refusal, not a crash after the
+	// node has announced itself. An empty listen address starts nothing.
+	if err := n.startGoogleGateway(ctx); err != nil {
+		apiLn.Close()
+		if peerLn != nil {
+			peerLn.Close()
+		}
+		return cfgErr(fmt.Errorf("public A2A gateway: %w", err))
+	}
+
 	// The start record, the run files, the readiness signal and the restart
 	// marker are published together, after both binds and before either
 	// listener serves.
@@ -533,6 +581,9 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	apiSrv.Shutdown(sctx)
 	if peerSrv != nil {
 		peerSrv.Shutdown(sctx)
+	}
+	if n.gw != nil {
+		n.gw.Shutdown(sctx)
 	}
 	done := make(chan struct{})
 	go func() { n.wg.Wait(); close(done) }()
@@ -1012,6 +1063,13 @@ func (n *Node) sweeper(ctx context.Context) {
 		case <-t.C:
 		}
 		now := time.Now()
+		if n.noteSweeper(now) {
+			n.hubLast = now
+			n.hubExchange(ctx)
+		} else if n.relayOn() && (n.hubLast.IsZero() || now.Sub(n.hubLast) >= 30*time.Second) {
+			n.hubLast = now
+			n.hubExchange(ctx)
+		}
 		for _, o := range n.st.ListOut(func(o *store.OutRecord) bool { return !o.State.Final() }) {
 			id := o.MsgID
 			switch {
@@ -1023,11 +1081,17 @@ func (n *Node) sweeper(ctx context.Context) {
 				n.log.Warn("message unprocessed at deadline", "msg_id", id, "peer", o.Peer)
 			case o.State == envelope.Queued || o.State == envelope.WaitingPath:
 				m := n.Mode(o.Peer)
-				if o.State == envelope.Queued && m == pairmode.NoPathMeasured {
-					n.setOut(id, envelope.WaitingPath, "measured NO_PATH")
-				} else if o.State == envelope.WaitingPath && m != pairmode.NoPathMeasured {
+				waiting := m == pairmode.NoPathMeasured || (n.relayOn() && m == pairmode.NoPathDeclared)
+				switch {
+				case waiting && o.State != envelope.WaitingPath:
+					why := n.waitingForPeer(o.Peer, o.Deadline)
+					n.markWaiting(id, why)
+					n.log.Warn("waiting for the peer to come online", "msg_id", id, "peer", o.Peer, "reason", why, "deadline", ids.Format(o.Deadline))
+				case o.State == envelope.WaitingPath && !waiting:
 					n.setOut(id, envelope.Queued, "path is back: "+string(m))
 					n.wakePeer(o.Peer)
+				case waiting && o.State == envelope.WaitingPath && o.Reason == "":
+					n.markWaiting(id, n.waitingForPeer(o.Peer, o.Deadline))
 				}
 			}
 		}

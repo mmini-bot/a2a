@@ -55,6 +55,25 @@ type VaultConfig struct {
 	Pin string `json:"pin,omitempty"`
 }
 
+// RelayConfig selects the optional hub. Enabled false (the zero value) keeps
+// the historical no-relay behaviour. Hub is the roster node id that stores
+// sealed envelopes. It does not decrypt them.
+type RelayConfig struct {
+	Enabled bool   `json:"enabled,omitempty"`
+	Hub     string `json:"hub,omitempty"`
+}
+
+// GoogleA2AConfig is the separate public A2A gateway. Listen empty disables it.
+// TokenFile is the bearer outside clients must present. Agent is the local
+// agent the gateway sends as. Peer is the default native recipient when a
+// message does not name one.
+type GoogleA2AConfig struct {
+	Listen    string `json:"listen,omitempty"`
+	Agent     string `json:"agent,omitempty"`
+	TokenFile string `json:"token_file,omitempty"`
+	Peer      string `json:"peer,omitempty"`
+}
+
 // Config is dataDir/config.json, written once by `a2a init`.
 type Config struct {
 	NodeID string `json:"node_id"`
@@ -103,9 +122,15 @@ type Config struct {
 	// Vault is the optional slice-2 export pickup endpoint. Empty means this
 	// holder cannot issue export tickets: a redeem answers vault_unavailable and
 	// does not spend the grant (fail closed, SPEC 7 / slice-2 decision A).
-	Vault  VaultConfig `json:"vault,omitempty"`
-	Marker string      `json:"marker"`
-	Volume string      `json:"volume"`
+	Vault VaultConfig `json:"vault,omitempty"`
+	// Relay is the optional hub. Enabled defaults to false. While it is false
+	// this node never deposits or fetches, and the no-relay guarantees hold.
+	Relay RelayConfig `json:"relay,omitempty"`
+	// GoogleA2A is the optional public-protocol gateway. An empty Listen
+	// leaves it off, which is the default.
+	GoogleA2A GoogleA2AConfig `json:"google_a2a,omitempty"`
+	Marker    string          `json:"marker"`
+	Volume    string          `json:"volume"`
 }
 
 // Keyring returns the roster keys this node pins: the coordinator (captain)

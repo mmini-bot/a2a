@@ -283,6 +283,7 @@ func runSend(args []string, stdout, stderr io.Writer) error {
 	fs.StringVar(&req.FromAgent, "from-agent", "", "sending agent name")
 	fs.StringVar(&req.Delegation, "delegation", "", "re-delegation record id this message's data moves under")
 	fs.BoolVar(&req.RequirePath, "require-path", false, "fail (exit 3) instead of WAITING_PATH")
+	fs.BoolVar(&req.Broadcast, "broadcast", false, "send one signed envelope to every other roster node")
 	fs.StringVar(&req.Attach, "attach", "", "file to send as a blob (kind defaults to file)")
 	fs.StringVar(&req.DataClass, "data-class", "", "declared payload class: L0, L1, L2 or L3 (L3 sends a reference document only)")
 	fs.BoolVar(&req.AllowLongText, "allow-long-text", false, "send text over 8 KiB inline (last-mile receivers may truncate it; prefer --attach or a short text with a pointer)")
@@ -290,8 +291,11 @@ func runSend(args []string, stdout, stderr io.Writer) error {
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
-	if req.To == "" {
-		return usageErr("--to is required")
+	if req.To == "" && !req.Broadcast {
+		return usageErr("--to is required (or --broadcast)")
+	}
+	if req.Broadcast && req.To == "" {
+		req.To = "*"
 	}
 	if req.Attach != "" {
 		abs, err := filepath.Abs(req.Attach)
@@ -370,6 +374,15 @@ func runSend(args []string, stdout, stderr io.Writer) error {
 	}
 	if *js {
 		return printJSON(stdout, resp)
+	}
+	if len(resp.Recipients) > 0 {
+		for _, rc := range resp.Recipients {
+			fmt.Fprintf(stdout, "%s %s %s\n", rc.MsgID, rc.Peer, rc.State)
+		}
+		for _, sk := range resp.Skipped {
+			fmt.Fprintf(stderr, "skipped %s: %s: %s\n", sk.Peer, sk.Code, sk.Message)
+		}
+		return nil
 	}
 	fmt.Fprintln(stdout, resp.MsgID)
 	if resp.State != "QUEUED" {
@@ -682,6 +695,15 @@ func runStatus(args []string, stdout, stderr io.Writer) error {
 	}
 	if err := tw.Flush(); err != nil {
 		return err
+	}
+	for _, s := range res {
+		if s.State == "WAITING_PATH" {
+			why := s.WaitingReason
+			if why == "" {
+				why = s.Reason
+			}
+			fmt.Fprintf(stdout, "WAITING %s to %s: %s\n", s.MsgID, s.Peer, why)
+		}
 	}
 	// File messages whose blob is not moving, in either direction.
 	for _, s := range res {

@@ -129,7 +129,8 @@ func (n *Node) requeue(recs []*store.OutRecord, why string) {
 }
 
 func (n *Node) initialState(peerID string) envelope.SenderState {
-	if n.Mode(peerID) == pairmode.NoPathMeasured {
+	m := n.Mode(peerID)
+	if m == pairmode.NoPathMeasured || (n.relayOn() && m == pairmode.NoPathDeclared) {
 		return envelope.WaitingPath
 	}
 	return envelope.Queued

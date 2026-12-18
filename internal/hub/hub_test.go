@@ -1,0 +1,145 @@
+package hub
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
+
+func sealed(t *testing.T, id, from, to, ct string, deadline time.Time) json.RawMessage {
+	t.Helper()
+	raw := []byte(`{"msg_id":"` + id + `","from":"` + from + `","to":"` + to +
+		`","deadline":"` + deadline.UTC().Format(time.RFC3339Nano) +
+		`","payload":{"enc":"x25519-chacha20poly1305","rcpt_key":"k","ct":"` + ct + `"}}`)
+	if strings.Contains(ct, `"`) {
+		t.Fatal("ciphertext fixture must not contain a quote")
+	}
+	return raw
+}
+
+func TestPutReturnsTheSameCiphertextBytes(t *testing.T) {
+	m := openBox(t)
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	ct := "Q0lQSEVSVEVYVC1OT1QtUExBSU5URVhU"
+	raw := sealed(t, "m-1", "node-a", "node-b", ct, now.Add(time.Hour))
+	if err := m.Put(raw, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Put(raw, now); err != nil {
+		t.Fatal("a repeat of the same bytes should be idempotent:", err)
+	}
+	got, err := m.List("node-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || !bytes.Equal(got[0], raw) {
+		t.Fatalf("fetch = %s, want the deposited bytes %s", got, raw)
+	}
+	found, err := StoredCiphertext(got[0])
+	if err != nil || found != ct {
+		t.Fatalf("ciphertext = %q, %v", found, err)
+	}
+	if bytes.Contains(got[0], []byte("plaintext")) || bytes.Contains(got[0], []byte("secret-payload")) {
+		t.Fatal("the mailbox introduced plaintext that was not in the deposit")
+	}
+	other, err := m.List("node-a")
+	if err != nil || len(other) != 0 {
+		t.Fatalf("a fetch by the sender saw %d envelopes", len(other))
+	}
+}
+
+func TestAckDoesNotDeleteAnotherRecipientsMail(t *testing.T) {
+	m := openBox(t)
+	now := time.Now().UTC()
+	raw := sealed(t, "m-2", "node-a", "node-b", "Y2lwaGVy", now.Add(time.Hour))
+	if err := m.Put(raw, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Ack("node-a", []string{"m-2"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.List("node-b")
+	if err != nil || len(got) != 1 {
+		t.Fatalf("ack by the wrong node removed the envelope: %v len %d", err, len(got))
+	}
+	if err := m.Ack("node-b", []string{"m-2"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = m.List("node-b")
+	if err != nil || len(got) != 0 {
+		t.Fatalf("recipient ack left %d envelopes (%v)", len(got), err)
+	}
+}
+
+func TestRejectsOpenPayloadFullMailboxAndStaleDeadline(t *testing.T) {
+	m := openBox(t)
+	now := time.Now().UTC()
+	open := json.RawMessage(`{"msg_id":"m-3","from":"node-a","to":"node-b","deadline":"2026-12-18T12:00:00Z","payload":{"text":"secret-payload"}}`)
+	if err := m.Put(open, now); err != ErrBadEnvelope {
+		t.Fatalf("an envelope with no ciphertext: %v", err)
+	}
+	past := sealed(t, "m-4", "node-a", "node-b", "Y2lwaGVy", now.Add(-time.Minute))
+	if err := m.Put(past, now); err != ErrWindow {
+		t.Fatalf("past deadline: %v", err)
+	}
+	far := sealed(t, "m-5", "node-a", "node-b", "Y2lwaGVy", now.Add(MaxRetain+time.Hour))
+	if err := m.Put(far, now); err != ErrWindow {
+		t.Fatalf("deadline past the retention cap: %v", err)
+	}
+	for i := 0; i < MaxEnvelopesPerRecipient; i++ {
+		id := "m-full-" + string(rune('a'+i/26)) + string(rune('a'+i%26))
+		raw := sealed(t, id, "node-a", "node-b", "Y2lwaGVy", now.Add(time.Hour))
+		if err := m.Put(raw, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	extra := sealed(t, "m-overflow", "node-a", "node-b", "Y2lwaGVy", now.Add(time.Hour))
+	if err := m.Put(extra, now); err != ErrFull {
+		t.Fatalf("over cap: %v", err)
+	}
+	other := sealed(t, "m-other", "node-a", "node-c", "Y2lwaGVy", now.Add(time.Hour))
+	if err := m.Put(other, now); err != nil {
+		t.Fatal("a different recipient should not share the cap:", err)
+	}
+}
+
+func TestSweepDropsExpiredDeposits(t *testing.T) {
+	m := openBox(t)
+	now := time.Now().UTC()
+	raw := sealed(t, "m-6", "node-a", "node-b", "Y2lwaGVy", now.Add(time.Minute))
+	if err := m.Put(raw, now); err != nil {
+		t.Fatal(err)
+	}
+	n, err := m.Sweep(now.Add(2 * time.Minute))
+	if err != nil || n != 1 {
+		t.Fatalf("sweep removed %d (%v)", n, err)
+	}
+	got, err := m.List("node-b")
+	if err != nil || len(got) != 0 {
+		t.Fatalf("expired deposit still listed: %d %v", len(got), err)
+	}
+}
+
+func TestConflictOnDifferentBytes(t *testing.T) {
+	m := openBox(t)
+	now := time.Now().UTC()
+	a := sealed(t, "m-7", "node-a", "node-b", "Y2lwaGVyLWE", now.Add(time.Hour))
+	b := sealed(t, "m-7", "node-a", "node-b", "Y2lwaGVyLWI", now.Add(time.Hour))
+	if err := m.Put(a, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Put(b, now); err != ErrConflict {
+		t.Fatalf("different bytes under one id: %v", err)
+	}
+}
+
+func openBox(t *testing.T) *Mailbox {
+	t.Helper()
+	m, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}

@@ -1,0 +1,298 @@
+// Package hub is the optional store-and-forward mailbox. It stores signed
+// envelopes exactly as they were deposited and returns those same bytes.
+// It does not decrypt, and it does not import the envelope package: a payload
+// is an opaque ciphertext the hub is not allowed to open.
+package hub
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/ids"
+)
+
+const (
+	// MaxEnvelopesPerRecipient is the proposed mailbox cap. A deposit past it
+	// is refused; the sender keeps its own outbox copy.
+	MaxEnvelopesPerRecipient = 64
+	// MaxBytesPerRecipient is the proposed byte cap for one recipient.
+	MaxBytesPerRecipient = 8 << 20
+	// MaxEnvelopeBytes is the largest envelope the mailbox accepts.
+	MaxEnvelopeBytes = 1 << 20
+	// MaxRetain is the longest a deposit may be kept. Send already refuses a
+	// deadline past seven days; the mailbox applies the same ceiling.
+	MaxRetain = 7 * 24 * time.Hour
+)
+
+var (
+	// ErrBadEnvelope means the bytes are not a sealed envelope the mailbox can
+	// route. The ciphertext itself is not inspected.
+	ErrBadEnvelope = errors.New("hub: envelope is not a sealed message")
+	// ErrTooLarge means the envelope is over MaxEnvelopeBytes.
+	ErrTooLarge = errors.New("hub: envelope exceeds 1 MiB")
+	// ErrFull means the recipient mailbox is over its count or byte cap.
+	ErrFull = errors.New("hub: recipient mailbox is full")
+	// ErrWindow means the deadline is already past or further out than MaxRetain.
+	ErrWindow = errors.New("hub: envelope deadline is outside the retention window")
+	// ErrConflict means a different envelope is already stored under this id.
+	ErrConflict = errors.New("hub: a different envelope is already stored for this id")
+)
+
+// Meta is the routing header the mailbox reads. Ciphertext is the payload
+// ct field, still encoded, never opened.
+type Meta struct {
+	MsgID      string
+	From       string
+	To         string
+	Deadline   time.Time
+	Ciphertext string
+}
+
+// Inspect reads the routing header and checks that a ciphertext is present.
+// It does not decode the ciphertext and it does not verify the signature.
+// Signature checks stay with the recipient, which holds the key.
+func Inspect(raw json.RawMessage) (Meta, error) {
+	if len(raw) > MaxEnvelopeBytes {
+		return Meta{}, ErrTooLarge
+	}
+	var doc struct {
+		MsgID    string `json:"msg_id"`
+		From     string `json:"from"`
+		To       string `json:"to"`
+		Deadline string `json:"deadline"`
+		Payload  struct {
+			CT string `json:"ct"`
+		} `json:"payload"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return Meta{}, ErrBadEnvelope
+	}
+	if doc.MsgID == "" || doc.From == "" || doc.To == "" || doc.Payload.CT == "" {
+		return Meta{}, ErrBadEnvelope
+	}
+	if !safeID(doc.MsgID) || !safeID(doc.From) || !safeID(doc.To) {
+		return Meta{}, ErrBadEnvelope
+	}
+	dl, err := ids.Parse(doc.Deadline)
+	if err != nil {
+		return Meta{}, ErrBadEnvelope
+	}
+	return Meta{MsgID: doc.MsgID, From: doc.From, To: doc.To, Deadline: dl, Ciphertext: doc.Payload.CT}, nil
+}
+
+func safeID(s string) bool {
+	if s == "" || len(s) > 80 {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+type record struct {
+	Envelope    json.RawMessage `json:"envelope"`
+	From        string          `json:"from"`
+	To          string          `json:"to"`
+	MsgID       string          `json:"msg_id"`
+	Deadline    time.Time       `json:"deadline"`
+	DepositedAt time.Time       `json:"deposited_at"`
+}
+
+// Mailbox is one hub's on-disk queue of sealed envelopes.
+type Mailbox struct {
+	dir string
+	mu  sync.Mutex
+}
+
+// Open creates the mailbox directory. The caller passes a private directory
+// the daemon owns; this package does not choose a path.
+func Open(dir string) (*Mailbox, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	return &Mailbox{dir: dir}, nil
+}
+
+// Put stores raw exactly. A second put of the same bytes is a success. A
+// second put of different bytes under the same id is ErrConflict. now is the
+// deposit clock, so a test can sweep without sleeping.
+func (m *Mailbox) Put(raw json.RawMessage, now time.Time) error {
+	meta, err := Inspect(raw)
+	if err != nil {
+		return err
+	}
+	if !meta.Deadline.After(now) || meta.Deadline.Sub(now) > MaxRetain {
+		return ErrWindow
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	path := m.path(meta.MsgID)
+	if prev, err := os.ReadFile(path); err == nil {
+		var old record
+		if json.Unmarshal(prev, &old) == nil && bytes.Equal(old.Envelope, raw) {
+			return nil
+		}
+		return ErrConflict
+	}
+	recs, err := m.load()
+	if err != nil {
+		return err
+	}
+	n, bytesUsed := 0, 0
+	for _, r := range recs {
+		if r.To != meta.To {
+			continue
+		}
+		n++
+		bytesUsed += len(r.Envelope)
+	}
+	if n >= MaxEnvelopesPerRecipient || bytesUsed+len(raw) > MaxBytesPerRecipient {
+		return ErrFull
+	}
+	body, err := json.Marshal(record{
+		Envelope: append(json.RawMessage(nil), raw...), From: meta.From, To: meta.To,
+		MsgID: meta.MsgID, Deadline: meta.Deadline, DepositedAt: now.UTC(),
+	})
+	if err != nil {
+		return err
+	}
+	_, err = fsutil.WriteFileAtomic(path, body, 0o600)
+	return err
+}
+
+// List returns the stored envelope bytes for recipient, oldest deposit first.
+// The bytes are the deposit, not a re-encoding.
+func (m *Mailbox) List(recipient string) ([]json.RawMessage, error) {
+	if !safeID(recipient) {
+		return nil, ErrBadEnvelope
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	recs, err := m.load()
+	if err != nil {
+		return nil, err
+	}
+	var out []json.RawMessage
+	for _, r := range recs {
+		if r.To == recipient {
+			out = append(out, append(json.RawMessage(nil), r.Envelope...))
+		}
+	}
+	return out, nil
+}
+
+// Ack deletes messages addressed to recipient. An id addressed to someone else
+// is left in place. Unknown ids are ignored.
+func (m *Mailbox) Ack(recipient string, ids []string) error {
+	if !safeID(recipient) {
+		return ErrBadEnvelope
+	}
+	want := map[string]bool{}
+	for _, id := range ids {
+		if safeID(id) {
+			want[id] = true
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	recs, err := m.load()
+	if err != nil {
+		return err
+	}
+	for _, r := range recs {
+		if r.To == recipient && want[r.MsgID] {
+			if err := os.Remove(m.path(r.MsgID)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Sweep deletes deposits whose deadline has passed, or whose deposit is older
+// than MaxRetain. It returns how many files it removed.
+func (m *Mailbox) Sweep(now time.Time) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	recs, err := m.load()
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, r := range recs {
+		if now.After(r.Deadline) || now.Sub(r.DepositedAt) > MaxRetain {
+			if err := os.Remove(m.path(r.MsgID)); err != nil && !os.IsNotExist(err) {
+				return n, err
+			}
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (m *Mailbox) path(id string) string { return filepath.Join(m.dir, id+".json") }
+
+func (m *Mailbox) load() ([]record, error) {
+	ents, err := os.ReadDir(m.dir)
+	if err != nil {
+		return nil, err
+	}
+	var recs []record
+	for _, e := range ents {
+		name := e.Name()
+		if e.IsDir() || len(name) < 6 || name[len(name)-5:] != ".json" || len(name) > 4 && name[len(name)-4:] == ".tmp" {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join(m.dir, name))
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, err
+		}
+		var r record
+		if json.Unmarshal(body, &r) != nil || r.MsgID == "" {
+			continue
+		}
+		recs = append(recs, r)
+	}
+	// Oldest deposit first so a fetch drains in arrival order. Equal times
+	// keep directory order, which is what ReadDir returned.
+	sortByDeposit(recs)
+	return recs, nil
+}
+
+func sortByDeposit(recs []record) {
+	for i := 1; i < len(recs); i++ {
+		j := i
+		for j > 0 && recs[j].DepositedAt.Before(recs[j-1].DepositedAt) {
+			recs[j], recs[j-1] = recs[j-1], recs[j]
+			j--
+		}
+	}
+}
+
+// StoredCiphertext reports the ct field of a stored envelope. Tests use it to
+// prove the mailbox did not replace the ciphertext with plaintext.
+func StoredCiphertext(raw json.RawMessage) (string, error) {
+	meta, err := Inspect(raw)
+	if err != nil {
+		return "", err
+	}
+	if meta.Ciphertext == "" {
+		return "", fmt.Errorf("hub: missing ciphertext")
+	}
+	return meta.Ciphertext, nil
+}

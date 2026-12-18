@@ -17,6 +17,7 @@ assemble them.
 | The local bearer token holder | Scoped, not trusted | A bearer is scoped to one principal; it authorises API calls, not identity claims (SPEC 3). |
 | A peer node's software | No | Any node holding a valid roster may be compromised; the protocol is built so that one compromised peer cannot forge another's messages, rewrite the roster, or replay traffic. |
 | The network | No | Treated as fully hostile: able to read, modify, drop, delay and replay. |
+| The optional hub, when relay is enabled | No, for plaintext | It stores sealed envelopes and returns the same bytes. It is not given a key that opens them. While relay is off there is no hub, and the no-relay guarantees hold. |
 | The operator | Explicitly | The operator can read plaintext at rest. A2A does not defend the data against whoever runs the machines (README, Security posture). |
 
 ## 2. Adversaries
@@ -148,7 +149,9 @@ These are not gaps that were missed. They are the price of the shape in the READ
 
 ## 5. Not defended, out of scope
 
-- NAT traversal and relays (SPEC 11). A node that cannot be reached is a network problem.
+- NAT traversal. A node that cannot be reached is a network problem.
+- A relay, while `relay.enabled` is false (the default). SPEC 12 describes the optional hub. The no-relay guarantees apply only in the default.
+- Forward secrecy. This design does not rotate keys in order to make old ciphertext unreadable, and it does not delete a payload after it is read. A holder of an old key can still open ciphertext sealed to that key, within the key's existing retention.
 - Capability discovery, discussions, convening (SPEC 11).
 - A host whose kernel, root account or agent runtime is compromised (SECURITY.md).
 - A runtime adapter's own prompt or model behaviour.

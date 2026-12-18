@@ -47,6 +47,9 @@ const (
 	// root, has a symlink or '..' component, is not a regular single-linked
 	// file, or attachments are disabled. HTTP 403.
 	CodeAttachDenied = "ATTACH_DENIED"
+	// Broadcast refusals. Nothing is queued for either.
+	CodeBroadcastTooWide = "BROADCAST_TOO_WIDE"
+	CodeBroadcastNone    = "BROADCAST_NONE"
 )
 
 // Error is the JSON error body.
@@ -98,6 +101,57 @@ type SendRequest struct {
 	// convention that text over 8 KiB should travel as an attachment, and is
 	// for a receiver known to read the whole stored message.
 	AllowLongText bool `json:"allow_long_text,omitempty"`
+	// Broadcast sends one signed envelope to every other roster node. To is
+	// then empty or "*". A broadcast is not a reply and is not forwarded by
+	// recipients.
+	Broadcast bool `json:"broadcast,omitempty"`
+}
+
+// CredentialIssueRequest is POST /local/v1/credentials/issue. The subject is
+// an agent on another roster node. Scope is a list of short names. TTLSeconds
+// zero uses the one-hour default. A credential is not a vault grant.
+type CredentialIssueRequest struct {
+	SubjectNode  string   `json:"subject_node"`
+	SubjectAgent string   `json:"subject_agent"`
+	Scope        []string `json:"scope"`
+	TTLSeconds   int64    `json:"ttl_seconds,omitempty"`
+}
+
+// CredentialIssueResponse returns the signed document. VaultGrant is false.
+type CredentialIssueResponse struct {
+	ID         string          `json:"id"`
+	Credential json.RawMessage `json:"credential"`
+	NotBefore  string          `json:"not_before"`
+	NotAfter   string          `json:"not_after"`
+	VaultGrant bool            `json:"vault_grant"`
+}
+
+// CredentialRevokeRequest is POST /local/v1/credentials/revoke.
+type CredentialRevokeRequest struct {
+	ID string `json:"id"`
+}
+
+// CredentialCheckRequest is POST /local/v1/credentials/check. The caller names
+// the authenticated subject and the scope it wants to allow. An allow does
+// not redeem a vault grant.
+type CredentialCheckRequest struct {
+	ID           string   `json:"id"`
+	SubjectNode  string   `json:"subject_node"`
+	SubjectAgent string   `json:"subject_agent"`
+	Scope        []string `json:"scope"`
+}
+
+// CredentialInfo is one row of GET /local/v1/credentials. The signature is
+// not included; issue is what returns the signed document.
+type CredentialInfo struct {
+	ID           string   `json:"id"`
+	SubjectNode  string   `json:"subject_node"`
+	SubjectAgent string   `json:"subject_agent"`
+	Scope        []string `json:"scope"`
+	NotBefore    string   `json:"not_before"`
+	NotAfter     string   `json:"not_after"`
+	Revoked      bool     `json:"revoked"`
+	VaultGrant   bool     `json:"vault_grant"`
 }
 
 // GrantRequest is POST /local/v1/delegation/grant: the signed bytes of a Keeper
@@ -238,12 +292,31 @@ type EndpointInfo struct {
 	BackoffUntil string `json:"backoff_until"` // when it may be tried again, if it is backing off now
 }
 
-// SendResponse is the answer to send.
+// BroadcastRecipient is one node a broadcast queued a message for.
+type BroadcastRecipient struct {
+	Peer     string `json:"peer"`
+	MsgID    string `json:"msg_id"`
+	State    string `json:"state"`
+	Deadline string `json:"deadline"`
+}
+
+// BroadcastSkip is one roster node a broadcast did not queue for, with the
+// same code a direct send would have returned.
+type BroadcastSkip struct {
+	Peer    string `json:"peer"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// SendResponse is the answer to send. Recipients and Skipped are set on a
+// broadcast and omitted on a single send.
 type SendResponse struct {
-	MsgID    string   `json:"msg_id"`
-	State    string   `json:"state"`
-	Deadline string   `json:"deadline"`
-	Path     PathInfo `json:"path"`
+	MsgID      string               `json:"msg_id,omitempty"`
+	State      string               `json:"state,omitempty"`
+	Deadline   string               `json:"deadline,omitempty"`
+	Path       PathInfo             `json:"path,omitempty"`
+	Recipients []BroadcastRecipient `json:"recipients,omitempty"`
+	Skipped    []BroadcastSkip      `json:"skipped,omitempty"`
 }
 
 // Message is one inbox item for agents.
@@ -343,21 +416,26 @@ type IdemStatus struct {
 
 // Status is one outbox row as reported by status.
 type Status struct {
-	MsgID          string   `json:"msg_id"`
-	Peer           string   `json:"peer"`
-	Kind           string   `json:"kind"`
-	State          string   `json:"state"`
-	Attempts       int      `json:"attempts"`
-	RetryCount     int      `json:"retry_count,omitempty"`  // times the receiver said "retry later"
-	NextAttempt    string   `json:"next_attempt,omitempty"` // when the next offer is due
-	Path           string   `json:"path,omitempty"`
-	CreatedAt      string   `json:"created_at"`
-	Deadline       string   `json:"deadline"`
-	AcceptedAt     string   `json:"accepted_at,omitempty"`
-	ProcessedAt    string   `json:"processed_at,omitempty"`
-	Outcome        string   `json:"outcome,omitempty"`
-	OutcomeDetail  string   `json:"outcome_detail,omitempty"`
-	Reason         string   `json:"reason,omitempty"`
+	MsgID         string `json:"msg_id"`
+	Peer          string `json:"peer"`
+	Kind          string `json:"kind"`
+	State         string `json:"state"`
+	Attempts      int    `json:"attempts"`
+	RetryCount    int    `json:"retry_count,omitempty"`  // times the receiver said "retry later"
+	NextAttempt   string `json:"next_attempt,omitempty"` // when the next offer is due
+	Path          string `json:"path,omitempty"`
+	CreatedAt     string `json:"created_at"`
+	Deadline      string `json:"deadline"`
+	AcceptedAt    string `json:"accepted_at,omitempty"`
+	ProcessedAt   string `json:"processed_at,omitempty"`
+	Outcome       string `json:"outcome,omitempty"`
+	OutcomeDetail string `json:"outcome_detail,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	// WaitingForPeer is true while the row is WAITING_PATH. WaitingReason is
+	// the operator-facing sentence: the message is in this sender's outbox,
+	// and while this sender is asleep nobody delivers it.
+	WaitingForPeer bool     `json:"waiting_for_peer,omitempty"`
+	WaitingReason  string   `json:"waiting_reason,omitempty"`
 	ReceiptStages  []string `json:"receipt_stages"`
 	CorrelationID  string   `json:"correlation_id,omitempty"`
 	IdempotencyKey string   `json:"idempotency_key,omitempty"`

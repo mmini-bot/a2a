@@ -97,10 +97,13 @@ type OutRecord struct {
 	OutcomeAt        string               `json:"outcome_at,omitempty"`
 	OutcomeDetail    string               `json:"outcome_detail,omitempty"`
 	Reason           string               `json:"reason,omitempty"`
-	Receipts         []json.RawMessage    `json:"receipts,omitempty"` // receiver-signed, verbatim
-	ReceiptStages    []string             `json:"receipt_stages,omitempty"`
-	History          []Transition         `json:"history"`
-	Envelope         json.RawMessage      `json:"envelope"`
+	// HubDeposited is when this sealed envelope was deposited at the optional
+	// hub. Zero means it has not been, which is every message while relay is off.
+	HubDeposited  time.Time         `json:"hub_deposited,omitempty"`
+	Receipts      []json.RawMessage `json:"receipts,omitempty"` // receiver-signed, verbatim
+	ReceiptStages []string          `json:"receipt_stages,omitempty"`
+	History       []Transition      `json:"history"`
+	Envelope      json.RawMessage   `json:"envelope"`
 }
 
 // Claim is the idempotency claim of one accepted message. It is stored inside

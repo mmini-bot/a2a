@@ -230,3 +230,13 @@ Acceptance is three checks, all required: an idle tick exits without spending to
 new message is acknowledged and answered inside one timer interval; and a message sent
 after the gateway has been stopped is still processed.
 
+## 4. Public A2A gateway (separate from the daemon's default)
+
+This is not one of the runtime adapters above, and it is not the MCP server.
+`google_a2a.listen` empty, which is the default, means the daemon does not
+open it. When it is set, a separate HTTP listener serves an Agent Card at
+`/.well-known/agent-card.json` and JSON-RPC `message/send`. That call becomes
+one native signed envelope. Other methods, and non-text parts, return an
+error that names `message/send` as the only implemented method. The native
+peer protocol is unchanged.
+

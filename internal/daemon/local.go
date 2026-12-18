@@ -52,6 +52,10 @@ func (n *Node) bindLocalAPI() (net.Listener, *http.Server, error) {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /local/v1/send", n.local(n.apiSend))
+	mux.HandleFunc("POST /local/v1/credentials/issue", n.local(n.apiCredentialIssue))
+	mux.HandleFunc("POST /local/v1/credentials/revoke", n.local(n.apiCredentialRevoke))
+	mux.HandleFunc("POST /local/v1/credentials/check", n.local(n.apiCredentialCheck))
+	mux.HandleFunc("GET /local/v1/credentials", n.local(n.apiCredentialList))
 	mux.HandleFunc("GET /local/v1/inbox", n.local(n.apiInbox))
 	mux.HandleFunc("GET /local/v1/backlog", n.local(n.apiBacklog))
 	mux.HandleFunc("POST /local/v1/ack", n.local(n.apiAck))
@@ -385,6 +389,13 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 	if err := decodeLimit(r, &req, int64(attach.MaxBytes)*4/3+6*envelope.MaxInlinePayload+(64<<10)); err != nil {
 		return nil, err
 	}
+	if req.Broadcast || req.To == "*" {
+		return n.apiBroadcast(r, req)
+	}
+	return n.sendDecoded(r, req)
+}
+
+func (n *Node) sendDecoded(r *http.Request, req localapi.SendRequest) (any, error) {
 	if req.FromAgent != "" && req.FromAgent != agentOf(r) {
 		return nil, apiErr(localapi.CodeAgentScope,
 			"this bearer is scoped to %s and cannot send as %q", principalOf(r).Describe(), req.FromAgent)
@@ -448,7 +459,7 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 		return nil, rf.asAPI()
 	}
 	mode := n.Mode(to)
-	if mode == pairmode.NoPathDeclared {
+	if mode == pairmode.NoPathDeclared && !n.relayOn() {
 		n.audit(map[string]any{"side": "sender", "event": "unroutable", "peer": to, "kind": kind})
 		n.log.Warn("send refused: UNROUTABLE", "peer", to)
 		return nil, apiErr(localapi.CodeUnroutable, "no direct path between %s and %s: neither accepts inbound connections; "+
@@ -567,11 +578,19 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 	// classifier promoted to L3 be recorded as known non-L3, which is the
 	// fail-open the veto exists to prevent. A receipt is written the same way in
 	// queueReceipt, so every row this build writes carries a class.
+	state := n.initialState(to)
+	why := "send (" + string(mode) + ")"
+	if state == envelope.WaitingPath {
+		why = n.waitingForPeer(to, dl)
+	}
 	o := &store.OutRecord{MsgID: e.MsgID, Peer: to, Kind: kind, FromAgent: req.FromAgent, ToAgent: toAgent,
 		CorrelationID: req.CorrelationID, IdempotencyKey: req.IdempotencyKey, PayloadHash: e.PayloadHash,
 		ContentType: e.Payload.ContentType, ContentTypeKnown: true,
 		BlobHashes: hashes, CreatedAt: e.CreatedAt, Deadline: dl, Envelope: raw}
-	o.SetState(n.initialState(to), "send ("+string(mode)+")")
+	if state == envelope.WaitingPath {
+		o.Reason = why
+	}
+	o.SetState(state, why)
 	// A row that is in place but not proven durable is queued: a restart loads
 	// it and sends it, so the caller gets the answer of a successful send (and
 	// the daemon logs one WARN). Only a write that did not take effect is
@@ -585,6 +604,9 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 		return nil, apiErr(localapi.CodeDiskLow, "outbox commit failed: %v", err)
 	}
 	n.log.Info("message queued", "msg_id", e.MsgID, "peer", to, "kind", string(kind), "state", string(o.State), "mode", string(mode))
+	if o.State == envelope.WaitingPath {
+		n.log.Warn("waiting for the peer to come online", "msg_id", e.MsgID, "peer", to, "reason", o.Reason, "deadline", e.Deadline)
+	}
 	if ls.effL3 {
 		// Fields only: no body, no digest. A retry that reused an existing row
 		// returned above and is not audited twice.
@@ -1031,6 +1053,13 @@ func (n *Node) statusOf(o *store.OutRecord) localapi.Status {
 	if len(o.BlobHashes) > 0 && (o.State == envelope.Accepted || o.State == envelope.BlobWaiting) {
 		s.BlobWait, s.BlobWaitAgeS = n.OutboundWait(o, time.Now())
 	}
+	if o.State == envelope.WaitingPath {
+		s.WaitingForPeer = true
+		s.WaitingReason = o.Reason
+		if s.WaitingReason == "" {
+			s.WaitingReason = "waiting for " + o.Peer + " to come online: this message is in the sender's outbox; while the sender is asleep nobody delivers it"
+		}
+	}
 	return s
 }
 
@@ -1134,6 +1163,9 @@ func (n *Node) pathInfo(id string) localapi.PathInfo {
 	n.mu.Unlock()
 	pi.EvidenceAgeS = ageS(latest, now)
 	pi.Verdict = string(probe.VerdictFor(ageS(heard, now)))
+	if mode == pairmode.NoPathMeasured {
+		pi.Reason = strings.TrimSpace(pi.Reason + "; waiting for the peer to come online. Messages stay in this sender's outbox until their deadline. While this sender is asleep, nobody delivers them.")
+	}
 	pi.OutboxPending = n.pendingCount(id, true)
 	return pi
 }
