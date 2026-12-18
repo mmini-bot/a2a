@@ -375,6 +375,8 @@ Known limitations in this release:
 The project is deliberately small: one static binary, two vendored Go modules, and no
 external service. Bugs and design feedback are welcome through the issue tracker.
 
+Pull requests are reviewed before they are merged.
+
 ## License
 
 Apache License 2.0. See [`LICENSE`](LICENSE).
