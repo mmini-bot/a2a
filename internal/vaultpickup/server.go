@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/access"
+	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/secretfile"
 )
 
@@ -43,9 +44,11 @@ import (
 // exact bytes and prevents a signature made for another purpose being replayed.
 const ProofPrefix = "a2a.vault-pickup/1"
 
-// ProofBytes returns the exact bytes the requester signs.
-func ProofBytes(exportID, nonce, challenge string) []byte {
-	return []byte(ProofPrefix + "\n" + exportID + "\n" + nonce + "\n" + challenge)
+// ProofBytes returns the exact bytes the requester signs. holderSig is the
+// ticket's holder signature; including it binds the proof to the exact signed
+// ticket rather than only to its export id/nonce.
+func ProofBytes(exportID, nonce, challenge, holderSig string) []byte {
+	return []byte(ProofPrefix + "\n" + exportID + "\n" + nonce + "\n" + challenge + "\n" + holderSig)
 }
 
 // Authority is the vault's view of keys, grant validity and dataset bytes. The
@@ -250,7 +253,7 @@ func (s *Server) handlePickup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sig, err := base64.StdEncoding.DecodeString(req.RequesterSig)
-	if err != nil || len(sig) != ed25519.SignatureSize || !ed25519.Verify(pub, ProofBytes(t.ExportID, t.Nonce, req.Challenge), sig) {
+	if err != nil || len(sig) != ed25519.SignatureSize || !ed25519.Verify(pub, ProofBytes(t.ExportID, t.Nonce, req.Challenge, t.HolderSig), sig) {
 		s.fail(w, ev, http.StatusForbidden, "requester_signature_invalid", "requester proof does not verify", ev)
 		return
 	}
@@ -265,6 +268,10 @@ func (s *Server) handlePickup(w http.ResponseWriter, r *http.Request) {
 	}
 	if !t.Verify(holderKey) {
 		s.fail(w, ev, http.StatusForbidden, "holder_signature_invalid", "holder signature does not verify", ev)
+		return
+	}
+	if t.KID != identity.Fingerprint(holderKey) {
+		s.fail(w, ev, http.StatusForbidden, "holder_key_id_mismatch", "ticket kid does not match the roster key for holder", ev)
 		return
 	}
 	if t.Aud != s.aud {
