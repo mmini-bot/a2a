@@ -25,7 +25,7 @@ jobs:
         run: CGO_ENABLED=0 go build ./cmd/a2a
 
       - name: version prints a commit
-        run: ./a2a version | tee /tmp/version.txt && grep -q commit /tmp/version.txt
+        run: ./a2a version | tee /tmp/version.txt && grep -q commit /tmp/version.txt && ! grep -q 'commit unknown' /tmp/version.txt
 
       - name: unit tests
         run: go test ./internal/...

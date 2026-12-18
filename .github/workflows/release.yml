@@ -34,7 +34,12 @@ jobs:
         run: |
           mkdir -p dist
           out="dist/a2a-${GOOS}-${GOARCH}${{ matrix.ext }}"
-          go build -buildvcs=false -trimpath -ldflags "-s -w" -o "$out" ./cmd/a2a
+          # A release binary must name the commit it was built from. -buildvcs=false
+          # is needed because the release workspace is not a checkout at build time
+          # for every target, so inject the tag and commit explicitly instead.
+          version="${GITHUB_REF_NAME#v}"
+          ldflags="-s -w -X github.com/mmini-bot/a2a/internal/cli.Commit=${GITHUB_SHA} -X github.com/mmini-bot/a2a/internal/cli.Version=${version}"
+          go build -buildvcs=false -trimpath -ldflags "$ldflags" -o "$out" ./cmd/a2a
           sha256sum "$out" | awk '{print $1}' > "$out.sha256"
       - uses: actions/upload-artifact@v4
         with:

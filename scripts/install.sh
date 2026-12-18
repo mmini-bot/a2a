@@ -99,7 +99,12 @@ build_source() {
     exit 1
   fi
   echo "building a2a from $dir"
-  (cd "$dir" && CGO_ENABLED=0 go build -buildvcs=false -trimpath -o "$TMPDIR_INSTALL/a2a$EXT" ./cmd/a2a)
+  commit="$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)"
+  ldflags="-s -w"
+  if [ -n "$commit" ]; then
+    ldflags="$ldflags -X github.com/mmini-bot/a2a/internal/cli.Commit=$commit"
+  fi
+  (cd "$dir" && CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags "$ldflags" -o "$TMPDIR_INSTALL/a2a$EXT" ./cmd/a2a)
   install_file "$TMPDIR_INSTALL/a2a$EXT"
 }
 
