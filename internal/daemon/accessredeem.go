@@ -301,10 +301,10 @@ func (n *Node) buildExportTicket(g *store.IssuedGrant) (*access.ExportTicket, er
 		return nil, errors.New("grant has no remaining validity for a ticket")
 	}
 	t := &access.ExportTicket{
-		ExportID:      ids.UUIDv7(),
-		RequestID:     g.RequestID,
-		GrantID:       g.GrantID,
-		Holder:        n.cfg.NodeID,
+		ExportID:  ids.UUIDv7(),
+		RequestID: g.RequestID,
+		GrantID:   g.GrantID,
+		Holder:    n.cfg.NodeID,
 		// Default binding is node-level. Agent-bound tickets are only meaningful
 		// when the deployment can prove the agent key at pickup; until that exists
 		// we deliberately do not narrow the ticket to an unprovable agent name.

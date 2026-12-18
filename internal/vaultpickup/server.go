@@ -186,12 +186,17 @@ func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request) {
 	now := s.now().UTC()
 	exp := now.Add(s.challengeTTL)
 	s.mu.Lock()
-	// Opportunistically drop expired unused challenges so a long-lived vault does
-	// not grow the map without bound.
+	// Drop expired challenges and bound the map so unauthenticated callers cannot
+	// grow memory without bound.
 	for k, v := range s.challenges {
-		if now.After(v.expires) && !v.used {
+		if now.After(v.expires) {
 			delete(s.challenges, k)
 		}
+	}
+	if len(s.challenges) >= 4096 {
+		s.mu.Unlock()
+		writeError(w, http.StatusTooManyRequests, "challenge_full", "too many outstanding challenges; retry later")
+		return
 	}
 	s.challenges[ch] = challenge{exportID: req.ExportID, requester: req.RequesterNode, expires: exp, issued: now}
 	s.mu.Unlock()
@@ -312,20 +317,24 @@ func (s *Server) handlePickup(w http.ResponseWriter, r *http.Request) {
 	}
 	sum := sha256.Sum256(data)
 	digest := "sha256:" + hex.EncodeToString(sum[:])
-	// Deliberately no content-derived digest in the audit log: for a low-entropy
-	// secret its hash would be an offline guessing oracle. The digest travels
-	// only in the authenticated response headers.
-	s.audit(map[string]any{
-		"event": "vault_pickup_served", "outcome": "served", "export_id": t.ExportID,
-		"request_id": t.RequestID, "grant_id": t.GrantID, "holder": t.Holder,
-		"requester": t.Requester.Node, "dataset": t.Dataset, "size": len(data),
-	})
 	w.Header().Set("Content-Type", t.ContentType)
 	w.Header().Set("X-A2A-Export-Id", t.ExportID)
 	w.Header().Set("X-A2A-Export-Size", fmt.Sprintf("%d", len(data)))
 	w.Header().Set("X-A2A-Export-Sha256", digest)
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	written, werr := w.Write(data)
+	// Deliberately no content-derived digest in the audit log: for a low-entropy
+	// secret its hash would be an offline guessing oracle. The digest travels
+	// only in the authenticated response headers.
+	outcome, event := "served", "vault_pickup_served"
+	if werr != nil || written != len(data) {
+		outcome, event = "incomplete", "vault_pickup_incomplete"
+	}
+	s.audit(map[string]any{
+		"event": event, "outcome": outcome, "export_id": t.ExportID,
+		"request_id": t.RequestID, "grant_id": t.GrantID, "holder": t.Holder,
+		"requester": t.Requester.Node, "dataset": t.Dataset, "size": len(data), "written": written,
+	})
 }
 
 func (s *Server) takeChallenge(ch, exportID, requester string, now time.Time) bool {
@@ -339,7 +348,9 @@ func (s *Server) takeChallenge(ch, exportID, requester string, now time.Time) bo
 		return false
 	}
 	c.used = true
-	s.challenges[ch] = c
+	// A challenge is single-use; delete it now instead of retaining used entries
+	// forever. A replay then fails as unknown rather than growing the map.
+	delete(s.challenges, ch)
 	return true
 }
 

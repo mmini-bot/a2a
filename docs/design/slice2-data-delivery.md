@@ -2,8 +2,12 @@
 
 Status: accepted design (Mark, 2026-12-18: option A, vault export tickets; TTL default
 10 minutes capped by the grant window; pickup endpoint on the secrets host). Implementation
-is tracked separately. It does not change the normative boundary in `a2a-data-boundary.md`:
-A2A carries requests, references and receipts, never the L3 value itself.
+exists: export ticket issuance (`internal/access/export.go`), the vault pickup
+server/client (`internal/vaultpickup`) and the separate `cmd/a2a-vaultpickup` service.
+The current build issues node-bound tickets and refuses agent-bound tickets fail-closed;
+there is no requester pickup CLI, and the pickup service must be built/configured on the
+secrets host. It does not change the normative boundary in `a2a-data-boundary.md`: A2A
+carries requests, references and receipts, never the L3 value itself.
 
 ## Problem
 
