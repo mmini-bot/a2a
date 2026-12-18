@@ -24,12 +24,14 @@ adapter is written by an outside agent. Install defaults to a per-user unit and 
 |---|---|---|
 | Linux | `~/.config/systemd/user/a2a.service` | `/etc/systemd/system/a2a.service` |
 | macOS | `~/Library/LaunchAgents/org.a2a.daemon.plist` | `/Library/LaunchDaemons/org.a2a.daemon.plist` |
-| Windows | not built by this build | not built by this build |
+| Windows | not applicable (machine-wide) | SCM service `a2a`; definition at `%ProgramData%\a2a\a2a.service` |
 
 The Linux unit is `Restart=on-failure`, `RestartSec=10`, `RestartPreventExitStatus=78`
 (a configuration error is not restarted in a loop) and `TimeoutStopSec=10`. The launchd unit
 is `RunAtLoad` + `KeepAlive` with `ThrottleInterval` 10 and writes stdout/stderr into
-`<data-dir>/log/`. Install refuses a second unit for the same data directory, because two
+`<data-dir>/log/`. On Windows, `a2a service install --system` creates the SCM service `a2a`
+with automatic start and recovery actions; there is no per-user form and `--system` is
+required. Install refuses a second unit for the same data directory, because two
 units for one daemon end with two daemons and one lock.
 
 `a2a service status` prints installed, path, loaded, PID, and whether at least one peer is
