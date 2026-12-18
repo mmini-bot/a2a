@@ -802,16 +802,23 @@ func (n *Node) syncFailed(p *peer, err error, floor time.Duration) {
 	p.failures++
 	p.notBefore = now.Add(d)
 	p.lastErr, p.lastErrKind = err.Error(), errorKind(err)
-	// A failed sync is also dial evidence. Without this, a peer whose every
+	// A failed dial is also pair-mode evidence. Without this, a peer whose every
 	// sync gets connection-refused still looks like "no dial evidence yet" and
 	// ICanDial trusts its roster declaration, so the pair can stick in DUPLEX
-	// (flaky one-way T2: B reported DUPLEX while its dial was refused).
+	// (flaky one-way T2: B reported DUPLEX while its dial was refused). Only a
+	// real dial failure counts: an EOF/reset after the TLS request reached the
+	// peer means the peer is reachable (T6 fault injection drops the response
+	// after commit and expects the sender to retry, not to switch to THEY_DIAL).
 	if p.lastErrKind == kindRefused {
 		p.lastRefused = now
+		n.updateModeLocked(p, now)
 	} else {
-		p.lastDialFail = now
+		var opErr *net.OpError
+		if errors.As(err, &opErr) && opErr.Op == "dial" {
+			p.lastDialFail = now
+			n.updateModeLocked(p, now)
+		}
 	}
-	n.updateModeLocked(p, now)
 	// Per-retry detail at INFO; the one WARN per failure streak comes from
 	// exchangeFailed (exchangelog.go).
 	n.log.Info("sync failed", "peer", p.id, "err", err.Error(), "failures", p.failures, "retry_in", d.Round(time.Millisecond).String())
