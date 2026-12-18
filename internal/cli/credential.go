@@ -50,7 +50,14 @@ func runCredentialIssue(args []string, stdout, stderr io.Writer) error {
 			req.Scope = append(req.Scope, s)
 		}
 	}
-	req.TTLSeconds = int64(ttl.Seconds())
+	if *ttl < time.Second {
+		return usageErr("--ttl must be at least 1s")
+	}
+	secs := int64(*ttl / time.Second)
+	if *ttl%time.Second != 0 {
+		return usageErr("--ttl must be a whole number of seconds")
+	}
+	req.TTLSeconds = secs
 	c, err := clientWithToken(*dd, *tokenFile)
 	if err != nil {
 		return err

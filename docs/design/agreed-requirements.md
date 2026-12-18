@@ -68,7 +68,8 @@ default this change implements.
 6. Mailbox deletion after pickup. The recipient acknowledges one envelope
    by its sender and message id. Only that copy is deleted. A second sender
    that used the same message id stays in the mailbox. An envelope that fails
-   signature verification is not acknowledged and stays until its deadline.
+   signature verification is refused at deposit and is not stored. A fetch
+   that fails the signature check does not delete a copy already stored.
    Until a successful acknowledgement, a fetch can return the copy again.
 7. Pull, not push. The hub does not dial recipients. A recipient pulls when
    it is awake, including immediately after a wake from sleep.

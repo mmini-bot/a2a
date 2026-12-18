@@ -1155,6 +1155,17 @@ func (n *Node) queueReceiptDurable(peerID, forID string, raw json.RawMessage) bo
 	o.SetState(n.initialState(peerID), "receipt")
 	err = n.st.PutOut(o)
 	if errors.Is(err, store.ErrDuplicate) {
+		// The row is already in memory, including after a write that was not
+		// proven durable. Ack only after the outbox directory sync succeeds.
+		existing, ok := n.st.GetOut(e.MsgID)
+		if !ok || !bytes.Equal(existing.Envelope, raw) {
+			return false
+		}
+		if err := n.st.ProveOutboxDurable(); err != nil {
+			n.log.Warn("receipt is stored but not proven durable", "msg_id", e.MsgID, "err", err.Error())
+			return false
+		}
+		n.wakePeer(peerID)
 		return true
 	}
 	if err != nil {

@@ -120,6 +120,10 @@ type record struct {
 type Mailbox struct {
 	dir string
 	mu  sync.Mutex
+	// recs is the in-memory index, loaded once from disk. Later calls do not
+	// re-read every recipient's files.
+	recs   []record
+	loaded bool
 }
 
 // Open creates the mailbox directory. The caller passes a private directory
@@ -145,21 +149,21 @@ func (m *Mailbox) Put(raw json.RawMessage, now time.Time) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.ensure(); err != nil {
+		return err
+	}
 	path := m.file(meta.From, meta.To, meta.MsgID)
 	if prev, err := os.ReadFile(path); err == nil {
 		old, ok := decodeRecord(prev)
 		if ok && bytes.Equal(old.Envelope, raw) {
+			m.remember(old)
 			_, err = fsutil.SyncDir(m.dir)
 			return err
 		}
 		return ErrConflict
 	}
-	recs, err := m.load()
-	if err != nil {
-		return err
-	}
 	n, bytesUsed := 0, 0
-	for _, r := range recs {
+	for _, r := range m.recs {
 		if r.To != meta.To {
 			continue
 		}
@@ -180,6 +184,10 @@ func (m *Mailbox) Put(raw json.RawMessage, now time.Time) error {
 	if _, err = fsutil.WriteFileAtomic(path, body, 0o600); err != nil {
 		return err
 	}
+	m.remember(record{
+		Envelope: append([]byte(nil), raw...), From: meta.From, To: meta.To, MsgID: meta.MsgID,
+		Deadline: meta.Deadline, DepositedAt: now.UTC(),
+	})
 	_, err = fsutil.SyncDir(m.dir)
 	return err
 }
@@ -193,12 +201,11 @@ func (m *Mailbox) List(recipient string, now time.Time) ([]json.RawMessage, erro
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	recs, err := m.load()
-	if err != nil {
+	if err := m.ensure(); err != nil {
 		return nil, err
 	}
 	var out []json.RawMessage
-	for _, r := range recs {
+	for _, r := range m.recs {
 		if r.To != recipient || !now.Before(r.Deadline) {
 			continue
 		}
@@ -233,19 +240,28 @@ func (m *Mailbox) Ack(recipient string, refs []Ref) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	recs, err := m.load()
-	if err != nil {
+	if err := m.ensure(); err != nil {
 		return err
 	}
-	for _, r := range recs {
+	kept := m.recs[:0]
+	for _, r := range m.recs {
 		if r.To == recipient && want[key{r.From, r.MsgID}] {
 			if err := os.Remove(m.file(r.From, r.To, r.MsgID)); err != nil && !os.IsNotExist(err) {
+				// The in-place filter already rewrote the index. Drop it so
+				// the next call reloads from disk.
+				m.loaded = false
+				m.recs = nil
 				return err
 			}
+			continue
 		}
+		kept = append(kept, r)
 	}
-	_, err = fsutil.SyncDir(m.dir)
-	return err
+	m.recs = kept
+	if _, err := fsutil.SyncDir(m.dir); err != nil {
+		return err
+	}
+	return nil
 }
 
 // Sweep deletes deposits whose deadline has passed, or whose deposit is older
@@ -253,19 +269,24 @@ func (m *Mailbox) Ack(recipient string, refs []Ref) error {
 func (m *Mailbox) Sweep(now time.Time) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	recs, err := m.load()
-	if err != nil {
+	if err := m.ensure(); err != nil {
 		return 0, err
 	}
 	n := 0
-	for _, r := range recs {
+	kept := m.recs[:0]
+	for _, r := range m.recs {
 		if now.After(r.Deadline) || now.Sub(r.DepositedAt) > MaxRetain {
 			if err := os.Remove(m.file(r.From, r.To, r.MsgID)); err != nil && !os.IsNotExist(err) {
+				m.loaded = false
+				m.recs = nil
 				return n, err
 			}
 			n++
+			continue
 		}
+		kept = append(kept, r)
 	}
+	m.recs = kept
 	if n > 0 {
 		if _, err := fsutil.SyncDir(m.dir); err != nil {
 			return n, err
@@ -279,7 +300,30 @@ func (m *Mailbox) file(from, to, id string) string {
 	return filepath.Join(m.dir, hex.EncodeToString(sum[:])+".json")
 }
 
-func (m *Mailbox) load() ([]record, error) {
+func (m *Mailbox) ensure() error {
+	if m.loaded {
+		return nil
+	}
+	recs, err := m.readDisk()
+	if err != nil {
+		return err
+	}
+	m.recs = recs
+	m.loaded = true
+	return nil
+}
+
+func (m *Mailbox) remember(r record) {
+	for _, old := range m.recs {
+		if old.From == r.From && old.To == r.To && old.MsgID == r.MsgID {
+			return
+		}
+	}
+	m.recs = append(m.recs, r)
+	sortByDeposit(m.recs)
+}
+
+func (m *Mailbox) readDisk() ([]record, error) {
 	ents, err := os.ReadDir(m.dir)
 	if err != nil {
 		return nil, err

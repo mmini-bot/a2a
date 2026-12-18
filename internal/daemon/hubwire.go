@@ -65,6 +65,20 @@ func (n *Node) handleHubDeposit(w http.ResponseWriter, r *http.Request, peerID s
 		http.Error(w, "the envelope recipient is not another roster node", http.StatusBadRequest)
 		return
 	}
+	// The hub holds the roster, so it checks the signature before the bytes
+	// occupy a mailbox slot. An invalid signature is not stored, and it cannot
+	// fill the recipient's cap until the deadline.
+	e, perr := envelope.Parse(raw)
+	if perr != nil {
+		http.Error(w, "envelope is not a signed message", http.StatusBadRequest)
+		return
+	}
+	if reason, ok := n.checkEnvelopeSignature(e, raw); !ok {
+		n.log.Warn("hub deposit refused: signature check failed",
+			"peer", peerID, "msg_id", meta.MsgID, "reason", reason)
+		http.Error(w, "envelope signature check failed", http.StatusBadRequest)
+		return
+	}
 	if err := n.hub.Put(raw, wallClock(time.Now())); err != nil {
 		n.hubPutError(w, err)
 		return

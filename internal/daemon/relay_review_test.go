@@ -3,19 +3,23 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/mmini-bot/a2a/internal/auth"
 	"github.com/mmini-bot/a2a/internal/config"
 	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/hub"
 	"github.com/mmini-bot/a2a/internal/localapi"
 	"github.com/mmini-bot/a2a/internal/roster"
@@ -210,5 +214,79 @@ func TestGatewayRejectsOperatorAndSendsAsAnEnrolledAgent(t *testing.T) {
 	row, ok := a.st.GetOut(id)
 	if !ok || row.Peer != "b" || row.FromAgent != "bridge" {
 		t.Fatalf("outbox %+v ok=%v", row, ok)
+	}
+}
+
+func TestInvalidSignaturesDoNotFillTheHubMailbox(t *testing.T) {
+	pr := newSyncPair(t)
+	mb, err := hub.Open(filepath.Join(pr.b.dataDir, "state", "hub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr.b.hub = mb
+	pr.b.cfg.Relay = config.RelayConfig{Enabled: true, Hub: "b"}
+	dl := wallClock(time.Now().Add(time.Hour))
+	_, raw, err := pr.a.makeEnvelope("b", envelope.KindText, []byte("real"), "text/plain; charset=utf-8", envOpts{Deadline: dl})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < hub.MaxEnvelopesPerRecipient+8; i++ {
+		parsed, err := envelope.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed.MsgID = "bad-" + strings.Repeat("x", 2) + string(rune('a'+i%26)) + string(rune('a'+i/26))
+		parsed.Sig = strings.Repeat("A", len(parsed.Sig))
+		forged, err := json.Marshal(parsed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code := depositAs(pr.b.Node, "a", forged); code != http.StatusBadRequest {
+			t.Fatalf("invalid deposit %d: HTTP %d", i, code)
+		}
+	}
+	if got, err := mb.List("b", time.Now()); err != nil || len(got) != 0 {
+		t.Fatalf("invalid signatures occupied the mailbox: %d %v", len(got), err)
+	}
+	if code := depositAs(pr.b.Node, "a", raw); code != http.StatusOK {
+		t.Fatalf("a valid deposit after the junk was HTTP %d", code)
+	}
+	if got, err := mb.List("b", time.Now()); err != nil || len(got) != 1 || !bytes.Equal(got[0], raw) {
+		t.Fatalf("valid deposit was not stored alone: %d %v", len(got), err)
+	}
+}
+
+func depositAs(n *Node, peerID string, raw []byte) int {
+	body, _ := json.Marshal(map[string]string{"envelope_b64": base64.StdEncoding.EncodeToString(raw)})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/hub/deposit", bytes.NewReader(body))
+	n.handleHubDeposit(rec, req, peerID, body, &auth.Fields{Nonce: "n"})
+	return rec.Code
+}
+
+func TestReceiptDuplicateDoesNotAckUntilDurable(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{
+		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	raw := json.RawMessage(`{"msg_id":"m-rcpt-1","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
+	outbox := filepath.Join(dir, "state", "outbox")
+	restore := fsutil.InjectDirSyncFailure(outbox, errors.New("sync failed"))
+	first := n.queueReceiptDurable("a", "orig", raw)
+	second := n.queueReceiptDurable("a", "orig", raw)
+	restore()
+	if first || second {
+		if first && second {
+			t.Skip("this platform does not fail a directory sync")
+		}
+		t.Fatalf("undurable receipt was treated as durable: first=%v second=%v", first, second)
+	}
+	if !n.queueReceiptDurable("a", "orig", raw) {
+		t.Fatal("the receipt was not acknowledged after the directory sync succeeded")
 	}
 }

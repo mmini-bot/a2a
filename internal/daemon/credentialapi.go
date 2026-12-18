@@ -34,11 +34,12 @@ func (n *Node) apiCredentialIssue(r *http.Request) (any, error) {
 		Scope: req.Scope, RosterSeq: n.rs.Seq(),
 	}
 	if req.TTLSeconds != 0 {
-		if req.TTLSeconds < 1 || time.Duration(req.TTLSeconds)*time.Second > credential.MaxLifetime {
-			return nil, apiErr(localapi.CodeBadRequest, "ttl_seconds must be from 1 to %d", int(credential.MaxLifetime/time.Second))
+		ttl, err := credential.TTL(req.TTLSeconds)
+		if err != nil {
+			return nil, apiErr(localapi.CodeBadRequest, "%s", err.Error())
 		}
 		c.NotBefore = ids.Format(now)
-		c.NotAfter = ids.Format(now.Add(time.Duration(req.TTLSeconds) * time.Second))
+		c.NotAfter = ids.Format(now.Add(ttl))
 	}
 	raw, err := credential.Sign(c, n.keys.Sign, now)
 	if err != nil {

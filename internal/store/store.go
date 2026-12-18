@@ -495,6 +495,19 @@ func encodeRecord(v any) ([]byte, error) {
 	return append(b, '\n'), nil
 }
 
+// ProveOutboxDurable syncs the outbox directory. A receipt whose file was
+// renamed into place but whose directory sync failed stays unproven until this
+// succeeds, and the hub must not acknowledge that receipt before then.
+func (s *Store) ProveOutboxDurable() error {
+	if s.readOnly {
+		return ErrNotDurable
+	}
+	if _, err := fsutil.SyncDir(filepath.Join(s.dir, "outbox")); err != nil {
+		return fmt.Errorf("%w: %w", ErrNotDurable, err)
+	}
+	return nil
+}
+
 // writeChecked writes v to path, and if the write reports an error reads the
 // file back (SPEC 5, write durability). When the file already holds exactly
 // what was written - the rename landed and a later step, such as the

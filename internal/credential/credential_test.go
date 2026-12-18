@@ -115,6 +115,16 @@ func TestBadSignatureIsNotAllowed(t *testing.T) {
 	}
 }
 
+func TestTTLRejectsAnOverflowingSecondCount(t *testing.T) {
+	if _, err := TTL(1 << 62); err == nil {
+		t.Fatal("a huge ttl was accepted")
+	}
+	got, err := TTL(int64(MaxLifetime / time.Second))
+	if err != nil || got != MaxLifetime {
+		t.Fatalf("max ttl = %s %v", got, err)
+	}
+}
+
 func TestCheckBindsTheSignedIDAndFailsClosedWhenRevocationIsUnreadable(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

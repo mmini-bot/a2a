@@ -197,6 +197,9 @@ func textMessage(params json.RawMessage, defaultPeer string) (peer, text, contex
 	}
 	var b strings.Builder
 	for _, part := range p.Message.Parts {
+		if part.Kind != "" && part.Type != "" && part.Kind != part.Type {
+			return "", "", "", errors.New("a part cannot set kind and type to different values")
+		}
 		kind := part.Kind
 		if kind == "" {
 			kind = part.Type

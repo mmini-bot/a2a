@@ -23,6 +23,17 @@ import (
 // MaxLifetime is the longest window a credential may cover.
 const MaxLifetime = 7 * 24 * time.Hour
 
+// TTL converts a whole number of seconds into a lifetime. The bound is
+// applied to the seconds before they are scaled to a duration, so a huge
+// count cannot overflow time.Duration.
+func TTL(seconds int64) (time.Duration, error) {
+	maxSeconds := int64(MaxLifetime / time.Second)
+	if seconds < 1 || seconds > maxSeconds {
+		return 0, fmt.Errorf("%w: ttl_seconds must be from 1 to %d", ErrInvalid, maxSeconds)
+	}
+	return time.Duration(seconds) * time.Second, nil
+}
+
 // DefaultLifetime is used when the issuer does not name a window.
 const DefaultLifetime = time.Hour
 

@@ -85,6 +85,11 @@ func TestAgentCardAndSendMessage(t *testing.T) {
 	if errObj["code"] != float64(-32601) || !strings.Contains(msg, "message/send") {
 		t.Fatalf("unsupported method: %+v", unsupported)
 	}
+	mixed := call("message/send", `{"jsonrpc":"2.0","id":"5","method":"message/send","params":{"message":{"parts":[{"kind":"text","type":"file","text":"x"}],"metadata":{"peer":"node-b"}}}}`, "gateway-token-value-0123456789")
+	errObj, _ = mixed["error"].(map[string]any)
+	if errObj["code"] != float64(-32602) {
+		t.Fatalf("contradictory part: %+v", mixed)
+	}
 	filePart := call("message/send", `{"jsonrpc":"2.0","id":"3","method":"message/send","params":{"message":{"parts":[{"kind":"file","text":"x"}],"metadata":{"peer":"node-b"}}}}`, "gateway-token-value-0123456789")
 	errObj, _ = filePart["error"].(map[string]any)
 	if errObj["code"] != float64(-32602) {
