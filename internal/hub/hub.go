@@ -6,6 +6,9 @@ package hub
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -101,13 +104,16 @@ func safeID(s string) bool {
 	return true
 }
 
+// record stores the envelope as base64 so the file encoding cannot compact
+// or escape the original bytes. Envelope is filled when the file is read.
 type record struct {
-	Envelope    json.RawMessage `json:"envelope"`
-	From        string          `json:"from"`
-	To          string          `json:"to"`
-	MsgID       string          `json:"msg_id"`
-	Deadline    time.Time       `json:"deadline"`
-	DepositedAt time.Time       `json:"deposited_at"`
+	EnvelopeB64 string    `json:"envelope_b64"`
+	From        string    `json:"from"`
+	To          string    `json:"to"`
+	MsgID       string    `json:"msg_id"`
+	Deadline    time.Time `json:"deadline"`
+	DepositedAt time.Time `json:"deposited_at"`
+	Envelope    []byte    `json:"-"`
 }
 
 // Mailbox is one hub's on-disk queue of sealed envelopes.
@@ -125,9 +131,10 @@ func Open(dir string) (*Mailbox, error) {
 	return &Mailbox{dir: dir}, nil
 }
 
-// Put stores raw exactly. A second put of the same bytes is a success. A
-// second put of different bytes under the same id is ErrConflict. now is the
-// deposit clock, so a test can sweep without sleeping.
+// Put stores raw exactly. The on-disk key is the sender, recipient and message
+// id, so two senders can use the same message id. A second put of the same
+// bytes syncs the directory again and succeeds. Different bytes are
+// ErrConflict. now is the deposit clock, so a test can sweep without sleeping.
 func (m *Mailbox) Put(raw json.RawMessage, now time.Time) error {
 	meta, err := Inspect(raw)
 	if err != nil {
@@ -138,11 +145,12 @@ func (m *Mailbox) Put(raw json.RawMessage, now time.Time) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	path := m.path(meta.MsgID)
+	path := m.file(meta.From, meta.To, meta.MsgID)
 	if prev, err := os.ReadFile(path); err == nil {
-		var old record
-		if json.Unmarshal(prev, &old) == nil && bytes.Equal(old.Envelope, raw) {
-			return nil
+		old, ok := decodeRecord(prev)
+		if ok && bytes.Equal(old.Envelope, raw) {
+			_, err = fsutil.SyncDir(m.dir)
+			return err
 		}
 		return ErrConflict
 	}
@@ -162,19 +170,24 @@ func (m *Mailbox) Put(raw json.RawMessage, now time.Time) error {
 		return ErrFull
 	}
 	body, err := json.Marshal(record{
-		Envelope: append(json.RawMessage(nil), raw...), From: meta.From, To: meta.To,
-		MsgID: meta.MsgID, Deadline: meta.Deadline, DepositedAt: now.UTC(),
+		EnvelopeB64: base64.StdEncoding.EncodeToString(raw),
+		From:        meta.From, To: meta.To, MsgID: meta.MsgID,
+		Deadline: meta.Deadline, DepositedAt: now.UTC(),
 	})
 	if err != nil {
 		return err
 	}
-	_, err = fsutil.WriteFileAtomic(path, body, 0o600)
+	if _, err = fsutil.WriteFileAtomic(path, body, 0o600); err != nil {
+		return err
+	}
+	_, err = fsutil.SyncDir(m.dir)
 	return err
 }
 
-// List returns the stored envelope bytes for recipient, oldest deposit first.
-// The bytes are the deposit, not a re-encoding.
-func (m *Mailbox) List(recipient string) ([]json.RawMessage, error) {
+// List returns unexpired envelope bytes for recipient, oldest deposit first.
+// The bytes are the deposit, not a re-encoding. now drops a deadline that has
+// already passed even if sweep has not run.
+func (m *Mailbox) List(recipient string, now time.Time) ([]json.RawMessage, error) {
 	if !safeID(recipient) {
 		return nil, ErrBadEnvelope
 	}
@@ -186,15 +199,16 @@ func (m *Mailbox) List(recipient string) ([]json.RawMessage, error) {
 	}
 	var out []json.RawMessage
 	for _, r := range recs {
-		if r.To == recipient {
-			out = append(out, append(json.RawMessage(nil), r.Envelope...))
+		if r.To != recipient || !now.Before(r.Deadline) {
+			continue
 		}
+		out = append(out, append(json.RawMessage(nil), r.Envelope...))
 	}
 	return out, nil
 }
 
-// Ack deletes messages addressed to recipient. An id addressed to someone else
-// is left in place. Unknown ids are ignored.
+// Ack deletes messages addressed to recipient and syncs the directory. An id
+// addressed to someone else is left in place. Unknown ids are ignored.
 func (m *Mailbox) Ack(recipient string, ids []string) error {
 	if !safeID(recipient) {
 		return ErrBadEnvelope
@@ -213,12 +227,13 @@ func (m *Mailbox) Ack(recipient string, ids []string) error {
 	}
 	for _, r := range recs {
 		if r.To == recipient && want[r.MsgID] {
-			if err := os.Remove(m.path(r.MsgID)); err != nil && !os.IsNotExist(err) {
+			if err := os.Remove(m.file(r.From, r.To, r.MsgID)); err != nil && !os.IsNotExist(err) {
 				return err
 			}
 		}
 	}
-	return nil
+	_, err = fsutil.SyncDir(m.dir)
+	return err
 }
 
 // Sweep deletes deposits whose deadline has passed, or whose deposit is older
@@ -233,16 +248,24 @@ func (m *Mailbox) Sweep(now time.Time) (int, error) {
 	n := 0
 	for _, r := range recs {
 		if now.After(r.Deadline) || now.Sub(r.DepositedAt) > MaxRetain {
-			if err := os.Remove(m.path(r.MsgID)); err != nil && !os.IsNotExist(err) {
+			if err := os.Remove(m.file(r.From, r.To, r.MsgID)); err != nil && !os.IsNotExist(err) {
 				return n, err
 			}
 			n++
 		}
 	}
+	if n > 0 {
+		if _, err := fsutil.SyncDir(m.dir); err != nil {
+			return n, err
+		}
+	}
 	return n, nil
 }
 
-func (m *Mailbox) path(id string) string { return filepath.Join(m.dir, id+".json") }
+func (m *Mailbox) file(from, to, id string) string {
+	sum := sha256.Sum256([]byte(from + "\n" + to + "\n" + id))
+	return filepath.Join(m.dir, hex.EncodeToString(sum[:])+".json")
+}
 
 func (m *Mailbox) load() ([]record, error) {
 	ents, err := os.ReadDir(m.dir)
@@ -262,8 +285,8 @@ func (m *Mailbox) load() ([]record, error) {
 			}
 			return nil, err
 		}
-		var r record
-		if json.Unmarshal(body, &r) != nil || r.MsgID == "" {
+		r, ok := decodeRecord(body)
+		if !ok {
 			continue
 		}
 		recs = append(recs, r)
@@ -272,6 +295,19 @@ func (m *Mailbox) load() ([]record, error) {
 	// keep directory order, which is what ReadDir returned.
 	sortByDeposit(recs)
 	return recs, nil
+}
+
+func decodeRecord(body []byte) (record, bool) {
+	var r record
+	if json.Unmarshal(body, &r) != nil || r.MsgID == "" || r.EnvelopeB64 == "" {
+		return record{}, false
+	}
+	raw, err := base64.StdEncoding.DecodeString(r.EnvelopeB64)
+	if err != nil {
+		return record{}, false
+	}
+	r.Envelope = raw
+	return r, true
 }
 
 func sortByDeposit(recs []record) {

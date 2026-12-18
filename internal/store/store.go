@@ -99,7 +99,10 @@ type OutRecord struct {
 	Reason           string               `json:"reason,omitempty"`
 	// HubDeposited is when this sealed envelope was deposited at the optional
 	// hub. Zero means it has not been, which is every message while relay is off.
+	// HubNext is the earliest time a failed deposit may be tried again, so one
+	// recipient's full mailbox does not occupy every deposit slot.
 	HubDeposited  time.Time         `json:"hub_deposited,omitempty"`
+	HubNext       time.Time         `json:"hub_next,omitempty"`
 	Receipts      []json.RawMessage `json:"receipts,omitempty"` // receiver-signed, verbatim
 	ReceiptStages []string          `json:"receipt_stages,omitempty"`
 	History       []Transition      `json:"history"`

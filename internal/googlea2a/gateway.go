@@ -116,9 +116,9 @@ func (h *handler) rpc(w http.ResponseWriter, r *http.Request) {
 		writeRPC(w, nil, rpcError(-32001, "a bearer token is required"))
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err != nil {
-		writeRPC(w, nil, rpcError(-32700, "the request body could not be read"))
+		writeRPC(w, nil, rpcError(-32700, "the request body is larger than 1 MiB or could not be read"))
 		return
 	}
 	var req struct {

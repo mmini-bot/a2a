@@ -2,9 +2,11 @@ package daemon
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sort"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/auth"
@@ -30,13 +32,27 @@ func (n *Node) handleHubDeposit(w http.ResponseWriter, r *http.Request, peerID s
 		return
 	}
 	var req struct {
-		Envelope json.RawMessage `json:"envelope"`
+		EnvelopeB64 string          `json:"envelope_b64"`
+		Envelope    json.RawMessage `json:"envelope"`
 	}
-	if json.Unmarshal(body, &req) != nil || len(req.Envelope) == 0 {
+	if json.Unmarshal(body, &req) != nil {
 		http.Error(w, "envelope is required", http.StatusBadRequest)
 		return
 	}
-	meta, err := hub.Inspect(req.Envelope)
+	raw := req.Envelope
+	if req.EnvelopeB64 != "" {
+		decoded, err := base64.StdEncoding.DecodeString(req.EnvelopeB64)
+		if err != nil || len(decoded) == 0 {
+			http.Error(w, "envelope_b64 is not valid base64", http.StatusBadRequest)
+			return
+		}
+		raw = decoded
+	}
+	if len(raw) == 0 {
+		http.Error(w, "envelope is required", http.StatusBadRequest)
+		return
+	}
+	meta, err := hub.Inspect(raw)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -49,7 +65,7 @@ func (n *Node) handleHubDeposit(w http.ResponseWriter, r *http.Request, peerID s
 		http.Error(w, "the envelope recipient is not another roster node", http.StatusBadRequest)
 		return
 	}
-	if err := n.hub.Put(req.Envelope, time.Now()); err != nil {
+	if err := n.hub.Put(raw, wallClock(time.Now())); err != nil {
 		n.hubPutError(w, err)
 		return
 	}
@@ -75,15 +91,16 @@ func (n *Node) handleHubFetch(w http.ResponseWriter, r *http.Request, peerID str
 		http.Error(w, "relay is not enabled on this node", http.StatusNotFound)
 		return
 	}
-	envs, err := n.hub.List(peerID)
+	envs, err := n.hub.List(peerID, wallClock(time.Now()))
 	if err != nil {
 		http.Error(w, "the mailbox could not be read", http.StatusInternalServerError)
 		return
 	}
-	if envs == nil {
-		envs = []json.RawMessage{}
+	encoded := make([]string, 0, len(envs))
+	for _, env := range envs {
+		encoded = append(encoded, base64.StdEncoding.EncodeToString(env))
 	}
-	n.writeSigned(w, r, peerID, f.Nonce, map[string]any{"envelopes": envs})
+	n.writeSigned(w, r, peerID, f.Nonce, map[string]any{"envelopes_b64": encoded})
 }
 
 func (n *Node) handleHubAck(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
@@ -112,12 +129,16 @@ func (n *Node) hubExchange(ctx context.Context) {
 	if !n.relayOn() || n.st == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	n.hubDepositWaiting(ctx)
-	n.hubPull(ctx)
+	// Deposit and pull have separate budgets so a slow deposit cannot consume
+	// the time the pull needs.
+	depCtx, depCancel := context.WithTimeout(ctx, 8*time.Second)
+	n.hubDepositWaiting(depCtx)
+	depCancel()
+	pullCtx, pullCancel := context.WithTimeout(ctx, 8*time.Second)
+	n.hubPull(pullCtx)
+	pullCancel()
 	if n.isHub() {
-		if removed, err := n.hub.Sweep(time.Now()); err != nil {
+		if removed, err := n.hub.Sweep(wallClock(time.Now())); err != nil {
 			n.log.Warn("hub sweep failed", "err", err.Error())
 		} else if removed > 0 {
 			n.log.Info("hub dropped expired envelopes", "count", removed)
@@ -126,9 +147,27 @@ func (n *Node) hubExchange(ctx context.Context) {
 }
 
 func (n *Node) hubDepositWaiting(ctx context.Context) {
-	now := time.Now()
+	now := wallClock(time.Now())
 	pending := n.st.ListOut(func(o *store.OutRecord) bool {
-		return o.State == envelope.WaitingPath && o.HubDeposited.IsZero() && now.Before(o.Deadline) && len(o.Envelope) > 0
+		if o.State != envelope.WaitingPath || !o.HubDeposited.IsZero() || len(o.Envelope) == 0 {
+			return false
+		}
+		if !now.Before(wallClock(o.Deadline)) {
+			return false
+		}
+		return o.HubNext.IsZero() || !now.Before(wallClock(o.HubNext))
+	})
+	sort.Slice(pending, func(i, j int) bool {
+		if pending[i].HubNext.Equal(pending[j].HubNext) {
+			return pending[i].MsgID < pending[j].MsgID
+		}
+		if pending[i].HubNext.IsZero() {
+			return true
+		}
+		if pending[j].HubNext.IsZero() {
+			return false
+		}
+		return pending[i].HubNext.Before(pending[j].HubNext)
 	})
 	if len(pending) > hubPassLimit {
 		pending = pending[:hubPassLimit]
@@ -140,14 +179,24 @@ func (n *Node) hubDepositWaiting(ctx context.Context) {
 		if err := n.depositOne(ctx, o.Envelope); err != nil {
 			n.log.Warn("hub deposit failed; the message stays in this outbox",
 				"msg_id", o.MsgID, "peer", o.Peer, "err", err.Error())
+			next := wallClock(time.Now().Add(30 * time.Second))
+			n.updateOutIf(o.MsgID, "hub deposit retry", func(r *store.OutRecord) error {
+				if !r.HubDeposited.IsZero() {
+					return errOutMoved
+				}
+				r.HubNext = next
+				return nil
+			})
 			continue
 		}
-		n.outboxWritten(o.MsgID, "hub deposit", n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
-			if r.HubDeposited.IsZero() {
-				r.HubDeposited = time.Now()
+		n.updateOutIf(o.MsgID, "hub deposit", func(r *store.OutRecord) error {
+			if !r.HubDeposited.IsZero() {
+				return nil
 			}
+			r.HubDeposited = wallClock(time.Now())
+			r.HubNext = time.Time{}
 			return nil
-		}))
+		})
 	}
 }
 
@@ -160,13 +209,13 @@ func (n *Node) depositOne(ctx context.Context, raw json.RawMessage) error {
 		return errors.New("refusing to deposit an envelope this node did not sign")
 	}
 	if n.isHub() {
-		return n.hub.Put(raw, time.Now())
+		return n.hub.Put(raw, wallClock(time.Now()))
 	}
 	p, ok := n.peer(n.cfg.Relay.Hub)
 	if !ok {
 		return errors.New("the configured hub is not a roster peer")
 	}
-	body, err := json.Marshal(map[string]json.RawMessage{"envelope": raw})
+	body, err := json.Marshal(map[string]string{"envelope_b64": base64.StdEncoding.EncodeToString(raw)})
 	if err != nil {
 		return err
 	}
@@ -178,7 +227,7 @@ func (n *Node) hubPull(ctx context.Context) {
 	var raws []json.RawMessage
 	var ack func([]string) error
 	if n.isHub() {
-		envs, err := n.hub.List(n.cfg.NodeID)
+		envs, err := n.hub.List(n.cfg.NodeID, wallClock(time.Now()))
 		if err != nil {
 			n.log.Warn("hub mailbox could not be listed", "err", err.Error())
 			return
@@ -197,13 +246,20 @@ func (n *Node) hubPull(ctx context.Context) {
 			return
 		}
 		var resp struct {
-			Envelopes []json.RawMessage `json:"envelopes"`
+			Envelopes []string `json:"envelopes_b64"`
 		}
 		if json.Unmarshal(body, &resp) != nil {
 			n.log.Warn("hub fetch response was not a mailbox listing", "hub", n.cfg.Relay.Hub)
 			return
 		}
-		raws = resp.Envelopes
+		for _, enc := range resp.Envelopes {
+			raw, err := base64.StdEncoding.DecodeString(enc)
+			if err != nil {
+				n.log.Warn("hub fetch entry was not base64", "hub", n.cfg.Relay.Hub)
+				continue
+			}
+			raws = append(raws, raw)
+		}
 		ack = func(ids []string) error {
 			b, err := json.Marshal(map[string]any{"msg_ids": ids})
 			if err != nil {
@@ -216,10 +272,28 @@ func (n *Node) hubPull(ctx context.Context) {
 	var acked []string
 	for _, raw := range raws {
 		e, err := envelope.Parse(raw)
-		if err != nil || e.To != n.cfg.NodeID || e.From == "" {
+		if err != nil || e.To != n.cfg.NodeID || e.From == "" || e.MsgID == "" {
+			continue
+		}
+		// The hub is not an authenticated sender. Verify the roster signature
+		// before any inbox dedupe lookup, and do not persist a rejection for a
+		// forged from/msg_id. A bad signature is acknowledged so the poison
+		// copy does not occupy the mailbox, and nothing is written locally.
+		if reason, ok := n.checkEnvelopeSignature(e, raw); !ok {
+			n.log.Warn("hub envelope failed its signature check and was not stored",
+				"msg_id", e.MsgID, "from", e.From, "reason", reason)
+			acked = append(acked, e.MsgID)
 			continue
 		}
 		ans := n.acceptInbound(e.From, envelope.Wrapper{Attempt: 1, SentAt: ids.Now(), Envelope: raw}, "hub")
+		if ans.Status == store.AnswerRetry {
+			continue
+		}
+		if len(ans.Receipt) > 0 && !n.queueReceiptDurable(e.From, e.MsgID, ans.Receipt) {
+			n.log.Warn("hub pickup receipt was not queued; the envelope stays at the hub",
+				"msg_id", e.MsgID, "from", e.From)
+			continue
+		}
 		switch ans.Status {
 		case store.AnswerAccepted, store.AnswerRejected, store.AnswerUndeliverable:
 			acked = append(acked, e.MsgID)

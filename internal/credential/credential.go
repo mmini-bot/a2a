@@ -40,6 +40,9 @@ const (
 	CodeWrongSubject = "wrong_subject"
 	CodeScopeDenied  = "scope_denied"
 	CodeBadDocument  = "bad_document"
+	// CodeUnavailable means revocation or the stored document could not be read.
+	// Check refuses; it does not treat an unreadable marker as "not revoked".
+	CodeUnavailable = "unavailable"
 )
 
 // Credential is the signed document. Scope names what the subject may be
@@ -231,7 +234,11 @@ func (s *Store) Put(raw []byte) error {
 	if err := json.Unmarshal(raw, &c); err != nil || !validID(c.ID) {
 		return fmt.Errorf("%w: stored document has no usable id", ErrInvalid)
 	}
-	if s.Revoked(c.ID) {
+	revoked, err := s.revoked(c.ID)
+	if err != nil {
+		return err
+	}
+	if revoked {
 		return fmt.Errorf("%w: %s is revoked", ErrInvalid, c.ID)
 	}
 	if _, err := fsutil.WriteFileAtomic(s.path(c.ID), raw, 0o600); err != nil {
@@ -246,7 +253,11 @@ func (s *Store) Revoke(id string, now time.Time) error {
 	if !validID(id) {
 		return fmt.Errorf("%w: id", ErrInvalid)
 	}
-	if s.Revoked(id) {
+	revoked, err := s.revoked(id)
+	if err != nil {
+		return err
+	}
+	if revoked {
 		return nil
 	}
 	body, err := json.Marshal(map[string]any{"id": id, "revoked_at": ids.Format(now)})
@@ -257,13 +268,28 @@ func (s *Store) Revoke(id string, now time.Time) error {
 	return err
 }
 
-// Revoked reports whether a revocation marker is present.
+// statRevocation is os.Stat, replaced in tests that need an unreadable marker.
+var statRevocation = os.Stat
+
+// Revoked reports whether a revocation marker is present. An error means the
+// marker could not be read; callers must fail closed instead of allowing.
 func (s *Store) Revoked(id string) bool {
+	ok, err := s.revoked(id)
+	return err == nil && ok
+}
+
+func (s *Store) revoked(id string) (bool, error) {
 	if !validID(id) {
-		return false
+		return false, fmt.Errorf("%w: id", ErrInvalid)
 	}
-	_, err := os.Stat(s.path(id) + ".revoked")
-	return err == nil
+	_, err := statRevocation(s.path(id) + ".revoked")
+	if err == nil {
+		return true, nil
+	}
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return false, err
 }
 
 // Get reads the signed document this issuer stored.
@@ -281,8 +307,12 @@ func (s *Store) Get(id string) ([]byte, bool) {
 // Check loads the stored document, verifies it with the issuer's public key,
 // and applies window, revocation, subject, and scope. now is the check clock.
 // requested must be a non-empty subset of the credential's scope.
-func (s *Store) Check(id, subjectNode, subjectAgent string, requested []string, pub ed25519.PublicKey, now time.Time) Decision {
-	if s.Revoked(id) {
+func (s *Store) Check(id, issuer, subjectNode, subjectAgent string, requested []string, pub ed25519.PublicKey, now time.Time) Decision {
+	revoked, err := s.revoked(id)
+	if err != nil {
+		return Decision{Code: CodeUnavailable, Detail: "the revocation state could not be read"}
+	}
+	if revoked {
 		return Decision{Code: CodeRevoked, Detail: "the credential was revoked"}
 	}
 	raw, ok := s.Get(id)
@@ -292,6 +322,9 @@ func (s *Store) Check(id, subjectNode, subjectAgent string, requested []string, 
 	c, err := Verify(raw, pub)
 	if err != nil {
 		return Decision{Code: CodeBadSignature, Detail: "the stored credential did not verify"}
+	}
+	if c.V != 1 || c.ID != id || c.Issuer != issuer {
+		return Decision{Code: CodeBadDocument, Detail: "the stored credential does not match the id and issuer that were requested"}
 	}
 	nb, err1 := ids.Parse(c.NotBefore)
 	na, err2 := ids.Parse(c.NotAfter)

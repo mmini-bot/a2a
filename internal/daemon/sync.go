@@ -1100,7 +1100,7 @@ func (n *Node) makeReceipt(peerID, forID, stage, outcome, detail string) (json.R
 	rc := envelope.Receipt{For: forID, Stage: stage, Outcome: outcome, Detail: detail, At: ids.Now()}
 	plain, _ := json.Marshal(rc)
 	_, raw, err := n.makeEnvelope(peerID, envelope.KindReceipt, plain, "application/json",
-		envOpts{Deadline: time.Now().Add(24 * time.Hour)})
+		envOpts{Deadline: wallClock(time.Now().Add(24 * time.Hour))})
 	return raw, err
 }
 
@@ -1133,6 +1133,31 @@ func (n *Node) queueReceipt(peerID, forID string, raw json.RawMessage) bool {
 	o.SetState(n.initialState(peerID), "receipt")
 	err = n.st.PutOut(o)
 	if err != nil && !errors.Is(err, store.ErrNotDurable) && !errors.Is(err, store.ErrDuplicate) {
+		return false
+	}
+	n.wakePeer(peerID)
+	return true
+}
+
+// queueReceiptDurable is queueReceipt for a hub pickup. A row that is not
+// proven durable is not success: the caller must not acknowledge the hub copy
+// until a later attempt finds the receipt already stored.
+func (n *Node) queueReceiptDurable(peerID, forID string, raw json.RawMessage) bool {
+	e, err := envelope.Parse(raw)
+	if err != nil {
+		n.log.Error("receipt is not an envelope", "for", forID, "err", err.Error())
+		return false
+	}
+	dl, _ := ids.Parse(e.Deadline)
+	o := &store.OutRecord{MsgID: e.MsgID, Peer: peerID, Kind: envelope.KindReceipt, IsReceipt: true, ReceiptFor: forID,
+		PayloadHash: e.PayloadHash, ContentType: e.Payload.ContentType, ContentTypeKnown: true,
+		CreatedAt: e.CreatedAt, Deadline: wallClock(dl), Envelope: raw}
+	o.SetState(n.initialState(peerID), "receipt")
+	err = n.st.PutOut(o)
+	if errors.Is(err, store.ErrDuplicate) {
+		return true
+	}
+	if err != nil {
 		return false
 	}
 	n.wakePeer(peerID)

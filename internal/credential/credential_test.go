@@ -3,6 +3,8 @@ package credential
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -29,30 +31,30 @@ func TestIssueWindowRevokeAndScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ok := st.Check(c.ID, "node-b", "worker", []string{"dataset:notes"}, pub, now.Add(time.Minute))
+	ok := st.Check(c.ID, "node-a", "node-b", "worker", []string{"dataset:notes"}, pub, now.Add(time.Minute))
 	if !ok.Allow || ok.Code != CodeAllow || ok.VaultGrant {
 		t.Fatalf("allow = %+v", ok)
 	}
-	early := st.Check(c.ID, "node-b", "worker", []string{"dataset:notes"}, pub, now.Add(-time.Minute))
+	early := st.Check(c.ID, "node-a", "node-b", "worker", []string{"dataset:notes"}, pub, now.Add(-time.Minute))
 	if early.Allow || early.Code != CodeNotYet {
 		t.Fatalf("before the window: %+v", early)
 	}
-	late := st.Check(c.ID, "node-b", "worker", []string{"dataset:notes"}, pub, now.Add(DefaultLifetime+time.Minute))
+	late := st.Check(c.ID, "node-a", "node-b", "worker", []string{"dataset:notes"}, pub, now.Add(DefaultLifetime+time.Minute))
 	if late.Allow || late.Code != CodeExpired {
 		t.Fatalf("after the window: %+v", late)
 	}
-	wrong := st.Check(c.ID, "node-c", "worker", []string{"dataset:notes"}, pub, now.Add(time.Minute))
+	wrong := st.Check(c.ID, "node-a", "node-c", "worker", []string{"dataset:notes"}, pub, now.Add(time.Minute))
 	if wrong.Allow || wrong.Code != CodeWrongSubject {
 		t.Fatalf("wrong subject: %+v", wrong)
 	}
-	wide := st.Check(c.ID, "node-b", "worker", []string{"dataset:other"}, pub, now.Add(time.Minute))
+	wide := st.Check(c.ID, "node-a", "node-b", "worker", []string{"dataset:other"}, pub, now.Add(time.Minute))
 	if wide.Allow || wide.Code != CodeScopeDenied {
 		t.Fatalf("scope outside the credential: %+v", wide)
 	}
 	if err := st.Revoke(c.ID, now); err != nil {
 		t.Fatal(err)
 	}
-	rev := st.Check(c.ID, "node-b", "worker", []string{"dataset:notes"}, pub, now.Add(time.Minute))
+	rev := st.Check(c.ID, "node-a", "node-b", "worker", []string{"dataset:notes"}, pub, now.Add(time.Minute))
 	if rev.Allow || rev.Code != CodeRevoked {
 		t.Fatalf("revoked: %+v", rev)
 	}
@@ -107,9 +109,39 @@ func TestBadSignatureIsNotAllowed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := st.Check(c.ID, "node-b", "worker", []string{"message:read"}, other, now.Add(time.Second))
+	d := st.Check(c.ID, "node-a", "node-b", "worker", []string{"message:read"}, other, now.Add(time.Second))
 	if d.Allow || d.Code != CodeBadSignature {
 		t.Fatalf("other key: %+v", d)
+	}
+}
+
+func TestCheckBindsTheSignedIDAndFailsClosedWhenRevocationIsUnreadable(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	raw, err := Sign(&Credential{
+		Issuer: "node-a", SubjectNode: "node-b", SubjectAgent: "worker",
+		Scope: []string{"message:read"}, RosterSeq: 3,
+	}, priv, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := openStore(t)
+	if err := os.WriteFile(filepath.Join(st.dir, "other-id.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := st.Check("other-id", "node-a", "node-b", "worker", []string{"message:read"}, pub, now.Add(time.Second))
+	if d.Allow || d.Code != CodeBadDocument {
+		t.Fatalf("mismatched id: %+v", d)
+	}
+	prev := statRevocation
+	statRevocation = func(string) (os.FileInfo, error) { return nil, errors.New("stat failed") }
+	t.Cleanup(func() { statRevocation = prev })
+	d = st.Check("missing", "node-a", "node-b", "worker", []string{"message:read"}, pub, now)
+	if d.Allow || d.Code != CodeUnavailable {
+		t.Fatalf("unreadable revocation: %+v", d)
 	}
 }
 

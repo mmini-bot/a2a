@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -8,6 +9,10 @@ import (
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/store"
 )
+
+// errOutMoved tells UpdateOut to leave the row alone. A receipt may have
+// advanced it after the sweeper took its snapshot.
+var errOutMoved = errors.New("outbox row moved")
 
 // waitingForPeer is the operator-facing reason for WAITING_PATH. It names the
 // peer, the deadline, and the fact that this outbox is the only queue: while
@@ -31,11 +36,39 @@ func (n *Node) waitingForPeer(peer string, deadline time.Time) string {
 	return why
 }
 
-// markWaiting records WAITING_PATH and the operator-facing reason together.
-func (n *Node) markWaiting(id, why string) {
-	n.outboxWritten(id, "waiting for peer", n.st.UpdateOut(id, func(o *store.OutRecord) error {
+// updateOutIf persists fn when it returns nil. errOutMoved and a missing row
+// are not failures: the snapshot the caller held is no longer the row.
+func (n *Node) updateOutIf(id, what string, fn func(*store.OutRecord) error) bool {
+	err := n.st.UpdateOut(id, fn)
+	if errors.Is(err, errOutMoved) || errors.Is(err, store.ErrNotFound) {
+		return false
+	}
+	return n.outboxWritten(id, what, err)
+}
+
+// markWaiting records WAITING_PATH only while the row is still queued or
+// already waiting, and only while its wall deadline has not passed.
+func (n *Node) markWaiting(id, why string) bool {
+	return n.updateOutIf(id, "waiting for peer", func(o *store.OutRecord) error {
+		if o.State != envelope.Queued && o.State != envelope.WaitingPath {
+			return errOutMoved
+		}
+		if !wallClock(time.Now()).Before(wallClock(o.Deadline)) {
+			return errOutMoved
+		}
 		o.Reason = why
 		o.SetState(envelope.WaitingPath, why)
 		return nil
-	}))
+	})
+}
+
+// markQueued returns a WAITING_PATH row to QUEUED only if it is still waiting.
+func (n *Node) markQueued(id, why string) bool {
+	return n.updateOutIf(id, "path back", func(o *store.OutRecord) error {
+		if o.State != envelope.WaitingPath {
+			return errOutMoved
+		}
+		o.SetState(envelope.Queued, why)
+		return nil
+	})
 }

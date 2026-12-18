@@ -25,8 +25,12 @@ func (n *Node) startGoogleGateway(ctx context.Context) error {
 	if strings.TrimSpace(g.Listen) == "" {
 		return nil
 	}
-	if !agenttok.ValidAgent(g.Agent) {
-		return errConfig("google_a2a.agent is required and must be an agent name")
+	if !agenttok.ValidAgent(g.Agent) || isHostIdentity(g.Agent) {
+		return errConfig("google_a2a.agent must name an enrolled agent on this node, not the operator")
+	}
+	rn, ok := n.rosterNode(n.cfg.NodeID)
+	if !ok || rn == nil || !rn.HasAgent(g.Agent) {
+		return errConfig("google_a2a.agent is not an agent on this node in the current roster")
 	}
 	token, err := os.ReadFile(g.TokenFile)
 	if err != nil {
@@ -64,8 +68,8 @@ func validateOptionalConfig(cfg *config.Config) error {
 		}
 	}
 	if strings.TrimSpace(cfg.GoogleA2A.Listen) != "" {
-		if !agenttok.ValidAgent(cfg.GoogleA2A.Agent) {
-			return errors.New("google_a2a.listen requires google_a2a.agent, an agent name on this node")
+		if !agenttok.ValidAgent(cfg.GoogleA2A.Agent) || cfg.GoogleA2A.Agent == agenttok.OperatorAgent {
+			return errors.New("google_a2a.agent must name an enrolled agent on this node, not the operator")
 		}
 		if strings.TrimSpace(cfg.GoogleA2A.TokenFile) == "" {
 			return errors.New("google_a2a.listen requires google_a2a.token_file")
@@ -82,6 +86,9 @@ func (e *configError) Error() string { return e.msg }
 
 func (n *Node) gatewaySend(ctx context.Context, peer, text string) (string, string, error) {
 	agent := n.cfg.GoogleA2A.Agent
+	if isHostIdentity(agent) {
+		return "", "", errConfig("the gateway is not allowed to send as the operator")
+	}
 	scope := agenttok.Scope{Kind: agenttok.KindAgent, ID: n.cfg.NodeID + "/" + agent}
 	req := localapi.SendRequest{To: peer, Text: text, Kind: string(envelope.KindText), FromAgent: agent}
 	r, err := http.NewRequestWithContext(context.WithValue(ctx, principalKey{}, scope), http.MethodPost, "/local/v1/send", nil)

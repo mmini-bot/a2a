@@ -1,11 +1,13 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"time"
 
+	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/localapi"
 )
 
@@ -120,11 +122,17 @@ func runCredentialCheck(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	if *js {
-		return printJSON(stdout, resp)
+		if err := printJSON(stdout, resp); err != nil {
+			return err
+		}
+	} else {
+		fmt.Fprintf(stdout, "%v %v\n", resp["code"], resp["allow"])
+		if d, ok := resp["detail"].(string); ok && d != "" {
+			fmt.Fprintln(stderr, d)
+		}
 	}
-	fmt.Fprintf(stdout, "%v %v\n", resp["code"], resp["allow"])
-	if d, ok := resp["detail"].(string); ok && d != "" {
-		fmt.Fprintln(stderr, d)
+	if allowed, _ := resp["allow"].(bool); !allowed {
+		return withCode(ExitError, errors.New("credential check denied"))
 	}
 	return nil
 }
@@ -154,6 +162,8 @@ func runCredentialList(args []string, stdout, stderr io.Writer) error {
 		state := "live"
 		if row.Revoked {
 			state = "revoked"
+		} else if na, err := ids.Parse(row.NotAfter); err == nil && !time.Now().Before(na) {
+			state = "expired"
 		}
 		fmt.Fprintf(stdout, "%s %s %s/%s %s\n", state, row.ID, row.SubjectNode, row.SubjectAgent, strings.Join(row.Scope, ","))
 	}

@@ -90,4 +90,23 @@ func TestAgentCardAndSendMessage(t *testing.T) {
 	if errObj["code"] != float64(-32602) {
 		t.Fatalf("file part: %+v", filePart)
 	}
+	huge := `{"jsonrpc":"2.0","id":"4","method":"message/send","params":{"message":{"parts":[{"kind":"text","text":"` + strings.Repeat("x", 1<<20) + `"}],"metadata":{"peer":"node-b"}}}}`
+	req, err := http.NewRequest(http.MethodPost, base+"/", strings.NewReader(huge))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer gateway-token-value-0123456789")
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var big map[string]any
+	if err := json.NewDecoder(res.Body).Decode(&big); err != nil {
+		t.Fatal(err)
+	}
+	errObj, _ = big["error"].(map[string]any)
+	if errObj["code"] != float64(-32700) {
+		t.Fatalf("oversized body: %+v", big)
+	}
 }

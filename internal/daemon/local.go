@@ -459,14 +459,23 @@ func (n *Node) sendDecoded(r *http.Request, req localapi.SendRequest) (any, erro
 		return nil, rf.asAPI()
 	}
 	mode := n.Mode(to)
+	// --require-path fails before anything is written, including when relay is
+	// on. A declared gap is UNROUTABLE. A measured gap is NO_CURRENT_PATH.
+	// Neither deposits.
+	if req.RequirePath && (mode == pairmode.NoPathDeclared || mode == pairmode.NoPathMeasured) {
+		if mode == pairmode.NoPathDeclared {
+			n.audit(map[string]any{"side": "sender", "event": "unroutable", "peer": to, "kind": kind})
+			n.log.Warn("send refused: UNROUTABLE", "peer", to)
+			return nil, apiErr(localapi.CodeUnroutable, "no direct path between %s and %s: neither accepts inbound connections; "+
+				"this layer does not relay (SPEC 4, D1)", n.cfg.NodeID, to)
+		}
+		return nil, apiErr(localapi.CodeNoCurrentPath, "no current path to %s (measured); nothing queued", to)
+	}
 	if mode == pairmode.NoPathDeclared && !n.relayOn() {
 		n.audit(map[string]any{"side": "sender", "event": "unroutable", "peer": to, "kind": kind})
 		n.log.Warn("send refused: UNROUTABLE", "peer", to)
 		return nil, apiErr(localapi.CodeUnroutable, "no direct path between %s and %s: neither accepts inbound connections; "+
 			"this layer does not relay (SPEC 4, D1)", n.cfg.NodeID, to)
-	}
-	if mode == pairmode.NoPathMeasured && req.RequirePath {
-		return nil, apiErr(localapi.CodeNoCurrentPath, "no current path to %s (measured); nothing queued", to)
 	}
 	dls := req.DeadlineS
 	if dls == 0 {
@@ -560,7 +569,7 @@ func (n *Node) sendDecoded(r *http.Request, req localapi.SendRequest) (any, erro
 			return n.idemSendResult(existing, to, toAgent, kind, req.FromAgent, payloadHash, req.InReplyTo, req.CorrelationID, ct, hashes)
 		}
 	}
-	dl := time.Now().Add(time.Duration(dls) * time.Second)
+	dl := wallClock(time.Now().Add(time.Duration(dls) * time.Second))
 	e, raw, err := n.makeEnvelope(to, kind, []byte(req.Text), ct, envOpts{FromAgent: req.FromAgent, ToAgent: toAgent,
 		CorrelationID: req.CorrelationID, InReplyTo: req.InReplyTo, IdempotencyKey: req.IdempotencyKey,
 		Delegation: req.Delegation, Deadline: dl, Refs: refs})

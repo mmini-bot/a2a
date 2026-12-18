@@ -1,0 +1,213 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/hub"
+	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/store"
+)
+
+func TestRequirePathDoesNotQueueWhenRelayIsOn(t *testing.T) {
+	rs := newRosterSigner(t)
+	a := newReachNodeWith(t, "a", rs.pub, false)
+	b := newReachNodeWith(t, "b", rs.pub, false)
+	a.cfg.Relay = config.RelayConfig{Enabled: true, Hub: "h"}
+	rs.publish([]roster.Node{a.pub, b.pub}, a, b)
+	_, err := postSend(t, a, `{"to":"b","text":"x","require_path":true}`)
+	var le *localapi.Error
+	if !errors.As(err, &le) || le.Code != localapi.CodeUnroutable {
+		t.Fatalf("require-path with relay and no listener: %v", err)
+	}
+	if rows := a.st.ListOut(nil); len(rows) != 0 {
+		t.Fatalf("require-path queued %d row(s)", len(rows))
+	}
+}
+
+func TestBroadcastQueuesOneSignedEnvelopePerPeer(t *testing.T) {
+	pr := newSyncPair(t)
+	out, err := postSend(t, pr.a, `{"to":"*","broadcast":true,"text":"all hands"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := out.(*localapi.SendResponse)
+	if len(resp.Recipients) != 1 || resp.Recipients[0].Peer != "b" || resp.Recipients[0].MsgID == "" {
+		t.Fatalf("broadcast response %+v", resp)
+	}
+	rows := pr.a.st.ListOut(func(o *store.OutRecord) bool { return !o.IsReceipt })
+	if len(rows) != 1 || rows[0].Peer != "b" || len(rows[0].Envelope) == 0 {
+		t.Fatalf("outbox %+v", rows)
+	}
+	env, err := envelope.Parse(rows[0].Envelope)
+	if err != nil || env.To != "b" || env.From != "a" {
+		t.Fatalf("envelope %+v %v", env, err)
+	}
+}
+
+func TestHubPickupVerifiesBeforeDedupeAndQueuesTheReceipt(t *testing.T) {
+	pr := newSyncPair(t)
+	dl := wallClock(time.Now().Add(time.Hour))
+	e, raw, err := pr.a.makeEnvelope("b", envelope.KindText, []byte("via hub"), "text/plain; charset=utf-8", envOpts{Deadline: dl})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mb, err := hub.Open(filepath.Join(pr.b.dataDir, "state", "hub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr.b.hub = mb
+	pr.b.cfg.Relay = config.RelayConfig{Enabled: true, Hub: "b"}
+
+	parsed, err := envelope.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed.Sig = strings.Repeat("A", len(e.Sig))
+	forged, err := json.Marshal(parsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mb.Put(forged, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	pr.b.hubPull(context.Background())
+	if got := pr.b.st.ListIn(func(r *store.InRecord) bool { return r.MsgID == e.MsgID }); len(got) != 0 {
+		t.Fatalf("a forged hub envelope was stored: %+v", got[0].Answer)
+	}
+	left, err := mb.List("b", time.Now())
+	if err != nil || len(left) != 0 {
+		t.Fatalf("forged envelope still in the mailbox: %d %v", len(left), err)
+	}
+	if err := mb.Put(raw, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	pr.b.hubPull(context.Background())
+	got := pr.b.st.ListIn(func(r *store.InRecord) bool { return r.MsgID == e.MsgID })
+	if len(got) != 1 || got[0].Answer.Status != store.AnswerAccepted {
+		t.Fatalf("genuine envelope after the forgery: %+v", got)
+	}
+	receipts := pr.b.st.ListOut(func(o *store.OutRecord) bool { return o.IsReceipt && o.Peer == "a" && o.ReceiptFor == e.MsgID })
+	if len(receipts) != 1 || len(receipts[0].Envelope) == 0 {
+		t.Fatalf("acceptance receipt was not queued: %+v", receipts)
+	}
+}
+
+func TestDepositRetryDoesNotBlockOtherRecipients(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := wallClock(time.Now())
+	n := &Node{
+		cfg: &config.Config{NodeID: "a", Relay: config.RelayConfig{Enabled: true, Hub: "missing"}},
+		st:  st,
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	later := now.Add(time.Hour)
+	for i := 0; i < hubPassLimit; i++ {
+		id := "m-later-" + string(rune('a'+i))
+		row := &store.OutRecord{MsgID: id, Peer: "b", Kind: envelope.KindText, Deadline: now.Add(2 * time.Hour), HubNext: later, Envelope: []byte(`{}`)}
+		row.SetState(envelope.WaitingPath, "test")
+		if err := st.PutOut(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	due := &store.OutRecord{MsgID: "m-due", Peer: "c", Kind: envelope.KindText, Deadline: now.Add(2 * time.Hour), Envelope: []byte(`{"msg_id":"m-due","from":"a","to":"c","deadline":"2026-12-18T18:00:00Z","payload":{"ct":"eA"}}`)}
+	due.SetState(envelope.WaitingPath, "test")
+	if err := st.PutOut(due); err != nil {
+		t.Fatal(err)
+	}
+	n.hubDepositWaiting(context.Background())
+	got, _ := st.GetOut("m-due")
+	if got.HubNext.IsZero() {
+		t.Fatal("the due deposit was not attempted")
+	}
+	blocked, _ := st.GetOut("m-later-a")
+	if !blocked.HubNext.Equal(later) {
+		t.Fatalf("a backed-off row was retried early: %s", blocked.HubNext)
+	}
+}
+
+func TestMarkWaitingDoesNotOverwriteAnAcceptedRow(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := &store.OutRecord{MsgID: "m1", Peer: "b", Kind: envelope.KindText, Deadline: wallClock(time.Now().Add(time.Hour))}
+	row.SetState(envelope.Accepted, "receipt")
+	if err := st.PutOut(row); err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{st: st, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	if n.markWaiting("m1", "should not stick") {
+		t.Fatal("markWaiting rewrote a row that was no longer waiting")
+	}
+	got, _ := st.GetOut("m1")
+	if got.State != envelope.Accepted {
+		t.Fatalf("state %s", got.State)
+	}
+}
+
+func TestGatewayRejectsOperatorAndSendsAsAnEnrolledAgent(t *testing.T) {
+	rs := newRosterSigner(t)
+	a := newReachNode(t, "a", rs.pub)
+	b := newReachNode(t, "b", rs.pub)
+	na := withListen(a.pub, "https://"+a.listen)
+	na.Agents = []string{"bridge"}
+	rs.publish([]roster.Node{na, withListen(b.pub, "https://"+b.listen)}, a, b)
+	tokenPath := filepath.Join(t.TempDir(), "gw.token")
+	if err := os.WriteFile(tokenPath, []byte("gateway-token-value-0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.cfg.GoogleA2A = config.GoogleA2AConfig{Listen: "127.0.0.1:0", Agent: "operator", TokenFile: tokenPath}
+	if err := a.startGoogleGateway(context.Background()); err == nil {
+		t.Fatal("gateway started as the operator")
+	}
+	a.cfg.GoogleA2A.Agent = "bridge"
+	if err := a.startGoogleGateway(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if a.gw != nil {
+			a.gw.Close()
+		}
+	})
+	body := `{"jsonrpc":"2.0","id":"1","method":"message/send","params":{"message":{"parts":[{"kind":"text","text":"from the gateway"}],"metadata":{"peer":"b"}}}}`
+	req, err := http.NewRequest(http.MethodPost, "http://"+a.gw.Addr+"/", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer gateway-token-value-0123456789")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var resp map[string]any
+	if err := json.NewDecoder(res.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	result, _ := resp["result"].(map[string]any)
+	task, _ := result["task"].(map[string]any)
+	id, _ := task["id"].(string)
+	if id == "" {
+		t.Fatalf("gateway send: %+v", resp)
+	}
+	row, ok := a.st.GetOut(id)
+	if !ok || row.Peer != "b" || row.FromAgent != "bridge" {
+		t.Fatalf("outbox %+v ok=%v", row, ok)
+	}
+}

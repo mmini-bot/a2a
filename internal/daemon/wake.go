@@ -44,6 +44,17 @@ func wallAhead(prev, now time.Time) time.Duration {
 // does not equal its wall-only form.
 func hasMonotonic(t time.Time) bool { return t != t.Round(0) }
 
+// wallClock strips the monotonic reading. Deadlines are wall times: after a
+// machine sleep the monotonic clock has not reached a wall deadline that has
+// already passed, and a comparison that keeps the monotonic reading would
+// retry an expired message.
+func wallClock(t time.Time) time.Time {
+	if t.IsZero() {
+		return t
+	}
+	return t.Round(0).UTC()
+}
+
 // noteSweeper records one sweeper tick. A wake clears backoff and makes
 // unexpired queued and waiting messages due immediately. IN_FLIGHT rows are
 // left alone: a restart is what returns those to QUEUED, and this process
@@ -80,8 +91,9 @@ func (n *Node) retryUnexpiredAfterWake(now time.Time) {
 	}
 	n.mu.Unlock()
 	if n.st != nil {
+		w := wallClock(now)
 		for _, o := range n.st.ListOut(func(o *store.OutRecord) bool {
-			return now.Before(o.Deadline) && (o.State == envelope.Queued || o.State == envelope.WaitingPath)
+			return w.Before(wallClock(o.Deadline)) && (o.State == envelope.Queued || o.State == envelope.WaitingPath)
 		}) {
 			n.outboxWritten(o.MsgID, "wake from sleep", n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
 				if r.State == envelope.Queued || r.State == envelope.WaitingPath {

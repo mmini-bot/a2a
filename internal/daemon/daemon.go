@@ -1062,8 +1062,8 @@ func (n *Node) sweeper(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		now := time.Now()
-		if n.noteSweeper(now) {
+		now := wallClock(time.Now())
+		if n.noteSweeper(time.Now()) {
 			n.hubLast = now
 			n.hubExchange(ctx)
 		} else if n.relayOn() && (n.hubLast.IsZero() || now.Sub(n.hubLast) >= 30*time.Second) {
@@ -1072,24 +1072,42 @@ func (n *Node) sweeper(ctx context.Context) {
 		}
 		for _, o := range n.st.ListOut(func(o *store.OutRecord) bool { return !o.State.Final() }) {
 			id := o.MsgID
+			expired := now.After(wallClock(o.Deadline))
 			switch {
-			case now.After(o.Deadline) && o.State.Undelivered():
-				n.setOut(id, envelope.FailedUndelivered, "deadline passed, never accepted")
-				n.log.Error("message failed undelivered", "msg_id", id, "peer", o.Peer)
-			case now.After(o.Deadline) && (o.State == envelope.Accepted || o.State == envelope.BlobWaiting) && !o.IsReceipt:
-				n.setOut(id, envelope.Unprocessed, "deadline passed with no processed receipt")
-				n.log.Warn("message unprocessed at deadline", "msg_id", id, "peer", o.Peer)
+			case expired && o.State.Undelivered():
+				if n.updateOutIf(id, "deadline", func(r *store.OutRecord) error {
+					if !wallClock(time.Now()).After(wallClock(r.Deadline)) || !r.State.Undelivered() {
+						return errOutMoved
+					}
+					r.SetState(envelope.FailedUndelivered, "deadline passed, never accepted")
+					return nil
+				}) {
+					n.log.Error("message failed undelivered", "msg_id", id, "peer", o.Peer)
+				}
+			case expired && (o.State == envelope.Accepted || o.State == envelope.BlobWaiting) && !o.IsReceipt:
+				if n.updateOutIf(id, "deadline", func(r *store.OutRecord) error {
+					if !wallClock(time.Now()).After(wallClock(r.Deadline)) ||
+						(r.State != envelope.Accepted && r.State != envelope.BlobWaiting) || r.IsReceipt {
+						return errOutMoved
+					}
+					r.SetState(envelope.Unprocessed, "deadline passed with no processed receipt")
+					return nil
+				}) {
+					n.log.Warn("message unprocessed at deadline", "msg_id", id, "peer", o.Peer)
+				}
 			case o.State == envelope.Queued || o.State == envelope.WaitingPath:
 				m := n.Mode(o.Peer)
 				waiting := m == pairmode.NoPathMeasured || (n.relayOn() && m == pairmode.NoPathDeclared)
 				switch {
 				case waiting && o.State != envelope.WaitingPath:
 					why := n.waitingForPeer(o.Peer, o.Deadline)
-					n.markWaiting(id, why)
-					n.log.Warn("waiting for the peer to come online", "msg_id", id, "peer", o.Peer, "reason", why, "deadline", ids.Format(o.Deadline))
+					if n.markWaiting(id, why) {
+						n.log.Warn("waiting for the peer to come online", "msg_id", id, "peer", o.Peer, "reason", why, "deadline", ids.Format(o.Deadline))
+					}
 				case o.State == envelope.WaitingPath && !waiting:
-					n.setOut(id, envelope.Queued, "path is back: "+string(m))
-					n.wakePeer(o.Peer)
+					if n.markQueued(id, "path is back: "+string(m)) {
+						n.wakePeer(o.Peer)
+					}
 				case waiting && o.State == envelope.WaitingPath && o.Reason == "":
 					n.markWaiting(id, n.waitingForPeer(o.Peer, o.Deadline))
 				}

@@ -30,7 +30,7 @@ func TestPutReturnsTheSameCiphertextBytes(t *testing.T) {
 	if err := m.Put(raw, now); err != nil {
 		t.Fatal("a repeat of the same bytes should be idempotent:", err)
 	}
-	got, err := m.List("node-b")
+	got, err := m.List("node-b", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestPutReturnsTheSameCiphertextBytes(t *testing.T) {
 	if bytes.Contains(got[0], []byte("plaintext")) || bytes.Contains(got[0], []byte("secret-payload")) {
 		t.Fatal("the mailbox introduced plaintext that was not in the deposit")
 	}
-	other, err := m.List("node-a")
+	other, err := m.List("node-a", now)
 	if err != nil || len(other) != 0 {
 		t.Fatalf("a fetch by the sender saw %d envelopes", len(other))
 	}
@@ -60,14 +60,14 @@ func TestAckDoesNotDeleteAnotherRecipientsMail(t *testing.T) {
 	if err := m.Ack("node-a", []string{"m-2"}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := m.List("node-b")
+	got, err := m.List("node-b", now)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("ack by the wrong node removed the envelope: %v len %d", err, len(got))
 	}
 	if err := m.Ack("node-b", []string{"m-2"}); err != nil {
 		t.Fatal(err)
 	}
-	got, err = m.List("node-b")
+	got, err = m.List("node-b", now)
 	if err != nil || len(got) != 0 {
 		t.Fatalf("recipient ack left %d envelopes (%v)", len(got), err)
 	}
@@ -116,9 +116,40 @@ func TestSweepDropsExpiredDeposits(t *testing.T) {
 	if err != nil || n != 1 {
 		t.Fatalf("sweep removed %d (%v)", n, err)
 	}
-	got, err := m.List("node-b")
+	got, err := m.List("node-b", now.Add(2*time.Minute))
 	if err != nil || len(got) != 0 {
 		t.Fatalf("expired deposit still listed: %d %v", len(got), err)
+	}
+}
+
+func TestPutKeepsWhitespaceAndMarkupBytes(t *testing.T) {
+	m := openBox(t)
+	now := time.Now().UTC()
+	dl := now.Add(time.Hour).Format(time.RFC3339Nano)
+	raw := json.RawMessage("{\n  \"msg_id\": \"m-ws\", \"from\": \"node-a\", \"to\": \"node-b\", \"deadline\": \"" + dl + "\",\n  \"payload\": {\"ct\": \"abc<&>\"}\n}\n")
+	if err := m.Put(raw, now); err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.List("node-b", now)
+	if err != nil || len(got) != 1 || !bytes.Equal(got[0], raw) {
+		t.Fatalf("stored bytes changed: %s (%v)", got, err)
+	}
+}
+
+func TestSameMessageIDFromTwoSenders(t *testing.T) {
+	m := openBox(t)
+	now := time.Now().UTC()
+	a := sealed(t, "m-same", "node-a", "node-c", "Y2lwaGVyLWE", now.Add(time.Hour))
+	b := sealed(t, "m-same", "node-b", "node-c", "Y2lwaGVyLWI", now.Add(time.Hour))
+	if err := m.Put(a, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Put(b, now); err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.List("node-c", now)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("two senders, one id: %d %v", len(got), err)
 	}
 }
 

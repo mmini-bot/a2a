@@ -11,6 +11,31 @@ import (
 	"github.com/mmini-bot/a2a/internal/store"
 )
 
+func TestWallClockStripsMonotonicAndWakeSkipsAWallExpiredRow(t *testing.T) {
+	now := time.Now()
+	if hasMonotonic(now) && hasMonotonic(wallClock(now)) {
+		t.Fatal("wallClock kept a monotonic reading")
+	}
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := &store.OutRecord{
+		MsgID: "m-exp", Peer: "b", Kind: envelope.KindText,
+		Deadline: wallClock(now.Add(-time.Minute)), NextAttempt: now.Add(time.Hour),
+	}
+	row.SetState(envelope.Queued, "test")
+	if err := st.PutOut(row); err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{st: st, log: slog.New(slog.NewTextHandler(io.Discard, nil)), peers: map[string]*peer{}}
+	n.retryUnexpiredAfterWake(now)
+	got, _ := st.GetOut("m-exp")
+	if got.NextAttempt.IsZero() {
+		t.Fatal("a wall-expired message was retried after wake")
+	}
+}
+
 func TestWallAheadIgnoresARunningClock(t *testing.T) {
 	prev := time.Unix(1_700_000_000, 0)
 	if gap := wallAhead(prev, prev.Add(time.Second)); gap != 0 {

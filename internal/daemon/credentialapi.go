@@ -89,7 +89,7 @@ func (n *Node) apiCredentialCheck(r *http.Request) (any, error) {
 	if !ok {
 		return nil, apiErr(localapi.CodeInternal, "this node has no signing key")
 	}
-	d := n.creds.Check(req.ID, req.SubjectNode, req.SubjectAgent, req.Scope, pub, time.Now())
+	d := n.creds.Check(req.ID, n.cfg.NodeID, req.SubjectNode, req.SubjectAgent, req.Scope, pub, time.Now())
 	d.VaultGrant = false
 	return d, nil
 }
