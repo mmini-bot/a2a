@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-18
+
+### Added
+
+- Slice 2 access control: access request payloads, a holder policy file and
+  policy engine, escalation to a human, `a2a approve`, and grants that can be
+  redeemed.
+- Signed vault export tickets issued on redeem, and the `a2a-vaultpickup`
+  server and pinned-TLS client for slice 2 data delivery.
+- `a2a access revoke --grant <id>` so a holder can revoke a grant locally.
+- `install.sh` and a release workflow that publishes prebuilt binaries for six
+  platforms, each with a sha256 file. Release binaries embed the commit and
+  tag version.
+- Windows attachment support, refusing reparse points.
+- Community health files: code of conduct, this changelog, issue templates,
+  a pull request template, and Dependabot.
+- A govulncheck job in CI.
+- MCP tool annotations on all seven tools.
+
+### Changed
+
+- `golang.org/x/crypto` v0.62.0 and `golang.org/x/sys` v0.51.0. The minimum Go
+  version is 1.26; CI builds with Go 1.27.5.
+- `send` requires a named sender (`--from-agent` or a bearer) and refuses text
+  over 8 KiB unless `--allow-long-text` is set.
+- `doctor` checks Windows firewall coverage for the listener port.
+
+### Security
+
+- Vault pickup verifies `current.json` against pinned roster keys, binds the
+  ticket key id to the holder key fingerprint, binds the requester proof to
+  `holder_sig`, and enforces the grant `not_before` time and revocation marker.
+- Vault pickup transport, audit logging, atomic ledger writes, and installer
+  checksum verification were hardened.
+- Inbound `msg_id` values must be UUIDv7.
+
+### Fixed
+
+- Pair mode treats only dial errors as a dial failure.
+- CI flakes in the daemon selftest and sync tests.
+
 ## 0.1.0
 
 First release of A2A, a self-hosted message transport for independent agents.
