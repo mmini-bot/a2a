@@ -222,11 +222,19 @@ func (n *Node) vaultUnavailable() string {
 	if base == "" || strings.TrimSpace(v.Aud) == "" {
 		return "vault_not_configured"
 	}
+	if !strings.HasPrefix(base, "https://") {
+		return "vault_url_not_https"
+	}
+	tr, why := vaultHealthTransport(v.Pin)
+	if why != "" {
+		return why
+	}
 	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(base, "/")+"/health", nil)
 	if err != nil {
 		return "vault_health_request_invalid"
 	}
-	client := &http.Client{Timeout: 2 * time.Second, Transport: vaultHealthTransport(v.Pin)}
+	client := &http.Client{Timeout: 2 * time.Second, Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "vault_unreachable"
@@ -241,16 +249,15 @@ func (n *Node) vaultUnavailable() string {
 // vaultHealthTransport uses the system trust store unless the operator pinned a
 // private vault certificate SPKI. A configured pin is fail-closed: a certificate
 // for another key fails during the health check and the grant is not spent.
-func vaultHealthTransport(pin string) *http.Transport {
-	pin = strings.TrimPrefix(strings.TrimSpace(pin), "sha256:")
+func vaultHealthTransport(pin string) (*http.Transport, string) {
+	pin = strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(pin), "sha256:"), "SHA256:")
 	tr := &http.Transport{}
 	if pin == "" {
-		return tr
+		return tr, ""
 	}
 	want, err := hex.DecodeString(pin)
 	if err != nil || len(want) != sha256.Size {
-		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true}
-		return tr
+		return nil, "vault_pin_invalid"
 	}
 	tr.TLSClientConfig = &tls.Config{
 		MinVersion: tls.VersionTLS13, InsecureSkipVerify: true,
@@ -269,7 +276,7 @@ func vaultHealthTransport(pin string) *http.Transport {
 			return nil
 		},
 	}
-	return tr
+	return tr, ""
 }
 
 // buildExportTicket creates and signs the short-lived ticket for a valid grant.

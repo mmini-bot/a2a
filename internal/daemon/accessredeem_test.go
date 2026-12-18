@@ -2,6 +2,9 @@ package daemon
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -19,7 +22,7 @@ import (
 // withHealthyVault configures b to use a local test vault whose /health is 200.
 func withHealthyVault(t *testing.T, b *wireNode) {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/health" {
 			w.WriteHeader(http.StatusOK)
 			return
@@ -27,7 +30,12 @@ func withHealthyVault(t *testing.T, b *wireNode) {
 		http.NotFound(w, r)
 	}))
 	t.Cleanup(srv.Close)
-	b.cfg.Vault = config.VaultConfig{URL: srv.URL, Aud: "vault-test"}
+	spki, err := x509.MarshalPKIXPublicKey(srv.Certificate().PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(spki)
+	b.cfg.Vault = config.VaultConfig{URL: srv.URL, Aud: "vault-test", Pin: "sha256:" + hex.EncodeToString(sum[:])}
 }
 
 // redeemFor builds the access.redeem a requester sends after being granted.

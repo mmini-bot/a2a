@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/mmini-bot/a2a/internal/fsutil"
 )
 
 // Grants are the holder's record that an authorisation was spent. One file per
@@ -67,34 +69,17 @@ func (s *Store) RedeemGrant(r Redemption) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(s.grantsDir(), 0o700); err != nil {
-		return err
-	}
 	body, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if errors.Is(err, fs.ErrExist) {
-		return ErrAlreadyRedeemed
-	}
-	if err != nil {
-		return err
-	}
-	// Write and flush before closing. A redemption that is not on disk before the
-	// data is handed over is one a crash can lose, which would spend the grant twice.
-	if _, err := f.Write(body); err != nil {
-		f.Close()
-		os.Remove(path)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		os.Remove(path)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(path)
+	// CreateFileExclusive writes a synced temp file and links it into place, then
+	// syncs the directory. A crash never exposes a partial redemption record, and
+	// the link is the single-winner O_EXCL commit point.
+	if _, err := fsutil.CreateFileExclusive(path, body, 0o600); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return ErrAlreadyRedeemed
+		}
 		return err
 	}
 	return nil

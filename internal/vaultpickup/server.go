@@ -312,10 +312,13 @@ func (s *Server) handlePickup(w http.ResponseWriter, r *http.Request) {
 	}
 	sum := sha256.Sum256(data)
 	digest := "sha256:" + hex.EncodeToString(sum[:])
+	// Deliberately no content-derived digest in the audit log: for a low-entropy
+	// secret its hash would be an offline guessing oracle. The digest travels
+	// only in the authenticated response headers.
 	s.audit(map[string]any{
 		"event": "vault_pickup_served", "outcome": "served", "export_id": t.ExportID,
 		"request_id": t.RequestID, "grant_id": t.GrantID, "holder": t.Holder,
-		"requester": t.Requester.Node, "dataset": t.Dataset, "size": len(data), "sha256": digest,
+		"requester": t.Requester.Node, "dataset": t.Dataset, "size": len(data),
 	})
 	w.Header().Set("Content-Type", t.ContentType)
 	w.Header().Set("X-A2A-Export-Id", t.ExportID)

@@ -68,22 +68,36 @@ download_release() {
   echo "downloading $url"
   if command -v curl >/dev/null 2>&1; then
     curl -fL --retry 3 --connect-timeout 15 -o "$TMPDIR_INSTALL/$asset" "$url" || return 1
-    if curl -fsSL --max-time 15 -o "$TMPDIR_INSTALL/$asset.sha256" "$url.sha256" 2>/dev/null; then
-      expected="$(awk '{print $1}' "$TMPDIR_INSTALL/$asset.sha256")"
-      if command -v sha256sum >/dev/null 2>&1; then
-        actual="$(sha256sum "$TMPDIR_INSTALL/$asset" | awk '{print $1}')"
-      else
-        actual="$(shasum -a 256 "$TMPDIR_INSTALL/$asset" | awk '{print $1}')"
-      fi
-      if [ -n "$expected" ] && [ "$expected" != "$actual" ]; then
-        echo "install.sh: sha256 mismatch for $asset" >&2
-        return 1
-      fi
-    fi
+    curl -fsSL --max-time 15 -o "$TMPDIR_INSTALL/$asset.sha256" "$url.sha256" || {
+      echo "install.sh: checksum file missing for $asset; refusing unverified install" >&2
+      CHECKSUM_FATAL=1
+      return 1
+    }
   elif command -v wget >/dev/null 2>&1; then
     wget -q -O "$TMPDIR_INSTALL/$asset" "$url" || return 1
+    wget -q -O "$TMPDIR_INSTALL/$asset.sha256" "$url.sha256" || {
+      echo "install.sh: checksum file missing for $asset; refusing unverified install" >&2
+      CHECKSUM_FATAL=1
+      return 1
+    }
   else
     echo "install.sh: curl or wget is required for a release download" >&2
+    return 1
+  fi
+  expected="$(awk '{print $1}' "$TMPDIR_INSTALL/$asset.sha256")"
+  if [ -z "$expected" ]; then
+    echo "install.sh: empty checksum for $asset; refusing unverified install" >&2
+    CHECKSUM_FATAL=1
+    return 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$TMPDIR_INSTALL/$asset" | awk '{print $1}')"
+  else
+    actual="$(shasum -a 256 "$TMPDIR_INSTALL/$asset" | awk '{print $1}')"
+  fi
+  if [ "$expected" != "$actual" ]; then
+    echo "install.sh: sha256 mismatch for $asset" >&2
+    CHECKSUM_FATAL=1
     return 1
   fi
   install_file "$TMPDIR_INSTALL/$asset"
@@ -93,8 +107,13 @@ build_source() {
   dir="$SOURCE_DIR"
   if [ -z "$dir" ]; then
     dir="$TMPDIR_INSTALL/src"
-    echo "no source directory given; cloning main from GitHub"
-    git clone --depth 1 https://github.com/mmini-bot/a2a.git "$dir"
+    if [ "$VERSION" = latest ]; then
+      echo "no source directory given; cloning main from GitHub"
+      git clone --depth 1 https://github.com/mmini-bot/a2a.git "$dir"
+    else
+      echo "no source directory given; cloning tag $VERSION from GitHub"
+      git clone --depth 1 --branch "$VERSION" https://github.com/mmini-bot/a2a.git "$dir"
+    fi
   fi
   if ! command -v go >/dev/null 2>&1; then
     echo "install.sh: release asset unavailable and Go is not installed" >&2
@@ -115,7 +134,11 @@ if [ -n "$FROM_SOURCE" ]; then
   exit 0
 fi
 
+CHECKSUM_FATAL=0
 if ! download_release; then
+  if [ "$CHECKSUM_FATAL" = 1 ]; then
+    exit 1
+  fi
   if command -v go >/dev/null 2>&1; then
     echo "install.sh: release asset not found; falling back to a source build" >&2
     build_source

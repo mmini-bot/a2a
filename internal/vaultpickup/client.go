@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,6 +47,10 @@ type Client struct {
 // hex SHA-256 of the vault certificate's SubjectPublicKeyInfo (the same value is
 // normally rendered as "sha256:<hex>").
 func NewClient(baseURL, requesterNode string, key ed25519.PrivateKey, pinSPKI string, timeout time.Duration) (*Client, error) {
+	u, err := url.Parse(strings.TrimRight(baseURL, "/"))
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return nil, errors.New("vaultpickup: base URL must be an https:// URL with a host")
+	}
 	pin, err := parsePin(pinSPKI)
 	if err != nil {
 		return nil, err
@@ -81,7 +86,7 @@ func NewClient(baseURL, requesterNode string, key ed25519.PrivateKey, pinSPKI st
 	}
 	return &Client{
 		BaseURL: strings.TrimRight(baseURL, "/"), RequesterNode: requesterNode,
-		Key: key, HTTP: &http.Client{Transport: tr, Timeout: timeout},
+		Key: key, HTTP: &http.Client{Transport: tr, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}, nil
 }
 
