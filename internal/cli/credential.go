@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mmini-bot/a2a/internal/credential"
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/localapi"
 )
@@ -56,6 +57,9 @@ func runCredentialIssue(args []string, stdout, stderr io.Writer) error {
 	secs := int64(*ttl / time.Second)
 	if *ttl%time.Second != 0 {
 		return usageErr("--ttl must be a whole number of seconds")
+	}
+	if _, err := credential.TTL(secs); err != nil {
+		return usageErr("--ttl must be a whole number of seconds from 1s to 168h")
 	}
 	req.TTLSeconds = secs
 	c, err := clientWithToken(*dd, *tokenFile)

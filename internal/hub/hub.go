@@ -153,14 +153,29 @@ func (m *Mailbox) Put(raw json.RawMessage, now time.Time) error {
 		return err
 	}
 	path := m.file(meta.From, meta.To, meta.MsgID)
-	if prev, err := os.ReadFile(path); err == nil {
-		old, ok := decodeRecord(prev)
-		if ok && bytes.Equal(old.Envelope, raw) {
-			m.remember(old)
-			_, err = fsutil.SyncDir(m.dir)
-			return err
+	// The index is checked before the file. A different envelope already
+	// remembered for this key is a conflict, even when the file cannot be
+	// read: falling through would replace the bytes on disk and then leave
+	// the old bytes in the index.
+	if old, ok := m.lookup(meta.From, meta.To, meta.MsgID); ok {
+		if !bytes.Equal(old.Envelope, raw) {
+			return ErrConflict
 		}
-		return ErrConflict
+		_, err = fsutil.SyncDir(m.dir)
+		return err
+	}
+	prev, rerr := os.ReadFile(path)
+	if rerr != nil && !os.IsNotExist(rerr) {
+		return rerr
+	}
+	if rerr == nil {
+		old, ok := decodeRecord(prev)
+		if !ok || !bytes.Equal(old.Envelope, raw) {
+			return ErrConflict
+		}
+		m.remember(old)
+		_, err = fsutil.SyncDir(m.dir)
+		return err
 	}
 	n, bytesUsed := 0, 0
 	for _, r := range m.recs {
@@ -181,15 +196,18 @@ func (m *Mailbox) Put(raw json.RawMessage, now time.Time) error {
 	if err != nil {
 		return err
 	}
+	// WriteFileAtomic already syncs the directory. An error after the rename
+	// leaves the new file in place, so the index is dropped and the next call
+	// reads the directory again instead of missing that file.
 	if _, err = fsutil.WriteFileAtomic(path, body, 0o600); err != nil {
+		m.dropIndex()
 		return err
 	}
 	m.remember(record{
 		Envelope: append([]byte(nil), raw...), From: meta.From, To: meta.To, MsgID: meta.MsgID,
 		Deadline: meta.Deadline, DepositedAt: now.UTC(),
 	})
-	_, err = fsutil.SyncDir(m.dir)
-	return err
+	return nil
 }
 
 // List returns unexpired envelope bytes for recipient, oldest deposit first.
@@ -249,15 +267,14 @@ func (m *Mailbox) Ack(recipient string, refs []Ref) error {
 			if err := os.Remove(m.file(r.From, r.To, r.MsgID)); err != nil && !os.IsNotExist(err) {
 				// The in-place filter already rewrote the index. Drop it so
 				// the next call reloads from disk.
-				m.loaded = false
-				m.recs = nil
+				m.dropIndex()
 				return err
 			}
 			continue
 		}
 		kept = append(kept, r)
 	}
-	m.recs = kept
+	m.recs = clearTail(kept)
 	if _, err := fsutil.SyncDir(m.dir); err != nil {
 		return err
 	}
@@ -277,8 +294,7 @@ func (m *Mailbox) Sweep(now time.Time) (int, error) {
 	for _, r := range m.recs {
 		if now.After(r.Deadline) || now.Sub(r.DepositedAt) > MaxRetain {
 			if err := os.Remove(m.file(r.From, r.To, r.MsgID)); err != nil && !os.IsNotExist(err) {
-				m.loaded = false
-				m.recs = nil
+				m.dropIndex()
 				return n, err
 			}
 			n++
@@ -286,7 +302,7 @@ func (m *Mailbox) Sweep(now time.Time) (int, error) {
 		}
 		kept = append(kept, r)
 	}
-	m.recs = kept
+	m.recs = clearTail(kept)
 	if n > 0 {
 		if _, err := fsutil.SyncDir(m.dir); err != nil {
 			return n, err
@@ -313,14 +329,39 @@ func (m *Mailbox) ensure() error {
 	return nil
 }
 
-func (m *Mailbox) remember(r record) {
+func (m *Mailbox) lookup(from, to, id string) (record, bool) {
 	for _, old := range m.recs {
-		if old.From == r.From && old.To == r.To && old.MsgID == r.MsgID {
-			return
+		if old.From == from && old.To == to && old.MsgID == id {
+			return old, true
 		}
+	}
+	return record{}, false
+}
+
+func (m *Mailbox) remember(r record) {
+	if _, ok := m.lookup(r.From, r.To, r.MsgID); ok {
+		return
 	}
 	m.recs = append(m.recs, r)
 	sortByDeposit(m.recs)
+}
+
+func (m *Mailbox) dropIndex() {
+	for i := range m.recs {
+		m.recs[i] = record{}
+	}
+	m.recs = nil
+	m.loaded = false
+}
+
+// clearTail drops envelope bytes left in the backing array after an in-place
+// filter. The shortened slice would otherwise keep removed records alive.
+func clearTail(s []record) []record {
+	tail := s[len(s):cap(s)]
+	for i := range tail {
+		tail[i] = record{}
+	}
+	return s
 }
 
 func (m *Mailbox) readDisk() ([]record, error) {

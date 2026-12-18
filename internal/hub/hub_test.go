@@ -3,9 +3,13 @@ package hub
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mmini-bot/a2a/internal/fsutil"
 )
 
 func sealed(t *testing.T, id, from, to, ct string, deadline time.Time) json.RawMessage {
@@ -174,7 +178,11 @@ func TestSameMessageIDFromTwoSenders(t *testing.T) {
 }
 
 func TestConflictOnDifferentBytes(t *testing.T) {
-	m := openBox(t)
+	dir := t.TempDir()
+	m, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now().UTC()
 	a := sealed(t, "m-7", "node-a", "node-b", "Y2lwaGVyLWE", now.Add(time.Hour))
 	b := sealed(t, "m-7", "node-a", "node-b", "Y2lwaGVyLWI", now.Add(time.Hour))
@@ -183,6 +191,69 @@ func TestConflictOnDifferentBytes(t *testing.T) {
 	}
 	if err := m.Put(b, now); err != ErrConflict {
 		t.Fatalf("different bytes under one id: %v", err)
+	}
+	again, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := again.List("node-b", now)
+	if err != nil || len(got) != 1 || !bytes.Equal(got[0], a) {
+		t.Fatalf("conflict replaced the stored envelope: %s %v", got, err)
+	}
+}
+
+func TestPutDoesNotReplaceAnUnreadableFile(t *testing.T) {
+	m := openBox(t)
+	now := time.Now().UTC()
+	a := sealed(t, "m-unread", "node-a", "node-b", "Y2lwaGVyLWE", now.Add(time.Hour))
+	b := sealed(t, "m-unread", "node-a", "node-b", "Y2lwaGVyLWI", now.Add(time.Hour))
+	if err := m.Put(a, now); err != nil {
+		t.Fatal(err)
+	}
+	path := m.file("node-a", "node-b", "m-unread")
+	// The index is empty on purpose, so Put has to read the file. A directory
+	// at that path is not "missing": ReadFile fails, and the deposit must stop.
+	m.recs = nil
+	m.loaded = true
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err := m.Put(b, now)
+	if err == nil || errors.Is(err, ErrConflict) || errors.Is(err, ErrFull) {
+		t.Fatalf("unreadable path was treated as a free slot: %v", err)
+	}
+	info, statErr := os.Stat(path)
+	if statErr != nil || !info.IsDir() {
+		t.Fatalf("Put replaced the unreadable path: %v", statErr)
+	}
+}
+
+func TestPutSyncFailureStaysVisible(t *testing.T) {
+	m := openBox(t)
+	now := time.Now().UTC()
+	a := sealed(t, "m-sync", "node-a", "node-b", "Y2lwaGVyLWE", now.Add(time.Hour))
+	b := sealed(t, "m-sync", "node-a", "node-b", "Y2lwaGVyLWI", now.Add(time.Hour))
+	restore := fsutil.InjectDirSyncFailure(m.dir, errors.New("sync failed"))
+	err := m.Put(a, now)
+	restore()
+	if fsutil.PlatformDurability() != fsutil.DurabilityFull {
+		t.Skip("this platform does not fail a directory sync")
+	}
+	if err == nil {
+		t.Fatal("injected directory sync failure did not fail Put")
+	}
+	got, listErr := m.List("node-b", now)
+	if listErr != nil || len(got) != 1 || !bytes.Equal(got[0], a) {
+		t.Fatalf("deposit that landed was missing from the index: %s %v", got, listErr)
+	}
+	if err := m.Put(b, now); err != ErrConflict {
+		t.Fatalf("a later different deposit replaced the landed file: %v", err)
+	}
+	if err := m.Put(a, now); err != nil {
+		t.Fatalf("identical retry after the sync recovered: %v", err)
 	}
 }
 

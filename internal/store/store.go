@@ -495,12 +495,22 @@ func encodeRecord(v any) ([]byte, error) {
 	return append(b, '\n'), nil
 }
 
-// ProveOutboxDurable syncs the outbox directory. A receipt whose file was
-// renamed into place but whose directory sync failed stays unproven until this
-// succeeds, and the hub must not acknowledge that receipt before then.
-func (s *Store) ProveOutboxDurable() error {
+// ConfirmOutboxDurable checks that id is an outbox row whose envelope bytes
+// are raw and whose file is still in the outbox directory, then syncs that
+// directory. The check and the sync share the store lock. A mismatch, a
+// missing file, or a failed sync means the hub copy must not be acknowledged.
+func (s *Store) ConfirmOutboxDurable(id string, raw []byte) error {
 	if s.readOnly {
 		return ErrNotDurable
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.out[id]
+	if !ok || !bytes.Equal(r.Envelope, raw) {
+		return ErrNotFound
+	}
+	if _, err := os.Stat(s.outPath(id)); err != nil {
+		return fmt.Errorf("%w: %w", ErrNotDurable, err)
 	}
 	if _, err := fsutil.SyncDir(filepath.Join(s.dir, "outbox")); err != nil {
 		return fmt.Errorf("%w: %w", ErrNotDurable, err)

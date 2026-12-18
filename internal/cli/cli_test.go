@@ -48,6 +48,24 @@ func TestRosterDeriveRemoved(t *testing.T) {
 	}
 }
 
+func TestCredentialIssueTTLBounds(t *testing.T) {
+	cases := []struct{ ttl, want string }{
+		{"0s", "--ttl must be at least 1s"},
+		{"-1s", "--ttl must be at least 1s"},
+		{"500ms", "--ttl must be at least 1s"},
+		{"1500ms", "--ttl must be a whole number of seconds\n"},
+		{"169h", "--ttl must be a whole number of seconds from 1s to 168h"},
+		{"604801s", "--ttl must be a whole number of seconds from 1s to 168h"},
+	}
+	for _, c := range cases {
+		var out, errb bytes.Buffer
+		args := []string{"credential", "issue", "--subject-node", "b", "--subject-agent", "w", "--scope", "message:read", "--ttl", c.ttl}
+		if got := Run(args, &out, &errb); got != ExitUsage || !strings.Contains(errb.String(), c.want) {
+			t.Errorf("ttl %s: code %d stderr %q, want %q", c.ttl, got, errb.String(), c.want)
+		}
+	}
+}
+
 func TestExitCodes(t *testing.T) {
 	var out, errb bytes.Buffer
 	empty := t.TempDir()

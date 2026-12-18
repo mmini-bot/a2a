@@ -116,10 +116,17 @@ func TestBadSignatureIsNotAllowed(t *testing.T) {
 }
 
 func TestTTLRejectsAnOverflowingSecondCount(t *testing.T) {
-	if _, err := TTL(1 << 62); err == nil {
-		t.Fatal("a huge ttl was accepted")
+	maxSeconds := int64(MaxLifetime / time.Second)
+	for _, seconds := range []int64{0, -1, maxSeconds + 1, 1 << 62} {
+		if _, err := TTL(seconds); err == nil {
+			t.Fatalf("ttl %d was accepted", seconds)
+		}
 	}
-	got, err := TTL(int64(MaxLifetime / time.Second))
+	got, err := TTL(1)
+	if err != nil || got != time.Second {
+		t.Fatalf("one second = %s %v", got, err)
+	}
+	got, err = TTL(maxSeconds)
 	if err != nil || got != MaxLifetime {
 		t.Fatalf("max ttl = %s %v", got, err)
 	}

@@ -241,27 +241,60 @@ func TestInvalidSignaturesDoNotFillTheHubMailbox(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if code := depositAs(pr.b.Node, "a", forged); code != http.StatusBadRequest {
-			t.Fatalf("invalid deposit %d: HTTP %d", i, code)
+		code, body := depositAs(pr.b.Node, "a", forged)
+		if code != http.StatusBadRequest || !strings.Contains(body, "signature") {
+			t.Fatalf("invalid deposit %d: HTTP %d %s", i, code, body)
 		}
 	}
 	if got, err := mb.List("b", time.Now()); err != nil || len(got) != 0 {
 		t.Fatalf("invalid signatures occupied the mailbox: %d %v", len(got), err)
 	}
-	if code := depositAs(pr.b.Node, "a", raw); code != http.StatusOK {
-		t.Fatalf("a valid deposit after the junk was HTTP %d", code)
+	code, body := depositAs(pr.b.Node, "a", raw)
+	if code != http.StatusOK {
+		t.Fatalf("a valid deposit after the junk was HTTP %d %s", code, body)
 	}
 	if got, err := mb.List("b", time.Now()); err != nil || len(got) != 1 || !bytes.Equal(got[0], raw) {
 		t.Fatalf("valid deposit was not stored alone: %d %v", len(got), err)
 	}
 }
 
-func depositAs(n *Node, peerID string, raw []byte) int {
+func depositAs(n *Node, peerID string, raw []byte) (int, string) {
 	body, _ := json.Marshal(map[string]string{"envelope_b64": base64.StdEncoding.EncodeToString(raw)})
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/hub/deposit", bytes.NewReader(body))
 	n.handleHubDeposit(rec, req, peerID, body, &auth.Fields{Nonce: "n"})
-	return rec.Code
+	return rec.Code, rec.Body.String()
+}
+
+func TestDepositRejectsACorruptedSignatureOnly(t *testing.T) {
+	pr := newSyncPair(t)
+	mb, err := hub.Open(filepath.Join(pr.b.dataDir, "state", "hub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr.b.hub = mb
+	pr.b.cfg.Relay = config.RelayConfig{Enabled: true, Hub: "b"}
+	dl := wallClock(time.Now().Add(time.Hour))
+	_, raw, err := pr.a.makeEnvelope("b", envelope.KindText, []byte("real"), "text/plain; charset=utf-8", envOpts{Deadline: dl})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := envelope.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed.Sig = strings.Repeat("A", len(parsed.Sig))
+	forged, err := json.Marshal(parsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, body := depositAs(pr.b.Node, "a", forged)
+	if code != http.StatusBadRequest || !strings.Contains(body, "signature") {
+		t.Fatalf("corrupted signature: HTTP %d %s", code, body)
+	}
+	if got, err := mb.List("b", time.Now()); err != nil || len(got) != 0 {
+		t.Fatalf("a corrupted signature was stored: %d %v", len(got), err)
+	}
 }
 
 func TestReceiptDuplicateDoesNotAckUntilDurable(t *testing.T) {
@@ -281,12 +314,38 @@ func TestReceiptDuplicateDoesNotAckUntilDurable(t *testing.T) {
 	second := n.queueReceiptDurable("a", "orig", raw)
 	restore()
 	if first || second {
-		if first && second {
+		if first && second && fsutil.PlatformDurability() != fsutil.DurabilityFull {
 			t.Skip("this platform does not fail a directory sync")
 		}
 		t.Fatalf("undurable receipt was treated as durable: first=%v second=%v", first, second)
 	}
 	if !n.queueReceiptDurable("a", "orig", raw) {
 		t.Fatal("the receipt was not acknowledged after the directory sync succeeded")
+	}
+}
+
+func TestReceiptDuplicateRejectsMismatchedOrMissingBytes(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{
+		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	raw := json.RawMessage(`{"msg_id":"m-rcpt-1","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
+	other := json.RawMessage(`{"msg_id":"m-rcpt-1","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"bb"}}`)
+	if !n.queueReceiptDurable("a", "orig", raw) {
+		t.Fatal("the first receipt was not stored")
+	}
+	if n.queueReceiptDurable("a", "orig", other) {
+		t.Fatal("a duplicate with different bytes was acknowledged")
+	}
+	if err := os.Remove(filepath.Join(dir, "state", "outbox", "m-rcpt-1.json")); err != nil {
+		t.Fatal(err)
+	}
+	if n.queueReceiptDurable("a", "orig", raw) {
+		t.Fatal("a duplicate whose file is gone was acknowledged")
 	}
 }
