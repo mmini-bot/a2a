@@ -65,9 +65,11 @@ default this change implements.
    A later loss of the hub's disk does not deposit that envelope again.
    `send` still succeeds locally. Direct delivery remains the primary path.
    `--require-path` does not deposit; it still fails immediately.
-6. Mailbox deletion after pickup. The hub deletes a message when the
-   recipient acknowledges that id. Until then a fetch can return it again.
-   Expiry deletes it even if it was never acknowledged.
+6. Mailbox deletion after pickup. The recipient acknowledges one envelope
+   by its sender and message id. Only that copy is deleted. A second sender
+   that used the same message id stays in the mailbox. An envelope that fails
+   signature verification is not acknowledged and stays until its deadline.
+   Until a successful acknowledgement, a fetch can return the copy again.
 7. Pull, not push. The hub does not dial recipients. A recipient pulls when
    it is awake, including immediately after a wake from sleep.
 8. One hub, no replication. `relay.hub` names one node id. Nodes that leave

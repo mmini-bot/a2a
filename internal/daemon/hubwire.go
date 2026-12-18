@@ -109,17 +109,25 @@ func (n *Node) handleHubAck(w http.ResponseWriter, r *http.Request, peerID strin
 		return
 	}
 	var req struct {
-		MsgIDs []string `json:"msg_ids"`
+		Acks []hub.Ref `json:"acks"`
 	}
-	if json.Unmarshal(body, &req) != nil {
-		http.Error(w, "msg_ids is required", http.StatusBadRequest)
+	if json.Unmarshal(body, &req) != nil || len(req.Acks) == 0 {
+		http.Error(w, "acks must name each envelope's from and msg_id", http.StatusBadRequest)
 		return
 	}
-	if err := n.hub.Ack(peerID, req.MsgIDs); err != nil {
+	for _, ref := range req.Acks {
+		if ref.From == "" || ref.MsgID == "" {
+			http.Error(w, "each ack needs from and msg_id", http.StatusBadRequest)
+			return
+		}
+	}
+	// peerID is the authenticated recipient. Ack uses it as the mailbox owner,
+	// so this node can delete only mail addressed to itself.
+	if err := n.hub.Ack(peerID, req.Acks); err != nil {
 		http.Error(w, "the mailbox could not be updated", http.StatusInternalServerError)
 		return
 	}
-	n.writeSigned(w, r, peerID, f.Nonce, map[string]any{"acked": len(req.MsgIDs)})
+	n.writeSigned(w, r, peerID, f.Nonce, map[string]any{"acked": len(req.Acks)})
 }
 
 // hubExchange deposits waiting sealed envelopes and pulls this node's mailbox.
@@ -225,7 +233,7 @@ func (n *Node) depositOne(ctx context.Context, raw json.RawMessage) error {
 
 func (n *Node) hubPull(ctx context.Context) {
 	var raws []json.RawMessage
-	var ack func([]string) error
+	var ack func([]hub.Ref) error
 	if n.isHub() {
 		envs, err := n.hub.List(n.cfg.NodeID, wallClock(time.Now()))
 		if err != nil {
@@ -233,7 +241,7 @@ func (n *Node) hubPull(ctx context.Context) {
 			return
 		}
 		raws = envs
-		ack = func(ids []string) error { return n.hub.Ack(n.cfg.NodeID, ids) }
+		ack = func(refs []hub.Ref) error { return n.hub.Ack(n.cfg.NodeID, refs) }
 	} else {
 		p, ok := n.peer(n.cfg.Relay.Hub)
 		if !ok {
@@ -260,8 +268,8 @@ func (n *Node) hubPull(ctx context.Context) {
 			}
 			raws = append(raws, raw)
 		}
-		ack = func(ids []string) error {
-			b, err := json.Marshal(map[string]any{"msg_ids": ids})
+		ack = func(refs []hub.Ref) error {
+			b, err := json.Marshal(map[string]any{"acks": refs})
 			if err != nil {
 				return err
 			}
@@ -269,7 +277,7 @@ func (n *Node) hubPull(ctx context.Context) {
 			return err
 		}
 	}
-	var acked []string
+	var acked []hub.Ref
 	for _, raw := range raws {
 		e, err := envelope.Parse(raw)
 		if err != nil || e.To != n.cfg.NodeID || e.From == "" || e.MsgID == "" {
@@ -277,12 +285,12 @@ func (n *Node) hubPull(ctx context.Context) {
 		}
 		// The hub is not an authenticated sender. Verify the roster signature
 		// before any inbox dedupe lookup, and do not persist a rejection for a
-		// forged from/msg_id. A bad signature is acknowledged so the poison
-		// copy does not occupy the mailbox, and nothing is written locally.
+		// forged from/msg_id. A failed check is only logged. The stored copy
+		// stays until its deadline, so acknowledging a bad signature cannot
+		// delete a genuine envelope that reused the same message id.
 		if reason, ok := n.checkEnvelopeSignature(e, raw); !ok {
-			n.log.Warn("hub envelope failed its signature check and was not stored",
+			n.log.Warn("hub envelope failed its signature check and was left at the hub",
 				"msg_id", e.MsgID, "from", e.From, "reason", reason)
-			acked = append(acked, e.MsgID)
 			continue
 		}
 		ans := n.acceptInbound(e.From, envelope.Wrapper{Attempt: 1, SentAt: ids.Now(), Envelope: raw}, "hub")
@@ -296,7 +304,7 @@ func (n *Node) hubPull(ctx context.Context) {
 		}
 		switch ans.Status {
 		case store.AnswerAccepted, store.AnswerRejected, store.AnswerUndeliverable:
-			acked = append(acked, e.MsgID)
+			acked = append(acked, hub.Ref{From: e.From, MsgID: e.MsgID})
 		}
 	}
 	if len(acked) > 0 {

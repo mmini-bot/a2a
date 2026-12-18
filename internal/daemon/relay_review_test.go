@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -75,6 +76,10 @@ func TestHubPickupVerifiesBeforeDedupeAndQueuesTheReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A second sender reuses the genuine message id and carries a bad signature.
+	// It is a different mailbox key. Acknowledging it by message id alone would
+	// also delete the genuine copy.
+	parsed.From = "c"
 	parsed.Sig = strings.Repeat("A", len(e.Sig))
 	forged, err := json.Marshal(parsed)
 	if err != nil {
@@ -83,21 +88,17 @@ func TestHubPickupVerifiesBeforeDedupeAndQueuesTheReceipt(t *testing.T) {
 	if err := mb.Put(forged, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	pr.b.hubPull(context.Background())
-	if got := pr.b.st.ListIn(func(r *store.InRecord) bool { return r.MsgID == e.MsgID }); len(got) != 0 {
-		t.Fatalf("a forged hub envelope was stored: %+v", got[0].Answer)
-	}
-	left, err := mb.List("b", time.Now())
-	if err != nil || len(left) != 0 {
-		t.Fatalf("forged envelope still in the mailbox: %d %v", len(left), err)
-	}
-	if err := mb.Put(raw, time.Now()); err != nil {
+	if err := mb.Put(raw, time.Now().Add(time.Millisecond)); err != nil {
 		t.Fatal(err)
 	}
 	pr.b.hubPull(context.Background())
 	got := pr.b.st.ListIn(func(r *store.InRecord) bool { return r.MsgID == e.MsgID })
-	if len(got) != 1 || got[0].Answer.Status != store.AnswerAccepted {
-		t.Fatalf("genuine envelope after the forgery: %+v", got)
+	if len(got) != 1 || got[0].From != "a" || got[0].Answer.Status != store.AnswerAccepted {
+		t.Fatalf("genuine envelope: %+v", got)
+	}
+	left, err := mb.List("b", time.Now())
+	if err != nil || len(left) != 1 || !bytes.Equal(left[0], forged) {
+		t.Fatalf("bad signature deleted or replaced the mailbox: %d %v", len(left), err)
 	}
 	receipts := pr.b.st.ListOut(func(o *store.OutRecord) bool { return o.IsReceipt && o.Peer == "a" && o.ReceiptFor == e.MsgID })
 	if len(receipts) != 1 || len(receipts[0].Envelope) == 0 {

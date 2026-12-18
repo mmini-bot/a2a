@@ -207,16 +207,28 @@ func (m *Mailbox) List(recipient string, now time.Time) ([]json.RawMessage, erro
 	return out, nil
 }
 
-// Ack deletes messages addressed to recipient and syncs the directory. An id
-// addressed to someone else is left in place. Unknown ids are ignored.
-func (m *Mailbox) Ack(recipient string, ids []string) error {
+// Ref names one stored envelope. Recipient is not part of Ref: the caller
+// passes the authenticated mailbox owner separately, and Ack deletes only a
+// record whose To is that owner.
+type Ref struct {
+	From  string `json:"from"`
+	MsgID string `json:"msg_id"`
+}
+
+// Ack deletes the envelopes addressed to recipient that match each From and
+// message id, then syncs the directory. A message id alone is not enough:
+// two senders may deposit the same id for one recipient, and only the named
+// sender's copy is removed. Unknown refs are ignored. A ref whose recipient
+// is not the mailbox owner is ignored because To is compared with recipient.
+func (m *Mailbox) Ack(recipient string, refs []Ref) error {
 	if !safeID(recipient) {
 		return ErrBadEnvelope
 	}
-	want := map[string]bool{}
-	for _, id := range ids {
-		if safeID(id) {
-			want[id] = true
+	type key struct{ from, id string }
+	want := map[key]bool{}
+	for _, ref := range refs {
+		if safeID(ref.From) && safeID(ref.MsgID) {
+			want[key{ref.From, ref.MsgID}] = true
 		}
 	}
 	m.mu.Lock()
@@ -226,7 +238,7 @@ func (m *Mailbox) Ack(recipient string, ids []string) error {
 		return err
 	}
 	for _, r := range recs {
-		if r.To == recipient && want[r.MsgID] {
+		if r.To == recipient && want[key{r.From, r.MsgID}] {
 			if err := os.Remove(m.file(r.From, r.To, r.MsgID)); err != nil && !os.IsNotExist(err) {
 				return err
 			}

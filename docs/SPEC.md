@@ -519,7 +519,8 @@ not deposit.
 Choices that are not operator decisions yet are listed as proposed defaults
 in `docs/design/agreed-requirements.md`. The code implements those defaults:
 retention until the envelope deadline and at most 7 days, deposit only by
-the authenticated sender, fetch and ack only by the authenticated recipient,
+the authenticated sender, fetch and ack only by the authenticated recipient
+(an ack names the sender and the message id, and a failed signature is not an ack),
 the existing `A2A-Auth` header, pull rather than hub dial-out, one hub and
 no replication, a mailbox cap of 64 envelopes or 8 MiB, and no blob bytes
 on the hub.

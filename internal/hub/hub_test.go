@@ -57,14 +57,14 @@ func TestAckDoesNotDeleteAnotherRecipientsMail(t *testing.T) {
 	if err := m.Put(raw, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Ack("node-a", []string{"m-2"}); err != nil {
+	if err := m.Ack("node-a", []Ref{{From: "node-a", MsgID: "m-2"}}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := m.List("node-b", now)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("ack by the wrong node removed the envelope: %v len %d", err, len(got))
 	}
-	if err := m.Ack("node-b", []string{"m-2"}); err != nil {
+	if err := m.Ack("node-b", []Ref{{From: "node-a", MsgID: "m-2"}}); err != nil {
 		t.Fatal(err)
 	}
 	got, err = m.List("node-b", now)
@@ -133,6 +133,26 @@ func TestPutKeepsWhitespaceAndMarkupBytes(t *testing.T) {
 	got, err := m.List("node-b", now)
 	if err != nil || len(got) != 1 || !bytes.Equal(got[0], raw) {
 		t.Fatalf("stored bytes changed: %s (%v)", got, err)
+	}
+}
+
+func TestAckOneSenderLeavesTheOtherCopy(t *testing.T) {
+	m := openBox(t)
+	now := time.Now().UTC()
+	a := sealed(t, "m-same", "node-a", "node-c", "Y2lwaGVyLWE", now.Add(time.Hour))
+	b := sealed(t, "m-same", "node-b", "node-c", "Y2lwaGVyLWI", now.Add(time.Hour))
+	if err := m.Put(a, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Put(b, now.Add(time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Ack("node-c", []Ref{{From: "node-a", MsgID: "m-same"}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.List("node-c", now)
+	if err != nil || len(got) != 1 || !bytes.Equal(got[0], b) {
+		t.Fatalf("ack of node-a removed node-b's copy: %s %v", got, err)
 	}
 }
 
