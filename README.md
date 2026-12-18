@@ -310,8 +310,9 @@ What it does not protect: metadata visibility (a peer or network observer can se
 two nodes exchanged bytes and roughly when), a compromised host (received payloads are
 stored in plaintext in the data directory, so use volume encryption), traffic-analysis
 resistance, or NAT traversal. It is not a multi-tenant service and it is not a secrets
-store. The slice-2 access workflow does not yet deliver the requested data
-(`access.result` reports `delivered=false`); it records requests, approvals and grants.
+store. The slice-2 access workflow carries only signed references and short-lived export
+tickets; the requested dataset itself is fetched directly from the vault, and
+`access.result` keeps `delivered=false` because A2A never attaches the bytes.
 
 ## Documentation
 
@@ -352,6 +353,16 @@ runs the same checker as the `english-only` job.
 A2A is pre-1.0. The transport, roster, receipts, blobs, local API, MCP server and the
 reference adapters are implemented and exercised by the test suite. The wire format and
 storage layout may still change before 1.0; pin a release if you depend on them.
+
+Known limitations in this release:
+
+- Gitee is a source mirror; release binaries and `.sha256` assets are published on GitHub
+  first (Gitee release assets may lag or be absent).
+- Coordinator key rotation is a manual, coordinated operation; it is not automatic.
+- `a2a` does not provide NAT traversal, a relay, or application-level encryption at rest;
+  use a reachable address/VPN and volume encryption where the deployment requires it.
+- The slice-2 vault pickup service is a separate command (`a2a-vaultpickup`) and must be
+  configured on the secrets host; the A2A daemon alone does not serve dataset bytes.
 
 The project is deliberately small: one static binary, two vendored Go modules, and no
 external service. Bugs and design feedback are welcome through the issue tracker.
