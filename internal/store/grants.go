@@ -85,6 +85,30 @@ func (s *Store) RedeemGrant(r Redemption) error {
 	return nil
 }
 
+// RevokeGrant writes the revocation marker the vault and the holder check before
+// honouring a grant. The marker is a separate durable file so an operator can
+// revoke a grant without rewriting the issued record.
+func (s *Store) RevokeGrant(grantID string) error {
+	if s.readOnly {
+		return ErrNotDurable
+	}
+	path, err := s.grantPath(grantID)
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(map[string]any{"grant_id": grantID, "revoked_at": time.Now().UTC()})
+	if err != nil {
+		return err
+	}
+	if _, err := fsutil.CreateFileExclusive(path+".revoked", body, 0o600); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
 // GrantRedeemed reports whether a grant has been spent, and by what.
 func (s *Store) GrantRedeemed(grantID string) (Redemption, bool) {
 	path, err := s.grantPath(grantID)

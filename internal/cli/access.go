@@ -11,6 +11,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/access"
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // runAccess is the slice-2 entry point. Only `request` exists so far: it builds an
@@ -22,8 +23,11 @@ func runAccess(args []string, stdout, stderr io.Writer) error {
 		return usageErr("usage: a2a access request --to <node> --dataset <name> --purpose <p> [--fields a,b] [--rows N-M] [--note text]")
 	}
 	sub, args := args[0], args[1:]
+	if sub == "revoke" {
+		return runAccessRevoke(args, stdout, stderr)
+	}
 	if sub != "request" {
-		return usageErr("unknown access subcommand %q; only `request` exists", sub)
+		return usageErr("unknown access subcommand %q; use request or revoke", sub)
 	}
 
 	fs, dd, js := newFlags("access request", stderr)
@@ -117,5 +121,30 @@ func runAccess(args []string, stdout, stderr io.Writer) error {
 	// delivery and is the second thing anyone needs.
 	fmt.Fprintln(stdout, req.RequestID)
 	fmt.Fprintf(stderr, "msg %s  state %s  scope %s\n", resp.MsgID, resp.State, req.ScopeHash)
+	return nil
+}
+
+// runAccessRevoke marks a grant revoked in the holder's local store. The vault
+// checks the same marker before serving a pickup.
+func runAccessRevoke(args []string, stdout, stderr io.Writer) error {
+	fs, dd, js := newFlags("access revoke", stderr)
+	grant := fs.String("grant", "", "grant id to revoke")
+	if _, err := parse(fs, args); err != nil {
+		return err
+	}
+	if *grant == "" {
+		return usageErr("--grant is required")
+	}
+	st, err := store.Open(*dd)
+	if err != nil {
+		return err
+	}
+	if err := st.RevokeGrant(*grant); err != nil {
+		return err
+	}
+	if *js {
+		return printJSON(stdout, map[string]any{"grant_id": *grant, "revoked": true})
+	}
+	fmt.Fprintf(stdout, "revoked %s\n", *grant)
 	return nil
 }

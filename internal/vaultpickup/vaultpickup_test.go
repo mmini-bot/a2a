@@ -312,6 +312,26 @@ func TestPickupFakeVaultRejectedByPin(t *testing.T) {
 	}
 }
 
+func TestPickupRejectsHolderKeyIDMismatch(t *testing.T) {
+	consume := t.TempDir()
+	f := newFixture(t, consume)
+	srv := httptest.NewTLSServer(f.srv.Handler())
+	defer srv.Close()
+	c := f.client(t, srv)
+	tk := f.ticket(t)
+	tk.KID = "sha256:" + strings.Repeat("00", 16)
+	if err := tk.Sign(f.holderPriv); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := c.Fetch(context.Background(), tk, filepath.Join(t.TempDir(), "kid"))
+	if pe := asPickupError(t, err); pe.Code != "holder_key_id_mismatch" {
+		t.Fatalf("kid mismatch code=%q, want holder_key_id_mismatch", pe.Code)
+	}
+	if entries, _ := os.ReadDir(consume); len(entries) != 0 {
+		t.Fatalf("kid-mismatched ticket consumed export: %v", entries)
+	}
+}
+
 func TestPickupRejectsAgentBoundTicket(t *testing.T) {
 	consume := t.TempDir()
 	f := newFixture(t, consume)

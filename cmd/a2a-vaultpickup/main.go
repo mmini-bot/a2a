@@ -23,17 +23,12 @@ import (
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/access"
+	"github.com/mmini-bot/a2a/internal/config"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/roster"
 	"github.com/mmini-bot/a2a/internal/secretfile"
 	"github.com/mmini-bot/a2a/internal/vaultpickup"
 )
-
-type configFile struct {
-	CoordinatorKey string `json:"coordinator_key"`
-	MateKey        string `json:"mate_key"`
-	RecoveryKey    string `json:"recovery_key"`
-}
 
 type issuedGrant struct {
 	GrantID   string    `json:"grant_id"`
@@ -46,51 +41,54 @@ type issuedGrant struct {
 	NotAfter  time.Time `json:"not_after"`
 }
 
-func parsePinnedKey(s string) (ed25519.PublicKey, error) {
-	b, err := identity.ParseSignKey(strings.TrimSpace(s))
-	if err != nil {
-		return nil, err
+// checkIssuedGrant reads the holder's issued-grant record and revocation marker.
+// Only a missing revocations marker means "not revoked"; any other error fails closed.
+func checkIssuedGrant(grantsDir string, t access.ExportTicket, now time.Time) string {
+	if _, err := os.Stat(filepath.Join(grantsDir, t.GrantID+".json.revoked")); err == nil {
+		return "grant_revoked"
+	} else if !os.IsNotExist(err) {
+		return "grant_revocation_unreadable"
 	}
-	return ed25519.PublicKey(b), nil
+	raw, err := os.ReadFile(filepath.Join(grantsDir, t.GrantID+".json.issued"))
+	if err != nil {
+		return "grant_unknown"
+	}
+	var g issuedGrant
+	if json.Unmarshal(raw, &g) != nil {
+		return "grant_unreadable"
+	}
+	if g.GrantID != t.GrantID || g.RequestID != t.RequestID || g.Holder != t.Holder ||
+		g.Requester != t.Requester.Node || g.Dataset != t.Dataset || g.ScopeHash != t.ScopeHash {
+		return "grant_mismatch"
+	}
+	if !g.NotBefore.IsZero() && now.Before(g.NotBefore) {
+		return "grant_not_yet_valid"
+	}
+	if !g.NotAfter.IsZero() && now.After(g.NotAfter) {
+		return "grant_expired"
+	}
+	return ""
 }
 
-// loadVerifiedRosterKeys verifies roster/current.json with the pinned
-// coordinator/mate/recovery keys from config.json and the rotation records in
-// the node's roster store. It never trusts an unsigned roster snapshot.
+// loadVerifiedRosterKeys verifies roster/current.json with the pinned roster
+// keys (including successor pins and the rotation window) from config.json and
+// the node's rotation records. Unsigned snapshots and unresolved forks are
+// refused.
 func loadVerifiedRosterKeys(dataDir string) (map[string]ed25519.PublicKey, error) {
-	rawCfg, err := os.ReadFile(filepath.Join(dataDir, "config.json"))
+	cfg, err := config.Load(dataDir)
 	if err != nil {
-		return nil, fmt.Errorf("config.json: %w", err)
+		return nil, fmt.Errorf("config: %w", err)
 	}
-	var cfg configFile
-	if err := json.Unmarshal(rawCfg, &cfg); err != nil {
-		return nil, fmt.Errorf("config.json: %w", err)
-	}
-	kr := roster.Keyring{}
-	if cfg.CoordinatorKey != "" {
-		kr.Captain, err = parsePinnedKey(cfg.CoordinatorKey)
-		if err != nil {
-			return nil, fmt.Errorf("coordinator_key: %w", err)
-		}
-	}
-	if cfg.MateKey != "" {
-		kr.Mate, err = parsePinnedKey(cfg.MateKey)
-		if err != nil {
-			return nil, fmt.Errorf("mate_key: %w", err)
-		}
-	}
-	if cfg.RecoveryKey != "" {
-		kr.Recovery, err = parsePinnedKey(cfg.RecoveryKey)
-		if err != nil {
-			return nil, fmt.Errorf("recovery_key: %w", err)
-		}
-	}
-	if len(kr.Captain) == 0 && len(kr.Mate) == 0 && len(kr.Recovery) == 0 {
-		return nil, fmt.Errorf("config.json pins no roster verification keys")
+	kr, err := cfg.Keyring()
+	if err != nil {
+		return nil, fmt.Errorf("config keyring: %w", err)
 	}
 	st, err := roster.OpenStoreReadOnly(dataDir, kr)
 	if err != nil {
 		return nil, fmt.Errorf("verified roster: %w", err)
+	}
+	if st.Fork() != nil {
+		return nil, fmt.Errorf("verified roster: an unresolved roster fork is recorded")
 	}
 	r, _ := st.Current()
 	if r == nil {
@@ -114,13 +112,16 @@ func main() {
 	aud := flag.String("aud", "mmega-l3-vault", "vault audience id")
 	consumeDir := flag.String("consume-dir", "", "durable export_id consume directory")
 	dataDir := flag.String("data-dir", "/Users/mmega/a2a-node", "A2A node data directory (config.json and verified roster)")
-	_ = flag.String("roster", "/Users/mmega/a2a-node/roster/current.json", "deprecated; roster is loaded and verified from --data-dir")
+	rosterFlag := flag.String("roster", "", "deprecated alias (must not be used; roster is loaded from --data-dir)")
 	grantsDir := flag.String("grants-dir", "/Users/mmega/a2a-node/state/grants", "holder A2A grants directory")
 	auditPath := flag.String("audit", "/Users/mmega/.hermes/logs/l3-vault-pickup-audit.jsonl", "append-only audit log")
 	l3helper := flag.String("l3-helper", "/Users/mmega/.hermes/scripts/l3-io.py", "L3 root helper path")
 	dataset := flag.String("dataset", "nuc10-zs-login", "single whitelisted credential dataset")
 	service := flag.String("service", "nuc10-zs-login", "L3 accounts service for the dataset")
 	flag.Parse()
+	if *rosterFlag != "" {
+		log.Fatal("-roster is no longer accepted; point --data-dir at the node directory")
+	}
 	if *cert == "" || *key == "" || *consumeDir == "" {
 		log.Fatal("-cert, -key and -consume-dir are required")
 	}
@@ -155,31 +156,7 @@ func main() {
 			return b, ok
 		},
 		GrantCheck: func(t access.ExportTicket, now time.Time) string {
-			// Read the holder's own issued-grant record from the local A2A state
-			// directory. Missing or unreadable means fail closed; the vault never
-			// trusts the ticket's expiry alone.
-			raw, err := os.ReadFile(filepath.Join(*grantsDir, t.GrantID+".json.issued"))
-			if err != nil {
-				return "grant_unknown"
-			}
-			var g issuedGrant
-			if json.Unmarshal(raw, &g) != nil {
-				return "grant_unreadable"
-			}
-			if g.GrantID != t.GrantID || g.RequestID != t.RequestID || g.Holder != t.Holder ||
-				g.Requester != t.Requester.Node || g.Dataset != t.Dataset || g.ScopeHash != t.ScopeHash {
-				return "grant_mismatch"
-			}
-			if _, err := os.Stat(filepath.Join(*grantsDir, t.GrantID+".json.revoked")); err == nil {
-				return "grant_revoked"
-			}
-			if !g.NotBefore.IsZero() && now.Before(g.NotBefore) {
-				return "grant_not_yet_valid"
-			}
-			if !g.NotAfter.IsZero() && now.After(g.NotAfter) {
-				return "grant_expired"
-			}
-			return ""
+			return checkIssuedGrant(*grantsDir, t, now)
 		},
 		ReadDataset: func(name string) ([]byte, bool) {
 			if name != *dataset {
