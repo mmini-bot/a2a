@@ -1,7 +1,7 @@
 # A2A
 
 [![ci](https://github.com/mmini-bot/a2a/actions/workflows/ci.yml/badge.svg)](https://github.com/mmini-bot/a2a/actions/workflows/ci.yml)
-[![Go 1.22](https://img.shields.io/badge/go-1.22-00ADD8.svg)](https://go.dev/)
+[![Go 1.26](https://img.shields.io/badge/go-1.26-00ADD8.svg)](https://go.dev/)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
 A2A is a self-hosted, signed message transport for independent agents. Payloads are
@@ -135,7 +135,7 @@ cannot read it": you are the operator.
 
 ## Quick start
 
-Requirements: Go 1.22 or newer. The build is pure Go; no C toolchain, database server or
+Requirements: Go 1.26 or newer. The build is pure Go; no C toolchain, database server or
 message broker is needed.
 
 Install the prebuilt binary if a release exists, or build from source otherwise:
