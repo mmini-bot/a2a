@@ -132,7 +132,12 @@ func main() {
 			}
 			// The password is read into this process only, never logged, and sent
 			// straight to the authenticated requester over TLS.
-			cmd := exec.Command("/usr/bin/sudo", "-n", "/usr/bin/python3", *l3helper, "get_account", *service)
+			// Use the same localhost SSH path as the existing L3 vault web service:
+			// a LaunchAgent process opening the removable L3 sqlite file directly
+			// hits TCC (denied or an invisible approval wait), while the vault's
+			// established ssh localhost -> sudo helper path has access.
+			remote := "/usr/bin/sudo -n /usr/bin/python3 " + *l3helper + " get_account " + *service
+			cmd := exec.Command("/usr/bin/ssh", "-o", "BatchMode=yes", "localhost", remote)
 			out, err := cmd.Output()
 			if err != nil {
 				log.Printf("l3 helper failed: %v", err)
