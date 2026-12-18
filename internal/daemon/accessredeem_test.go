@@ -105,6 +105,9 @@ func TestRedeemSpendsTheGrant(t *testing.T) {
 	if res.Export.Holder != b.cfg.NodeID || res.Export.Requester.Node != a.cfg.NodeID {
 		t.Errorf("ticket parties = holder %q requester %q", res.Export.Holder, res.Export.Requester.Node)
 	}
+	if res.Export.Requester.Agent != "" {
+		t.Errorf("ticket requester agent = %q, want node-bound (empty agent)", res.Export.Requester.Agent)
+	}
 	if res.Export.Aud != "vault-test" || res.Export.Dataset == "" || res.Export.ScopeHash == "" {
 		t.Errorf("ticket metadata incomplete: aud=%q dataset=%q scope=%q", res.Export.Aud, res.Export.Dataset, res.Export.ScopeHash)
 	}

@@ -77,3 +77,11 @@ func TestExportTicketHasNoContentHashField(t *testing.T) {
 		t.Fatal("export ticket with an unlisted sha256 field must be refused")
 	}
 }
+
+func TestExportResultRefusesInlineData(t *testing.T) {
+	doc := `{"request_id":"018f0000-0000-7000-8000-000000000002","outcome":"granted","delivered":false,"data":"secret"}`
+	err := Validate(KindResult, []byte(doc))
+	if err == nil || !strings.Contains(err.Error(), "unknown field") {
+		t.Fatalf("inline data member must be refused as an unknown field, got %v", err)
+	}
+}

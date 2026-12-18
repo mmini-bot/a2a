@@ -6,9 +6,12 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -301,6 +304,134 @@ func TestPickupFakeVaultRejectedByPin(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(filepath.Dir(dest)); len(entries) != 0 {
 		t.Fatalf("rejected vault left partial files: %v", entries)
+	}
+}
+
+func TestPickupRejectsAgentBoundTicket(t *testing.T) {
+	consume := t.TempDir()
+	f := newFixture(t, consume)
+	srv := httptest.NewTLSServer(f.srv.Handler())
+	defer srv.Close()
+	c := f.client(t, srv)
+	tk := f.ticket(t)
+	tk.Requester.Agent = "treasurer"
+	if err := tk.Sign(f.holderPriv); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := c.Fetch(context.Background(), tk, filepath.Join(t.TempDir(), "agent"))
+	if pe := asPickupError(t, err); pe.Code != "agent_binding_unsupported" {
+		t.Fatalf("agent-bound code=%q, want agent_binding_unsupported", pe.Code)
+	}
+	if entries, _ := os.ReadDir(consume); len(entries) != 0 {
+		t.Fatalf("agent-bound ticket consumed export: %v", entries)
+	}
+}
+
+func TestPickupRejectsExpiredTicket(t *testing.T) {
+	consume := t.TempDir()
+	f := newFixture(t, consume)
+	srv := httptest.NewTLSServer(f.srv.Handler())
+	defer srv.Close()
+	c := f.client(t, srv)
+	now := time.Now().UTC()
+	tk := f.ticket(t)
+	tk.IssuedAt = ids.Format(now.Add(-30 * time.Minute))
+	tk.ExpiresAt = ids.Format(now.Add(-20 * time.Minute))
+	if err := tk.Sign(f.holderPriv); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := c.Fetch(context.Background(), tk, filepath.Join(t.TempDir(), "expired"))
+	if pe := asPickupError(t, err); pe.Code != "ticket_expired" {
+		t.Fatalf("expired code=%q, want ticket_expired", pe.Code)
+	}
+	if entries, _ := os.ReadDir(consume); len(entries) != 0 {
+		t.Fatalf("expired ticket consumed export: %v", entries)
+	}
+}
+
+func TestPickupChallengeIsSingleUse(t *testing.T) {
+	consume := t.TempDir()
+	f := newFixture(t, consume)
+	srv := httptest.NewTLSServer(f.srv.Handler())
+	defer srv.Close()
+	hc := srv.Client()
+	tk := f.ticket(t)
+
+	chBody, _ := json.Marshal(challengeRequest{ExportID: tk.ExportID, RequesterNode: "nuc10"})
+	resp, err := hc.Post(srv.URL+"/v1/challenge", "application/json", strings.NewReader(string(chBody)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("challenge status=%d", resp.StatusCode)
+	}
+	var cr challengeResponse
+	if err := json.NewDecoder(resp.Body).Decode(&cr); err != nil {
+		t.Fatal(err)
+	}
+	sig := base64.StdEncoding.EncodeToString(ed25519.Sign(f.reqPriv, ProofBytes(tk.ExportID, tk.Nonce, cr.Challenge)))
+	body, _ := json.Marshal(pickupRequest{Ticket: tk, Challenge: cr.Challenge, RequesterSig: sig})
+	post := func() *http.Response {
+		r, err := hc.Post(srv.URL+"/v1/pickup", "application/json", strings.NewReader(string(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	first := post()
+	_, _ = io.Copy(io.Discard, first.Body)
+	first.Body.Close()
+	if first.StatusCode != http.StatusOK {
+		t.Fatalf("first pickup status=%d", first.StatusCode)
+	}
+	second := post()
+	defer second.Body.Close()
+	if second.StatusCode != http.StatusForbidden {
+		t.Fatalf("replayed challenge status=%d, want 403", second.StatusCode)
+	}
+	var er apiError
+	if err := json.NewDecoder(second.Body).Decode(&er); err != nil {
+		t.Fatal(err)
+	}
+	if er.Error.Code != "challenge_invalid" {
+		t.Fatalf("replayed challenge code=%q, want challenge_invalid", er.Error.Code)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestPickupDigestMismatchDeletesPartialFile(t *testing.T) {
+	f := newFixture(t, t.TempDir())
+	var tk access.ExportTicket
+	c := &Client{
+		BaseURL: "https://vault.test", RequesterNode: "nuc10", Key: f.reqPriv,
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(r.URL.Path, "/v1/challenge") {
+				raw, _ := json.Marshal(challengeResponse{Challenge: "ch", ExpiresAt: time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)})
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}},
+					Body: io.NopCloser(strings.NewReader(string(raw))), Request: r}, nil
+			}
+			bad := "sha256:" + strings.Repeat("00", 32)
+			h := http.Header{}
+			h.Set("X-A2A-Export-Id", tk.ExportID)
+			h.Set("X-A2A-Export-Size", "6")
+			h.Set("X-A2A-Export-Sha256", bad)
+			h.Set("Content-Type", "text/plain")
+			return &http.Response{StatusCode: 200, Header: h,
+				Body: io.NopCloser(strings.NewReader("secret")), Request: r}, nil
+		})},
+	}
+	tk = f.ticket(t)
+	dest := filepath.Join(t.TempDir(), "bad.txt")
+	_, _, err := c.Fetch(context.Background(), tk, dest)
+	if pe := asPickupError(t, err); pe.Code != "digest_mismatch" {
+		t.Fatalf("digest mismatch code=%q, want digest_mismatch", pe.Code)
+	}
+	if entries, _ := os.ReadDir(filepath.Dir(dest)); len(entries) != 0 {
+		t.Fatalf("digest mismatch left partial files: %v", entries)
 	}
 }
 

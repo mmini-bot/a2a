@@ -48,10 +48,13 @@ holder's single-use ledger checks stay unchanged. On a valid `access.redeem`:
    configured and healthy. If it is not, the result is `outcome=granted, delivered=false`
    with a `vault_unavailable` detail and the grant is **not** spent, so the requester can
    retry after the vault returns.
-3. The holder builds an export ticket and commits it together with the ledger redemption
-   and the outbox `access.result` row in one durable transaction. A crash before the commit
-   spends nothing; a crash after it leaves a retryable outbox result and no lost-ticket gap.
-   The ticket is not a copy of the data:
+3. The holder builds an export ticket and commits it inside the ledger redemption record
+   (`O_EXCL`) before sending anything. The `access.result` carrying the same ticket is then
+   enqueued. A crash before the ledger commit spends nothing; a crash after it but before
+   the outbox row is written is recovered by the requester retrying `access.redeem`: the
+   holder's idempotent path returns the ticket already stored in the redemption record and
+   queues the result, so there is no window where a live ticket is unrecorded or an
+   outbox-only result exists without a spent grant. The ticket is not a copy of the data:
 
    | field | purpose |
    |---|---|
@@ -92,9 +95,10 @@ both the ticket and proof that the caller is the requester:
    authenticates the requester by proof of possession of the node key: mTLS, or a
    one-time challenge signed over the ticket digest, `export_id`, nonce and challenge.
    A signed challenge must be fresh (single-use, bounded clock skew) so replay fails.
-   The authenticated node must equal `ticket.requester.node`. If `requester.agent` is set,
-   the caller must also prove that agent identity (or the ticket is refused when the
-   deployment has no agent signing keys); the default is node-bound.
+   The authenticated node must equal `ticket.requester.node`. The default is node-bound.
+   Agent-bound tickets are currently refused fail-closed (`agent_binding_unsupported`) until
+   the deployment can prove the named agent key at pickup; the issuer therefore emits
+   node-bound tickets even when the grant names an agent.
 2. **Ticket and grant checks.** The vault verifies `holder_sig` using canonical encoding
    and `kid` against the roster key for `ticket.holder`, checks `aud` equals itself,
    checks the holder is authorised for the dataset, checks `expires_at` and

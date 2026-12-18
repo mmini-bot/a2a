@@ -298,7 +298,10 @@ func (n *Node) buildExportTicket(g *store.IssuedGrant) (*access.ExportTicket, er
 		RequestID:     g.RequestID,
 		GrantID:       g.GrantID,
 		Holder:        n.cfg.NodeID,
-		Requester:     access.Principal{Node: g.Requester, Agent: g.Agent},
+		// Default binding is node-level. Agent-bound tickets are only meaningful
+		// when the deployment can prove the agent key at pickup; until that exists
+		// we deliberately do not narrow the ticket to an unprovable agent name.
+		Requester:     access.Principal{Node: g.Requester},
 		Dataset:       g.Dataset,
 		ScopeHash:     g.ScopeHash,
 		Size:          0,

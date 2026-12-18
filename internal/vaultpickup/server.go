@@ -220,6 +220,12 @@ func (s *Server) handlePickup(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, nil, http.StatusBadRequest, "ticket_invalid", "the export ticket is malformed", nil)
 		return
 	}
+	if t.Requester.Agent != "" {
+		s.fail(w, map[string]any{"export_id": t.ExportID, "requester": t.Requester.Node},
+			http.StatusForbidden, "agent_binding_unsupported",
+			"agent-bound tickets cannot be verified by this vault; use node-bound tickets", nil)
+		return
+	}
 	ev := map[string]any{
 		"export_id": t.ExportID, "request_id": t.RequestID, "grant_id": t.GrantID,
 		"holder": t.Holder, "requester": t.Requester.Node, "dataset": t.Dataset,
