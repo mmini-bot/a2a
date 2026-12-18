@@ -28,6 +28,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/config"
@@ -1273,13 +1274,35 @@ func waitClosed(ch chan struct{}, d time.Duration) bool {
 
 // --- small helpers ---
 
+var (
+	freeAddrMu   sync.Mutex
+	freeAddrUsed = map[int]bool{}
+)
+
+// freeAddr picks a loopback port from 18000-19999, below the OS ephemeral
+// ranges and separate from the acceptance tests' 20000-29999 pool, and never
+// hands the same port out twice in this process. net.Listen(":0") returns a port
+// from the ephemeral range; when several ceremonies/tests run in parallel
+// another outbound socket can take it before the daemon binds, which showed up
+// as intermittent "bind: address already in use" in CI.
 func freeAddr() (string, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return "", err
+	freeAddrMu.Lock()
+	defer freeAddrMu.Unlock()
+	start := int(time.Now().UnixNano() % 2000)
+	for i := 0; i < 2000; i++ {
+		p := 18000 + (start+i)%2000
+		if freeAddrUsed[p] {
+			continue
+		}
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
+		if err != nil {
+			continue
+		}
+		_ = ln.Close()
+		freeAddrUsed[p] = true
+		return fmt.Sprintf("127.0.0.1:%d", p), nil
 	}
-	defer ln.Close()
-	return ln.Addr().String(), nil
+	return "", errors.New("selftest: no free loopback port in 18000-19999")
 }
 
 func mustSignPub(s string) (p []byte) {

@@ -798,9 +798,20 @@ func (n *Node) syncFailed(p *peer, err error, floor time.Duration) {
 	if d < floor {
 		d = floor
 	}
+	now := time.Now()
 	p.failures++
-	p.notBefore = time.Now().Add(d)
+	p.notBefore = now.Add(d)
 	p.lastErr, p.lastErrKind = err.Error(), errorKind(err)
+	// A failed sync is also dial evidence. Without this, a peer whose every
+	// sync gets connection-refused still looks like "no dial evidence yet" and
+	// ICanDial trusts its roster declaration, so the pair can stick in DUPLEX
+	// (flaky one-way T2: B reported DUPLEX while its dial was refused).
+	if p.lastErrKind == kindRefused {
+		p.lastRefused = now
+	} else {
+		p.lastDialFail = now
+	}
+	n.updateModeLocked(p, now)
 	// Per-retry detail at INFO; the one WARN per failure streak comes from
 	// exchangeFailed (exchangelog.go).
 	n.log.Info("sync failed", "peer", p.id, "err", err.Error(), "failures", p.failures, "retry_in", d.Round(time.Millisecond).String())

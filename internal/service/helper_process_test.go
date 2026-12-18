@@ -82,6 +82,21 @@ func startHelperProcess(t *testing.T, dir string) *helperProcess {
 		// and a green skip is how this class of failure got in.
 		t.Fatalf("the helper program %s cannot be started: %v", path, err)
 	}
+	// Wait until the script has finished its one write (data_dir). Otherwise the
+	// test can kill the shell before the write lands, and the write can race with
+	// t.TempDir's RemoveAll cleanup ("directory not empty").
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "run", "data_dir")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = h.cmd.Process.Kill()
+			_ = h.cmd.Wait()
+			t.Fatalf("helper did not write %s/run/data_dir within 5s", dir)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	t.Cleanup(func() {
 		if h.cmd.Process != nil {
 			_ = h.cmd.Process.Kill()
