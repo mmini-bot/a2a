@@ -49,6 +49,10 @@ type VaultConfig struct {
 	URL        string `json:"url,omitempty"`
 	Aud        string `json:"aud,omitempty"`
 	TTLSeconds int    `json:"ttl_seconds,omitempty"`
+	// Pin is the optional sha256 SPKI pin of a private/self-signed vault TLS
+	// certificate. When set, the holder's /health preflight verifies the vault
+	// certificate against this pin instead of the system trust store.
+	Pin string `json:"pin,omitempty"`
 }
 
 // Config is dataDir/config.json, written once by `a2a init`.

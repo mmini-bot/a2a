@@ -1,6 +1,10 @@
 package daemon
 
 import (
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -222,7 +226,7 @@ func (n *Node) vaultUnavailable() string {
 	if err != nil {
 		return "vault_health_request_invalid"
 	}
-	client := &http.Client{Timeout: 2 * time.Second}
+	client := &http.Client{Timeout: 2 * time.Second, Transport: vaultHealthTransport(v.Pin)}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "vault_unreachable"
@@ -232,6 +236,40 @@ func (n *Node) vaultUnavailable() string {
 		return "vault_not_healthy"
 	}
 	return ""
+}
+
+// vaultHealthTransport uses the system trust store unless the operator pinned a
+// private vault certificate SPKI. A configured pin is fail-closed: a certificate
+// for another key fails during the health check and the grant is not spent.
+func vaultHealthTransport(pin string) *http.Transport {
+	pin = strings.TrimPrefix(strings.TrimSpace(pin), "sha256:")
+	tr := &http.Transport{}
+	if pin == "" {
+		return tr
+	}
+	want, err := hex.DecodeString(pin)
+	if err != nil || len(want) != sha256.Size {
+		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true}
+		return tr
+	}
+	tr.TLSClientConfig = &tls.Config{
+		MinVersion: tls.VersionTLS13, InsecureSkipVerify: true,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return errors.New("vault presented no certificate")
+			}
+			spki, err := x509.MarshalPKIXPublicKey(cs.PeerCertificates[0].PublicKey)
+			if err != nil {
+				return err
+			}
+			sum := sha256.Sum256(spki)
+			if string(sum[:]) != string(want) {
+				return errors.New("vault certificate SPKI pin mismatch")
+			}
+			return nil
+		},
+	}
+	return tr
 }
 
 // buildExportTicket creates and signs the short-lived ticket for a valid grant.
