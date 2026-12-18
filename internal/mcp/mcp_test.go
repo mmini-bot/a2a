@@ -562,6 +562,39 @@ exit 3`)
 	}
 }
 
+func TestEveryToolHasMCPAnnotations(t *testing.T) {
+	want := map[string]struct{ ro, dest, idem, open bool }{
+		"a2a_send":     {false, false, false, true},
+		"a2a_inbox":    {true, false, true, false},
+		"a2a_ack":      {false, false, false, false},
+		"a2a_complete": {false, false, false, false},
+		"a2a_guard":    {false, true, false, false},
+		"a2a_peers":    {true, false, true, false},
+		"a2a_whoami":   {true, false, true, false},
+	}
+	defs := toolDefs()
+	if len(defs) != len(want) {
+		t.Fatalf("got %d tools, want %d", len(defs), len(want))
+	}
+	for _, d := range defs {
+		name, _ := d["name"].(string)
+		a, ok := d["annotations"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s has no annotations", name)
+		}
+		exp, ok := want[name]
+		if !ok {
+			t.Fatalf("unexpected tool %q", name)
+		}
+		for key, wantVal := range map[string]bool{"readOnlyHint": exp.ro, "destructiveHint": exp.dest, "idempotentHint": exp.idem, "openWorldHint": exp.open} {
+			got, ok := a[key].(bool)
+			if !ok || got != wantVal {
+				t.Errorf("%s annotations[%s] = %v (%T), want %v", name, key, a[key], a[key], wantVal)
+			}
+		}
+	}
+}
+
 func TestStdoutStaysPureJSONRPC(t *testing.T) {
 	f, opts := newFakeNode(t)
 	f.inbox = []localapi.Message{{MsgID: "m-9", State: "AVAILABLE"}}

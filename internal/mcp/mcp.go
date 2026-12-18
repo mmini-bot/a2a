@@ -1142,6 +1142,7 @@ func toolDefs() []map[string]any {
 		{
 			"name":        "a2a_send",
 			"description": "Send a message to a peer node (or node/agent) over A2A. Returns the message id. Needs the a2a daemon running. A reply (in_reply_to) needs a prior a2a_guard ALLOW for exactly this text; the ALLOW is spent once. data_class \"L3\" sends the reference document in ref, never text or an attachment.",
+			"annotations": map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true},
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1160,6 +1161,7 @@ func toolDefs() []map[string]any {
 		{
 			"name":        "a2a_inbox",
 			"description": "List this bearer's messages as the same JSON objects `a2a inbox --json` prints: the agent's own queue plus node-wide messages. Taken, completed and expired messages are hidden unless all is true.",
+			"annotations": map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1172,6 +1174,7 @@ func toolDefs() []map[string]any {
 		{
 			"name":        "a2a_ack",
 			"description": "Acknowledge an inbox message as taken; the sender receives a processed receipt. Needs the a2a daemon running.",
+			"annotations": map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false},
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1183,6 +1186,7 @@ func toolDefs() []map[string]any {
 		{
 			"name":        "a2a_complete",
 			"description": "Complete an acknowledged message with an outcome and the conclusion text; the sender receives an outcome receipt. This is what closes a message - a2a_ack alone leaves it TAKEN. A done/failed conclusion needs an a2a_guard ALLOW for exactly that text. outcome \"rejected\" needs no ALLOW but its text must be empty or a fixed reason code (ref_unavailable, approval_pending, approval_denied, out_of_scope). Needs the a2a daemon running.",
+			"annotations": map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false},
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1196,6 +1200,7 @@ func toolDefs() []map[string]any {
 		{
 			"name":        "a2a_guard",
 			"description": "Ask the loop guard (the a2a-mem helper) whether an unattended responder may send this exact draft. check_text is required and goes to the helper on stdin. Only exit 0 is ALLOW; a DENY, an unevaluable helper or any other exit is never permission. An ALLOW authorises that exact text for one send.",
+			"annotations": map[string]any{"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false},
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1208,6 +1213,7 @@ func toolDefs() []map[string]any {
 		{
 			"name":        "a2a_peers",
 			"description": "List this node's peers as the same JSON rows `a2a peers --json` prints.",
+			"annotations": map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
@@ -1216,6 +1222,7 @@ func toolDefs() []map[string]any {
 		{
 			"name":        "a2a_whoami",
 			"description": "Report the identity this server speaks with: the bearer's scope, kind, node, agent and the a2a version. There is no argument: the identity comes from the bearer, never from the caller.",
+			"annotations": map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},

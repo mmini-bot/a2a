@@ -23,7 +23,7 @@ func runAccess(args []string, stdout, stderr io.Writer) error {
 	}
 	sub, args := args[0], args[1:]
 	if sub != "request" {
-		return usageErr(fmt.Sprintf("unknown access subcommand %q; only `request` exists", sub))
+		return usageErr("unknown access subcommand %q; only `request` exists", sub)
 	}
 
 	fs, dd, js := newFlags("access request", stderr)
@@ -43,8 +43,8 @@ func runAccess(args []string, stdout, stderr io.Writer) error {
 	// Refuse locally what the peer would refuse remotely: a request that fails here
 	// would come back as a refusal with the same words, one round trip later.
 	if !access.ValidPurpose(*purpose) {
-		return usageErr(fmt.Sprintf("purpose %q is not in the vocabulary (%s) and is not custom:<slug>",
-			*purpose, strings.Join(access.Purposes, ", ")))
+		return usageErr("purpose %q is not in the vocabulary (%s) and is not custom:<slug>",
+			*purpose, strings.Join(access.Purposes, ", "))
 	}
 
 	scope := access.Scope{}

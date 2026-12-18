@@ -5,7 +5,7 @@ the transport understandable and the public tree free of private operational dat
 
 ## Build and test
 
-Requirements: Go 1.22 or newer. The build is pure Go and uses the vendored modules.
+Requirements: Go 1.26 or newer. The build is pure Go and uses the vendored modules.
 
 ```sh
 CGO_ENABLED=0 go build ./cmd/a2a
