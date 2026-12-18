@@ -133,6 +133,20 @@ So the honest summary is *encrypted to the receiver on the wire and at the trust
 boundary, plaintext inside the receiver's own data directory*. It is not "the operator
 cannot read it": you are the operator.
 
+## Download
+
+Prebuilt binaries are attached to the
+[latest release](https://github.com/mmini-bot/a2a/releases/latest). Every asset has a
+`.sha256` checksum; `scripts/install.sh` verifies it.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org). Windows release binaries are built by the
+GitHub Actions release workflow from tagged commits and are signed through SignPath
+Foundation after manual approval. Roles, process and the privacy policy are listed in
+[`docs/code-signing.md`](docs/code-signing.md).
+
 ## Quick start
 
 Requirements: Go 1.26 or newer. The build is pure Go; no C toolchain, database server or
