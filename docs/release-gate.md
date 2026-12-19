@@ -39,9 +39,12 @@ Status below reflects `main` as of 2026-12-19 and is not a claim about the v0.2.
   framework is required.** The quickstart runs with relay/hub/gateway disabled and no
   external infrastructure; only the binary and two reachable hosts are used.
 - [ ] **Upgrade, backup, restoration and removal instructions have been verified.**
-  Linux service install/uninstall and data-preserving removal were exercised on the test
-  VMs; a release-candidate upgrade and full backup/restore exercise remain before this
-  box is checked for the release.
+  Linux single-node verification on 2026-12-19: repeated `service install` succeeds
+  idempotently; replacing the binary and restarting preserves config, marker, node key
+  and roster hashes; a tar backup restored to the same data directory verifies the same
+  hashes and `service status`; `service uninstall` removes the unit and preserves
+  `keys/`, `roster/` and `state/`. Remaining before the box is checked: upgrade with
+  queued messages on a two-node pair and native macOS/Windows lifecycle runs.
 - [x] **Security defaults and local plaintext storage limitations are clearly
   disclosed.** README security posture, `docs/threat-model.md`, `docs/support.md` and
   `SECURITY.md` state the wire encryption, local plaintext at rest, loopback local API
@@ -59,6 +62,9 @@ Status below reflects `main` as of 2026-12-19 and is not a claim about the v0.2.
   govulncheck, responder.
 - Stage 0.2 lifecycle suite:
   `go test ./test/acceptance -run Stage0 -count=1 -v`.
+- Linux service/backup/upgrade run (Ubuntu 24.04 VM, single-node): `service install`
+  twice, binary replacement restart, tar backup restore, and `service uninstall`
+  preserving `keys/`, `roster/` and `state/` on 2026-12-19.
 - Canonical walkthrough: [`quickstart.md`](quickstart.md).
 - Failure handling: [`diagnostics.md`](diagnostics.md) and
   [`operations.md`](operations.md).
