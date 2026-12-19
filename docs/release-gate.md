@@ -43,8 +43,12 @@ Status below reflects `main` as of 2026-12-19 and is not a claim about the v0.2.
   idempotently; replacing the binary and restarting preserves config, marker, node key
   and roster hashes; a tar backup restored to the same data directory verifies the same
   hashes and `service status`; `service uninstall` removes the unit and preserves
-  `keys/`, `roster/` and `state/`. Remaining before the box is checked: upgrade with
-  queued messages on a two-node pair and native macOS/Windows lifecycle runs.
+  `keys/`, `roster/` and `state/`. Two-node pair run on 2026-12-19: with Node B
+  stopped, Node A queued a message, both binaries were replaced and services restarted;
+  the same `msg_id` and deadline survived (`WAITING_PATH`, attempts 3), Node B started
+  and the message reached `ACCEPTED` (attempts 4) then `DONE` with
+  `accepted,processed,outcome`. Remaining before the box is checked: native macOS and
+  Windows lifecycle runs and a release-candidate rerun.
 - [x] **Security defaults and local plaintext storage limitations are clearly
   disclosed.** README security posture, `docs/threat-model.md`, `docs/support.md` and
   `SECURITY.md` state the wire encryption, local plaintext at rest, loopback local API
@@ -62,9 +66,11 @@ Status below reflects `main` as of 2026-12-19 and is not a claim about the v0.2.
   govulncheck, responder.
 - Stage 0.2 lifecycle suite:
   `go test ./test/acceptance -run Stage0 -count=1 -v`.
-- Linux service/backup/upgrade run (Ubuntu 24.04 VM, single-node): `service install`
-  twice, binary replacement restart, tar backup restore, and `service uninstall`
-  preserving `keys/`, `roster/` and `state/` on 2026-12-19.
+- Linux service/backup/upgrade runs (Ubuntu 24.04 VMs, destroyed after):
+  single-node `service install` twice, binary replacement restart, tar backup restore,
+  and `service uninstall` preserving `keys/`, `roster/` and `state/`; two-node pair
+  queued a message while Node B was stopped, upgraded both binaries, restarted, and
+  reached `ACCEPTED` then `DONE` on 2026-12-19.
 - Canonical walkthrough: [`quickstart.md`](quickstart.md).
 - Failure handling: [`diagnostics.md`](diagnostics.md) and
   [`operations.md`](operations.md).
