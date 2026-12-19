@@ -16,6 +16,8 @@
   in `docs/diagnostics.md`.
 - Out-of-the-box release gate checklist and evidence in `docs/release-gate.md`.
 - Native service lifecycle verification runbook in `docs/platform-verification.md`.
+- Stage 2 relay/direct-delivery readiness audit in
+  `docs/design/STAGE-2-RELAY-AUDIT.md`.
 
 ### Changed
 
