@@ -122,3 +122,91 @@ jobs:
           sudo test -f "$DATA/roster/current.json"
           sudo test -f "$DATA/state/start.json"
           echo "macOS launchd lifecycle PASS"
+
+  windows-service-lifecycle:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.5"
+
+      - name: build
+        run: go build -o a2a.exe ./cmd/a2a
+
+      - name: SCM service lifecycle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = Join-Path $env:RUNNER_TEMP "a2a.exe"
+          Copy-Item .\a2a.exe $bin -Force
+          $data = "C:\a2a-service-lifecycle"
+          $keys = Join-Path $env:RUNNER_TEMP "a2a-keys"
+          New-Item -ItemType Directory -Force $keys | Out-Null
+          if (Test-Path $data) { Remove-Item -Recurse -Force $data }
+          try {
+            $C = ((& $bin roster keygen --out "$keys\coordinator.key" --json) | Out-String).Trim()
+            $M = ((& $bin roster keygen --out "$keys\mate.key" --json) | Out-String).Trim()
+            $nodeJson = ((& $bin init --data-dir $data --node win-ci --listen 127.0.0.1:19410 --advertise https://127.0.0.1:19410 --coordinator-key $C --mate-key $M --json) | Out-String).Trim()
+            $node = $nodeJson | ConvertFrom-Json
+            @{ nodes = @($node) } | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 "$keys\unsigned.json"
+            & $bin roster sign --data-dir $data --key "$keys\coordinator.key" --mate-key "$keys\mate.key" --in "$keys\unsigned.json" --out "$keys\signed.json"
+            if ($LASTEXITCODE -ne 0) { throw "roster sign failed" }
+            & $bin roster verify --data-dir $data "$keys\signed.json"
+            if ($LASTEXITCODE -ne 0) { throw "roster verify failed" }
+            & $bin roster install --data-dir $data "$keys\signed.json"
+            if ($LASTEXITCODE -ne 0) { throw "roster install failed" }
+
+            $before = @("config.json", "a2a.marker", "keys\node.ed25519", "roster\current.json") | ForEach-Object {
+              (Get-FileHash (Join-Path $data $_) -Algorithm SHA256).Hash
+            }
+
+            & $bin service install --system --data-dir $data
+            if ($LASTEXITCODE -ne 0) { throw "service install failed" }
+
+            $ready = $false
+            foreach ($i in 1..50) {
+              if ((Test-Path (Join-Path $data "run\api.addr")) -and (Test-Path (Join-Path $data "run\api.token"))) { $ready = $true; break }
+              Start-Sleep -Milliseconds 200
+            }
+            if (-not $ready) {
+              & $bin service status --data-dir $data
+              Get-Content (Join-Path $data "log\a2a.err.log") -Tail 80 -ErrorAction SilentlyContinue
+              throw "daemon did not become ready"
+            }
+
+            $svc = Get-Service -Name a2a
+            if ($svc.Status -ne "Running") { throw "service a2a status is $($svc.Status)" }
+            & $bin service status --data-dir $data
+
+            & $bin service install --system --data-dir $data
+            if ($LASTEXITCODE -ne 0) { throw "idempotent service install failed" }
+
+            $doc = (& $bin doctor --data-dir $data --json | Out-String)
+            $rep = $doc | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw "doctor failed" }
+            if ($rep.fail -ne 0) { throw "doctor reported failures" }
+
+            Restart-Service -Name a2a
+            foreach ($i in 1..50) {
+              if ((Test-Path (Join-Path $data "run\api.addr")) -and (Test-Path (Join-Path $data "run\api.token"))) { break }
+              Start-Sleep -Milliseconds 200
+            }
+            $after = @("config.json", "a2a.marker", "keys\node.ed25519", "roster\current.json") | ForEach-Object {
+              (Get-FileHash (Join-Path $data $_) -Algorithm SHA256).Hash
+            }
+            if (Compare-Object $before $after) { throw "data hashes changed across restart" }
+
+            & $bin service uninstall --system
+            if ($LASTEXITCODE -ne 0) { throw "service uninstall failed" }
+            foreach ($f in @("keys\node.ed25519", "roster\current.json", "state\start.json")) {
+              if (-not (Test-Path (Join-Path $data $f))) { throw "uninstall removed $f" }
+            }
+            Write-Host "Windows SCM lifecycle PASS"
+          } finally {
+            & $bin service uninstall --system 2>$null | Out-Null
+            Remove-Item -Recurse -Force $data -ErrorAction SilentlyContinue
+            Remove-Item -Recurse -Force $keys -ErrorAction SilentlyContinue
+          }
