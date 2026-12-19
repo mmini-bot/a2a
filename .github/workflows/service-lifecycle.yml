@@ -86,7 +86,10 @@ jobs:
           fi
 
           echo "--- status and launchd ---"
-          sudo "$BIN" service status --data-dir "$DATA"
+          status_out="$(sudo "$BIN" service status --data-dir "$DATA" 2>&1 || true)"
+          printf '%s\n' "$status_out"
+          grep -q 'loaded: yes, pid ' <<<"$status_out"
+          grep -q 'process: .*--data-dir ' <<<"$status_out"
           sudo launchctl print system/org.a2a.daemon >/dev/null
 
           echo "--- doctor ---"
@@ -108,7 +111,9 @@ jobs:
             fi
             sleep 0.2
           done
-          sudo "$BIN" service status --data-dir "$DATA"
+          status_out="$(sudo "$BIN" service status --data-dir "$DATA" 2>&1 || true)"
+          printf '%s\n' "$status_out"
+          grep -q 'loaded: yes, pid ' <<<"$status_out"
           sudo sha256sum -c "$KEYS/before.sha"
 
           echo "--- uninstall preserves data ---"
