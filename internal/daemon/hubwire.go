@@ -329,7 +329,10 @@ func (n *Node) hubDepositWaiting(ctx context.Context) {
 		if err != nil {
 			n.log.Warn("hub deposit failed; the message stays in this outbox",
 				"msg_id", o.MsgID, "peer", o.Peer, "err", err.Error())
-			next := wallClock(time.Now().Add(30 * time.Second))
+			next := wallClock(time.Now().Add(hubRetryDelay(err)))
+			if deadline := wallClock(o.Deadline); next.After(deadline) {
+				next = deadline
+			}
 			n.updateOutIf(o.MsgID, "hub deposit retry", func(r *store.OutRecord) error {
 				if !r.State.Undelivered() || !r.HubDeposited.IsZero() {
 					return errOutMoved
@@ -348,6 +351,21 @@ func (n *Node) hubDepositWaiting(ctx context.Context) {
 			return nil
 		})
 	}
+}
+
+// hubRetryDelay keeps the default 30 s retry unless the hub asked for a
+// longer wait with a quota or busy answer. The caller caps it at the deadline.
+func hubRetryDelay(err error) time.Duration {
+	delay := 30 * time.Second
+	var q *quotaRefusal
+	if errors.As(err, &q) && q.after > delay {
+		delay = q.after
+	}
+	var b *busyError
+	if errors.As(err, &b) && b.after > delay {
+		delay = b.after
+	}
+	return delay
 }
 
 func (n *Node) depositOne(ctx context.Context, raw json.RawMessage) error {

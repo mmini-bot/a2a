@@ -30,6 +30,9 @@
 
 ### Fixed
 
+- Relay deposits now honour a hub's longer Retry-After on quota or busy
+  responses instead of always retrying after 30 seconds, capped by the
+  message deadline; hub byte and count caps keep sender rows for later drain.
 - macOS `service install` is idempotent when launchd already holds the job, and waits
   briefly for launchd's transient xpcproxy helper before verifying the running process.
 - Windows `service install` updates an existing service for the same data directory
