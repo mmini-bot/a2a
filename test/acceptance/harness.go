@@ -293,6 +293,17 @@ func freePort(t *testing.T) string {
 // both daemons. It fails the test (never skips) if any step fails.
 func NewLocalBench(t *testing.T, o PairOptions) *Bench {
 	t.Helper()
+	b := prepareLocalBench(t, o)
+	b.A.StartDaemon()
+	b.B.StartDaemon()
+	return b
+}
+
+// prepareLocalBench installs one signed roster before any daemon starts.
+// Extra listening hosts supply a Name and optionally an Advertised address.
+// The caller controls which hosts are online and when.
+func prepareLocalBench(t *testing.T, o PairOptions, extra ...*Host) *Bench {
+	t.Helper()
 	if os.Getenv("A2A_BENCH") != "" {
 		t.Fatalf("A2A_BENCH is set, but the multi-host bench driver is not built yet (stage 4); unset it to use the local bench")
 	}
@@ -327,8 +338,9 @@ func NewLocalBench(t *testing.T, o PairOptions) *Bench {
 	if root == "" {
 		root = dir
 	}
-	mk := func(name string, listen bool, env []string) *Host {
-		h := &Host{t: t, Name: name, Dir: filepath.Join(dir, name), API: freePort(t), Env: withAttachRoot(env, root)}
+	mk := func(h *Host, listen bool, env []string) {
+		name := h.Name
+		h.t, h.Dir, h.API, h.Env = t, filepath.Join(dir, name), freePort(t), withAttachRoot(env, root)
 		args := append([]string{"init", "--data-dir", h.Dir, "--node", name, "--api", h.API}, keyArgs...)
 		if name == "a" && o.DetourA {
 			h.Listen, h.Advertised = freePort(t), freePort(t)
@@ -340,6 +352,9 @@ func NewLocalBench(t *testing.T, o PairOptions) *Bench {
 		} else if listen {
 			h.Listen = freePort(t)
 			args = append(args, "--listen", h.Listen)
+			if h.Advertised != "" {
+				args = append(args, "--advertise", "https://"+h.Advertised)
+			}
 		}
 		so, se, code := h.Run(args...)
 		if code != 0 {
@@ -348,11 +363,17 @@ func NewLocalBench(t *testing.T, o PairOptions) *Bench {
 		if err := os.WriteFile(filepath.Join(dir, name+".entry.json"), []byte(so), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		return h
 	}
-	b.A, b.B = mk("a", o.ListenA, o.EnvA), mk("b", o.ListenB, o.EnvB)
+	b.A, b.B = &Host{Name: "a"}, &Host{Name: "b"}
+	mk(b.A, o.ListenA, o.EnvA)
+	mk(b.B, o.ListenB, o.EnvB)
+	for _, h := range extra {
+		mk(h, true, h.Env)
+	}
+	hosts := append([]*Host{b.A, b.B}, extra...)
 	var nodes []json.RawMessage
-	for _, n := range []string{"a", "b"} {
+	for _, h := range hosts {
+		n := h.Name
 		e, _ := os.ReadFile(filepath.Join(dir, n+".entry.json"))
 		{
 			// The agent must be in the signed roster before a bearer can be
@@ -382,7 +403,7 @@ func NewLocalBench(t *testing.T, o PairOptions) *Bench {
 	if out, err := exec.Command(binPath, signCmd...).CombinedOutput(); err != nil {
 		t.Fatalf("roster sign: %v: %s", err, out)
 	}
-	for _, h := range []*Host{b.A, b.B} {
+	for _, h := range hosts {
 		if _, se, code := h.Run("roster", "install", signed); code != 0 {
 			t.Fatalf("roster install on %s: %s", h.Name, se)
 		}
@@ -391,15 +412,13 @@ func NewLocalBench(t *testing.T, o PairOptions) *Bench {
 		}
 		h.MintAgentBearer(t, h.Name+"-cli")
 	}
-	b.A.StartDaemon()
-	b.B.StartDaemon()
 	t.Cleanup(func() {
-		if t.Failed() {
-			t.Log(b.A.LogTail(40))
-			t.Log(b.B.LogTail(40))
+		for _, h := range hosts {
+			if t.Failed() {
+				t.Log(h.LogTail(40))
+			}
+			h.KillDaemon()
 		}
-		b.A.KillDaemon()
-		b.B.KillDaemon()
 	})
 	return b
 }
