@@ -474,7 +474,7 @@ func Install(p Plan) (Result, error) {
 		if err := p.load(path); err != nil {
 			return res, fmt.Errorf("the unit is installed at %s but could not be loaded: %w", path, err)
 		}
-		if err := p.verifyRunning(path); err != nil {
+		if err := p.verifyRunningStable(path); err != nil {
 			return res, err
 		}
 		res.Loaded = true
@@ -508,7 +508,7 @@ func Install(p Plan) (Result, error) {
 	// what is actually running - which unit file, which argv, which PID - and
 	// refuse to call an install successful when it is not the configuration
 	// that was asked for (batch twenty-two, item 6).
-	if err := p.verifyRunning(path); err != nil {
+	if err := p.verifyRunningStable(path); err != nil {
 		return res, err
 	}
 	res.Loaded = true
@@ -600,6 +600,24 @@ func (p Plan) verifyRunning(path string) error {
 		return p.verifyProcess(pid)
 	}
 	return nil
+}
+
+// verifyRunningStable retries the macOS post-load check briefly. launchd can
+// report the short-lived xpcproxy helper as the job's pid while it is still
+// starting the daemon; a persistent mismatch still fails.
+func (p Plan) verifyRunningStable(path string) error {
+	err := p.verifyRunning(path)
+	if err == nil || p.os() != "darwin" {
+		return err
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(150 * time.Millisecond)
+		if err = p.verifyRunning(path); err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 // verifyProcess confirms that the PID a supervisor named is the process this
