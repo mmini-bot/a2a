@@ -129,7 +129,8 @@ func (n *Node) requeue(recs []*store.OutRecord, why string) {
 }
 
 func (n *Node) initialState(peerID string) envelope.SenderState {
-	if n.Mode(peerID) == pairmode.NoPathMeasured {
+	m := n.Mode(peerID)
+	if m == pairmode.NoPathMeasured || (n.relayOn() && m == pairmode.NoPathDeclared) {
 		return envelope.WaitingPath
 	}
 	return envelope.Queued
@@ -1099,7 +1100,7 @@ func (n *Node) makeReceipt(peerID, forID, stage, outcome, detail string) (json.R
 	rc := envelope.Receipt{For: forID, Stage: stage, Outcome: outcome, Detail: detail, At: ids.Now()}
 	plain, _ := json.Marshal(rc)
 	_, raw, err := n.makeEnvelope(peerID, envelope.KindReceipt, plain, "application/json",
-		envOpts{Deadline: time.Now().Add(24 * time.Hour)})
+		envOpts{Deadline: wallClock(time.Now().Add(24 * time.Hour))})
 	return raw, err
 }
 
@@ -1132,6 +1133,34 @@ func (n *Node) queueReceipt(peerID, forID string, raw json.RawMessage) bool {
 	o.SetState(n.initialState(peerID), "receipt")
 	err = n.st.PutOut(o)
 	if err != nil && !errors.Is(err, store.ErrNotDurable) && !errors.Is(err, store.ErrDuplicate) {
+		return false
+	}
+	n.wakePeer(peerID)
+	return true
+}
+
+// queueReceiptDurable is queueReceipt for a hub pickup. A row that is not
+// proven durable is not success: the caller must not acknowledge the hub copy
+// until a later attempt finds the receipt already stored.
+func (n *Node) queueReceiptDurable(peerID, forID string, raw json.RawMessage) bool {
+	e, err := envelope.Parse(raw)
+	if err != nil {
+		n.log.Error("receipt is not an envelope", "for", forID, "err", err.Error())
+		return false
+	}
+	dl, _ := ids.Parse(e.Deadline)
+	o := &store.OutRecord{MsgID: e.MsgID, Peer: peerID, Kind: envelope.KindReceipt, IsReceipt: true, ReceiptFor: forID,
+		PayloadHash: e.PayloadHash, ContentType: e.Payload.ContentType, ContentTypeKnown: true,
+		CreatedAt: e.CreatedAt, Deadline: wallClock(dl), Envelope: raw}
+	o.SetState(n.initialState(peerID), "receipt")
+	// Insert and, when the id is already stored, the read-back and directory
+	// sync are one store operation. There is no gap in which the row can
+	// change between the duplicate check and the durability proof.
+	err = n.st.PutOutDurable(o)
+	if err != nil {
+		if errors.Is(err, store.ErrDuplicate) {
+			n.log.Warn("receipt duplicate is not acknowledged", "msg_id", e.MsgID, "err", err.Error())
+		}
 		return false
 	}
 	n.wakePeer(peerID)

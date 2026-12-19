@@ -172,8 +172,16 @@ When neither side declares that it accepts inbound connections, `send` fails wit
 `UNROUTABLE` and writes nothing to the outbox: that is the one case the protocol settles
 without measurement. When a peer does declare a listener but no path has been measured yet,
 the message is queued as `WAITING_PATH` (declared, not measured) and is sent as soon as a path
-is; `--require-path` turns that into an immediate `NO_CURRENT_PATH` instead. In neither case
-is there a queue that waits for a third party to forward.
+is; `--require-path` turns that into an immediate `NO_CURRENT_PATH` instead. `a2a status`
+prints that wait as waiting for the peer to come online, with the deadline and the last
+error. While relay is off there is no queue that waits for a third party to forward, and
+while the sender is asleep nobody delivers the message. A wake from sleep in the same
+process retries unexpired outbox messages immediately. A restart still returns an
+interrupted `IN_FLIGHT` row to `QUEUED`.
+
+Relay is optional and off unless `relay.enabled` is set. The hub is a role of the daemon,
+not of the local MCP server. It stores sealed envelopes and forwards those bytes unchanged.
+It does not decrypt them. The no-relay guarantees above apply only while relay is off.
 
 ## Envelope and states
 
@@ -226,8 +234,10 @@ the absence of an end date is the decision, not an unfinished plan.
 For the same reason A2A has no scheduler, no task assignment, no business semantics and no
 central broker. It does not decide which agent should do something, does not track whether a
 task was done beyond the outcome a handler records, and does not know what a message means. A
-node that is down costs its own queue, not the fleet's: there is no relay through a third party
-and no component whose absence stops delivery between two reachable hosts.
+node that is down costs its own queue, not the fleet's, while relay is off: there is then no
+relay through a third party and no component whose absence stops delivery between two
+reachable hosts. An optional hub (off by default) can store sealed envelopes for an offline
+recipient; it is not required, and two hosts that can already reach each other do not use it.
 
 ## What is not built yet
 

@@ -84,9 +84,10 @@ out of scope today, and configuration does not change that:
 - **Networks you do not control.** Carrier NAT without a tunnel, and corporate
   networks that drop inbound connections.
 
-A2A has no NAT traversal and no relay, on purpose (SPEC, D1: reachability is the
-network's problem). If you need one, run it as a separate piece in front; it is
-not part of this protocol.
+A2A has no NAT traversal. Relay is off unless `relay.enabled` is set (SPEC section
+12). While it is off, reachability is the network's problem: if you need a path,
+give the nodes one. The optional hub stores sealed envelopes and does not replace
+that default.
 
 Two nodes on the same LAN, or one node with a public address, is the target case.
 `Before you deploy` below has the single command that settles it.
@@ -248,9 +249,10 @@ tag) on both, and verify with:
 
 ### Before you deploy: check reachability
 
-A2A deliberately does not do NAT traversal or run a relay. Two nodes must be able to
-reach each other in **at least one direction** or they will never exchange a message,
-and the daemon will look healthy while the outbox fills up. Check this first, then
+A2A deliberately does not do NAT traversal. Relay stays off unless `relay.enabled`
+is set (SPEC section 12). Two nodes must be able to reach each other in **at least
+one direction**, or a configured hub, or they will never exchange a message, and
+the daemon will look healthy while the outbox fills up. Check this first, then
 install:
 
 ```sh
@@ -379,8 +381,9 @@ Known limitations in this release:
 - Gitee is a source mirror; release binaries and `.sha256` assets are published on GitHub
   first (Gitee release assets may lag or be absent).
 - Coordinator key rotation is a manual, coordinated operation; it is not automatic.
-- `a2a` does not provide NAT traversal, a relay, or application-level encryption at rest;
-  use a reachable address/VPN and volume encryption where the deployment requires it.
+- `a2a` does not provide NAT traversal or application-level encryption at rest.
+  Relay is off unless `relay.enabled` is set (SPEC section 12). Use a reachable
+  address or VPN, and volume encryption, where the deployment requires them.
 - The slice-2 vault pickup service is a separate command (`a2a-vaultpickup`) and must be
   built/configured on the secrets host; the A2A daemon alone does not serve dataset bytes.
   The CLI currently exposes `a2a access request` but no requester pickup command; grants

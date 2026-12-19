@@ -42,6 +42,13 @@ func (n *Node) bindListener() (net.Listener, *http.Server, error) {
 	// A blob PUT streams its body: the handler reads it, so the body is not
 	// read here and the signed body hash is the hash of no body.
 	mux.HandleFunc("PUT /v1/blob/{hash}", n.admitWith(n.handleBlobPut, admitOpts{streamBody: true, selector: blobPutSelector}))
+	// Hub routes exist only on the node configured as the hub. Relay defaults
+	// off, and a node that is not the hub does not serve them.
+	if n.isHub() {
+		mux.HandleFunc("POST /v1/hub/deposit", n.admit(n.handleHubDeposit))
+		mux.HandleFunc("POST /v1/hub/fetch", n.admit(n.handleHubFetch))
+		mux.HandleFunc("POST /v1/hub/ack", n.admit(n.handleHubAck))
+	}
 	srv := &http.Server{
 		Handler:           mux,
 		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{n.keys.TLS}, MinVersion: tls.VersionTLS13},

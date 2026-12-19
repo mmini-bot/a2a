@@ -1,0 +1,108 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+
+	"github.com/mmini-bot/a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/googlea2a"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/localapi"
+)
+
+// startGoogleGateway binds the public A2A adapter. It is not called when the
+// listen address is empty, which is the default, so a normal daemon does not
+// open this port.
+func (n *Node) startGoogleGateway(ctx context.Context) error {
+	g := n.cfg.GoogleA2A
+	if strings.TrimSpace(g.Listen) == "" {
+		return nil
+	}
+	if !agenttok.ValidAgent(g.Agent) || isHostIdentity(g.Agent) {
+		return errConfig("google_a2a.agent must name an enrolled agent on this node, not the operator")
+	}
+	rn, ok := n.rosterNode(n.cfg.NodeID)
+	if !ok || rn == nil || !rn.HasAgent(g.Agent) {
+		return errConfig("google_a2a.agent is not an agent on this node in the current roster")
+	}
+	token, err := os.ReadFile(g.TokenFile)
+	if err != nil {
+		return errConfig("google_a2a.token_file: " + err.Error())
+	}
+	token = []byte(strings.TrimSpace(string(token)))
+	if len(token) < 16 {
+		return errConfig("google_a2a.token_file must contain at least 16 characters")
+	}
+	if host, _, err := net.SplitHostPort(g.Listen); err == nil {
+		if ip := net.ParseIP(host); ip != nil && !ip.IsLoopback() {
+			n.log.Warn("the public A2A gateway is not bound to loopback", "listen", g.Listen)
+		}
+	}
+	srv, err := googlea2a.Start(ctx, googlea2a.Config{
+		Listen: g.Listen, Token: token, NodeID: n.cfg.NodeID, Agent: g.Agent,
+		DefaultPeer: g.Peer, Version: n.version,
+	}, n.gatewaySend)
+	if err != nil {
+		return err
+	}
+	n.gw = srv
+	n.log.Info("public A2A gateway listening", "listen", srv.Addr, "agent", g.Agent,
+		"detail", "message/send is mapped to a signed native envelope; other methods return an error")
+	return nil
+}
+
+func validateOptionalConfig(cfg *config.Config) error {
+	if cfg.Relay.Enabled {
+		if strings.TrimSpace(cfg.Relay.Hub) == "" {
+			return errors.New("relay.enabled is true but relay.hub is empty")
+		}
+		if !identity.ValidNodeID(cfg.Relay.Hub) {
+			return fmt.Errorf("relay.hub %q is not a node id", cfg.Relay.Hub)
+		}
+	}
+	if strings.TrimSpace(cfg.GoogleA2A.Listen) != "" {
+		if !agenttok.ValidAgent(cfg.GoogleA2A.Agent) || cfg.GoogleA2A.Agent == agenttok.OperatorAgent {
+			return errors.New("google_a2a.agent must name an enrolled agent on this node, not the operator")
+		}
+		if strings.TrimSpace(cfg.GoogleA2A.TokenFile) == "" {
+			return errors.New("google_a2a.listen requires google_a2a.token_file")
+		}
+	}
+	return nil
+}
+
+func errConfig(msg string) error { return &configError{msg} }
+
+type configError struct{ msg string }
+
+func (e *configError) Error() string { return e.msg }
+
+func (n *Node) gatewaySend(ctx context.Context, peer, text string) (string, string, error) {
+	agent := n.cfg.GoogleA2A.Agent
+	if isHostIdentity(agent) {
+		return "", "", errConfig("the gateway is not allowed to send as the operator")
+	}
+	scope := agenttok.Scope{Kind: agenttok.KindAgent, ID: n.cfg.NodeID + "/" + agent}
+	req := localapi.SendRequest{To: peer, Text: text, Kind: string(envelope.KindText), FromAgent: agent}
+	r, err := http.NewRequestWithContext(context.WithValue(ctx, principalKey{}, scope), http.MethodPost, "/local/v1/send", nil)
+	if err != nil {
+		return "", "", err
+	}
+	r.RemoteAddr = "gateway"
+	res, err := n.sendDecoded(r, req)
+	if err != nil {
+		return "", "", err
+	}
+	sent, ok := res.(*localapi.SendResponse)
+	if !ok || sent == nil || sent.MsgID == "" {
+		return "", "", errConfig("the native send did not return a message id")
+	}
+	return sent.MsgID, sent.State, nil
+}

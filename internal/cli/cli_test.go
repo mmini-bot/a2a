@@ -14,7 +14,7 @@ import (
 // agent to grant itself anything: a command that granted by policy would be that, and
 // no such command exists.
 func TestSubcommandList(t *testing.T) {
-	want := []string{"access", "ack", "agent", "approve", "audit", "blob", "complete", "daemon", "delegation", "doctor", "fleet", "health", "help",
+	want := []string{"access", "ack", "agent", "approve", "audit", "blob", "complete", "credential", "daemon", "delegation", "doctor", "fleet", "health", "help",
 		"inbox", "init", "keys", "mcp", "peers", "reach", "roster", "selftest", "send", "service", "status", "stop", "version", "whoami"}
 	if got := Names(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("subcommands = %v, want %v", got, want)
@@ -45,6 +45,24 @@ func TestRosterDeriveRemoved(t *testing.T) {
 	}
 	if strings.Contains(c.Summary, "derive") {
 		t.Fatalf("roster help still advertises derive: %q", c.Summary)
+	}
+}
+
+func TestCredentialIssueTTLBounds(t *testing.T) {
+	cases := []struct{ ttl, want string }{
+		{"0s", "--ttl must be at least 1s"},
+		{"-1s", "--ttl must be at least 1s"},
+		{"500ms", "--ttl must be at least 1s"},
+		{"1500ms", "--ttl must be a whole number of seconds\n"},
+		{"169h", "--ttl must be a whole number of seconds from 1s to 168h"},
+		{"604801s", "--ttl must be a whole number of seconds from 1s to 168h"},
+	}
+	for _, c := range cases {
+		var out, errb bytes.Buffer
+		args := []string{"credential", "issue", "--subject-node", "b", "--subject-agent", "w", "--scope", "message:read", "--ttl", c.ttl}
+		if got := Run(args, &out, &errb); got != ExitUsage || !strings.Contains(errb.String(), c.want) {
+			t.Errorf("ttl %s: code %d stderr %q, want %q", c.ttl, got, errb.String(), c.want)
+		}
 	}
 }
 

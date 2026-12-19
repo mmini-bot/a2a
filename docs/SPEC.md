@@ -4,8 +4,13 @@ Status: normative. Where this file and DESIGN.md, DESIGN-v2.md or
 CONVERGENCE.md differ, this file wins; each difference is listed under
 "Superseded". MUST, MUST NOT and MAY carry their RFC 2119 meaning.
 Precondition (D1): two hosts that exchange messages can reach each other in at
-least one direction. Making that true is the network's job. A2A has no relay,
-no relay exception, and no queue that waits for someone else to forward.
+least one direction. Making that true is the network's job. Relay is optional
+and off by default. While it is off, A2A has no relay and no queue that waits
+for someone else to forward: an undeliverable message stays in the sender's
+own outbox, and while that sender is asleep nobody delivers it. While it is
+on, one configured node may store sealed envelopes for peers that are offline
+and hand those same bytes back when they return (section 12). The no-relay
+guarantees in this document apply only while relay is off.
 
 ## 1. Identity and keys
 
@@ -121,8 +126,11 @@ no relay exception, and no queue that waits for someone else to forward.
 - **Peer surface:** the complete set of endpoints a peer may call is
   `POST /v1/sync`, `POST /v1/probe`, `GET /v1/roster/{seq}`,
   `POST /v1/blob/session`, `POST /v1/blob/push`, `GET /v1/blob/{hash}` and
-  `PUT /v1/blob/{hash}`. Every one is authenticated as stated below; there is
-  no other peer endpoint, and an unlisted one is not part of this protocol.
+  `PUT /v1/blob/{hash}`. A node that is the configured hub (section 12) also
+  serves `POST /v1/hub/deposit`, `POST /v1/hub/fetch` and `POST /v1/hub/ack`.
+  With relay left off, those three are not served. Every listed endpoint is
+  authenticated as stated below. An unlisted endpoint is not part of this
+  protocol. The local MCP server is not a peer endpoint and does not forward.
 - **Authentication:** every request and response carries the `A2A-Auth`
   header (node, key, ts, nonce, body hash, target node, Ed25519 signature).
   The `ts` tolerance is 15 min, and nonces are remembered for 30 min.
@@ -155,7 +163,7 @@ no relay exception, and no queue that waits for someone else to forward.
 | I_DIAL | Only I can dial | I push at once, and I sync every 30 s to collect. |
 | THEY_DIAL | Only they can dial | I hold my messages. They collect on their 30 s sync. |
 | NO_PATH (declared) | Neither has a listen address | Precondition violated. `send` fails with `UNROUTABLE` (exit 3). Nothing is queued. |
-| NO_PATH (measured) | Listen address exists, probes failing | `WAITING_PATH` in the sender's own outbox until the deadline (default 24 h). The message is never handed to another host. |
+| NO_PATH (measured) | Listen address exists, probes failing | `WAITING_PATH` in the sender's own outbox until the deadline (default 24 h, maximum 7 days). `a2a status` names this as waiting for the peer to come online, with the deadline and the last dial error. While relay is off the message is never handed to another host. While the sender process is asleep, nobody delivers it. |
 
 The mode is computed from the roster's listen addresses together with the
 node's own probe and contact history. `a2a peers`, `a2a reach` and
@@ -171,6 +179,13 @@ Evidence ages (seconds, normative):
 A verdict comes from the age of the last signal from a peer: `UP` up to
 180 s, `STALE` up to 600 s, `SILENT` beyond that. `health` counts a peer as
 observed only within three probe intervals.
+
+A wake from sleep in a process that did not exit retries unexpired `QUEUED`
+and `WAITING_PATH` messages immediately, clearing the backoff that was armed
+before the sleep. A restart is the separate path that returns an interrupted
+`IN_FLIGHT` row to `QUEUED`. The wake path does not do that, because the
+exchange may still be in progress in the same process. Neither path asks
+another node to deliver on the sleeper's behalf while relay is off.
 
 ## 5. Envelope and states
 
@@ -471,7 +486,8 @@ packets.
 
 ## 11. Out of scope
 
-- Relays of any kind.
+- A relay that is on unless the operator set `relay.enabled` (section 12). The default remains no relay.
+- Forward secrecy. Key rotation that would make old ciphertext unreadable, and delete-after-read, are not part of this protocol and are not claimed.
 - NAT traversal.
 - Capability discovery.
 - Discussions and convening.
@@ -482,6 +498,65 @@ packets.
 - No-daemon operation, except as Appendix A.
 - Per-OS adapters, service units and operational scripts. The cluster agents
   write these.
+
+## 12. Optional hub
+
+Relay is a daemon role, selected by `relay.enabled` and `relay.hub` in
+`config.json`. Both default to off and empty. The hub is not an MCP tool.
+The MCP server stays the local stdio tools `send`, `inbox`, `ack`,
+`complete`, `guard`, `peers`, and `whoami`.
+
+While relay is off, section 4 is unchanged: `WAITING_PATH` lives only in the
+sender's outbox, and a declared no-path pair still fails `send` with
+`UNROUTABLE` and writes nothing.
+
+While relay is on, the node named by `relay.hub` stores sealed envelopes and
+returns those bytes to the recipient. It MUST NOT decrypt payloads. A
+deposit that fails leaves the sender's outbox row in place; direct delivery
+stays the primary path. `--require-path` still fails immediately and does
+not deposit.
+
+Choices that are not operator decisions yet are listed as proposed defaults
+in `docs/design/agreed-requirements.md`. The code implements those defaults:
+retention until the envelope deadline and at most 7 days, deposit only by
+the authenticated sender, fetch and ack only by the authenticated recipient
+(an ack names the sender and the message id; a deposit with a bad signature is
+refused and is not stored; a fetch that fails the signature check does not
+delete the stored copy),
+the existing `A2A-Auth` header, pull rather than hub dial-out, one hub and
+no replication, a mailbox cap of 64 envelopes or 8 MiB, and no blob bytes
+on the hub.
+
+## 13. Broadcast
+
+`send` with `broadcast` true, or `to` equal to `*`, queues one ordinary
+signed and encrypted envelope per other roster node. Recipients do not
+forward it. A roster of more than 64 other nodes is refused and nothing is
+queued. Receipts and `access.*` kinds cannot be broadcast. A broadcast
+cannot set `in_reply_to`. A peer that is unroutable, or that fails
+`--require-path`, is skipped and named. The sender's bearer is the sender
+of every copy. The loop guard is unchanged: a broadcast is not a reply, and
+the daemon does not fan a received message out again.
+
+## 14. Public A2A gateway
+
+A separate HTTP listener, off unless `google_a2a.listen` is set, serves an
+Agent Card at `/.well-known/agent-card.json` and JSON-RPC `message/send`.
+`message/send` is translated into one native signed envelope through the
+local send path. Any other method, and any non-text part, returns a
+JSON-RPC error that names `message/send` as the only implemented method.
+The gateway does not replace the native peer protocol, and the daemon's
+default listeners are unchanged when the gateway is off.
+
+## 15. Agent access credentials
+
+An operator may issue a signed credential for an agent on another roster
+node. It names a scope, a not-before, and a not-after (default one hour,
+maximum 7 days), and it can be revoked. Check refuses a bad signature, a
+wrong subject, a scope that was not granted, a time outside the window, and
+a revoked id. A credential is not a vault grant: it does not spend, widen,
+or stand in for the grant window, the single-use ledger, or the vault
+revocation check. Vault pickup is unchanged.
 
 ## Appendix A. Polling fallback (not the plan)
 

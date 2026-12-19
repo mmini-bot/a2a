@@ -16,7 +16,7 @@ instead of repeating it; every command accepts both.
   acknowledged with signed receipts that can be checked offline.
 - Roster: one signed document per cluster, chained by sequence number, signed by a
   coordinator key every node pins at install.
-- NOT a relay. There is no server in the middle, and no queue that waits for a third party.
+- NOT a relay, unless you set `relay.enabled`. The default is off. While it is off there is no server in the middle, and no queue that waits for a third party. A message that cannot be delivered stays in the sender's own outbox as `WAITING_PATH` until its deadline (default 24 hours, maximum 7 days). `a2a status` names that state, the deadline, and the last dial error. While that sender is asleep, nobody delivers the message. When the sender wakes, still in the same process, it retries unexpired outbox messages immediately.
 - NOT NAT traversal. The precondition is that two hosts can reach each other in at least
   one direction; if neither direction works, `send` fails and nothing is queued.
 - NOT multi-tenant. One data directory is one node identity.

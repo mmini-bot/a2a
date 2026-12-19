@@ -30,6 +30,8 @@ var privateModeWriters = []allowance{
 	{"internal/auth/auth.go", "the replay floor and accepted-nonce records hold numbers and spent nonces, not a credential"},
 	{"internal/blob/", "received payload bytes and their part metadata: message content, never a credential"},
 	{"internal/config/", "the data-directory marker and the config lock: neither authenticates anything"},
+	{"internal/credential/", "signed authorization documents and revocation markers: no private key and no bearer"},
+	{"internal/hub/", "sealed envelopes in the optional hub: ciphertext, not a key or a bearer"},
 	{"internal/daemon/", "the log files, the start record and partial-blob staging: a log is not a credential"},
 	{"internal/delegation/", "signed documents, the journal and its head: document text, no private material"},
 	{"internal/enckeys/enckeys.go", "the record beside a retained key holds its id and retirement time, not the key itself"},
