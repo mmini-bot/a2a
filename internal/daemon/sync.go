@@ -1153,19 +1153,14 @@ func (n *Node) queueReceiptDurable(peerID, forID string, raw json.RawMessage) bo
 		PayloadHash: e.PayloadHash, ContentType: e.Payload.ContentType, ContentTypeKnown: true,
 		CreatedAt: e.CreatedAt, Deadline: wallClock(dl), Envelope: raw}
 	o.SetState(n.initialState(peerID), "receipt")
-	err = n.st.PutOut(o)
-	if errors.Is(err, store.ErrDuplicate) {
-		// The row is already in memory, including after a write that was not
-		// proven durable. Ack only when the stored bytes match, the file is
-		// still present, and the outbox directory sync succeeds.
-		if err := n.st.ConfirmOutboxDurable(e.MsgID, raw); err != nil {
-			n.log.Warn("receipt duplicate is not acknowledged", "msg_id", e.MsgID, "err", err.Error())
-			return false
-		}
-		n.wakePeer(peerID)
-		return true
-	}
+	// Insert and, when the id is already stored, the read-back and directory
+	// sync are one store operation. There is no gap in which the row can
+	// change between the duplicate check and the durability proof.
+	err = n.st.PutOutDurable(o)
 	if err != nil {
+		if errors.Is(err, store.ErrDuplicate) {
+			n.log.Warn("receipt duplicate is not acknowledged", "msg_id", e.MsgID, "err", err.Error())
+		}
 		return false
 	}
 	n.wakePeer(peerID)

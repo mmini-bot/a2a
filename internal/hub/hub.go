@@ -137,8 +137,9 @@ func Open(dir string) (*Mailbox, error) {
 
 // Put stores raw exactly. The on-disk key is the sender, recipient and message
 // id, so two senders can use the same message id. A second put of the same
-// bytes syncs the directory again and succeeds. Different bytes are
-// ErrConflict. now is the deposit clock, so a test can sweep without sleeping.
+// bytes succeeds only after the file is read back and matches, and the
+// directory sync succeeds. Different bytes are ErrConflict. now is the
+// deposit clock, so a test can sweep without sleeping.
 func (m *Mailbox) Put(raw json.RawMessage, now time.Time) error {
 	meta, err := Inspect(raw)
 	if err != nil {
@@ -153,16 +154,15 @@ func (m *Mailbox) Put(raw json.RawMessage, now time.Time) error {
 		return err
 	}
 	path := m.file(meta.From, meta.To, meta.MsgID)
-	// The index is checked before the file. A different envelope already
-	// remembered for this key is a conflict, even when the file cannot be
-	// read: falling through would replace the bytes on disk and then leave
-	// the old bytes in the index.
+	// The index is checked before a new write. A different envelope already
+	// remembered for this key is a conflict. The same bytes are success only
+	// when the file is read back and still holds those bytes: a missing or
+	// different file is not treated as stored.
 	if old, ok := m.lookup(meta.From, meta.To, meta.MsgID); ok {
 		if !bytes.Equal(old.Envelope, raw) {
 			return ErrConflict
 		}
-		_, err = fsutil.SyncDir(m.dir)
-		return err
+		return m.confirmStored(path, raw)
 	}
 	prev, rerr := os.ReadFile(path)
 	if rerr != nil && !os.IsNotExist(rerr) {
@@ -174,8 +174,7 @@ func (m *Mailbox) Put(raw json.RawMessage, now time.Time) error {
 			return ErrConflict
 		}
 		m.remember(old)
-		_, err = fsutil.SyncDir(m.dir)
-		return err
+		return m.confirmStored(path, raw)
 	}
 	n, bytesUsed := 0, 0
 	for _, r := range m.recs {
@@ -326,6 +325,24 @@ func (m *Mailbox) ensure() error {
 	}
 	m.recs = recs
 	m.loaded = true
+	return nil
+}
+
+// confirmStored re-reads path and requires it to hold raw, then syncs the
+// mailbox directory. A missing file, a read error, or different bytes is not
+// success.
+func (m *Mailbox) confirmStored(path string, raw []byte) error {
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	disk, ok := decodeRecord(body)
+	if !ok || !bytes.Equal(disk.Envelope, raw) {
+		return ErrConflict
+	}
+	if _, err = fsutil.SyncDir(m.dir); err != nil {
+		return err
+	}
 	return nil
 }
 

@@ -2,6 +2,7 @@ package hub
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
@@ -200,30 +201,52 @@ func TestConflictOnDifferentBytes(t *testing.T) {
 	if err != nil || len(got) != 1 || !bytes.Equal(got[0], a) {
 		t.Fatalf("conflict replaced the stored envelope: %s %v", got, err)
 	}
+	// The index still says A. Replace the file with B without telling the
+	// index. An identical put of A used to succeed after a directory sync
+	// and never read the file. It must not succeed while the file differs.
+	path := m.file("node-a", "node-b", "m-7")
+	swapped, err := json.Marshal(record{
+		EnvelopeB64: base64.StdEncoding.EncodeToString(b),
+		From:        "node-a", To: "node-b", MsgID: "m-7",
+		Deadline: now.Add(time.Hour), DepositedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, swapped, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Put(a, now); err == nil {
+		t.Fatal("identical put succeeded even though the file bytes differ")
+	}
+	fresh, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = fresh.List("node-b", now)
+	if err != nil || len(got) != 1 || !bytes.Equal(got[0], b) {
+		t.Fatalf("the differing file was replaced or lost: %s %v", got, err)
+	}
 }
 
 func TestPutDoesNotReplaceAnUnreadableFile(t *testing.T) {
 	m := openBox(t)
 	now := time.Now().UTC()
 	a := sealed(t, "m-unread", "node-a", "node-b", "Y2lwaGVyLWE", now.Add(time.Hour))
-	b := sealed(t, "m-unread", "node-a", "node-b", "Y2lwaGVyLWI", now.Add(time.Hour))
 	if err := m.Put(a, now); err != nil {
 		t.Fatal(err)
 	}
 	path := m.file("node-a", "node-b", "m-unread")
-	// The index is empty on purpose, so Put has to read the file. A directory
-	// at that path is not "missing": ReadFile fails, and the deposit must stop.
-	m.recs = nil
-	m.loaded = true
+	// The index still holds A. A directory at the file path cannot be read.
+	// An identical put used to return success without reading it.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Mkdir(path, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	err := m.Put(b, now)
-	if err == nil || errors.Is(err, ErrConflict) || errors.Is(err, ErrFull) {
-		t.Fatalf("unreadable path was treated as a free slot: %v", err)
+	if err := m.Put(a, now); err == nil {
+		t.Fatal("identical put succeeded even though the file could not be read")
 	}
 	info, statErr := os.Stat(path)
 	if statErr != nil || !info.IsDir() {

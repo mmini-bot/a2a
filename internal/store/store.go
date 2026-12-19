@@ -496,26 +496,68 @@ func encodeRecord(v any) ([]byte, error) {
 }
 
 // ConfirmOutboxDurable checks that id is an outbox row whose envelope bytes
-// are raw and whose file is still in the outbox directory, then syncs that
-// directory. The check and the sync share the store lock. A mismatch, a
-// missing file, or a failed sync means the hub copy must not be acknowledged.
+// are raw, reads the file back and requires the same bytes, then syncs the
+// outbox directory. The check and the sync share the store lock. A mismatch,
+// a missing file, or a failed sync means the hub copy must not be acknowledged.
 func (s *Store) ConfirmOutboxDurable(id string, raw []byte) error {
 	if s.readOnly {
 		return ErrNotDurable
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.confirmOutboxDurableLocked(id, raw)
+}
+
+// confirmOutboxDurableLocked is ConfirmOutboxDurable. Caller holds s.mu.
+func (s *Store) confirmOutboxDurableLocked(id string, raw []byte) error {
 	r, ok := s.out[id]
 	if !ok || !bytes.Equal(r.Envelope, raw) {
 		return ErrNotFound
 	}
-	if _, err := os.Stat(s.outPath(id)); err != nil {
+	// The file is the indented record, so its envelope bytes are not the
+	// compact raw value. Compare the file with the encoding of the stored
+	// row, which is what a restart would load, and require that row's
+	// envelope to be raw.
+	want, err := encodeRecord(r)
+	if err != nil {
+		return err
+	}
+	body, err := os.ReadFile(s.outPath(id))
+	if err != nil {
 		return fmt.Errorf("%w: %w", ErrNotDurable, err)
+	}
+	if !bytes.Equal(body, want) {
+		return fmt.Errorf("%w: outbox file does not match the receipt", ErrNotDurable)
 	}
 	if _, err := fsutil.SyncDir(filepath.Join(s.dir, "outbox")); err != nil {
 		return fmt.Errorf("%w: %w", ErrNotDurable, err)
 	}
 	return nil
+}
+
+// PutOutDurable stores r, or proves that the row already stored under r.MsgID
+// still has r.Envelope on disk. The duplicate check, the file read-back, and
+// the directory sync share one lock. A nil error is the only result that
+// proves the receipt is durable.
+func (s *Store) PutOutDurable(r *OutRecord) error {
+	if s.readOnly {
+		return ErrNotDurable
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.out[r.MsgID]; ok {
+		if err := s.confirmOutboxDurableLocked(r.MsgID, r.Envelope); err != nil {
+			return fmt.Errorf("%w: %w", ErrDuplicate, err)
+		}
+		return nil
+	}
+	err := s.writeChecked(s.outPath(r.MsgID), r)
+	if err != nil && !errors.Is(err, ErrNotDurable) {
+		return err
+	}
+	s.out[r.MsgID] = cloneOut(r)
+	s.Audit(map[string]any{"side": "sender", "event": "enqueue", "msg_id": r.MsgID, "peer": r.Peer, "kind": r.Kind, "state": r.State})
+	return err
 }
 
 // writeChecked writes v to path, and if the write reports an error reads the

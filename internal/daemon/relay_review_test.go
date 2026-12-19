@@ -342,7 +342,22 @@ func TestReceiptDuplicateRejectsMismatchedOrMissingBytes(t *testing.T) {
 	if n.queueReceiptDurable("a", "orig", other) {
 		t.Fatal("a duplicate with different bytes was acknowledged")
 	}
-	if err := os.Remove(filepath.Join(dir, "state", "outbox", "m-rcpt-1.json")); err != nil {
+	path := filepath.Join(dir, "state", "outbox", "m-rcpt-1.json")
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewritten := bytes.Replace(body, []byte(`"ct": "aa"`), []byte(`"ct": "zz"`), 1)
+	if bytes.Equal(rewritten, body) {
+		t.Fatal("the stored receipt did not contain the envelope bytes")
+	}
+	if err := os.WriteFile(path, rewritten, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n.queueReceiptDurable("a", "orig", raw) {
+		t.Fatal("a duplicate whose file bytes differ was acknowledged")
+	}
+	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 	if n.queueReceiptDurable("a", "orig", raw) {
