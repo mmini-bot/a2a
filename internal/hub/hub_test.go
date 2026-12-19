@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -108,6 +109,36 @@ func TestRejectsOpenPayloadFullMailboxAndStaleDeadline(t *testing.T) {
 	other := sealed(t, "m-other", "node-a", "node-c", "Y2lwaGVy", now.Add(time.Hour))
 	if err := m.Put(other, now); err != nil {
 		t.Fatal("a different recipient should not share the cap:", err)
+	}
+}
+
+func TestMailboxByteCapAndFreedCapacity(t *testing.T) {
+	m := openBox(t)
+	now := time.Now().UTC()
+	ct := strings.Repeat("A", 950_000)
+	for i := 0; i < 9; i++ {
+		raw := sealed(t, fmt.Sprintf("m-byte-%d", i), "node-a", "node-b", ct, now.Add(time.Hour))
+		if len(raw) > MaxEnvelopeBytes {
+			t.Fatalf("fixture envelope %d is %d bytes", i, len(raw))
+		}
+		err := m.Put(raw, now)
+		if i < 8 && err != nil {
+			t.Fatalf("deposit %d inside byte cap: %v", i+1, err)
+		}
+		if i == 8 && err != ErrFull {
+			t.Fatalf("deposit past byte cap: %v", err)
+		}
+	}
+	other := sealed(t, "m-byte-other", "node-a", "node-c", "Y2lwaGVy", now.Add(time.Hour))
+	if err := m.Put(other, now); err != nil {
+		t.Fatalf("another recipient shares the byte cap: %v", err)
+	}
+	if err := m.Ack("node-b", []Ref{{From: "node-a", MsgID: "m-byte-0"}}); err != nil {
+		t.Fatal(err)
+	}
+	replacement := sealed(t, "m-byte-8", "node-a", "node-b", ct, now.Add(time.Hour))
+	if err := m.Put(replacement, now); err != nil {
+		t.Fatalf("deposit after freeing capacity: %v", err)
 	}
 }
 

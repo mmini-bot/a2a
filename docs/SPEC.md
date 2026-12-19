@@ -554,6 +554,18 @@ Unknown pairs are ignored. A recipient skips malformed or unverified
 entries without acknowledging them. Both routes require `A2A-Auth`
 and return HTTP 401 if authentication fails.
 
+### Capacity and retirement
+
+A deposit past the recipient's count or byte cap returns HTTP 429 with
+`Retry-After: 60`; the sender keeps its outbox copy and retries no earlier
+than that wait, capped by the message deadline.
+
+Removing relay configuration stops new deposits, pulls and automatic hub
+sweeps. Pending outbox rows stay local, remain eligible for direct delivery
+where a path exists, and expire or fail visibly at deadline. An existing
+hub mailbox directory is retained on disk until relay is enabled again or
+an operator removes it after confirming no sender still expects custody.
+
 ## 13. Broadcast
 
 `send` with `broadcast` true, or `to` equal to `*`, queues one ordinary
