@@ -527,6 +527,33 @@ the existing `A2A-Auth` header, pull rather than hub dial-out, one hub and
 no replication, a mailbox cap of 64 envelopes or 8 MiB, and no blob bytes
 on the hub.
 
+### Mailbox retrieval
+
+`POST /v1/hub/fetch` lists only the authenticated recipient's mailbox.
+An empty body or `{}` requests the legacy signed reply with just
+`envelopes_b64`, an array of all live deposits encoded with standard base64.
+
+The fetch body is at most 1024 bytes. A request with `limit` or `cursor`
+opts into pagination. For example, `{"limit":16}` starts a pass. The signed
+reply adds `next_cursor`. Send that opaque string (at most 512 bytes) back
+in `cursor` to continue, even if the array is empty or all entries fail
+verification. An empty `next_cursor` ends the pass. Older hubs ignore
+the request fields and omit `next_cursor`, which also ends the pass.
+
+The positive integer limit defaults to 16 and is capped at 16 records
+examined, including expired records. Each page carries at most 2 MiB of
+envelope bytes before base64 encoding. A cursor resumes in deposit order
+after the last examined record, even if that record was deleted. New
+deposits may appear later in the pass. Begin each new poll without a
+cursor to retry unacknowledged mail. Invalid requests or cursors return
+HTTP 400. A cursor for another recipient returns HTTP 403.
+
+`POST /v1/hub/ack` takes `{"acks":[{"from":"a","msg_id":"..."}]}`.
+Only the authenticated recipient's matching sender and ID are deleted.
+Unknown pairs are ignored. A recipient skips malformed or unverified
+entries without acknowledging them. Both routes require `A2A-Auth`
+and return HTTP 401 if authentication fails.
+
 ## 13. Broadcast
 
 `send` with `broadcast` true, or `to` equal to `*`, queues one ordinary

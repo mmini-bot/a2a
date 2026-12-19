@@ -149,21 +149,86 @@ func (n *Node) hubPutError(w http.ResponseWriter, err error) {
 	}
 }
 
-func (n *Node) handleHubFetch(w http.ResponseWriter, r *http.Request, peerID string, _ []byte, f *auth.Fields) {
+// The legacy request is an empty object (or no body). Either pagination
+// field opts in. No request may select a mailbox on behalf of another peer.
+func parseHubFetch(body []byte) (limit int, cursor string, err error) {
+	if len(body) == 0 {
+		return 0, "", nil
+	}
+	bad := errors.New("expected a positive limit and optional mailbox cursor")
+	if len(body) > 1024 {
+		return 0, "", bad
+	}
+	v, err := jcs.Decode(body)
+	fields, ok := v.(map[string]any)
+	if err != nil || !ok {
+		return 0, "", bad
+	}
+	if len(fields) == 0 {
+		return 0, "", nil
+	}
+	limit = hub.MaxPageEntries
+	for key, value := range fields {
+		switch key {
+		case "limit":
+			num, ok := value.(json.Number)
+			if !ok {
+				return 0, "", bad
+			}
+			n, err := num.Int64()
+			if err != nil || n <= 0 {
+				return 0, "", bad
+			}
+			limit = int(min(n, hub.MaxPageEntries))
+		case "cursor":
+			cursor, ok = value.(string)
+			if !ok {
+				return 0, "", bad
+			}
+		default:
+			return 0, "", bad
+		}
+	}
+	return limit, cursor, nil
+}
+
+func (n *Node) handleHubFetch(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
 	if !n.isHub() {
 		http.Error(w, "relay is not enabled on this node", http.StatusNotFound)
 		return
 	}
-	envs, err := n.hub.List(peerID, wallClock(time.Now()))
+	limit, cursor, err := parseHubFetch(body)
 	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	var page hub.Page
+	now := wallClock(time.Now())
+	if limit == 0 {
+		page.Envelopes, err = n.hub.List(peerID, now)
+	} else {
+		page, err = n.hub.ListPage(peerID, now, limit, cursor)
+	}
+	switch {
+	case errors.Is(err, hub.ErrCursorOwner):
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	case errors.Is(err, hub.ErrCursor):
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	case err != nil:
 		http.Error(w, "the mailbox could not be read", http.StatusInternalServerError)
 		return
 	}
-	encoded := make([]string, 0, len(envs))
-	for _, env := range envs {
+	encoded := make([]string, 0, len(page.Envelopes))
+	for _, env := range page.Envelopes {
 		encoded = append(encoded, base64.StdEncoding.EncodeToString(env))
 	}
-	n.writeSigned(w, r, peerID, f.Nonce, map[string]any{"envelopes_b64": encoded})
+	reply := map[string]any{"envelopes_b64": encoded}
+	if limit != 0 {
+		reply["next_cursor"] = page.NextCursor
+	}
+	n.writeSigned(w, r, peerID, f.Nonce, reply)
 }
 
 func (n *Node) handleHubAck(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
@@ -174,7 +239,7 @@ func (n *Node) handleHubAck(w http.ResponseWriter, r *http.Request, peerID strin
 	var req struct {
 		Acks []hub.Ref `json:"acks"`
 	}
-	if json.Unmarshal(body, &req) != nil || len(req.Acks) == 0 {
+	if jcs.Unmarshal(body, &req) != nil || len(req.Acks) == 0 {
 		http.Error(w, "acks must name each envelope's from and msg_id", http.StatusBadRequest)
 		return
 	}
@@ -315,15 +380,12 @@ func (n *Node) depositOne(ctx context.Context, raw json.RawMessage) error {
 }
 
 func (n *Node) hubPull(ctx context.Context) {
-	var raws []json.RawMessage
+	var fetch func(string) (hub.Page, error)
 	var ack func([]hub.Ref) error
 	if n.isHub() {
-		envs, err := n.hub.List(n.cfg.NodeID, wallClock(time.Now()))
-		if err != nil {
-			n.log.Warn("hub mailbox could not be listed", "err", err.Error())
-			return
+		fetch = func(cursor string) (hub.Page, error) {
+			return n.hub.ListPage(n.cfg.NodeID, wallClock(time.Now()), hub.MaxPageEntries, cursor)
 		}
-		raws = envs
 		ack = func(refs []hub.Ref) error { return n.hub.Ack(n.cfg.NodeID, refs) }
 	} else {
 		p, ok := n.peer(n.cfg.Relay.Hub)
@@ -331,25 +393,8 @@ func (n *Node) hubPull(ctx context.Context) {
 			n.log.Warn("relay is configured but the hub is not a roster peer", "hub", n.cfg.Relay.Hub)
 			return
 		}
-		body, err := n.call(ctx, p, http.MethodPost, "/v1/hub/fetch", []byte(`{}`))
-		if err != nil {
-			n.log.Warn("hub fetch failed; direct delivery is unchanged", "hub", n.cfg.Relay.Hub, "err", err.Error())
-			return
-		}
-		var resp struct {
-			Envelopes []string `json:"envelopes_b64"`
-		}
-		if json.Unmarshal(body, &resp) != nil {
-			n.log.Warn("hub fetch response was not a mailbox listing", "hub", n.cfg.Relay.Hub)
-			return
-		}
-		for _, enc := range resp.Envelopes {
-			raw, err := base64.StdEncoding.DecodeString(enc)
-			if err != nil {
-				n.log.Warn("hub fetch entry was not base64", "hub", n.cfg.Relay.Hub)
-				continue
-			}
-			raws = append(raws, raw)
+		fetch = func(cursor string) (hub.Page, error) {
+			return n.fetchHubPage(ctx, p, cursor)
 		}
 		ack = func(refs []hub.Ref) error {
 			b, err := json.Marshal(map[string]any{"acks": refs})
@@ -360,6 +405,77 @@ func (n *Node) hubPull(ctx context.Context) {
 			return err
 		}
 	}
+
+	// Even if a hub cycles cursors or receives continuous deposits, one
+	// pass need never exceed a full mailbox of single-record pages.
+	seen := make(map[string]bool)
+	cursor := ""
+	for len(seen) < hub.MaxEnvelopesPerRecipient && ctx.Err() == nil {
+		seen[cursor] = true
+		page, err := fetch(cursor)
+		if err != nil {
+			n.log.Warn("hub fetch failed; direct delivery is unchanged", "hub", n.cfg.Relay.Hub, "err", err.Error())
+			return
+		}
+		if refs := n.acceptHubPage(page.Envelopes); len(refs) > 0 {
+			if err := ack(refs); err != nil {
+				n.log.Warn("hub ack failed; the envelopes can be fetched again", "err", err.Error())
+			}
+		}
+		cursor = page.NextCursor
+		if cursor == "" || seen[cursor] {
+			return
+		}
+	}
+}
+
+func (n *Node) fetchHubPage(ctx context.Context, p *peer, cursor string) (hub.Page, error) {
+	req, err := json.Marshal(map[string]any{"limit": hub.MaxPageEntries, "cursor": cursor})
+	if err != nil {
+		return hub.Page{}, err
+	}
+	body, err := n.call(ctx, p, http.MethodPost, "/v1/hub/fetch", req)
+	if err != nil {
+		return hub.Page{}, err
+	}
+	// Old hubs ignore the request fields and return one complete listing.
+	// Decode each item independently so one bad value cannot hide the tail.
+	var resp struct {
+		Envelopes  []json.RawMessage `json:"envelopes_b64"`
+		NextCursor *string           `json:"next_cursor"`
+	}
+	if json.Unmarshal(body, &resp) != nil {
+		return hub.Page{}, errors.New("invalid hub mailbox listing")
+	}
+	var page hub.Page
+	entries, budget := hub.MaxEnvelopesPerRecipient, hub.MaxBytesPerRecipient
+	if resp.NextCursor != nil {
+		page.NextCursor = *resp.NextCursor
+		entries, budget = hub.MaxPageEntries, hub.MaxPageBytes
+	}
+	if len(resp.Envelopes) > entries || len(page.NextCursor) > hub.MaxCursorBytes {
+		return hub.Page{}, errors.New("hub mailbox listing exceeds limits")
+	}
+	for _, entry := range resp.Envelopes {
+		var enc string
+		if json.Unmarshal(entry, &enc) != nil || len(enc) > base64.StdEncoding.EncodedLen(hub.MaxEnvelopeBytes) {
+			continue
+		}
+		raw, err := base64.StdEncoding.DecodeString(enc)
+		if err != nil || len(raw) > hub.MaxEnvelopeBytes {
+			n.log.Warn("invalid hub fetch entry", "hub", p.id)
+			continue
+		}
+		budget -= len(raw)
+		if budget < 0 {
+			return hub.Page{}, errors.New("hub mailbox listing exceeds byte limit")
+		}
+		page.Envelopes = append(page.Envelopes, raw)
+	}
+	return page, nil
+}
+
+func (n *Node) acceptHubPage(raws []json.RawMessage) []hub.Ref {
 	var acked []hub.Ref
 	for _, raw := range raws {
 		e, err := envelope.Parse(raw)
@@ -391,9 +507,5 @@ func (n *Node) hubPull(ctx context.Context) {
 			acked = append(acked, hub.Ref{From: e.From, MsgID: e.MsgID})
 		}
 	}
-	if len(acked) > 0 {
-		if err := ack(acked); err != nil {
-			n.log.Warn("hub ack failed; the envelopes can be fetched again", "err", err.Error())
-		}
-	}
+	return acked
 }
