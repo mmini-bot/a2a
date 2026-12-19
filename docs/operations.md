@@ -1122,6 +1122,9 @@ Three stuck states, and what each means:
 
 ## 7. When something is wrong
 
+The stable error identifiers, machine-readable outputs and recovery steps for each
+condition are collected in [`diagnostics.md`](diagnostics.md).
+
 - **`doctor` says `endpoints` FAIL / WARN.** The severity follows one question: has this node
   ever reached that peer from here? FAIL means it has - a successful dial is on record, or an
   endpoint answered before - and now it does not: that is a regression, and someone must look.
