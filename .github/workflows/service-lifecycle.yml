@@ -1,0 +1,98 @@
+name: service-lifecycle
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+jobs:
+  macos-service-lifecycle:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.5"
+
+      - name: build
+        run: CGO_ENABLED=0 go build -o "$RUNNER_TEMP/a2a" ./cmd/a2a
+
+      - name: launchd service lifecycle
+        env:
+          A2A_BIN: ${{ runner.temp }}/a2a
+        run: |
+          set -euo pipefail
+          BIN="$A2A_BIN"
+          DATA="/var/tmp/a2a-service-lifecycle"
+          KEYS="$(mktemp -d "${RUNNER_TEMP}/a2a-keys.XXXXXX")"
+          cleanup() {
+            sudo "$BIN" service uninstall --system >/dev/null 2>&1 || true
+            sudo rm -rf "$DATA" "$KEYS"
+          }
+          trap cleanup EXIT
+
+          sudo rm -rf "$DATA"
+          sudo mkdir -p "$DATA"
+
+          "$BIN" roster keygen --out "$KEYS/coordinator.key" --json > "$KEYS/coordinator.pub"
+          "$BIN" roster keygen --out "$KEYS/mate.key" --json > "$KEYS/mate.pub"
+          C="$(cat "$KEYS/coordinator.pub")"
+          M="$(cat "$KEYS/mate.pub")"
+
+          sudo "$BIN" init --data-dir "$DATA" --node mac-ci \
+            --listen 127.0.0.1:19410 --advertise https://127.0.0.1:19410 \
+            --coordinator-key "$C" --mate-key "$M" --json > "$KEYS/node.json"
+
+          python3 - "$KEYS" <<'PY'
+          import json, os, sys
+          d = sys.argv[1]
+          node = json.load(open(os.path.join(d, "node.json")))
+          with open(os.path.join(d, "unsigned.json"), "w") as f:
+              json.dump({"nodes": [node]}, f, indent=2)
+              f.write("\n")
+          PY
+
+          sudo "$BIN" roster sign --data-dir "$DATA" \
+            --key "$KEYS/coordinator.key" --mate-key "$KEYS/mate.key" \
+            --in "$KEYS/unsigned.json" --out "$KEYS/signed.json"
+          sudo "$BIN" roster verify --data-dir "$DATA" "$KEYS/signed.json"
+          sudo "$BIN" roster install --data-dir "$DATA" "$KEYS/signed.json"
+
+          sudo sha256sum "$DATA/config.json" "$DATA/a2a.marker" \
+            "$DATA/keys/node.ed25519" "$DATA/roster/current.json" > "$KEYS/before.sha"
+
+          echo "--- install ---"
+          sudo "$BIN" service install --system --data-dir "$DATA" | tee "$KEYS/install.out"
+          grep -q 'unit: installed' "$KEYS/install.out"
+
+          echo "--- idempotent reinstall ---"
+          sudo "$BIN" service install --system --data-dir "$DATA"
+
+          echo "--- status and launchd ---"
+          sudo "$BIN" service status --data-dir "$DATA"
+          sudo launchctl print system/org.a2a.daemon | grep -q 'state = running'
+
+          echo "--- doctor ---"
+          sudo "$BIN" doctor --data-dir "$DATA" --json > "$KEYS/doctor.json"
+          python3 - "$KEYS/doctor.json" <<'PY'
+          import json, sys
+          rep = json.load(open(sys.argv[1]))
+          if rep.get("fail"):
+              raise SystemExit("doctor reported failures: %r" % rep)
+          for check in rep.get("checks", []):
+              print(check.get("name"), check.get("status"))
+          PY
+
+          echo "--- restart ---"
+          sudo launchctl kickstart -k system/org.a2a.daemon
+          sleep 2
+          sudo "$BIN" service status --data-dir "$DATA"
+          sudo sha256sum -c "$KEYS/before.sha"
+
+          echo "--- uninstall preserves data ---"
+          sudo "$BIN" service uninstall --system
+          test -f "$DATA/keys/node.ed25519"
+          test -f "$DATA/roster/current.json"
+          test -f "$DATA/state/start.json"
+          echo "macOS launchd lifecycle PASS"
