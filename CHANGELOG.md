@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Added
+
+- Optional relay/hub, broadcast, scoped credentials and a public A2A gateway (#16).
+- Stage 0.2 two-node lifecycle coverage: sender/receiver restart, idempotency conflicts,
+  duplicate receipts, offline deadline, data-directory loss and identity marker refusal
+  (#21).
+- Canonical two-node quickstart using neutral Node A / Node B / Agent A / Agent B labels
+  (#22).
+- Support, compatibility, dependency, release provenance and security advisory policy in
+  `docs/support.md`, plus `THIRD_PARTY_NOTICES.md`.
+
+### Changed
+
+- Architecture status, mirror/release notes and source-build version injection reconciled
+  (#17).
+- Open-source roadmap and Stage 0 specification-drift audit added (#18, #19).
+
+### Security
+
+- Stage 0 blocker fixes (#20): failover signing requires a live `SILENT` verdict and an
+  aged local witness; local ack/complete/delegation resolve one authorized sender and
+  message id; ordinary mail requires a valid recipient-node-signed receipt before
+  advancing to `ACCEPTED`.
+
 ## 0.2.0 - 2026-12-18
 
 0.2.0 is the current release. v0.1.0 is an earlier tag.
