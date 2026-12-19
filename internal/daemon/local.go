@@ -843,20 +843,47 @@ func (n *Node) staleInbox(agent string) []localapi.Message {
 	return opview.StaleRows(n.st.ListIn(nil), agent, threshold, time.Now())
 }
 
-// findInbox returns one inbox row for the caller's agent. A message addressed
-// to another agent is not this agent's to take, acknowledge or complete: the
-// record exists, so it is refused with the scope code rather than reported as
-// missing (which would be a lie an operator would chase).
+// findInbox resolves the ID within the bearer's scope. Only the sender and
+// ID together identify a row. Check ambiguity before any state or claim checks.
 func (n *Node) findInbox(r *http.Request, id string) (*store.InRecord, error) {
-	m, ok := n.st.FindIn(id)
-	if !ok || m.Kind == envelope.KindReceipt || m.Rejected {
-		return nil, apiErr(localapi.CodeNotFound, "no inbox message %s", id)
+	agent := agentOf(r)
+	var match *store.InRecord
+	var otherAgent string
+	for _, m := range n.st.FindInAll(id) {
+		if m.Kind == envelope.KindReceipt || m.Rejected {
+			continue
+		}
+		if m.ToAgent != "" && m.ToAgent != agent {
+			otherAgent = m.ToAgent
+			continue
+		}
+		if match != nil {
+			return nil, apiErr(localapi.CodeConflict, "ambiguous inbox message %s: multiple senders in this bearer's scope", id)
+		}
+		match = m
 	}
-	if m.ToAgent != "" && m.ToAgent != agentOf(r) {
+	if match != nil {
+		return match, nil
+	}
+	if otherAgent != "" {
 		return nil, apiErr(localapi.CodeAgentScope,
-			"message %s is for agent %q; this bearer is scoped to %s", id, m.ToAgent, principalOf(r).Describe())
+			"message %s is for agent %q; this bearer is scoped to %s", id, otherAgent, principalOf(r).Describe())
 	}
-	return m, nil
+	return nil, apiErr(localapi.CodeNotFound, "no inbox message %s", id)
+}
+
+// inboxResult reads back only the row authorized by findInbox, even if another
+// sender has since delivered a message with the same ID.
+func (n *Node) inboxResult(m *store.InRecord) (any, error) {
+	var updated *store.InRecord
+	_ = n.st.WithInbox(func(tx *store.InboxTx) error {
+		updated, _ = tx.Get(m.From, m.MsgID)
+		return nil
+	})
+	if updated == nil || updated.Rejected || updated.Kind == envelope.KindReceipt || updated.ToAgent != m.ToAgent {
+		return nil, apiErr(localapi.CodeNotFound, "no inbox message %s", m.MsgID)
+	}
+	return opview.InboxItem(updated), nil
 }
 
 func (n *Node) apiAck(r *http.Request) (any, error) {
@@ -880,8 +907,7 @@ func (n *Node) apiAck(r *http.Request) (any, error) {
 	} else if err := n.take(m, agentOf(r)); err != nil {
 		return nil, err
 	}
-	m, _ = n.st.FindIn(req.MsgID)
-	return opview.InboxItem(m), nil
+	return n.inboxResult(m)
 }
 
 // takeClaim is the per-row claim form of ack. A claim-only call never takes an
@@ -1034,8 +1060,7 @@ func (n *Node) apiComplete(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	m, _ = n.st.FindIn(req.MsgID)
-	return opview.InboxItem(m), nil
+	return n.inboxResult(m)
 }
 
 // StatusOf renders an outbox row for status output.
