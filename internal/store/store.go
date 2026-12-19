@@ -487,6 +487,18 @@ func (s *Store) write(path string, v any) error {
 
 // encodeRecord is the exact bytes a record is written as (the same form
 // fsutil.WriteJSONAtomic writes), so a readback can compare against it.
+// sameJSON reports whether a and b are the same JSON document. Spacing does
+// not matter. Invalid JSON is not the same as anything.
+func sameJSON(a, b []byte) bool {
+	var ja, jb any
+	if json.Unmarshal(a, &ja) != nil || json.Unmarshal(b, &jb) != nil {
+		return false
+	}
+	ab, aerr := json.Marshal(ja)
+	bb, berr := json.Marshal(jb)
+	return aerr == nil && berr == nil && bytes.Equal(ab, bb)
+}
+
 func encodeRecord(v any) ([]byte, error) {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
@@ -495,23 +507,14 @@ func encodeRecord(v any) ([]byte, error) {
 	return append(b, '\n'), nil
 }
 
-// ConfirmOutboxDurable checks that id is an outbox row whose envelope bytes
-// are raw, reads the file back and requires the same bytes, then syncs the
-// outbox directory. The check and the sync share the store lock. A mismatch,
-// a missing file, or a failed sync means the hub copy must not be acknowledged.
-func (s *Store) ConfirmOutboxDurable(id string, raw []byte) error {
-	if s.readOnly {
-		return ErrNotDurable
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.confirmOutboxDurableLocked(id, raw)
-}
-
-// confirmOutboxDurableLocked is ConfirmOutboxDurable. Caller holds s.mu.
+// confirmOutboxDurableLocked reads the outbox file back and syncs its
+// directory. Caller holds s.mu. A mismatch, a missing file, or a failed sync
+// means the hub copy must not be acknowledged.
 func (s *Store) confirmOutboxDurableLocked(id string, raw []byte) error {
 	r, ok := s.out[id]
-	if !ok || !bytes.Equal(r.Envelope, raw) {
+	// A reload indents the envelope inside the record, so the stored bytes
+	// are not the compact raw value. They are still the same document.
+	if !ok || !sameJSON(r.Envelope, raw) {
 		return ErrNotFound
 	}
 	// The file is the indented record, so its envelope bytes are not the
@@ -520,7 +523,7 @@ func (s *Store) confirmOutboxDurableLocked(id string, raw []byte) error {
 	// envelope to be raw.
 	want, err := encodeRecord(r)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrNotDurable, err)
 	}
 	body, err := os.ReadFile(s.outPath(id))
 	if err != nil {

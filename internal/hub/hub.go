@@ -173,8 +173,13 @@ func (m *Mailbox) Put(raw json.RawMessage, now time.Time) error {
 		if !ok || !bytes.Equal(old.Envelope, raw) {
 			return ErrConflict
 		}
+		// Confirm before indexing. A failed read-back or a failed directory
+		// sync must not leave an index entry for a file that was not proven.
+		if err := m.confirmStored(path, raw); err != nil {
+			return err
+		}
 		m.remember(old)
-		return m.confirmStored(path, raw)
+		return nil
 	}
 	n, bytesUsed := 0, 0
 	for _, r := range m.recs {

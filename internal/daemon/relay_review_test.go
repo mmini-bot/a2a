@@ -364,3 +364,89 @@ func TestReceiptDuplicateRejectsMismatchedOrMissingBytes(t *testing.T) {
 		t.Fatal("a duplicate whose file is gone was acknowledged")
 	}
 }
+
+func TestReceiptDuplicateSyncFailureAfterReadBack(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{
+		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	raw := json.RawMessage(`{"msg_id":"m-rcpt-2","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
+	if !n.queueReceiptDurable("a", "orig", raw) {
+		t.Fatal("the first receipt was not stored")
+	}
+	outbox := filepath.Join(dir, "state", "outbox")
+	restore := fsutil.InjectDirSyncFailure(outbox, errors.New("sync failed"))
+	acked := n.queueReceiptDurable("a", "orig", raw)
+	restore()
+	if fsutil.PlatformDurability() != fsutil.DurabilityFull {
+		if acked {
+			t.Skip("this platform does not fail a directory sync")
+		}
+	}
+	if acked {
+		t.Fatal("a duplicate was acknowledged although the directory sync failed after the read-back")
+	}
+	if !n.queueReceiptDurable("a", "orig", raw) {
+		t.Fatal("the receipt was not acknowledged after the directory sync succeeded")
+	}
+}
+
+func TestReceiptDuplicateRejectsMetadataCorruption(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{
+		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	raw := json.RawMessage(`{"msg_id":"m-rcpt-3","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
+	if !n.queueReceiptDurable("a", "orig", raw) {
+		t.Fatal("the first receipt was not stored")
+	}
+	path := filepath.Join(dir, "state", "outbox", "m-rcpt-3.json")
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewritten := bytes.Replace(body, []byte(`"state": "QUEUED"`), []byte(`"state": "FAILED"`), 1)
+	if bytes.Equal(rewritten, body) {
+		t.Fatal("the stored receipt did not contain the state field")
+	}
+	if err := os.WriteFile(path, rewritten, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n.queueReceiptDurable("a", "orig", raw) {
+		t.Fatal("metadata-only corruption was acknowledged")
+	}
+}
+
+func TestReceiptDuplicateConfirmsAfterReload(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{
+		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	raw := json.RawMessage(`{"msg_id":"m-rcpt-4","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
+	if !n.queueReceiptDurable("a", "orig", raw) {
+		t.Fatal("the first receipt was not stored")
+	}
+	reloaded, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.st = reloaded
+	if !n.queueReceiptDurable("a", "orig", raw) {
+		t.Fatal("a reloaded duplicate was not confirmed")
+	}
+}

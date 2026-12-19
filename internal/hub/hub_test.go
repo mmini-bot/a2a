@@ -190,7 +190,7 @@ func TestConflictOnDifferentBytes(t *testing.T) {
 	if err := m.Put(a, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Put(b, now); err != ErrConflict {
+	if err := m.Put(b, now); !errors.Is(err, ErrConflict) {
 		t.Fatalf("different bytes under one id: %v", err)
 	}
 	again, err := Open(dir)
@@ -216,8 +216,8 @@ func TestConflictOnDifferentBytes(t *testing.T) {
 	if err := os.WriteFile(path, swapped, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Put(a, now); err == nil {
-		t.Fatal("identical put succeeded even though the file bytes differ")
+	if err := m.Put(a, now); !errors.Is(err, ErrConflict) {
+		t.Fatalf("identical put with different file bytes: %v", err)
 	}
 	fresh, err := Open(dir)
 	if err != nil {
@@ -245,8 +245,10 @@ func TestPutDoesNotReplaceAnUnreadableFile(t *testing.T) {
 	if err := os.Mkdir(path, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Put(a, now); err == nil {
-		t.Fatal("identical put succeeded even though the file could not be read")
+	err := m.Put(a, now)
+	var pathErr *os.PathError
+	if err == nil || errors.Is(err, ErrConflict) || !errors.As(err, &pathErr) {
+		t.Fatalf("identical put of an unreadable file: %v", err)
 	}
 	info, statErr := os.Stat(path)
 	if statErr != nil || !info.IsDir() {
@@ -277,6 +279,97 @@ func TestPutSyncFailureStaysVisible(t *testing.T) {
 	}
 	if err := m.Put(a, now); err != nil {
 		t.Fatalf("identical retry after the sync recovered: %v", err)
+	}
+}
+
+func TestIndexedPutFailsWhenTheFileIsMissing(t *testing.T) {
+	m := openBox(t)
+	now := time.Now().UTC()
+	a := sealed(t, "m-gone", "node-a", "node-b", "Y2lwaGVyLWE", now.Add(time.Hour))
+	if err := m.Put(a, now); err != nil {
+		t.Fatal(err)
+	}
+	path := m.file("node-a", "node-b", "m-gone")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Put(a, now); !os.IsNotExist(err) {
+		t.Fatalf("indexed put of a missing file: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("the missing file was recreated: %v", err)
+	}
+}
+
+func TestIndexedPutRejectsAMalformedFile(t *testing.T) {
+	m := openBox(t)
+	now := time.Now().UTC()
+	a := sealed(t, "m-bad", "node-a", "node-b", "Y2lwaGVyLWE", now.Add(time.Hour))
+	if err := m.Put(a, now); err != nil {
+		t.Fatal(err)
+	}
+	path := m.file("node-a", "node-b", "m-bad")
+	garbage := []byte("{not-a-record")
+	if err := os.WriteFile(path, garbage, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Put(a, now); !errors.Is(err, ErrConflict) {
+		t.Fatalf("indexed put of a malformed file: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(got, garbage) {
+		t.Fatalf("the malformed file was replaced: %q %v", got, err)
+	}
+}
+
+func TestUnindexedUnreadableFileIsNotIndexed(t *testing.T) {
+	m := openBox(t)
+	now := time.Now().UTC()
+	a := sealed(t, "m-blind", "node-a", "node-b", "Y2lwaGVyLWE", now.Add(time.Hour))
+	if err := m.Put(a, now); err != nil {
+		t.Fatal(err)
+	}
+	path := m.file("node-a", "node-b", "m-blind")
+	m.recs = nil
+	m.loaded = true
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err := m.Put(a, now)
+	var pathErr *os.PathError
+	if err == nil || errors.Is(err, ErrConflict) || !errors.As(err, &pathErr) {
+		t.Fatalf("unindexed unreadable file: %v", err)
+	}
+	if _, ok := m.lookup("node-a", "node-b", "m-blind"); ok {
+		t.Fatal("a failed read left an index entry")
+	}
+}
+
+func TestIndexMissDoesNotRememberAFailedSync(t *testing.T) {
+	m := openBox(t)
+	now := time.Now().UTC()
+	a := sealed(t, "m-sync-miss", "node-a", "node-b", "Y2lwaGVyLWE", now.Add(time.Hour))
+	if err := m.Put(a, now); err != nil {
+		t.Fatal(err)
+	}
+	// The file is on disk. Drop the index so the next put takes the miss path,
+	// reads the matching file, and then fails the directory sync.
+	m.recs = nil
+	m.loaded = true
+	restore := fsutil.InjectDirSyncFailure(m.dir, errors.New("sync failed"))
+	err := m.Put(a, now)
+	restore()
+	if fsutil.PlatformDurability() != fsutil.DurabilityFull {
+		t.Skip("this platform does not fail a directory sync")
+	}
+	if err == nil {
+		t.Fatal("directory sync failure after a matching read-back was success")
+	}
+	if _, ok := m.lookup("node-a", "node-b", "m-sync-miss"); ok {
+		t.Fatal("a failed confirmation left an index entry")
 	}
 }
 
