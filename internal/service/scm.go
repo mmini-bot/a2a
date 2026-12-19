@@ -154,6 +154,10 @@ type SCM interface {
 	// failure actions in spec. Creating a service that already exists is an
 	// error naming that: an install replaces nothing by accident.
 	Install(spec ServiceSpec) error
+	// Update changes an existing service's command line, description, recovery
+	// actions and start type. Re-installing for the same data directory uses
+	// this instead of deleting the service.
+	Update(spec ServiceSpec) error
 	// Query reads the service back. It returns ErrNoService when the SCM has
 	// no such service.
 	Query(name string) (QueryState, error)

@@ -142,6 +142,21 @@ func TestWindowsInstallRefusesAServiceForAnotherDataDirectory(t *testing.T) {
 	}
 }
 
+func TestWindowsReinstallSameDataDirectoryIsIdempotent(t *testing.T) {
+	shortenWindowsWaits(t)
+	scm := servicetest.New()
+	p := windowsPlan(t, scm)
+	if _, err := service.Install(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Install(p); err != nil {
+		t.Fatalf("repeated install for the same data directory failed: %v", err)
+	}
+	if !scm.Called("update " + service.WindowsServiceName) {
+		t.Fatalf("reinstall did not update the existing service; calls: %v", scm.Calls())
+	}
+}
+
 func TestWindowsInstallInsistsOnSystem(t *testing.T) {
 	scm := servicetest.New()
 	p := windowsPlan(t, scm)

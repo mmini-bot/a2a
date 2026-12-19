@@ -314,12 +314,14 @@ func (p Plan) installWindows() (Result, error) {
 	// One host runs one node. A service that already exists is only a
 	// re-install when it names the same data directory; a different one is two
 	// daemons fighting over one lock, so it is refused with both paths named.
+	existing := false
 	if q, err := scm.Query(WindowsServiceName); err == nil {
 		dd := flagValue(splitWindowsArgs(q.ImagePath), "--data-dir")
 		if dd != "" && filepath.Clean(dd) != filepath.Clean(p.DataDir) {
 			return res, fmt.Errorf("a service named %s is already installed for data directory %s; "+
 				"uninstall it before installing one for %s", WindowsServiceName, dd, p.DataDir)
 		}
+		existing = true
 	} else if !errors.Is(err, ErrNoService) {
 		return res, fmt.Errorf("whether a service is already installed could not be checked: %w", err)
 	}
@@ -335,7 +337,11 @@ func (p Plan) installWindows() (Result, error) {
 		_ = os.Remove(path)
 		return res, fmt.Errorf("the registration beside %s cannot be written: %w", path, err)
 	}
-	if err := scm.Install(spec); err != nil {
+	if existing {
+		if err := scm.Update(spec); err != nil {
+			return res, err
+		}
+	} else if err := scm.Install(spec); err != nil {
 		_ = os.Remove(path)
 		_ = RemoveRecord(path)
 		return res, err

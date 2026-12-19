@@ -148,6 +148,22 @@ func (f *Fake) Install(spec service.ServiceSpec) error {
 	return nil
 }
 
+// Update changes an existing service in place, as the real SCM adapter does
+// when an install is repeated for the same data directory.
+func (f *Fake) Update(spec service.ServiceSpec) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("update " + spec.Name)
+	s, ok := f.services[spec.Name]
+	if !ok {
+		return fmt.Errorf("%w: %s", service.ErrNoService, spec.Name)
+	}
+	s.Spec = spec
+	s.ImagePath = spec.ImagePath
+	s.StartType = service.StartTypeAuto
+	return nil
+}
+
 func (f *Fake) pid() int {
 	if f.NextPID != 0 {
 		return f.NextPID
