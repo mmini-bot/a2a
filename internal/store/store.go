@@ -161,6 +161,9 @@ type InRecord struct {
 	// that row exists; a crash in between costs nothing, because the receipt
 	// bytes are on disk and the promotion is idempotent by message ID.
 	PendingReceipt json.RawMessage `json:"pending_receipt,omitempty"`
+	// Completion can precede promotion of the processed receipt. Keep its
+	// outcome independently. Older rows can hold either in PendingReceipt.
+	PendingOutcome json.RawMessage `json:"pending_outcome,omitempty"`
 	History        []Transition    `json:"history"`
 	Envelope       json.RawMessage `json:"envelope"`
 }
@@ -597,6 +600,7 @@ func cloneIn(r *InRecord) *InRecord {
 		c.Claim = &cl
 	}
 	c.PendingReceipt = append(json.RawMessage(nil), r.PendingReceipt...)
+	c.PendingOutcome = append(json.RawMessage(nil), r.PendingOutcome...)
 	c.History = append([]Transition(nil), r.History...)
 	c.BlobRefs = append([]envelope.BlobRef(nil), r.BlobRefs...)
 	return &c
@@ -921,7 +925,8 @@ func (tx *InboxTx) Update(from, id string, fn func(r *InRecord) error) error {
 	if werr != nil && !errors.Is(werr, ErrNotDurable) {
 		return werr
 	}
-	if j := s.journalFor(); j != nil && !bytes.Equal(cur.PendingReceipt, c.PendingReceipt) {
+	if j := s.journalFor(); j != nil && (!bytes.Equal(cur.PendingReceipt, c.PendingReceipt) ||
+		!bytes.Equal(cur.PendingOutcome, c.PendingOutcome)) {
 		// The receipt this node owes (or its promotion) is one of the records
 		// the journal is the authority for: it must be durable before the
 		// transition is reported as done.

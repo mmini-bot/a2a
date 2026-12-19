@@ -180,8 +180,16 @@ func TestJournalKeepsTheReceiptOwed(t *testing.T) {
 	}
 	receipt := json.RawMessage(`{"v":1,"stage":"processed"}`)
 	if err := st.UpdateIn("a", "m1", func(r *InRecord) error {
-		r.SetState(envelope.RxCompleted, "test: completed")
+		r.SetState(envelope.RxTaken, "test: processed")
 		r.PendingReceipt = receipt
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	outcome := json.RawMessage(`{"v":1,"stage":"outcome"}`)
+	if err := st.UpdateIn("a", "m1", func(r *InRecord) error {
+		r.SetState(envelope.RxCompleted, "test: completed")
+		r.PendingOutcome = outcome
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -200,6 +208,9 @@ func TestJournalKeepsTheReceiptOwed(t *testing.T) {
 	}
 	if !bytes.Equal(got.PendingReceipt, receipt) {
 		t.Fatalf("receipt owed after a restart = %s, want %s", got.PendingReceipt, receipt)
+	}
+	if !bytes.Equal(got.PendingOutcome, outcome) {
+		t.Fatalf("outcome owed after a restart = %s, want %s", got.PendingOutcome, outcome)
 	}
 }
 
