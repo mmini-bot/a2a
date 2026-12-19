@@ -485,20 +485,19 @@ func (s *Store) write(path string, v any) error {
 	return err
 }
 
-// encodeRecord is the exact bytes a record is written as (the same form
-// fsutil.WriteJSONAtomic writes), so a readback can compare against it.
-// sameJSON reports whether a and b are the same JSON document. Spacing does
-// not matter. Invalid JSON is not the same as anything.
+// sameJSON reports whether a and b are the same JSON text aside from
+// insignificant whitespace. Number literals, duplicate keys, and member
+// order stay exact. Invalid JSON is not the same as anything.
 func sameJSON(a, b []byte) bool {
-	var ja, jb any
-	if json.Unmarshal(a, &ja) != nil || json.Unmarshal(b, &jb) != nil {
+	var ab, bb bytes.Buffer
+	if json.Compact(&ab, a) != nil || json.Compact(&bb, b) != nil {
 		return false
 	}
-	ab, aerr := json.Marshal(ja)
-	bb, berr := json.Marshal(jb)
-	return aerr == nil && berr == nil && bytes.Equal(ab, bb)
+	return bytes.Equal(ab.Bytes(), bb.Bytes())
 }
 
+// encodeRecord is the exact bytes a record is written as (the same form
+// fsutil.WriteJSONAtomic writes), so a readback can compare against it.
 func encodeRecord(v any) ([]byte, error) {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
@@ -512,8 +511,8 @@ func encodeRecord(v any) ([]byte, error) {
 // means the hub copy must not be acknowledged.
 func (s *Store) confirmOutboxDurableLocked(id string, raw []byte) error {
 	r, ok := s.out[id]
-	// A reload indents the envelope inside the record, so the stored bytes
-	// are not the compact raw value. They are still the same document.
+	// A reload indents the envelope. Compact removes that whitespace and
+	// leaves number literals, duplicate keys, and member order unchanged.
 	if !ok || !sameJSON(r.Envelope, raw) {
 		return ErrNotFound
 	}

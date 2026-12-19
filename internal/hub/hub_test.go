@@ -348,6 +348,64 @@ func TestUnindexedUnreadableFileIsNotIndexed(t *testing.T) {
 	}
 }
 
+func TestIndexMissDoesNotRememberWhenTheSecondReadFails(t *testing.T) {
+	m := openBox(t)
+	now := time.Now().UTC()
+	a := sealed(t, "m-second", "node-a", "node-b", "Y2lwaGVyLWE", now.Add(time.Hour))
+	b := sealed(t, "m-second", "node-a", "node-b", "Y2lwaGVyLWI", now.Add(time.Hour))
+	if err := m.Put(a, now); err != nil {
+		t.Fatal(err)
+	}
+	path := m.file("node-a", "node-b", "m-second")
+	swapped, err := json.Marshal(record{
+		EnvelopeB64: base64.StdEncoding.EncodeToString(b),
+		From:        "node-a", To: "node-b", MsgID: "m-second",
+		Deadline: now.Add(time.Hour), DepositedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Both cases pass the first read, which sees the stored file, and fail
+	// the read inside confirmStored. Remembering before that second read
+	// would leave an index entry.
+	for _, second := range []struct {
+		name string
+		body []byte
+		err  error
+	}{
+		{name: "changed file", body: swapped},
+		{name: "read error", err: errors.New("injected read failure")},
+	} {
+		t.Run(second.name, func(t *testing.T) {
+			m.recs = nil
+			m.loaded = true
+			orig := readHubFile
+			n := 0
+			readHubFile = func(name string) ([]byte, error) {
+				if name == path {
+					n++
+					if n > 1 {
+						return second.body, second.err
+					}
+				}
+				return orig(name)
+			}
+			t.Cleanup(func() { readHubFile = orig })
+			err := m.Put(a, now)
+			if second.err == nil {
+				if !errors.Is(err, ErrConflict) {
+					t.Fatalf("second read of a different file: %v", err)
+				}
+			} else if err == nil || errors.Is(err, ErrConflict) {
+				t.Fatalf("second read error: %v", err)
+			}
+			if _, ok := m.lookup("node-a", "node-b", "m-second"); ok {
+				t.Fatal("a failed second read left an index entry")
+			}
+		})
+	}
+}
+
 func TestIndexMissDoesNotRememberAFailedSync(t *testing.T) {
 	m := openBox(t)
 	now := time.Now().UTC()

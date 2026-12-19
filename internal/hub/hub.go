@@ -164,7 +164,7 @@ func (m *Mailbox) Put(raw json.RawMessage, now time.Time) error {
 		}
 		return m.confirmStored(path, raw)
 	}
-	prev, rerr := os.ReadFile(path)
+	prev, rerr := readHubFile(path)
 	if rerr != nil && !os.IsNotExist(rerr) {
 		return rerr
 	}
@@ -336,8 +336,12 @@ func (m *Mailbox) ensure() error {
 // confirmStored re-reads path and requires it to hold raw, then syncs the
 // mailbox directory. A missing file, a read error, or different bytes is not
 // success.
+// readHubFile is os.ReadFile. Tests replace it to fail the second read of
+// one deposit, after the first read has already succeeded.
+var readHubFile = os.ReadFile
+
 func (m *Mailbox) confirmStored(path string, raw []byte) error {
-	body, err := os.ReadFile(path)
+	body, err := readHubFile(path)
 	if err != nil {
 		return err
 	}

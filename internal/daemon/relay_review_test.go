@@ -450,3 +450,70 @@ func TestReceiptDuplicateConfirmsAfterReload(t *testing.T) {
 		t.Fatal("a reloaded duplicate was not confirmed")
 	}
 }
+
+func TestReceiptDuplicateRejectsJSONThatOnlyLooksEqual(t *testing.T) {
+	cases := []struct {
+		name, id, stored, other string
+	}{
+		{
+			name: "large integer", id: "m-big",
+			stored: `{"msg_id":"m-big","n":9007199254740993}`,
+			other:  `{"msg_id":"m-big","n":9007199254740992}`,
+		},
+		{
+			name: "duplicate keys", id: "m-dup",
+			stored: `{"msg_id":"m-dup","n":1,"n":2}`,
+			other:  `{"msg_id":"m-dup","n":2}`,
+		},
+		{
+			name: "reordered members", id: "m-ord",
+			stored: `{"msg_id":"m-ord","from":"b","to":"a"}`,
+			other:  `{"to":"a","from":"b","msg_id":"m-ord"}`,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			st, err := store.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := &store.OutRecord{
+				MsgID: c.id, Peer: "a", Kind: envelope.KindReceipt, IsReceipt: true, ReceiptFor: "orig",
+				ContentType: "application/json", ContentTypeKnown: true, State: envelope.Queued,
+				Envelope: json.RawMessage(c.stored),
+			}
+			if err := st.PutOutDurable(row); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "state", "outbox", c.id+".json")
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			other := *row
+			other.Envelope = json.RawMessage(c.other)
+			if err := st.PutOutDurable(&other); err == nil {
+				t.Fatal("a different envelope was confirmed")
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, before) {
+				t.Fatal("the stored file changed")
+			}
+			reloaded, err := store.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := reloaded.PutOutDurable(&other); err == nil {
+				t.Fatal("a reloaded store confirmed a different envelope")
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, before) {
+				t.Fatal("the stored file changed after reload")
+			}
+			again := *row
+			again.Envelope = json.RawMessage(c.stored)
+			if err := reloaded.PutOutDurable(&again); err != nil {
+				t.Fatalf("the original envelope was not confirmed after reload: %v", err)
+			}
+		})
+	}
+}
