@@ -1284,9 +1284,14 @@ func (n *Node) apiHealth(r *http.Request) (any, error) {
 	}
 	n.mu.Unlock()
 	age := ageS(last, now)
+	relay := n.relayBacklog(now)
 	return map[string]any{"node": n.cfg.NodeID, "observed_by_peer_age_s": age,
 		"ok": age >= 0 && age <= 3*probe.IntervalSec, "roster_seq": n.rs.Seq(), "roster_fork": n.rs.Fork() != nil,
 		"uptime_s": int64(now.Sub(n.start) / time.Second), "max_rss_bytes": maxRSSBytes(),
+		"relay_enabled": relay["enabled"], "relay_hub": relay["hub"], "relay_is_hub": relay["is_hub"],
+		"relay_pending_deposits": relay["pending_deposits"], "relay_in_custody": relay["in_custody"],
+		"relay_retry_due": relay["retry_due"], "relay_oldest_pending_age_s": relay["oldest_pending_age_s"],
+		"relay_next_deposit_at": relay["next_deposit_at"],
 		// durability is what this node's records can promise: "full", or
 		// "journal-only" where the platform cannot sync a directory and the
 		// per-peer journal is the authority instead (SPEC 5). It is a
@@ -1297,6 +1302,65 @@ func (n *Node) apiHealth(r *http.Request) (any, error) {
 		// encryption key this node retains but no longer holds as current
 		// (SPEC 9): enc_key, since (the rotation's start) and deadline.
 		"rotation_pending": n.RotationPending()}, nil
+}
+
+// relayBacklog summarizes sender-side relay work for a2a health. It stays
+// cheap: one pass over outbox rows, no mailbox listing or network work.
+func (n *Node) relayBacklog(now time.Time) map[string]any {
+	res := map[string]any{"enabled": n.relayOn(), "hub": n.cfg.Relay.Hub, "is_hub": n.isHub(),
+		"pending_deposits": 0, "in_custody": 0, "retry_due": 0, "oldest_pending_age_s": int64(-1),
+		"next_deposit_at": ""}
+	if n.st == nil {
+		return res
+	}
+	nowW := wallClock(now)
+	pending, custody, due := 0, 0, 0
+	oldest := int64(-1)
+	var next time.Time
+	for _, o := range n.st.ListOut(func(o *store.OutRecord) bool { return o.State.Undelivered() }) {
+		if len(o.Envelope) == 0 || !nowW.Before(wallClock(o.Deadline)) || o.RequirePath {
+			continue
+		}
+		eligible := o.State == envelope.WaitingPath
+		if o.State == envelope.Queued {
+			if p, ok := n.rosterNode(o.Peer); ok && len(p.Listen) == 0 {
+				eligible = true
+			}
+		}
+		if !eligible {
+			continue
+		}
+		if !o.HubDeposited.IsZero() {
+			custody++
+			continue
+		}
+		pending++
+		if created, err := ids.Parse(o.CreatedAt); err == nil {
+			age := int64(now.Sub(created) / time.Second)
+			if age < 0 {
+				age = 0
+			}
+			if age > oldest {
+				oldest = age
+			}
+		}
+		if !o.HubNext.IsZero() {
+			if !nowW.Before(wallClock(o.HubNext)) {
+				due++
+			}
+			if next.IsZero() || o.HubNext.Before(next) {
+				next = o.HubNext
+			}
+		}
+	}
+	res["pending_deposits"] = pending
+	res["in_custody"] = custody
+	res["retry_due"] = due
+	res["oldest_pending_age_s"] = oldest
+	if !next.IsZero() {
+		res["next_deposit_at"] = ids.Format(next)
+	}
+	return res
 }
 
 // safeAttachName trims a caller-supplied display name to a leaf. The store is

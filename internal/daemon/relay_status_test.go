@@ -34,6 +34,42 @@ func TestStatusReportsHubCustodyAndRetry(t *testing.T) {
 	}
 }
 
+func TestHealthReportsRelayBacklog(t *testing.T) {
+	a, _, _ := relayPeers(t, false)
+	health, err := a.apiHealth(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := health.(map[string]any)
+	if h["relay_enabled"] != true || h["relay_hub"] != "h" || h["relay_is_hub"] != false {
+		t.Fatalf("relay health identity = %+v", h)
+	}
+	sendText(t, a, "b", "pending relay health")
+	health, _ = a.apiHealth(nil)
+	hm := health.(map[string]any)
+	if hm["relay_pending_deposits"] != 1 || hm["relay_in_custody"] != 0 || hm["relay_oldest_pending_age_s"].(int64) < 0 {
+		t.Fatalf("pending relay health = %+v", hm)
+	}
+	a.hubDepositWaiting(t.Context())
+	health, _ = a.apiHealth(nil)
+	hm = health.(map[string]any)
+	if hm["relay_pending_deposits"] != 0 || hm["relay_in_custody"] != 1 {
+		t.Fatalf("custody relay health = %+v", hm)
+	}
+	_, id := queueText(t, a, "b", "retry relay health")
+	if err := a.st.UpdateOut(id, func(r *store.OutRecord) error {
+		r.HubNext = time.Now().Add(-time.Minute)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	health, _ = a.apiHealth(nil)
+	hm = health.(map[string]any)
+	if hm["relay_pending_deposits"] != 1 || hm["relay_retry_due"] != 1 || hm["relay_next_deposit_at"] == "" {
+		t.Fatalf("retry relay health = %+v", hm)
+	}
+}
+
 func TestRelayWaitingReasonMentionsHub(t *testing.T) {
 	a, _, _ := relayPeers(t, false)
 	why := a.waitingForPeer("b", time.Now().Add(time.Hour))

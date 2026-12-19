@@ -10,6 +10,8 @@
 - `status --json` now exposes relay custody (`hub_custody`,
   `hub_deposited_at`) and the next hub deposit retry (`hub_next`), with
   concise `HUB`/`RETRY` lines in plain status output.
+- `a2a health` now includes relay backlog counters: pending deposits, rows
+  in custody, retry-due count, oldest pending age and next deposit time.
 - Optional relay/hub, broadcast, scoped credentials and a public A2A gateway (#16).
 - Stage 0.2 two-node lifecycle coverage: sender/receiver restart, idempotency conflicts,
   duplicate receipts, offline deadline, data-directory loss and identity marker refusal
