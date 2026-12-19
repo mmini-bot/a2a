@@ -150,6 +150,10 @@ a2a init --data-dir /var/lib/a2a --node lin-01 \
 key, encryption key, TLS SPKI, listen addresses). Copy that line to the machine that
 builds the roster. It refuses to run twice in one directory.
 
+For a roster_v 2 deployment, pin both signing keys (and optionally the recovery key) at
+init with `--mate-key` and `--recovery-key`, and sign with both keys; the complete
+two-node ceremony is in [`quickstart.md`](quickstart.md).
+
 What lands in the data directory, and what must never be copied off the host:
 
 | Path | What | May leave the host? |

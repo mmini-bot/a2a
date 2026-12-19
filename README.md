@@ -152,6 +152,12 @@ signed yet). Roles, process and the privacy policy are listed in
 
 ## Quick start
 
+For the complete two-node walkthrough — download and verify a release, initialize two
+nodes, sign and install a v2 roster, mint agent tokens, start the services, send a
+message and reply, recover from a stopped node, and clean up — follow
+[`docs/quickstart.md`](docs/quickstart.md). The commands below are the short self-test
+path.
+
 Requirements: Go 1.26 or newer. The build is pure Go; no C toolchain, database server or
 message broker is needed.
 
@@ -185,8 +191,9 @@ a throwaway directory. It is the quickest way to see the transport working end t
 the process exit status or the final `verdict: PASS` line.
 
 For a real node, a fresh node cannot start from `init` alone: it needs a signed v2 roster
-(with Captain and Mate keys) installed before `a2a daemon`. Follow the complete first-node
-ceremony in [`docs/operations.md`](docs/operations.md); after the roster is installed the
+(with coordinator and mate signing keys) installed before `a2a daemon`. Follow the
+complete two-node ceremony in [`docs/quickstart.md`](docs/quickstart.md), or the reference
+material in [`docs/operations.md`](docs/operations.md); after the roster is installed the
 node runs with:
 
 ```sh
