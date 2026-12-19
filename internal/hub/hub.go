@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -113,17 +114,20 @@ type record struct {
 	MsgID       string    `json:"msg_id"`
 	Deadline    time.Time `json:"deadline"`
 	DepositedAt time.Time `json:"deposited_at"`
+	Sequence    uint64    `json:"sequence,omitempty"`
 	Envelope    []byte    `json:"-"`
+	legacyKey   string
 }
 
 // Mailbox is one hub's on-disk queue of sealed envelopes.
 type Mailbox struct {
 	dir string
 	mu  sync.Mutex
-	// recs is the in-memory index, loaded once from disk. Later calls do not
-	// re-read every recipient's files.
-	recs   []record
-	loaded bool
+	// Each recipient has a separate queue in deposit order. Load it at
+	// startup so even the first fetch only touches its owner's records.
+	recs     map[string][]record
+	loaded   bool
+	sequence uint64
 }
 
 // Open creates the mailbox directory. The caller passes a private directory
@@ -137,7 +141,11 @@ func Open(dir string) (*Mailbox, error) {
 	if _, err := fsutil.SyncDir(filepath.Dir(filepath.Clean(dir))); err != nil {
 		return nil, err
 	}
-	return &Mailbox{dir: dir}, nil
+	m := &Mailbox{dir: dir}
+	if err := m.ensure(); err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 // Put stores raw exactly. The on-disk key is the sender, recipient and message
@@ -195,60 +203,44 @@ func (m *Mailbox) PutWithDurability(raw json.RawMessage, now time.Time) (fsutil.
 		m.remember(old)
 		return grade, nil
 	}
-	n, bytesUsed := 0, 0
-	for _, r := range m.recs {
-		if r.To != meta.To {
-			continue
-		}
-		n++
+	queue := m.recs[meta.To]
+	bytesUsed := 0
+	for _, r := range queue {
 		bytesUsed += len(r.Envelope)
 	}
-	if n >= MaxEnvelopesPerRecipient || bytesUsed+len(raw) > MaxBytesPerRecipient {
+	if len(queue) >= MaxEnvelopesPerRecipient || bytesUsed+len(raw) > MaxBytesPerRecipient {
 		return 0, ErrFull
 	}
-	body, err := json.Marshal(record{
+	// Keep deposit order even across equal timestamps and clock rollback.
+	// The sequence lives in the same atomic write as the envelope.
+	r := record{
 		EnvelopeB64: base64.StdEncoding.EncodeToString(raw),
 		From:        meta.From, To: meta.To, MsgID: meta.MsgID,
 		Deadline: meta.Deadline, DepositedAt: now.UTC(),
-	})
+		Sequence: max(m.sequence+1, uint64(now.UnixNano())),
+	}
+	body, err := json.Marshal(r)
 	if err != nil {
 		return 0, err
 	}
-	// WriteFileAtomic already syncs the directory. An error after the rename
-	// leaves the new file in place, so the index is dropped and the next call
-	// reads the directory again instead of missing that file.
 	grade, err := fsutil.WriteFileAtomic(path, body, 0o600)
 	if err != nil {
-		m.dropIndex()
+		// A directory sync can fail after rename. Reconcile this one key
+		// now, without making the next fetch rebuild the entire index.
+		if disk, readErr := os.ReadFile(path); readErr == nil {
+			if landed, ok := decodeRecord(disk); ok {
+				m.remember(landed)
+			}
+		} else if !os.IsNotExist(readErr) {
+			// Fail closed until a subsequent write or sweep can reload.
+			m.loaded = false
+		}
 		return 0, err
 	}
-	m.remember(record{
-		Envelope: append([]byte(nil), raw...), From: meta.From, To: meta.To, MsgID: meta.MsgID,
-		Deadline: meta.Deadline, DepositedAt: now.UTC(),
-	})
+	r.EnvelopeB64 = ""
+	r.Envelope = bytes.Clone(raw)
+	m.remember(r)
 	return grade, nil
-}
-
-// List returns unexpired envelope bytes for recipient, oldest deposit first.
-// The bytes are the deposit, not a re-encoding. now drops a deadline that has
-// already passed even if sweep has not run.
-func (m *Mailbox) List(recipient string, now time.Time) ([]json.RawMessage, error) {
-	if !safeID(recipient) {
-		return nil, ErrBadEnvelope
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := m.ensure(); err != nil {
-		return nil, err
-	}
-	var out []json.RawMessage
-	for _, r := range m.recs {
-		if r.To != recipient || !now.Before(r.Deadline) {
-			continue
-		}
-		out = append(out, append(json.RawMessage(nil), r.Envelope...))
-	}
-	return out, nil
 }
 
 // Ref names one stored envelope. Recipient is not part of Ref: the caller
@@ -277,23 +269,15 @@ func (m *Mailbox) Ack(recipient string, refs []Ref) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := m.ensure(); err != nil {
+	if !m.loaded {
+		return errIndexUnavailable
+	}
+	_, err := m.remove(recipient, func(r record) bool {
+		return want[key{r.From, r.MsgID}]
+	})
+	if err != nil {
 		return err
 	}
-	kept := m.recs[:0]
-	for _, r := range m.recs {
-		if r.To == recipient && want[key{r.From, r.MsgID}] {
-			if err := os.Remove(m.file(r.From, r.To, r.MsgID)); err != nil && !os.IsNotExist(err) {
-				// The in-place filter already rewrote the index. Drop it so
-				// the next call reloads from disk.
-				m.dropIndex()
-				return err
-			}
-			continue
-		}
-		kept = append(kept, r)
-	}
-	m.recs = clearTail(kept)
 	if _, err := fsutil.SyncDir(m.dir); err != nil {
 		return err
 	}
@@ -309,25 +293,45 @@ func (m *Mailbox) Sweep(now time.Time) (int, error) {
 		return 0, err
 	}
 	n := 0
-	kept := m.recs[:0]
-	for _, r := range m.recs {
-		if now.After(r.Deadline) || now.Sub(r.DepositedAt) > MaxRetain {
-			if err := os.Remove(m.file(r.From, r.To, r.MsgID)); err != nil && !os.IsNotExist(err) {
-				m.dropIndex()
-				return n, err
-			}
-			n++
-			continue
+	for recipient := range m.recs {
+		count, err := m.remove(recipient, func(r record) bool {
+			return now.After(r.Deadline) || now.Sub(r.DepositedAt) > MaxRetain
+		})
+		n += count
+		if err != nil {
+			return n, err
 		}
-		kept = append(kept, r)
 	}
-	m.recs = clearTail(kept)
 	if n > 0 {
 		if _, err := fsutil.SyncDir(m.dir); err != nil {
 			return n, err
 		}
 	}
 	return n, nil
+}
+
+// remove keeps the index consistent even if a later unlink fails.
+func (m *Mailbox) remove(recipient string, match func(record) bool) (int, error) {
+	queue := m.recs[recipient]
+	kept := queue[:0]
+	var err error
+	for _, r := range queue {
+		if err == nil && match(r) {
+			err = os.Remove(m.file(r.From, r.To, r.MsgID))
+			if err == nil || os.IsNotExist(err) {
+				err = nil
+				continue
+			}
+		}
+		kept = append(kept, r)
+	}
+	clear(queue[len(kept):])
+	if len(kept) == 0 {
+		delete(m.recs, recipient)
+	} else {
+		m.recs[recipient] = kept
+	}
+	return len(queue) - len(kept), err
 }
 
 func (m *Mailbox) file(from, to, id string) string {
@@ -343,7 +347,10 @@ func (m *Mailbox) ensure() error {
 	if err != nil {
 		return err
 	}
-	m.recs = recs
+	m.recs = make(map[string][]record)
+	for _, r := range recs {
+		m.remember(r)
+	}
 	m.loaded = true
 	return nil
 }
@@ -368,7 +375,7 @@ func (m *Mailbox) confirmStored(path string, raw []byte) (fsutil.Durability, err
 }
 
 func (m *Mailbox) lookup(from, to, id string) (record, bool) {
-	for _, old := range m.recs {
+	for _, old := range m.recs[to] {
 		if old.From == from && old.To == to && old.MsgID == id {
 			return old, true
 		}
@@ -380,26 +387,18 @@ func (m *Mailbox) remember(r record) {
 	if _, ok := m.lookup(r.From, r.To, r.MsgID); ok {
 		return
 	}
-	m.recs = append(m.recs, r)
-	sortByDeposit(m.recs)
-}
-
-func (m *Mailbox) dropIndex() {
-	for i := range m.recs {
-		m.recs[i] = record{}
+	if m.recs == nil {
+		m.recs = make(map[string][]record)
 	}
-	m.recs = nil
-	m.loaded = false
-}
-
-// clearTail drops envelope bytes left in the backing array after an in-place
-// filter. The shortened slice would otherwise keep removed records alive.
-func clearTail(s []record) []record {
-	tail := s[len(s):cap(s)]
-	for i := range tail {
-		tail[i] = record{}
+	m.sequence = max(m.sequence, r.Sequence)
+	if r.Sequence == 0 {
+		// Pre-pagination files have no sequence. Preserve their old order
+		// (deposit time, then directory order) without rewriting them.
+		r.legacyKey = r.DepositedAt.UTC().Format("20060102150405.000000000") + filepath.Base(m.file(r.From, r.To, r.MsgID))
 	}
-	return s
+	queue := m.recs[r.To]
+	i, _ := slices.BinarySearchFunc(queue, r, compareRecords)
+	m.recs[r.To] = slices.Insert(queue, i, r)
 }
 
 func (m *Mailbox) readDisk() ([]record, error) {
@@ -426,9 +425,6 @@ func (m *Mailbox) readDisk() ([]record, error) {
 		}
 		recs = append(recs, r)
 	}
-	// Oldest deposit first so a fetch drains in arrival order. Equal times
-	// keep directory order, which is what ReadDir returned.
-	sortByDeposit(recs)
 	return recs, nil
 }
 
@@ -438,21 +434,12 @@ func decodeRecord(body []byte) (record, bool) {
 		return record{}, false
 	}
 	raw, err := base64.StdEncoding.DecodeString(r.EnvelopeB64)
-	if err != nil {
+	if err != nil || len(raw) > MaxEnvelopeBytes {
 		return record{}, false
 	}
+	r.EnvelopeB64 = ""
 	r.Envelope = raw
 	return r, true
-}
-
-func sortByDeposit(recs []record) {
-	for i := 1; i < len(recs); i++ {
-		j := i
-		for j > 0 && recs[j].DepositedAt.Before(recs[j-1].DepositedAt) {
-			recs[j], recs[j-1] = recs[j-1], recs[j]
-			j--
-		}
-	}
 }
 
 // StoredCiphertext reports the ct field of a stored envelope. Tests use it to

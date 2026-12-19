@@ -4,6 +4,9 @@
 
 ### Added
 
+- Optional hub mailbox pagination with recipient-bound cursors and limits
+  on entries and bytes. Clients continue past malformed or unverified mail
+  without acknowledging it. Legacy fetches still return all live mail.
 - Optional relay/hub, broadcast, scoped credentials and a public A2A gateway (#16).
 - Stage 0.2 two-node lifecycle coverage: sender/receiver restart, idempotency conflicts,
   duplicate receipts, offline deadline, data-directory loss and identity marker refusal
