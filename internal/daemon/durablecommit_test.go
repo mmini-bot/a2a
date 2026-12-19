@@ -17,12 +17,16 @@ package daemon
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/mmini-bot/a2a/internal/auth"
 	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/exchange"
 	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/store"
 )
@@ -252,4 +256,43 @@ func TestLateAttemptDoesNotRegressAnAdvancedRow(t *testing.T) {
 		t.Errorf("the attempt was not counted: attempts %d, want %d", got.Attempts, before+1)
 	}
 	_ = time.Now // keep the import list stable across the fix
+}
+
+func TestDirectReceiptReportsUnprovenDurability(t *testing.T) {
+	a, b, _, _ := receiptNodes(t)
+	_, id := queueText(t, a, "b", "work")
+	ans := store.Answer{MsgID: id, Status: store.AnswerAccepted, Receipt: receiptBytes(t, b, id, "accepted", "", "")}
+	// In the pull direction the answer travels in the next sync's acks.
+	// A successful response would let the peer drop that retry copy.
+	a.peers["b"] = &peer{id: "b"}
+	body, err := json.Marshal(exchange.Request{From: "b", To: "a", Acks: []store.Answer{ans}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	postAck := func() int {
+		w := httptest.NewRecorder()
+		a.handleSync(w, httptest.NewRequest(http.MethodPost, "/v1/sync", nil), "b", body, &auth.Fields{Nonce: "test"})
+		return w.Code
+	}
+	restore := fsutil.InjectDirSyncFailure(filepath.Join(a.dataDir, "state", "outbox"), errors.New("simulated directory sync failure"))
+	err = a.applyAnswer("b", ans)
+	status := postAck()
+	restore()
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("unproven receipt write answered HTTP %d, want 503", status)
+	}
+	if !errors.Is(err, store.ErrNotDurable) || auditLineFor(t, a.dataDir, "receipt_not_durable", id) == "" {
+		t.Fatalf("missing direct receipt durability failure signal: %v", err)
+	}
+	before, _ := a.st.GetOut(id)
+	if before.State != envelope.Accepted || before.AcceptedAt == "" || len(before.Receipts) != 1 || before.RetryCount != 0 {
+		t.Fatalf("unproven write lost the receipt or requeued the message: %+v", before)
+	}
+	if status := postAck(); status != http.StatusOK {
+		t.Fatalf("durable retry answered HTTP %d, want 200", status)
+	}
+	after, _ := a.st.GetOut(id)
+	if after.State != before.State || after.AcceptedAt != before.AcceptedAt || len(after.Receipts) != 1 {
+		t.Fatalf("durable retry duplicated or changed evidence: %+v", after)
+	}
 }

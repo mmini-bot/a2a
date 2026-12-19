@@ -1120,7 +1120,7 @@ func (n *Node) sweeper(ctx context.Context) {
 			// The list is a snapshot: an agent may have taken the message
 			// since. Re-check inside the write, and record the receipt it owes
 			// in the same write as the state change.
-			err := n.commitReceipt(r.From, r.MsgID, envelope.StageExpired, "unprocessed", "deadline passed before any agent took it",
+			err := n.commitReceipt(r.From, r.MsgID, envelope.StageExpired, "unprocessed", "deadline passed before any agent took it", nil,
 				func(x *store.InRecord) error {
 					switch x.State {
 					case envelope.RxAccepted, envelope.RxAvailable, envelope.RxBlobWaiting:

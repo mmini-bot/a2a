@@ -843,20 +843,66 @@ func (n *Node) staleInbox(agent string) []localapi.Message {
 	return opview.StaleRows(n.st.ListIn(nil), agent, threshold, time.Now())
 }
 
-// findInbox returns one inbox row for the caller's agent. A message addressed
-// to another agent is not this agent's to take, acknowledge or complete: the
-// record exists, so it is refused with the scope code rather than reported as
-// missing (which would be a lie an operator would chase).
+// findInbox resolves the ID within the bearer's scope. Only the sender and
+// ID together identify a row. Check ambiguity before any state or claim checks.
 func (n *Node) findInbox(r *http.Request, id string) (*store.InRecord, error) {
-	m, ok := n.st.FindIn(id)
-	if !ok || m.Kind == envelope.KindReceipt || m.Rejected {
-		return nil, apiErr(localapi.CodeNotFound, "no inbox message %s", id)
+	return resolveInbox(n.st.FindInAll(id), id, agentOf(r))
+}
+
+func resolveInbox(rows []*store.InRecord, id, agent string) (*store.InRecord, error) {
+	var match *store.InRecord
+	var foreign bool
+	for _, m := range rows {
+		if m.Kind == envelope.KindReceipt || m.Rejected {
+			continue
+		}
+		if m.ToAgent != "" && m.ToAgent != agent {
+			foreign = true
+			continue
+		}
+		if match != nil {
+			return nil, apiErr(localapi.CodeConflict, "ambiguous inbox message %s: multiple senders in this bearer's scope", id)
+		}
+		match = m
 	}
-	if m.ToAgent != "" && m.ToAgent != agentOf(r) {
-		return nil, apiErr(localapi.CodeAgentScope,
-			"message %s is for agent %q; this bearer is scoped to %s", id, m.ToAgent, principalOf(r).Describe())
+	if match != nil {
+		return match, nil
 	}
-	return m, nil
+	if foreign {
+		return nil, apiErr(localapi.CodeAgentScope, "message is outside this bearer's scope")
+	}
+	return nil, apiErr(localapi.CodeNotFound, "no inbox message %s", id)
+}
+
+// commitScopedReceipt repeats the caller's selection under the mutation
+// lock. A delivery or purge since findInbox must not change which sender
+// an unqualified ID selects, or leave more than one authorized sender.
+func (n *Node) commitScopedReceipt(m *store.InRecord, caller, stage, outcome, detail string, fn func(*store.InRecord) error) error {
+	check := func(tx *store.InboxTx) error {
+		current, err := resolveInbox(tx.FindInAll(m.MsgID), m.MsgID, caller)
+		if err != nil {
+			return err
+		}
+		if current.From != m.From || current.ToAgent != m.ToAgent {
+			return apiErr(localapi.CodeConflict, "inbox selection changed for message %s", m.MsgID)
+		}
+		return nil
+	}
+	return n.commitReceipt(m.From, m.MsgID, stage, outcome, detail, check, fn)
+}
+
+// inboxResult reads back only the row authorized by findInbox, even if another
+// sender has since delivered a message with the same ID.
+func (n *Node) inboxResult(m *store.InRecord) (any, error) {
+	var updated *store.InRecord
+	_ = n.st.WithInbox(func(tx *store.InboxTx) error {
+		updated, _ = tx.Get(m.From, m.MsgID)
+		return nil
+	})
+	if updated == nil || updated.Rejected || updated.Kind == envelope.KindReceipt || updated.ToAgent != m.ToAgent {
+		return nil, apiErr(localapi.CodeNotFound, "no inbox message %s", m.MsgID)
+	}
+	return opview.InboxItem(updated), nil
 }
 
 func (n *Node) apiAck(r *http.Request) (any, error) {
@@ -880,8 +926,7 @@ func (n *Node) apiAck(r *http.Request) (any, error) {
 	} else if err := n.take(m, agentOf(r)); err != nil {
 		return nil, err
 	}
-	m, _ = n.st.FindIn(req.MsgID)
-	return opview.InboxItem(m), nil
+	return n.inboxResult(m)
 }
 
 // takeClaim is the per-row claim form of ack. A claim-only call never takes an
@@ -902,7 +947,7 @@ func (n *Node) takeClaim(m *store.InRecord, caller, claim string, claimOnly bool
 	if time.Now().After(m.Deadline) {
 		return apiErr(localapi.CodeConflict, "message %s is past its deadline", m.MsgID)
 	}
-	return n.commitReceipt(m.From, m.MsgID, envelope.StageProcessed, "", "", func(r *store.InRecord) error {
+	return n.commitScopedReceipt(m, caller, envelope.StageProcessed, "", "", func(r *store.InRecord) error {
 		if r.State != envelope.RxAvailable {
 			return apiErr(localapi.CodeConflict, "message %s is %s", r.MsgID, r.State)
 		}
@@ -929,7 +974,7 @@ func (n *Node) take(m *store.InRecord, caller string) error {
 	if time.Now().After(m.Deadline) {
 		return apiErr(localapi.CodeConflict, "message %s is past its deadline", m.MsgID)
 	}
-	return n.commitReceipt(m.From, m.MsgID, envelope.StageProcessed, "", "", func(r *store.InRecord) error {
+	return n.commitScopedReceipt(m, caller, envelope.StageProcessed, "", "", func(r *store.InRecord) error {
 		// The row may have moved since the caller last saw it: the sweeper can
 		// expire it, another agent can take it. Decide on the row as it is now.
 		if r.State != envelope.RxAvailable {
@@ -969,6 +1014,10 @@ func (n *Node) apiComplete(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	return n.completeInbox(m, agentOf(r), req)
+}
+
+func (n *Node) completeInbox(m *store.InRecord, caller string, req localapi.CompleteRequest) (any, error) {
 	// An inbound marker row completes with the outcome vocabulary, never with
 	// prose (ARCH-342 section 4.3). A row that is not a marker is unchanged.
 	if err := n.checkL3Completion(m, &req); err != nil {
@@ -982,7 +1031,7 @@ func (n *Node) apiComplete(r *http.Request) (any, error) {
 		}
 		return nil, err
 	}
-	if m.State == envelope.RxCompleted && completeAnsweredFor(m, agentOf(r), req.ClaimID) {
+	if m.State == envelope.RxCompleted && completeAnsweredFor(m, caller, req.ClaimID) {
 		// The caller already finished this row: this is a retry whose answer
 		// it never saw, not a competing completion. Answer it, do not rewrite
 		// the row and do not queue a second outcome receipt. A caller that is
@@ -994,7 +1043,7 @@ func (n *Node) apiComplete(r *http.Request) (any, error) {
 		if m.State != envelope.RxTaken {
 			return nil, apiErr(localapi.CodeConflict, "message %s is %s, not TAKEN", m.MsgID, m.State)
 		}
-		if m.TakenBy != agentOf(r) {
+		if m.TakenBy != caller {
 			// A pre-claim TAKEN row may have no owner recorded. Treat it as a
 			// migration row: the first caller that presents a claim may finish
 			// it, rather than leaving it stuck forever. Rows written since
@@ -1010,7 +1059,7 @@ func (n *Node) apiComplete(r *http.Request) (any, error) {
 		// finish it, which is the migration path for rows taken before claims.
 	}
 	if m.State == envelope.RxAvailable {
-		if err := n.take(m, agentOf(r)); err != nil {
+		if err := n.take(m, caller); err != nil {
 			return nil, err
 		}
 	} else if m.State != envelope.RxTaken {
@@ -1018,7 +1067,7 @@ func (n *Node) apiComplete(r *http.Request) (any, error) {
 	}
 	// Completion and the outcome receipt it owes the sender are one durable
 	// write: the receipt bytes live in the row until the outbox has them.
-	err = n.commitReceipt(m.From, m.MsgID, envelope.StageOutcome, req.Outcome, req.Text, func(r *store.InRecord) error {
+	err := n.commitScopedReceipt(m, caller, envelope.StageOutcome, req.Outcome, req.Text, func(r *store.InRecord) error {
 		if r.State != envelope.RxTaken && r.State != envelope.RxAvailable {
 			return apiErr(localapi.CodeConflict, "message %s is %s", r.MsgID, r.State)
 		}
@@ -1034,8 +1083,7 @@ func (n *Node) apiComplete(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	m, _ = n.st.FindIn(req.MsgID)
-	return opview.InboxItem(m), nil
+	return n.inboxResult(m)
 }
 
 // StatusOf renders an outbox row for status output.

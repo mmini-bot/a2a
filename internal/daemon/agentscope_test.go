@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +34,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/localapi"
 	"github.com/mmini-bot/a2a/internal/roster"
 	"github.com/mmini-bot/a2a/internal/store"
 )
@@ -120,6 +122,170 @@ func TestBearerTokenIsScopedToOneAgent(t *testing.T) {
 	b.local(b.apiInbox)(rr, req)
 	if rr.Code != http.StatusUnauthorized {
 		t.Fatalf("unknown token: HTTP %d, want 401", rr.Code)
+	}
+}
+
+func TestInboxAckCompleteScope(t *testing.T) {
+	rs := newRosterSigner(t)
+	a := newReachNodeWith(t, "a", rs.pub, false)
+	b := newReachNodeWith(t, "b", rs.pub, false)
+	c := newReachNodeWith(t, "c", rs.pub, false)
+	rs.publish([]roster.Node{a.pub, b.pub, c.pub}, b)
+	tokensFor(t, b.dataDir, "responder")
+	agents, err := agenttok.Open(b.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.agents = agents
+	tok := readTokenFile(t, filepath.Join(b.dataDir, "run", "agents", "responder.token"))
+
+	type recipients map[string]string // sender -> to_agent
+	for _, tc := range []struct {
+		id       string
+		to       recipients
+		wantFrom string
+		status   int
+		code     string
+	}{
+		{"single", recipients{"a": "responder"}, "a", http.StatusOK, ""},
+		{"other-agent", recipients{"a": "other", "c": "responder"}, "c", http.StatusOK, ""},
+		{"node-wide", recipients{"a": "", "c": "other"}, "a", http.StatusOK, ""},
+		{"same-agent", recipients{"a": "responder", "c": "responder"}, "", http.StatusConflict, localapi.CodeConflict},
+		{"also-node-wide", recipients{"a": "responder", "c": ""}, "", http.StatusConflict, localapi.CodeConflict},
+		{"foreign-only", recipients{"a": "confidential-agent"}, "", http.StatusForbidden, localapi.CodeAgentScope},
+		{"multiple-foreign", recipients{"a": "confidential-agent", "c": "another-private-agent"}, "", http.StatusForbidden, localapi.CodeAgentScope},
+		{"missing", nil, "", http.StatusNotFound, localapi.CodeNotFound},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			before := make(map[string]*store.InRecord)
+			for from, agent := range tc.to {
+				row := &store.InRecord{MsgID: tc.id, From: from, ToAgent: agent, Kind: envelope.KindText,
+					Plaintext: []byte("private-" + from), State: envelope.RxAvailable, Deadline: time.Now().Add(time.Hour)}
+				before[from] = row
+				if err := b.st.WithInbox(func(tx *store.InboxTx) error { return tx.Put(row) }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, op := range []struct {
+				path, body string
+				state      envelope.ReceiverState
+			}{
+				{"/local/v1/ack", `{"msg_id":"` + tc.id + `"}`, envelope.RxTaken},
+				{"/local/v1/complete", `{"msg_id":"` + tc.id + `","outcome":"done"}`, envelope.RxCompleted},
+			} {
+				rec := claimTestPost(t, b, tok, op.path, op.body)
+				if rec.Code != tc.status || claimTestCode(t, rec) != tc.code {
+					t.Fatalf("%s: HTTP %d %s, want %d %s", op.path, rec.Code, rec.Body, tc.status, tc.code)
+				}
+				if tc.code == localapi.CodeAgentScope {
+					const want = `{"error":"AGENT_SCOPE","message":"message is outside this bearer's scope"}`
+					if strings.TrimSpace(rec.Body.String()) != want {
+						t.Fatalf("%s exposed foreign row metadata: %s", op.path, rec.Body)
+					}
+				}
+				if tc.status == http.StatusOK {
+					var msg localapi.Message
+					if err := json.Unmarshal(rec.Body.Bytes(), &msg); err != nil {
+						t.Fatal(err)
+					}
+					if msg.From != tc.wantFrom || msg.MsgID != tc.id || msg.Text != "private-"+tc.wantFrom || msg.State != string(op.state) {
+						t.Fatalf("%s returned the wrong row: %+v", op.path, msg)
+					}
+				} else {
+					if strings.Contains(rec.Body.String(), "private-") || receiptRowsFor(b, tc.id) != 0 {
+						t.Fatalf("%s leaked plaintext or queued a receipt: %s", op.path, rec.Body)
+					}
+					if tc.status == http.StatusConflict && !strings.Contains(rec.Body.String(), "ambiguous") {
+						t.Fatalf("%s did not explain the ambiguity: %s", op.path, rec.Body)
+					}
+				}
+				rows := b.st.FindInAll(tc.id)
+				if len(rows) != len(before) {
+					t.Fatalf("%s changed row count from %d to %d", op.path, len(before), len(rows))
+				}
+				for _, row := range rows {
+					if row.From == tc.wantFrom {
+						if row.State != op.state || row.TakenBy != "responder" {
+							t.Fatalf("%s did not update the authorized row: %+v", op.path, row)
+						}
+					} else if !reflect.DeepEqual(row, before[row.From]) {
+						t.Fatalf("%s changed an unauthorized or ambiguous row: %+v", op.path, row)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestInboxMutationRechecksSelection(t *testing.T) {
+	rs := newRosterSigner(t)
+	a := newReachNodeWith(t, "a", rs.pub, false)
+	b := newReachNodeWith(t, "b", rs.pub, false)
+	c := newReachNodeWith(t, "c", rs.pub, false)
+	rs.publish([]roster.Node{a.pub, b.pub, c.pub}, b)
+
+	const caller = "responder"
+	for _, op := range []string{"ack", "claim", "complete-available", "complete-taken", "sender-changed"} {
+		t.Run(op, func(t *testing.T) {
+			id := ids.UUIDv7()
+			if op == "complete-taken" {
+				putTakenRow(t, b, id, caller, "mine")
+			} else {
+				claimTestMessage(t, b, id)
+			}
+			selected, err := resolveInbox(b.st.FindInAll(id), id, caller)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Commit the other delivery after the handler's snapshot and
+			// before the mutation, without depending on goroutine timing.
+			other := &store.InRecord{From: "c", MsgID: id, Kind: envelope.KindText, ToAgent: caller,
+				State: envelope.RxAvailable, Deadline: time.Now().Add(time.Hour)}
+			if err := b.st.WithInbox(func(tx *store.InboxTx) error {
+				if op == "sender-changed" {
+					// Only c is now in scope. A unique result alone is insufficient.
+					if err := tx.Update("a", id, func(r *store.InRecord) error {
+						r.ToAgent = "other"
+						return nil
+					}); err != nil {
+						return err
+					}
+				}
+				return tx.Put(other)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			beforeA, beforeC := inboxRow(t, b, "a", id), inboxRow(t, b, "c", id)
+			switch op {
+			case "claim":
+				err = b.takeClaim(selected, caller, "mine", false)
+			case "complete-available", "complete-taken":
+				_, err = b.completeInbox(selected, caller, localapi.CompleteRequest{MsgID: id, Outcome: "done", ClaimID: selected.TakenClaim})
+			default:
+				err = b.take(selected, caller)
+			}
+			var api *localapi.Error
+			if !errors.As(err, &api) || api.Code != localapi.CodeConflict {
+				t.Fatalf("expected conflict after second delivery, got %v", err)
+			}
+			if !reflect.DeepEqual(beforeA, inboxRow(t, b, "a", id)) || !reflect.DeepEqual(beforeC, inboxRow(t, b, "c", id)) || receiptRowsFor(b, id) != 0 {
+				t.Fatal("conflict changed an inbox row or created a receipt obligation")
+			}
+		})
+	}
+}
+
+func TestDelegationRejectsAmbiguousInboxID(t *testing.T) {
+	n := newReachNodeWith(t, "b", newRosterSigner(t).pub, false).Node
+	for _, from := range []string{"a", "c"} {
+		putRow(t, n, "shared", from, time.Now(), envelope.RxAvailable)
+	}
+	rec := operatorGet(t, n, func(r *http.Request) (any, error) {
+		r.SetPathValue("msg", "shared")
+		return n.apiDelegation(r)
+	}, "/local/v1/delegation/shared")
+	if rec.Code != http.StatusConflict || claimTestCode(t, rec) != localapi.CodeConflict || !strings.Contains(rec.Body.String(), "ambiguous") {
+		t.Fatalf("delegation: HTTP %d %s, want an ambiguity conflict", rec.Code, rec.Body)
 	}
 }
 

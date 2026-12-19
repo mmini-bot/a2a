@@ -30,6 +30,20 @@ type chainFixture struct {
 
 func buildChainFixture(t *testing.T) *chainFixture {
 	t.Helper()
+	f := buildSigningFixture(t)
+	keys, err := identity.Load(f.dd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	url, stop := tlsEndpoint(t, keys.TLS)
+	t.Cleanup(stop)
+	f.nodes[0].Listen = []string{url}
+	f.stop = stop
+	return f
+}
+
+func buildSigningFixture(t *testing.T) *chainFixture {
+	t.Helper()
 	captainPub, captainSK := signKey(t)
 	matePub, mateSK := signKey(t)
 	offPub, offSK := signKey(t)
@@ -45,16 +59,9 @@ func buildChainFixture(t *testing.T) *chainFixture {
 	if err := json.Unmarshal(out.Bytes(), &self); err != nil {
 		t.Fatal(err)
 	}
-	keys, err := identity.Load(dd)
-	if err != nil {
-		t.Fatal(err)
-	}
-	url, stop := tlsEndpoint(t, keys.TLS)
-	t.Cleanup(stop)
-	self.Listen = []string{url}
 	other := roster.Node{ID: "b", SignKey: "ed25519:" + hexOf(pubOf(t)), EncKey: encKeyString(t), Listen: []string{}}
 	return &chainFixture{dd: dd, cap: captainSK, mate: mateSK, off: offSK,
-		nodes: []roster.Node{self, other}, stop: stop}
+		nodes: []roster.Node{self, other}}
 }
 
 func (f *chainFixture) keyring() roster.Keyring {

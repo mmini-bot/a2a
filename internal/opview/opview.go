@@ -227,8 +227,12 @@ func messageDelegation(dataDir, msgID string) (side, peer string, rec string, er
 	var raw json.RawMessage
 	if o, ok := st.GetOut(msgID); ok {
 		side, peer, raw = "outbox", o.Peer, o.Envelope
-	} else if in, ok := st.FindIn(msgID); ok {
-		side, peer, raw = "inbox", in.From, in.Envelope
+	} else if rows := st.FindInAll(msgID); len(rows) > 0 {
+		if len(rows) > 1 {
+			return "", "", "", &localapi.Error{Code: localapi.CodeConflict,
+				Message: fmt.Sprintf("ambiguous inbox message %s: multiple senders", msgID)}
+		}
+		side, peer, raw = "inbox", rows[0].From, rows[0].Envelope
 	} else {
 		return "", "", "", &localapi.Error{Code: localapi.CodeNotFound,
 			Message: fmt.Sprintf("no outbox or inbox row for message %s", msgID)}
