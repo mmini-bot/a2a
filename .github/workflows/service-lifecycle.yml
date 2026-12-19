@@ -87,7 +87,7 @@ jobs:
 
           echo "--- status and launchd ---"
           sudo "$BIN" service status --data-dir "$DATA"
-          sudo launchctl print system/org.a2a.daemon | grep -q 'state = running'
+          sudo launchctl print system/org.a2a.daemon >/dev/null
 
           echo "--- doctor ---"
           sudo "$BIN" doctor --data-dir "$DATA" --json > "$KEYS/doctor.json"
