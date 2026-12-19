@@ -118,7 +118,7 @@ jobs:
 
           echo "--- uninstall preserves data ---"
           sudo "$BIN" service uninstall --system
-          test -f "$DATA/keys/node.ed25519"
-          test -f "$DATA/roster/current.json"
-          test -f "$DATA/state/start.json"
+          sudo test -f "$DATA/keys/node.ed25519"
+          sudo test -f "$DATA/roster/current.json"
+          sudo test -f "$DATA/state/start.json"
           echo "macOS launchd lifecycle PASS"
