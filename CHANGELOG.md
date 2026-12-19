@@ -23,6 +23,15 @@
   (#17).
 - Open-source roadmap and Stage 0 specification-drift audit added (#18, #19).
 
+### Fixed
+
+- macOS `service install` is idempotent when launchd already holds the job, and waits
+  briefly for launchd's transient xpcproxy helper before verifying the running process
+  (caught by the new macOS service-lifecycle workflow).
+- Added `.github/workflows/service-lifecycle.yml` exercising install, idempotent
+  reinstall, status, doctor, restart hash preservation and data-preserving uninstall on
+  a GitHub-hosted macOS runner.
+
 ### Security
 
 - Stage 0 blocker fixes (#20): failover signing requires a live `SILENT` verdict and an
@@ -58,6 +67,15 @@
 - `send` requires a named sender (`--from-agent` or a bearer) and refuses text
   over 8 KiB unless `--allow-long-text` is set.
 - `doctor` checks Windows firewall coverage for the listener port.
+
+### Fixed
+
+- macOS `service install` is idempotent when launchd already holds the job, and waits
+  briefly for launchd's transient xpcproxy helper before verifying the running process
+  (caught by the new macOS service-lifecycle workflow).
+- Added `.github/workflows/service-lifecycle.yml` exercising install, idempotent
+  reinstall, status, doctor, restart hash preservation and data-preserving uninstall on
+  a GitHub-hosted macOS runner.
 
 ### Security
 

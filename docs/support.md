@@ -22,8 +22,8 @@ The release workflow currently publishes static binaries for six targets, each w
 |---|---|---|
 | Linux amd64 | `a2a-linux-amd64` | Primary target: CI build/unit/acceptance and the published quickstart |
 | Linux arm64 | `a2a-linux-arm64` | Cross-built and checksummed; native acceptance is part of the platform matrix work |
-| macOS amd64 | `a2a-darwin-amd64` | Cross-built; native service/acceptance verification is part of the platform matrix work |
-| macOS arm64 | `a2a-darwin-arm64` | Cross-built; native service/acceptance verification is part of the platform matrix work |
+| macOS amd64 | `a2a-darwin-amd64` | Cross-built; launchd service lifecycle verified on GitHub macOS runner (install/status/restart/uninstall); reboot and Local Network hardware checks pending |
+| macOS arm64 | `a2a-darwin-arm64` | Cross-built; launchd service lifecycle verified on GitHub macOS runner (arm64); reboot and Local Network hardware checks pending |
 | Windows amd64 | `a2a-windows-amd64.exe` | Cross-built; Windows attach tests run in CI; Service Control Manager lifecycle verification is tracked separately |
 | Windows arm64 | `a2a-windows-arm64.exe` | Cross-built and checksummed |
 

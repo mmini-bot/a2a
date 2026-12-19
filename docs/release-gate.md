@@ -72,7 +72,8 @@ Status below reflects `main` as of 2026-12-19 and is not a claim about the v0.2.
   queued a message while Node B was stopped, upgraded both binaries, restarted, and
   reached `ACCEPTED` then `DONE` on 2026-12-19.
 - Native service lifecycle runbook and platform status:
-  [`platform-verification.md`](platform-verification.md).
+  [`platform-verification.md`](platform-verification.md). macOS runner job:
+  `.github/workflows/service-lifecycle.yml` (green run `50478513794` on 2026-12-19).
 - Canonical walkthrough: [`quickstart.md`](quickstart.md).
 - Failure handling: [`diagnostics.md`](diagnostics.md) and
   [`operations.md`](operations.md).

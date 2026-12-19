@@ -45,11 +45,16 @@ Foreground troubleshooting: `sudo systemctl stop a2a; sudo a2a daemon --data-dir
 
 ## macOS (launchd)
 
-Status: not yet verified on a clean native host. CI builds the target and unit-rendering
-tests cover the plist contract; the production host's existing LaunchDaemon was not
+Status: verified on a GitHub-hosted macOS runner (`macos-latest`) on 2026-12-19 by the
+`service-lifecycle` workflow. That job builds the binary, creates a one-node v2 roster,
+runs `service install --system` twice (idempotent while already loaded), checks `service
+status` (loaded pid and process), runs `doctor --json` with zero failures, restarts with
+`launchctl kickstart -k` and verifies config/marker/key/roster hashes, then uninstalls and
+verifies `keys/`, `roster/` and `state/` remain. Still to verify on real Apple hardware:
+a full reboot and the Local Network permission prompt/behavior; no production Mac was
 touched.
 
-Verify on a clean Mac as an administrator:
+Manual clean-Mac procedure (for the remaining hardware checks):
 
 ```sh
 sudo a2a service install --system --data-dir /var/lib/a2a
