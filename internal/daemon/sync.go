@@ -25,6 +25,7 @@ import (
 )
 
 const (
+	pathHub          = "hub"
 	pathPush         = "push"
 	pathPulledByPeer = "pulled-by-peer"
 	pathPushedByPeer = "pushed-by-peer"
@@ -667,6 +668,9 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 		return n.retryAnswer(e.MsgID, peerID, err.Error())
 	}
 	if prev != nil && prev.Answer.Status != store.AnswerRetry {
+		if path == pathHub && !n.flushOwed(prev) {
+			return n.retryAnswer(e.MsgID, peerID, "pending receipt not queued")
+		}
 		n.audit(map[string]any{"side": "receiver", "event": "redelivery", "msg_id": e.MsgID, "peer": peerID,
 			"attempts_seen": prev.AttemptsSeen, "sender_attempt": w.Attempt, "answer": prev.Answer.Status})
 		n.log.Info("redelivery answered from dedupe", "msg_id", e.MsgID, "peer", peerID, "attempts_seen", prev.AttemptsSeen)
@@ -713,7 +717,11 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 		}
 		rec.Answer = store.Answer{MsgID: e.MsgID, Status: status, Reason: v.reason}
 		if v.reason != "from_does_not_match_authenticated_peer" {
-			rec.Answer.Receipt, _ = n.makeReceipt(peerID, e.MsgID, stage, "", v.reason)
+			rec.Answer.Receipt, err = n.makeReceiptFor(rec, stage, "", v.reason)
+			if err != nil && path == pathHub {
+				// Do not cache a refusal that can never be returned to the sender.
+				return n.retryAnswer(e.MsgID, peerID, err.Error())
+			}
 		}
 		n.commitIn(rec)
 		ev := map[string]any{"side": "receiver", "event": event, "msg_id": e.MsgID, "peer": peerID, "reason": v.reason}
@@ -738,8 +746,11 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 
 	// Everything that can fail for a reason of the envelope is done before the
 	// commit, so the commit is the only step left.
-	rc, err := n.makeReceipt(peerID, e.MsgID, envelope.StageAccepted, "", "")
+	rc, err := n.makeReceiptFor(rec, envelope.StageAccepted, "", "")
 	if err != nil {
+		if path == pathHub {
+			return n.retryAnswer(e.MsgID, peerID, err.Error())
+		}
 		return store.Answer{MsgID: e.MsgID, Status: store.AnswerRejected, Reason: "internal: " + err.Error()}
 	}
 	blobsMissing := 0
@@ -763,13 +774,9 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 	var dupOf *store.IdemRecord
 	err = n.st.WithInbox(func(tx *store.InboxTx) error {
 		if prev != nil {
-			rc2, rerr := n.makeReceipt(peerID, e.MsgID, envelope.StageAccepted, "", "")
-			if rerr != nil {
-				return rerr
-			}
 			prev.AttemptsSeen++
 			prev.LastSeen = ids.Now()
-			prev.Answer = store.Answer{MsgID: e.MsgID, Status: store.AnswerAccepted, Receipt: rc2}
+			prev.Answer = store.Answer{MsgID: e.MsgID, Status: store.AnswerAccepted, Receipt: rc}
 			if err := tx.Put(prev); err != nil {
 				if errors.Is(err, store.ErrNotDurable) {
 					tx.SetAnswer(prev.From, prev.MsgID, store.Answer{MsgID: e.MsgID, Status: store.AnswerRetry,
@@ -788,6 +795,17 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 			}
 		}
 		fillAccepted(rec, e, plain, dupOf, blobsMissing, rc)
+		if dupOf != nil {
+			outcome, detail := dupOf.Outcome, dupOf.Detail
+			if outcome == "" {
+				outcome, detail = "in_progress", "see msg_id "+dupOf.MsgID
+			}
+			rec.PendingOutcome, err = n.makeReceiptFor(rec, envelope.StageOutcome, outcome,
+				"duplicate idempotency_key, original msg_id "+dupOf.MsgID+": "+detail)
+			if err != nil {
+				return err
+			}
+		}
 		if e.IdempotencyKey != "" && dupOf == nil {
 			// The claim travels with the row: one record, one write.
 			rec.Claim = &store.Claim{Key: e.IdempotencyKey, At: now, Deadline: rec.Deadline}
@@ -822,13 +840,10 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 	if rec.State == envelope.RxAccepted && len(rec.BlobRefs) > 0 {
 		n.wakeBlobs()
 	}
-	if dupOf != nil {
-		outcome, detail := dupOf.Outcome, dupOf.Detail
-		if outcome == "" {
-			outcome, detail = "in_progress", "see msg_id "+dupOf.MsgID
+	if len(rec.PendingOutcome) > 0 {
+		if queued := n.flushOwed(rec); path == pathHub && !queued {
+			return n.retryAnswer(e.MsgID, peerID, "duplicate outcome not queued")
 		}
-		n.enqueueReceipt(peerID, e.MsgID, envelope.StageOutcome, outcome,
-			"duplicate idempotency_key, original msg_id "+dupOf.MsgID+": "+detail)
 	}
 	if rec.Answer.Status == store.AnswerAccepted {
 		*fresh = rowReception(rec)
@@ -1182,55 +1197,33 @@ func (n *Node) makeEnvelope(to string, kind envelope.Kind, plain []byte, content
 
 // makeReceipt returns a signed receipt envelope for one of peerID's messages.
 func (n *Node) makeReceipt(peerID, forID, stage, outcome, detail string) (json.RawMessage, error) {
-	rc := envelope.Receipt{For: forID, Stage: stage, Outcome: outcome, Detail: detail, At: ids.Now()}
+	return n.makeReceiptFor(&store.InRecord{From: peerID, MsgID: forID}, stage, outcome, detail)
+}
+
+func (n *Node) makeReceiptFor(r *store.InRecord, stage, outcome, detail string) (json.RawMessage, error) {
+	rc := envelope.Receipt{For: r.MsgID, Stage: stage, Outcome: outcome, Detail: detail, At: ids.Now()}
 	plain, _ := json.Marshal(rc)
-	_, raw, err := n.makeEnvelope(peerID, envelope.KindReceipt, plain, "application/json",
-		envOpts{Deadline: wallClock(time.Now().Add(24 * time.Hour))})
+	// A sender using the hub may be offline for the original delivery
+	// window. Keep the usual 24 hours for short deadlines and direct mail.
+	deadline := wallClock(time.Now().Add(24 * time.Hour))
+	if r.Path == pathHub && r.Deadline.After(deadline) {
+		deadline = r.Deadline
+	}
+	_, raw, err := n.makeEnvelope(r.From, envelope.KindReceipt, plain, "application/json",
+		envOpts{Deadline: deadline})
 	return raw, err
 }
 
-// enqueueReceipt queues a receipt envelope in the outbox like any message.
-func (n *Node) enqueueReceipt(peerID, forID, stage, outcome, detail string) {
-	raw, err := n.makeReceipt(peerID, forID, stage, outcome, detail)
-	if err != nil {
-		n.log.Error("receipt not created", "for", forID, "err", err.Error())
-		return
-	}
-	if !n.queueReceipt(peerID, forID, raw) {
-		n.log.Error("receipt not queued", "for", forID, "err", "outbox write failed")
-	}
-}
-
-// queueReceipt puts an already signed receipt envelope in the outbox as a row
-// of its own. It is idempotent by the receipt's message ID: queueing the same
-// receipt twice leaves one row, which is what lets a recorded-but-not-yet-
-// promoted receipt be promoted again after a restart.
+// Ordinary promotion and hub pickup both require proof of the same bytes
+// on disk before the caller can clear its copy.
 func (n *Node) queueReceipt(peerID, forID string, raw json.RawMessage) bool {
-	e, err := envelope.Parse(raw)
-	if err != nil {
-		n.log.Error("receipt is not an envelope", "for", forID, "err", err.Error())
-		return false
-	}
-	dl, _ := ids.Parse(e.Deadline)
-	o := &store.OutRecord{MsgID: e.MsgID, Peer: peerID, Kind: envelope.KindReceipt, IsReceipt: true, ReceiptFor: forID,
-		PayloadHash: e.PayloadHash, ContentType: e.Payload.ContentType, ContentTypeKnown: true,
-		CreatedAt: e.CreatedAt, Deadline: dl, Envelope: raw}
-	o.SetState(n.initialState(peerID), "receipt")
-	err = n.st.PutOut(o)
-	if err != nil && !errors.Is(err, store.ErrNotDurable) && !errors.Is(err, store.ErrDuplicate) {
-		return false
-	}
-	n.wakePeer(peerID)
-	return true
+	return n.queueReceiptDurable(peerID, forID, raw)
 }
 
-// queueReceiptDurable is queueReceipt for a hub pickup. A row that is not
-// proven durable is not success: the caller must not acknowledge the hub copy
-// until a later attempt finds the receipt already stored.
 func (n *Node) queueReceiptDurable(peerID, forID string, raw json.RawMessage) bool {
 	e, err := envelope.Parse(raw)
-	if err != nil {
-		n.log.Error("receipt is not an envelope", "for", forID, "err", err.Error())
+	if err != nil || e.Payload == nil {
+		n.log.Error("receipt is not an envelope", "for", forID, "err", err)
 		return false
 	}
 	dl, _ := ids.Parse(e.Deadline)
@@ -1262,15 +1255,6 @@ func (n *Node) queueReceiptDurable(peerID, forID string, raw json.RawMessage) bo
 // check (when selecting by ID alone) and fn run under one inbox lock.
 // Either can refuse the transition before any receipt is recorded.
 func (n *Node) commitReceipt(peerID, forID, stage, outcome, detail string, check func(*store.InboxTx) error, fn func(*store.InRecord) error) error {
-	raw, rerr := n.makeReceipt(peerID, forID, stage, outcome, detail)
-	if rerr != nil {
-		// No receipt can be built (the sender is no longer in the roster, say).
-		// The local transition still has to happen: refusing it would leave the
-		// work stuck in a state no agent can move. The sender finds the
-		// message unprocessed at its deadline, and the log says why.
-		n.log.Error("receipt cannot be built for a local transition", "for", forID, "peer", peerID,
-			"stage", stage, "err", rerr.Error())
-	}
 	if err := n.st.WithInbox(func(tx *store.InboxTx) error {
 		if check != nil {
 			if err := check(tx); err != nil {
@@ -1281,7 +1265,19 @@ func (n *Node) commitReceipt(peerID, forID, stage, outcome, detail string, check
 			if err := fn(r); err != nil {
 				return err
 			}
-			if rerr == nil {
+			raw, err := n.makeReceiptFor(r, stage, outcome, detail)
+			if err != nil {
+				if r.Path == pathHub {
+					return err
+				}
+				// Preserve direct operation when a sender has left the roster.
+				n.log.Error("receipt cannot be built for a local transition", "for", forID, "peer", peerID,
+					"stage", stage, "err", err.Error())
+				return nil
+			}
+			if stage == envelope.StageOutcome {
+				r.PendingOutcome = raw
+			} else {
 				r.PendingReceipt = raw
 			}
 			return nil
@@ -1297,16 +1293,30 @@ func (n *Node) commitReceipt(peerID, forID, stage, outcome, detail string, check
 // outbox, then clears the record. Both steps are idempotent, so a crash between
 // them costs at most a repeated promotion that finds its row already there.
 func (n *Node) flushReceipts() {
-	for _, r := range n.st.ListIn(func(r *store.InRecord) bool { return len(r.PendingReceipt) > 0 }) {
-		raw := r.PendingReceipt
-		if !n.queueReceipt(r.From, r.MsgID, raw) {
-			continue // the outbox cannot take it now; the next flush tries again
-		}
-		_ = n.st.UpdateIn(r.From, r.MsgID, func(x *store.InRecord) error {
-			if bytes.Equal(x.PendingReceipt, raw) {
-				x.PendingReceipt = nil
-			}
-			return nil
-		})
+	for _, r := range n.st.ListIn(func(r *store.InRecord) bool {
+		return len(r.PendingReceipt) > 0 || len(r.PendingOutcome) > 0
+	}) {
+		n.flushOwed(r)
 	}
+}
+
+// flushOwed reports whether all stages on this snapshot are durably queued.
+// Each stage can succeed independently. Clear only the bytes we confirmed.
+func (n *Node) flushOwed(r *store.InRecord) bool {
+	receipt := len(r.PendingReceipt) > 0 && n.queueReceipt(r.From, r.MsgID, r.PendingReceipt)
+	outcome := len(r.PendingOutcome) > 0 && n.queueReceipt(r.From, r.MsgID, r.PendingOutcome)
+	allQueued := (receipt || len(r.PendingReceipt) == 0) && (outcome || len(r.PendingOutcome) == 0)
+	if !receipt && !outcome {
+		return allQueued
+	}
+	_ = n.st.UpdateIn(r.From, r.MsgID, func(x *store.InRecord) error {
+		if receipt && bytes.Equal(x.PendingReceipt, r.PendingReceipt) {
+			x.PendingReceipt = nil
+		}
+		if outcome && bytes.Equal(x.PendingOutcome, r.PendingOutcome) {
+			x.PendingOutcome = nil
+		}
+		return nil
+	})
+	return allQueued
 }

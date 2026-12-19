@@ -13,6 +13,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/hub"
 	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/jcs"
 	"github.com/mmini-bot/a2a/internal/store"
 )
 
@@ -52,31 +53,13 @@ func (n *Node) handleHubDeposit(w http.ResponseWriter, r *http.Request, peerID s
 		http.Error(w, "envelope is required", http.StatusBadRequest)
 		return
 	}
-	meta, err := hub.Inspect(raw)
+	meta, err := n.validateHubDeposit(peerID, raw)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	if meta.From != peerID {
-		http.Error(w, "the envelope sender does not match the authenticated peer", http.StatusForbidden)
-		return
-	}
-	if _, ok := n.rosterNode(meta.To); !ok || meta.To == peerID {
-		http.Error(w, "the envelope recipient is not another roster node", http.StatusBadRequest)
-		return
-	}
-	// The hub holds the roster, so it checks the signature before the bytes
-	// occupy a mailbox slot. An invalid signature is not stored, and it cannot
-	// fill the recipient's cap until the deadline.
-	e, perr := envelope.Parse(raw)
-	if perr != nil {
-		http.Error(w, "envelope is not a signed message", http.StatusBadRequest)
-		return
-	}
-	if reason, ok := n.checkEnvelopeSignature(e, raw); !ok {
-		n.log.Warn("hub deposit refused: signature check failed",
-			"peer", peerID, "msg_id", meta.MsgID, "reason", reason)
-		http.Error(w, "envelope signature check failed", http.StatusBadRequest)
+		code := http.StatusBadRequest
+		if errors.Is(err, errHubSender) {
+			code = http.StatusForbidden
+		}
+		http.Error(w, err.Error(), code)
 		return
 	}
 	if err := n.hub.Put(raw, wallClock(time.Now())); err != nil {
@@ -84,6 +67,41 @@ func (n *Node) handleHubDeposit(w http.ResponseWriter, r *http.Request, peerID s
 		return
 	}
 	n.writeSigned(w, r, peerID, f.Nonce, map[string]any{"stored": meta.MsgID})
+}
+
+var errHubSender = errors.New("the envelope sender does not match the authenticated peer")
+
+// validateHubDeposit applies the same admission rules before submission and
+// at the hub, including when the sender is itself the configured hub.
+func (n *Node) validateHubDeposit(peerID string, raw json.RawMessage) (hub.Meta, error) {
+	meta, err := hub.Inspect(raw)
+	if err != nil {
+		return hub.Meta{}, err
+	}
+	if meta.From != peerID {
+		return hub.Meta{}, errHubSender
+	}
+	e, err := envelope.Parse(raw)
+	if err != nil || e.V != envelope.Version {
+		return hub.Meta{}, errors.New("envelope is not a supported signed message")
+	}
+	if _, ok := n.rosterNode(meta.To); !ok || meta.To == peerID {
+		return hub.Meta{}, errors.New("the envelope recipient is not another roster node")
+	}
+	// Stage 2 covers ordinary inline messages and their receipts. Leave
+	// ciphertext and retained-key verification to the destination.
+	if !envelope.ValidKind(e.Kind) || envelope.IsAccessKind(e.Kind) || e.Kind == envelope.KindFile || len(e.PayloadRefs) != 0 {
+		return hub.Meta{}, errors.New("relay requires an ordinary inline message or receipt")
+	}
+	if p := e.Payload; p == nil || p.Enc != envelope.EncScheme || p.RcptKey == "" || p.Size < 0 || p.Size > envelope.MaxInlinePayload {
+		return hub.Meta{}, hub.ErrBadEnvelope
+	}
+	if reason, ok := n.checkEnvelopeSignature(e, raw); !ok {
+		n.log.Warn("hub deposit refused: signature check failed",
+			"peer", peerID, "msg_id", meta.MsgID, "reason", reason)
+		return hub.Meta{}, errors.New("envelope signature check failed")
+	}
+	return meta, nil
 }
 
 func (n *Node) hubPutError(w http.ResponseWriter, err error) {
@@ -223,12 +241,9 @@ func (n *Node) hubDepositWaiting(ctx context.Context) {
 }
 
 func (n *Node) depositOne(ctx context.Context, raw json.RawMessage) error {
-	meta, err := hub.Inspect(raw)
+	meta, err := n.validateHubDeposit(n.cfg.NodeID, raw)
 	if err != nil {
 		return err
-	}
-	if meta.From != n.cfg.NodeID {
-		return errors.New("refusing to deposit an envelope this node did not sign")
 	}
 	if n.isHub() {
 		return n.hub.Put(raw, wallClock(time.Now()))
@@ -241,8 +256,17 @@ func (n *Node) depositOne(ctx context.Context, raw json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	_, err = n.call(ctx, p, http.MethodPost, "/v1/hub/deposit", body)
-	return err
+	reply, err := n.call(ctx, p, http.MethodPost, "/v1/hub/deposit", body)
+	if err != nil {
+		return err
+	}
+	var resp struct {
+		Stored string `json:"stored"`
+	}
+	if jcs.Unmarshal(reply, &resp) != nil || resp.Stored != meta.MsgID {
+		return errors.New("hub did not confirm custody of the submitted message ID")
+	}
+	return nil
 }
 
 func (n *Node) hubPull(ctx context.Context) {
@@ -307,11 +331,12 @@ func (n *Node) hubPull(ctx context.Context) {
 				"msg_id", e.MsgID, "from", e.From, "reason", reason)
 			continue
 		}
-		ans := n.acceptInbound(e.From, envelope.Wrapper{Attempt: 1, SentAt: ids.Now(), Envelope: raw}, "hub")
+		ans := n.acceptInbound(e.From, envelope.Wrapper{Attempt: 1, SentAt: ids.Now(), Envelope: raw}, pathHub)
 		if ans.Status == store.AnswerRetry {
 			continue
 		}
-		if len(ans.Receipt) > 0 && !n.queueReceiptDurable(e.From, e.MsgID, ans.Receipt) {
+		// Only a receipt itself can be acknowledged without a signed answer.
+		if e.Kind != envelope.KindReceipt && (len(ans.Receipt) == 0 || !n.queueReceiptDurable(e.From, e.MsgID, ans.Receipt)) {
 			n.log.Warn("hub pickup receipt was not queued; the envelope stays at the hub",
 				"msg_id", e.MsgID, "from", e.From)
 			continue

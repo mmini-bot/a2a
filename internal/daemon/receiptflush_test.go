@@ -31,32 +31,32 @@ func TestRecordedReceiptIsPromotedExactlyOnce(t *testing.T) {
 	completeMsg(t, b, id, "done")
 	restore()
 
-	// What a restart would find: the receipt is on disk, in the row.
+	// A restart must find both signed stages on disk in the same row.
 	fresh, err := store.ReadOnly(b.dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	rows := fresh.ListIn(func(r *store.InRecord) bool { return r.MsgID == id })
-	if len(rows) != 1 || len(rows[0].PendingReceipt) == 0 {
-		t.Fatalf("the restart does not find the receipt the row owes (%d row(s))", len(rows))
+	if len(rows) != 1 || len(rows[0].PendingReceipt) == 0 || len(rows[0].PendingOutcome) == 0 {
+		t.Fatalf("the restart did not find both processed and outcome receipts (%d row(s))", len(rows))
 	}
 
 	countReceipts := func() int {
 		return len(b.st.ListOut(func(o *store.OutRecord) bool { return o.IsReceipt && o.ReceiptFor == id }))
 	}
 	b.flushReceipts()
-	if n := countReceipts(); n != 1 {
-		t.Fatalf("after the flush the outbox holds %d receipt(s) for %s, want 1", n, id)
+	if n := countReceipts(); n != 2 {
+		t.Fatalf("after the flush the outbox holds %d receipt(s) for %s, want 2", n, id)
 	}
-	if r, ok := b.st.FindIn(id); !ok || len(r.PendingReceipt) != 0 {
+	if r, ok := b.st.FindIn(id); !ok || len(r.PendingReceipt) != 0 || len(r.PendingOutcome) != 0 {
 		t.Errorf("the row still records a receipt it has already queued")
 	}
 	b.flushReceipts() // a second flush, as a restart would do
-	if n := countReceipts(); n != 1 {
-		t.Errorf("a second flush left %d receipt(s) for %s, want 1", n, id)
+	if n := countReceipts(); n != 2 {
+		t.Errorf("a second flush left %d receipt(s) for %s, want 2", n, id)
 	}
 
-	// The receipt reaches the sender and completes the row there, once.
+	// Both receipts reach the sender exactly once.
 	var o *store.OutRecord
 	for round := 0; round < 4; round++ {
 		advanceRetry(a, pr.pb)
@@ -77,6 +77,11 @@ func TestRecordedReceiptIsPromotedExactlyOnce(t *testing.T) {
 	seen := map[string]int{}
 	for _, s := range o.ReceiptStages {
 		seen[s]++
+	}
+	for _, stage := range []string{envelope.StageAccepted, envelope.StageProcessed, envelope.StageOutcome} {
+		if seen[stage] != 1 {
+			t.Errorf("missing or repeated stage %q: %v", stage, seen)
+		}
 	}
 	for stage, count := range seen {
 		if count != 1 {

@@ -191,6 +191,9 @@ func (s *Store) replayJournalRecord(rec *journalRecord, file string) {
 	if len(cur.PendingReceipt) == 0 && len(r.PendingReceipt) > 0 {
 		cur.PendingReceipt = append(json.RawMessage(nil), r.PendingReceipt...)
 	}
+	if len(cur.PendingOutcome) == 0 && len(r.PendingOutcome) > 0 {
+		cur.PendingOutcome = append(json.RawMessage(nil), r.PendingOutcome...)
+	}
 }
 
 // Durability is the guarantee this store's records have, as an operator sees
