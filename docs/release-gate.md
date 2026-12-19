@@ -71,6 +71,8 @@ Status below reflects `main` as of 2026-12-19 and is not a claim about the v0.2.
   and `service uninstall` preserving `keys/`, `roster/` and `state/`; two-node pair
   queued a message while Node B was stopped, upgraded both binaries, restarted, and
   reached `ACCEPTED` then `DONE` on 2026-12-19.
+- Native service lifecycle runbook and platform status:
+  [`platform-verification.md`](platform-verification.md).
 - Canonical walkthrough: [`quickstart.md`](quickstart.md).
 - Failure handling: [`diagnostics.md`](diagnostics.md) and
   [`operations.md`](operations.md).
