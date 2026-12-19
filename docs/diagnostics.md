@@ -38,9 +38,9 @@ Exit codes are stable: `0` ok, `1` check failed or unhealthy, `2` usage, `3` unr
 
 ### Identity or key mismatch
 
-- **Stable identifiers:** `DATA_DIR_LOST` (exit `78`), `CONFIG_REFUSED` in
-  `run/config_refusal.json`, doctor checks `config` and `node_identity`, daemon log
-  `identity mismatch`.
+- **Stable identifiers:** `DATA_DIR_LOST` (exit `78`), the refusal record at
+  `run/config_refusal.json` (reason and exit code), doctor checks `config` and
+  `node_identity`, daemon log `identity mismatch`.
 - **What it means:** the data directory's marker/config/keys no longer describe one node,
   or the roster's identity for this node disagrees with the keys on disk.
 - **Safe action:** restore the original data directory and its private keys from backup;
