@@ -11,6 +11,7 @@ package service
 type noSCM struct{}
 
 func (noSCM) Install(ServiceSpec) error { return ErrNoSCM }
+func (noSCM) Update(ServiceSpec) error  { return ErrNoSCM }
 func (noSCM) Query(string) (QueryState, error) {
 	return QueryState{}, ErrNoSCM
 }

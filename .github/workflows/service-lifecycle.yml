@@ -210,3 +210,4 @@ jobs:
             Remove-Item -Recurse -Force $data -ErrorAction SilentlyContinue
             Remove-Item -Recurse -Force $keys -ErrorAction SilentlyContinue
           }
+          exit 0
