@@ -15,6 +15,7 @@
 - Diagnostics and recovery reference mapping stable identifiers to safe operator actions
   in `docs/diagnostics.md`.
 - Out-of-the-box release gate checklist and evidence in `docs/release-gate.md`.
+- Native service lifecycle verification runbook in `docs/platform-verification.md`.
 
 ### Changed
 
