@@ -125,6 +125,9 @@ build_source() {
   if [ -n "$commit" ]; then
     ldflags="$ldflags -X github.com/mmini-bot/a2a/internal/cli.Commit=$commit"
   fi
+  if [ "$VERSION" != latest ]; then
+    ldflags="$ldflags -X github.com/mmini-bot/a2a/internal/cli.Version=${VERSION#v}"
+  fi
   (cd "$dir" && CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags "$ldflags" -o "$TMPDIR_INSTALL/a2a$EXT" ./cmd/a2a)
   install_file "$TMPDIR_INSTALL/a2a$EXT"
 }

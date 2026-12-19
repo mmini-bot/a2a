@@ -170,8 +170,8 @@ fallback clones that tag. It accepts `--prefix DIR`, `--version TAG`, and `--fro
 
 A release tag triggers `.github/workflows/release.yml`, which builds and attaches the
 Linux, macOS and Windows binaries plus `.sha256` files to the GitHub release. The
-separate vault pickup service (`cmd/a2a-vaultpickup`) is built and documented separately;
-Gitee release assets are not yet published.
+separate vault pickup service (`cmd/a2a-vaultpickup`) is built and documented separately.
+The Gitee mirror carries the same v0.2.0 release assets and checksums.
 
 To build directly from a checkout:
 

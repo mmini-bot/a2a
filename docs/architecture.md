@@ -24,12 +24,14 @@ adapter is written by an outside agent. Install defaults to a per-user unit and 
 |---|---|---|
 | Linux | `~/.config/systemd/user/a2a.service` | `/etc/systemd/system/a2a.service` |
 | macOS | `~/Library/LaunchAgents/org.a2a.daemon.plist` | `/Library/LaunchDaemons/org.a2a.daemon.plist` |
-| Windows | not built by this build | not built by this build |
+| Windows | not applicable (machine-wide) | SCM service `a2a`; definition at `%ProgramData%\a2a\a2a.service` |
 
 The Linux unit is `Restart=on-failure`, `RestartSec=10`, `RestartPreventExitStatus=78`
 (a configuration error is not restarted in a loop) and `TimeoutStopSec=10`. The launchd unit
 is `RunAtLoad` + `KeepAlive` with `ThrottleInterval` 10 and writes stdout/stderr into
-`<data-dir>/log/`. Install refuses a second unit for the same data directory, because two
+`<data-dir>/log/`. On Windows, `a2a service install --system` creates the SCM service `a2a`
+with automatic start and recovery actions; there is no per-user form and `--system` is
+required. Install refuses a second unit for the same data directory, because two
 units for one daemon end with two daemons and one lock.
 
 `a2a service status` prints installed, path, loaded, PID, and whether at least one peer is
@@ -239,13 +241,19 @@ relay through a third party and no component whose absence stops delivery betwee
 reachable hosts. An optional hub (off by default) can store sealed envelopes for an offline
 recipient; it is not required, and two hosts that can already reach each other do not use it.
 
-## What is not built yet
+## Known limits and not built yet
 
-- A Windows service unit; `a2a service` refuses on Windows. Linux and macOS are implemented.
-- Real cross-host operation: the automated acceptance suite runs two daemons on one machine
-  over loopback. The binary has also been run on two physical hosts, once, by the operator
-  (the operator's private runbook; it is not part of this repository, so nothing here links to it). No automated test
-  runs across machines, and no NAT boundary has been crossed. macOS has been exercised by the
-  operator, and its units are asserted, not loaded, by the test suite.
-- Approval traffic (`access.*`), which is slice 2.
-- Windows service installation (the unit is specified; the installer is not written).
+- Automated cross-host testing: the automated acceptance suite still runs daemons on one
+  host over loopback. `test/crosshost/smoke.sh` is a real two-host smoke procedure for an
+  operator, with safe manual fault-injection guidance in `test/crosshost/README.md`; it is
+  not part of CI, and no NAT boundary has been crossed.
+- Slice-2 data delivery is a contract, not an inline payload path: the access approval flow
+  and export-ticket/vault-pickup contract are implemented, but `access.result` still has
+  `delivered=false`; inline data and `payload_refs` are not designed or delivered.
+  `cmd/a2a-vaultpickup` is built and documented separately and is not in the default `a2a`
+  release asset list.
+- Windows service support is implemented (`a2a service`), but Windows release binaries are
+  unsigned while SignPath onboarding is pending; managed Windows hosts with Device Guard or
+  SAC can block the unsigned binary.
+- Optional relay/hub, broadcast, cross-node scoped credentials, and a public A2A gateway
+  are proposed in an open review and are not part of this tree.
