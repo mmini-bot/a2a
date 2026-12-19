@@ -45,14 +45,19 @@ Foreground troubleshooting: `sudo systemctl stop a2a; sudo a2a daemon --data-dir
 
 ## macOS (launchd)
 
-Status: verified on a GitHub-hosted macOS runner (`macos-latest`) on 2026-12-19 by the
-`service-lifecycle` workflow. That job builds the binary, creates a one-node v2 roster,
-runs `service install --system` twice (idempotent while already loaded), checks `service
-status` (loaded pid and process), runs `doctor --json` with zero failures, restarts with
-`launchctl kickstart -k` and verifies config/marker/key/roster hashes, then uninstalls and
-verifies `keys/`, `roster/` and `state/` remain. Still to verify on real Apple hardware:
-a full reboot and the Local Network permission prompt/behavior; no production Mac was
-touched.
+Status: verified on a GitHub-hosted macOS runner (`macos-latest`) and on a real Apple
+Silicon Mac (macOS 27) on 2026-12-19. The hardware run installed a test LaunchDaemon,
+rebooted the Mac, confirmed launchd started the daemon at boot, verified
+config/marker/key/roster hashes and `doctor --json` zero failures, tested idempotent
+reinstall, then uninstalled and confirmed `keys/`, `roster/` and `state/` remained. The
+production LaunchDaemon and data directory were restored and verified after the test.
+
+That hardware run found a real macOS bug: APFS `st_dev` can be renumbered across a
+reboot, so configs recording `dev:...` failed with `DATA_DIR_LOST` after reboot. The fix
+identifies the mounted volume by its `diskutil` volume UUID (`uuid:...`) and keeps legacy
+`dev:` configs working on macOS. A repeat reboot verified the fix. Still not covered by
+this run: long-run Local Network permission behavior beyond the restored production
+service's peer contact.
 
 Manual clean-Mac procedure (for the remaining hardware checks):
 
@@ -76,15 +81,16 @@ job), then `sudo a2a daemon --data-dir /var/lib/a2a`.
 
 ## Windows (Service Control Manager)
 
-Status: verified on a GitHub-hosted Windows runner (`windows-latest`, amd64) on
-2026-12-19 by the `service-lifecycle` workflow. That job builds `a2a.exe`, creates a
-one-node v2 roster, runs `service install --system` twice (idempotent for the same data
-directory), verifies `Get-Service a2a` is Running and `service status` shows the pid and
-process, runs `doctor --json` with zero failures, restarts with `Restart-Service` and
-verifies config/marker/key/roster hashes, then uninstalls and verifies `keys/`, `roster/`
-and `state/` remain. Still to verify on real Windows hardware: a full reboot, crash
-recovery actions, ACL/firewall diagnostics on a real network, and the Windows arm64
-target; the Windows host used by other agents was not modified.
+Status: verified on a GitHub-hosted Windows runner (`windows-latest`, amd64) and on a
+real Windows 11 host (amd64) on 2026-12-19. The hardware run backed up the production
+service definition, installed a test service for a separate data directory, ran
+idempotent reinstall, `Get-Service a2a`, `doctor --json` zero failures, rebooted the
+host and confirmed the test service started at boot with unchanged
+config/marker/key/roster hashes, then uninstalled and verified data preservation. The
+production service was restored and verified after a second reboot.
+
+Still not covered by this run: crash recovery actions and ACL/firewall diagnostics on a
+real network, and the Windows arm64 target.
 
 Manual clean-Windows procedure:
 

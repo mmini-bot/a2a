@@ -22,9 +22,9 @@ The release workflow currently publishes static binaries for six targets, each w
 |---|---|---|
 | Linux amd64 | `a2a-linux-amd64` | Primary target: CI build/unit/acceptance and the published quickstart |
 | Linux arm64 | `a2a-linux-arm64` | Cross-built and checksummed; native acceptance is part of the platform matrix work |
-| macOS amd64 | `a2a-darwin-amd64` | Cross-built; launchd service lifecycle verified on GitHub macOS runner (install/status/restart/uninstall); reboot and Local Network hardware checks pending |
-| macOS arm64 | `a2a-darwin-arm64` | Cross-built; launchd service lifecycle verified on GitHub macOS runner (arm64); reboot and Local Network hardware checks pending |
-| Windows amd64 | `a2a-windows-amd64.exe` | Windows attach tests and SCM service lifecycle verified on GitHub Windows runner (install/status/idempotent reinstall/restart/uninstall); real reboot/recovery/ACL hardware checks pending |
+| macOS amd64 | `a2a-darwin-amd64` | Cross-built; native amd64 launchd verification pending |
+| macOS arm64 | `a2a-darwin-arm64` | Cross-built; launchd lifecycle verified on GitHub runner and a real Apple Silicon Mac including reboot |
+| Windows amd64 | `a2a-windows-amd64.exe` | Windows attach tests and SCM service lifecycle verified on GitHub Windows runner and a real Windows 11 host including reboot; crash recovery/ACL checks pending |
 | Windows arm64 | `a2a-windows-arm64.exe` | Cross-built and checksummed; not yet exercised on native arm64 |
 
 A target is advertised as a release artifact when it builds and its checksum is

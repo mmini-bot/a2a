@@ -30,6 +30,8 @@
 - Windows `service install` updates an existing service for the same data directory
   instead of refusing it, restoring automatic start and rewriting its command line,
   description and recovery actions.
+- macOS volume identity now uses the mounted volume UUID instead of APFS `st_dev`, which
+  can change across a reboot; legacy `dev:` configs remain accepted on macOS.
 - Added `.github/workflows/service-lifecycle.yml` exercising install, idempotent
   reinstall, status, doctor, restart hash preservation and data-preserving uninstall on
   GitHub-hosted macOS and Windows runners (both jobs green on 2026-12-19).
@@ -77,6 +79,8 @@
 - Windows `service install` updates an existing service for the same data directory
   instead of refusing it, restoring automatic start and rewriting its command line,
   description and recovery actions.
+- macOS volume identity now uses the mounted volume UUID instead of APFS `st_dev`, which
+  can change across a reboot; legacy `dev:` configs remain accepted on macOS.
 - Added `.github/workflows/service-lifecycle.yml` exercising install, idempotent
   reinstall, status, doctor, restart hash preservation and data-preserving uninstall on
   GitHub-hosted macOS and Windows runners (both jobs green on 2026-12-19).
