@@ -1096,6 +1096,13 @@ func StatusOf(o *store.OutRecord) localapi.Status {
 	if st.ReceiptStages == nil {
 		st.ReceiptStages = []string{}
 	}
+	if !o.HubDeposited.IsZero() {
+		st.HubCustody = true
+		st.HubDepositedAt = ids.Format(o.HubDeposited)
+	}
+	if !o.HubNext.IsZero() && o.State.Undelivered() {
+		st.HubNext = ids.Format(o.HubNext)
+	}
 	if o.RetryCount > 0 {
 		st.RetryCount = o.RetryCount
 		if o.State.Undelivered() && !o.NextAttempt.IsZero() {
@@ -1114,7 +1121,12 @@ func (n *Node) statusOf(o *store.OutRecord) localapi.Status {
 		s.WaitingForPeer = true
 		s.WaitingReason = o.Reason
 		if s.WaitingReason == "" {
-			s.WaitingReason = "waiting for " + o.Peer + " to come online: this message is in the sender's outbox; while the sender is asleep nobody delivers it"
+			s.WaitingReason = "waiting for " + o.Peer + " to come online: this message is in the sender's outbox"
+			if n.relayOn() {
+				s.WaitingReason += "; relay is configured, so the sealed envelope can also be deposited at hub " + n.cfg.Relay.Hub
+			} else {
+				s.WaitingReason += "; while the sender is asleep nobody delivers it"
+			}
 		}
 	}
 	return s

@@ -15,11 +15,17 @@ import (
 var errOutMoved = errors.New("outbox row moved")
 
 // waitingForPeer is the operator-facing reason for WAITING_PATH. It names the
-// peer, the deadline, and the fact that this outbox is the only queue: while
-// the sender is asleep, nobody delivers the message.
+// peer, the deadline, and whether the optional relay hub can also hold the
+// sealed envelope; without a relay this outbox is the only queue.
 func (n *Node) waitingForPeer(peer string, deadline time.Time) string {
-	why := fmt.Sprintf("waiting for %s to come online: no measured path; this message stays in this sender's outbox until %s; while this sender is asleep nobody delivers it",
+	why := fmt.Sprintf("waiting for %s to come online: no measured path; this message stays in this sender's outbox until %s",
 		peer, ids.Format(deadline))
+	if n.relayOn() {
+		why += "; relay is configured, so the sealed envelope can also be deposited at hub " + n.cfg.Relay.Hub +
+			"; while this sender is asleep the hub cannot receive new deposits, but mail already deposited can still be fetched"
+	} else {
+		why += "; while this sender is asleep nobody delivers it; relay is not configured"
+	}
 	if p, ok := n.peer(peer); ok {
 		n.mu.Lock()
 		last := p.lastErr
@@ -27,11 +33,6 @@ func (n *Node) waitingForPeer(peer string, deadline time.Time) string {
 		if last != "" {
 			why += "; last error: " + last
 		}
-	}
-	if n.relayOn() {
-		why += "; relay is configured, so the sealed envelope can also be deposited at hub " + n.cfg.Relay.Hub
-	} else {
-		why += "; relay is not configured"
 	}
 	return why
 }
