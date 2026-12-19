@@ -140,3 +140,40 @@ receipt durability, waiting and required-path tests passed. Vet passed for hub a
 Loopback sockets were denied, blocking three listener-based daemon tests and four acceptance cases (T6, T7, sender restart,
 offline expiry) at setup (`test/acceptance/harness.go:271-289,331`). No end-to-end pass is claimed; upstream CI on the same
 code covers build/unit/acceptance but not the missing three-node relay suite described here.
+
+## Remediation progress (2026-12-19)
+
+This appendix records work after the audit snapshot; the findings above are kept as written.
+
+Merged slices:
+
+- #31: three-node relay acceptance coverage (disabled, delivery, hub restart).
+- #32: shared local/remote admission validation, receipt failure and stage
+  preservation, custody ID checks.
+- #33: custody crash boundaries, restart-safe retries, slow-hub isolation,
+  THEY_DIAL delivery and durability reporting.
+- #34: bounded mailbox pagination with recipient cursors and progress past
+  malformed entries.
+- #35: quota Retry-After handling, capacity/freed-capacity drain, relay
+  retirement and visible expiry.
+- #36: hub wire faults (tamper, replay, silent discard) and removed-member
+  fetch refusal.
+- #37: status custody/retry fields and accurate relay waiting text.
+- #38: direct vs relay race coverage in both orders.
+- #39: custody across recipient encryption-key rotation.
+- #40: health relay backlog counters (pending, custody, retry due, age, next
+  deposit).
+- #41: legacy deposit request compatibility.
+- #42: ack failure redelivery without duplicate inbox rows or receipt drift.
+- #43: disabled hub mailbox retention and explicit re-enable sweep.
+
+Still open before a Stage 2 exit claim:
+
+- Disk loss after confirmed custody needs authenticated mailbox-generation
+  evidence before any automatic re-deposit is safe.
+- Journal-only platforms still need a flushed, replayable mailbox journal.
+- A full authenticated hub drain/removal control flow and its acceptance
+  coverage remain to be defined; current behavior is documented in SPEC.
+- Direct recovery still needs configurable backoff ceilings, bounded wake/cycle
+  work under bursts, and permanent-denial gating that resumes after trust or
+  configuration remediation.
