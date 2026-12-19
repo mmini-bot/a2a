@@ -69,6 +69,22 @@ jobs:
           echo "--- idempotent reinstall ---"
           sudo "$BIN" service install --system --data-dir "$DATA"
 
+          echo "--- wait for local API ---"
+          ready=0
+          for _ in $(seq 1 50); do
+            if sudo test -f "$DATA/run/api.addr" && sudo test -f "$DATA/run/api.token"; then
+              ready=1
+              break
+            fi
+            sleep 0.2
+          done
+          if [ "$ready" != 1 ]; then
+            echo "daemon did not become ready"
+            sudo tail -80 "$DATA/log/a2a.err.log" || true
+            sudo tail -80 "$DATA/log/a2a.out.log" || true
+            exit 1
+          fi
+
           echo "--- status and launchd ---"
           sudo "$BIN" service status --data-dir "$DATA"
           sudo launchctl print system/org.a2a.daemon | grep -q 'state = running'
@@ -86,7 +102,12 @@ jobs:
 
           echo "--- restart ---"
           sudo launchctl kickstart -k system/org.a2a.daemon
-          sleep 2
+          for _ in $(seq 1 50); do
+            if sudo test -f "$DATA/run/api.addr" && sudo test -f "$DATA/run/api.token"; then
+              break
+            fi
+            sleep 0.2
+          done
           sudo "$BIN" service status --data-dir "$DATA"
           sudo sha256sum -c "$KEYS/before.sha"
 
