@@ -164,9 +164,8 @@ type Node struct {
 	// gw is the public A2A gateway. Nil unless google_a2a.listen is set.
 	gw *http.Server
 	// lastSweep is the previous sweeper tick, used to notice a wake from sleep
-	// in this same process. hubLast is the last hub deposit and fetch pass.
+	// in this same process.
 	lastSweep time.Time
-	hubLast   time.Time
 
 	ctx   context.Context
 	wg    sync.WaitGroup
@@ -1056,19 +1055,37 @@ func (n *Node) sweeper(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	lastPurge := time.Now()
+	// One worker and at most one pending wake. Neither network budget may
+	// hold up this tick or a later deadline, even if a pass is still running.
+	var hubDue chan struct{}
+	var hubLast time.Time
+	if n.relayOn() {
+		hubDue = make(chan struct{}, 1)
+		n.wg.Go(func() {
+			for ctx.Err() == nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-hubDue:
+					n.hubExchange(ctx)
+				}
+			}
+		})
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
+		woke := n.noteSweeper(time.Now())
 		now := wallClock(time.Now())
-		if n.noteSweeper(time.Now()) {
-			n.hubLast = now
-			n.hubExchange(ctx)
-		} else if n.relayOn() && (n.hubLast.IsZero() || now.Sub(n.hubLast) >= 30*time.Second) {
-			n.hubLast = now
-			n.hubExchange(ctx)
+		if hubDue != nil && (woke || hubLast.IsZero() || now.Sub(hubLast) >= 30*time.Second) {
+			select {
+			case hubDue <- struct{}{}:
+				hubLast = now
+			default:
+			}
 		}
 		for _, o := range n.st.ListOut(func(o *store.OutRecord) bool { return !o.State.Final() }) {
 			id := o.MsgID

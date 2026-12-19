@@ -132,26 +132,39 @@ func Open(dir string) (*Mailbox, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	// Syncing a deposit inside the mailbox cannot persist the mailbox's
+	// own entry in state/. Retry this even if a previous Open created it.
+	if _, err := fsutil.SyncDir(filepath.Dir(filepath.Clean(dir))); err != nil {
+		return nil, err
+	}
 	return &Mailbox{dir: dir}, nil
 }
 
 // Put stores raw exactly. The on-disk key is the sender, recipient and message
 // id, so two senders can use the same message id. A second put of the same
 // bytes succeeds only after the file is read back and matches, and the
-// directory sync succeeds. Different bytes are ErrConflict. now is the
-// deposit clock, so a test can sweep without sleeping.
+// platform's directory sync completes. Different bytes are ErrConflict.
+// A caller reporting custody must use PutWithDurability.
 func (m *Mailbox) Put(raw json.RawMessage, now time.Time) error {
+	_, err := m.PutWithDurability(raw, now)
+	return err
+}
+
+// PutWithDurability reports the actual write or duplicate confirmation
+// grade. Journal-only means a crash can undo the rename. The mailbox has
+// no separate journal covering this file.
+func (m *Mailbox) PutWithDurability(raw json.RawMessage, now time.Time) (fsutil.Durability, error) {
 	meta, err := Inspect(raw)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if !meta.Deadline.After(now) || meta.Deadline.Sub(now) > MaxRetain {
-		return ErrWindow
+		return 0, ErrWindow
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.ensure(); err != nil {
-		return err
+		return 0, err
 	}
 	path := m.file(meta.From, meta.To, meta.MsgID)
 	// The index is checked before a new write. A different envelope already
@@ -160,26 +173,27 @@ func (m *Mailbox) Put(raw json.RawMessage, now time.Time) error {
 	// different file is not treated as stored.
 	if old, ok := m.lookup(meta.From, meta.To, meta.MsgID); ok {
 		if !bytes.Equal(old.Envelope, raw) {
-			return ErrConflict
+			return 0, ErrConflict
 		}
 		return m.confirmStored(path, raw)
 	}
 	prev, rerr := readHubFile(path)
 	if rerr != nil && !os.IsNotExist(rerr) {
-		return rerr
+		return 0, rerr
 	}
 	if rerr == nil {
 		old, ok := decodeRecord(prev)
 		if !ok || !bytes.Equal(old.Envelope, raw) {
-			return ErrConflict
+			return 0, ErrConflict
 		}
 		// Confirm before indexing. A failed read-back or a failed directory
 		// sync must not leave an index entry for a file that was not proven.
-		if err := m.confirmStored(path, raw); err != nil {
-			return err
+		grade, err := m.confirmStored(path, raw)
+		if err != nil {
+			return 0, err
 		}
 		m.remember(old)
-		return nil
+		return grade, nil
 	}
 	n, bytesUsed := 0, 0
 	for _, r := range m.recs {
@@ -190,7 +204,7 @@ func (m *Mailbox) Put(raw json.RawMessage, now time.Time) error {
 		bytesUsed += len(r.Envelope)
 	}
 	if n >= MaxEnvelopesPerRecipient || bytesUsed+len(raw) > MaxBytesPerRecipient {
-		return ErrFull
+		return 0, ErrFull
 	}
 	body, err := json.Marshal(record{
 		EnvelopeB64: base64.StdEncoding.EncodeToString(raw),
@@ -198,20 +212,21 @@ func (m *Mailbox) Put(raw json.RawMessage, now time.Time) error {
 		Deadline: meta.Deadline, DepositedAt: now.UTC(),
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
 	// WriteFileAtomic already syncs the directory. An error after the rename
 	// leaves the new file in place, so the index is dropped and the next call
 	// reads the directory again instead of missing that file.
-	if _, err = fsutil.WriteFileAtomic(path, body, 0o600); err != nil {
+	grade, err := fsutil.WriteFileAtomic(path, body, 0o600)
+	if err != nil {
 		m.dropIndex()
-		return err
+		return 0, err
 	}
 	m.remember(record{
 		Envelope: append([]byte(nil), raw...), From: meta.From, To: meta.To, MsgID: meta.MsgID,
 		Deadline: meta.Deadline, DepositedAt: now.UTC(),
 	})
-	return nil
+	return grade, nil
 }
 
 // List returns unexpired envelope bytes for recipient, oldest deposit first.
@@ -340,19 +355,16 @@ func (m *Mailbox) ensure() error {
 // one deposit, after the first read has already succeeded.
 var readHubFile = os.ReadFile
 
-func (m *Mailbox) confirmStored(path string, raw []byte) error {
+func (m *Mailbox) confirmStored(path string, raw []byte) (fsutil.Durability, error) {
 	body, err := readHubFile(path)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	disk, ok := decodeRecord(body)
 	if !ok || !bytes.Equal(disk.Envelope, raw) {
-		return ErrConflict
+		return 0, ErrConflict
 	}
-	if _, err = fsutil.SyncDir(m.dir); err != nil {
-		return err
-	}
-	return nil
+	return fsutil.SyncDir(m.dir)
 }
 
 func (m *Mailbox) lookup(from, to, id string) (record, bool) {

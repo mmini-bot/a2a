@@ -11,6 +11,7 @@ import (
 
 	"github.com/mmini-bot/a2a/internal/auth"
 	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/hub"
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/jcs"
@@ -27,15 +28,24 @@ func (n *Node) isHub() bool {
 	return n.relayOn() && n.hub != nil && n.cfg.Relay.Hub == n.cfg.NodeID
 }
 
+type hubDepositRequest struct {
+	EnvelopeB64 string          `json:"envelope_b64"`
+	Envelope    json.RawMessage `json:"envelope,omitempty"`
+	// Older senders strictly decode the signed reply and only know stored.
+	ReportDurability bool `json:"report_durability,omitempty"`
+}
+
+type hubDepositReply struct {
+	Stored     string `json:"stored"`
+	Durability string `json:"durability,omitempty"`
+}
+
 func (n *Node) handleHubDeposit(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
 	if !n.isHub() {
 		http.Error(w, "relay is not enabled on this node", http.StatusNotFound)
 		return
 	}
-	var req struct {
-		EnvelopeB64 string          `json:"envelope_b64"`
-		Envelope    json.RawMessage `json:"envelope"`
-	}
+	var req hubDepositRequest
 	if json.Unmarshal(body, &req) != nil {
 		http.Error(w, "envelope is required", http.StatusBadRequest)
 		return
@@ -62,11 +72,32 @@ func (n *Node) handleHubDeposit(w http.ResponseWriter, r *http.Request, peerID s
 		http.Error(w, err.Error(), code)
 		return
 	}
-	if err := n.hub.Put(raw, wallClock(time.Now())); err != nil {
+	reply, err := n.storeHubEnvelope(meta, raw)
+	if err != nil {
 		n.hubPutError(w, err)
 		return
 	}
-	n.writeSigned(w, r, peerID, f.Nonce, map[string]any{"stored": meta.MsgID})
+	if !req.ReportDurability {
+		reply.Durability = ""
+	}
+	n.writeSigned(w, r, peerID, f.Nonce, reply)
+}
+
+func (n *Node) storeHubEnvelope(meta hub.Meta, raw json.RawMessage) (hubDepositReply, error) {
+	grade, err := n.hub.PutWithDurability(raw, wallClock(time.Now()))
+	if err != nil {
+		return hubDepositReply{}, err
+	}
+	reply := hubDepositReply{Stored: meta.MsgID, Durability: grade.String()}
+	n.reportHubDurability(reply)
+	return reply, nil
+}
+
+func (n *Node) reportHubDurability(reply hubDepositReply) {
+	if reply.Durability != fsutil.DurabilityFull.String() {
+		n.warn("hub storage is not proven crash durable", "hub", n.cfg.Relay.Hub,
+			"msg_id", reply.Stored, "durability", reply.Durability)
+	}
 }
 
 var errHubSender = errors.New("the envelope sender does not match the authenticated peer")
@@ -187,15 +218,22 @@ func (n *Node) hubExchange(ctx context.Context) {
 }
 
 func (n *Node) hubDepositWaiting(ctx context.Context) {
+	if !n.relayOn() {
+		return
+	}
 	now := wallClock(time.Now())
 	pending := n.st.ListOut(func(o *store.OutRecord) bool {
-		if o.State != envelope.WaitingPath || !o.HubDeposited.IsZero() || len(o.Envelope) == 0 {
+		if o.RequirePath || !o.HubDeposited.IsZero() || len(o.Envelope) == 0 ||
+			!now.Before(wallClock(o.Deadline)) || now.Before(wallClock(o.HubNext)) {
 			return false
 		}
-		if !now.Before(wallClock(o.Deadline)) {
-			return false
+		if o.State == envelope.Queued {
+			// THEY_DIAL keeps mail queued for direct collection. A peer
+			// without a listener may never call while we are online.
+			peer, ok := n.rosterNode(o.Peer)
+			return ok && len(peer.Listen) == 0
 		}
-		return o.HubNext.IsZero() || !now.Before(wallClock(o.HubNext))
+		return o.State == envelope.WaitingPath
 	})
 	sort.Slice(pending, func(i, j int) bool {
 		if pending[i].HubNext.Equal(pending[j].HubNext) {
@@ -216,12 +254,19 @@ func (n *Node) hubDepositWaiting(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := n.depositOne(ctx, o.Envelope); err != nil {
+		// Sign emits compact JSON. The indented outbox file adds whitespace
+		// to RawMessage on reload. Restore the sender's wire encoding on
+		// every attempt, leaving the hub's byte comparison exact.
+		raw, err := json.Marshal(o.Envelope)
+		if err == nil {
+			err = n.depositOne(ctx, raw)
+		}
+		if err != nil {
 			n.log.Warn("hub deposit failed; the message stays in this outbox",
 				"msg_id", o.MsgID, "peer", o.Peer, "err", err.Error())
 			next := wallClock(time.Now().Add(30 * time.Second))
 			n.updateOutIf(o.MsgID, "hub deposit retry", func(r *store.OutRecord) error {
-				if !r.HubDeposited.IsZero() {
+				if !r.State.Undelivered() || !r.HubDeposited.IsZero() {
 					return errOutMoved
 				}
 				r.HubNext = next
@@ -230,8 +275,8 @@ func (n *Node) hubDepositWaiting(ctx context.Context) {
 			continue
 		}
 		n.updateOutIf(o.MsgID, "hub deposit", func(r *store.OutRecord) error {
-			if !r.HubDeposited.IsZero() {
-				return nil
+			if !r.State.Undelivered() || !r.HubDeposited.IsZero() {
+				return errOutMoved
 			}
 			r.HubDeposited = wallClock(time.Now())
 			r.HubNext = time.Time{}
@@ -246,13 +291,14 @@ func (n *Node) depositOne(ctx context.Context, raw json.RawMessage) error {
 		return err
 	}
 	if n.isHub() {
-		return n.hub.Put(raw, wallClock(time.Now()))
+		_, err := n.storeHubEnvelope(meta, raw)
+		return err
 	}
 	p, ok := n.peer(n.cfg.Relay.Hub)
 	if !ok {
 		return errors.New("the configured hub is not a roster peer")
 	}
-	body, err := json.Marshal(map[string]string{"envelope_b64": base64.StdEncoding.EncodeToString(raw)})
+	body, err := json.Marshal(hubDepositRequest{EnvelopeB64: base64.StdEncoding.EncodeToString(raw), ReportDurability: true})
 	if err != nil {
 		return err
 	}
@@ -260,12 +306,11 @@ func (n *Node) depositOne(ctx context.Context, raw json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	var resp struct {
-		Stored string `json:"stored"`
-	}
+	var resp hubDepositReply
 	if jcs.Unmarshal(reply, &resp) != nil || resp.Stored != meta.MsgID {
 		return errors.New("hub did not confirm custody of the submitted message ID")
 	}
+	n.reportHubDurability(resp)
 	return nil
 }
 
