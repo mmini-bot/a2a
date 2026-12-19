@@ -17,7 +17,7 @@ import (
 )
 
 func TestTwoPartyCeremonyFromTheCommandLine(t *testing.T) {
-	f := buildChainFixture(t)
+	f := buildSigningFixture(t)
 	dir := t.TempDir()
 
 	unsigned, err := json.Marshal(&roster.Roster{Nodes: append([]roster.Node(nil), f.nodes...)})

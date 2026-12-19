@@ -397,11 +397,12 @@ a2a roster sign --in roster-unsigned.json --out signed.json \
   --captain-last-seen 2026-12-13T08:00:00Z
 ```
 
-   `--failover` refuses to run when the captain is reachable, when this host is the active
-   host, or when the reason is empty. If you cannot prove the captain is down, it refuses
-   unless you pass `--unverified-contact` — read that flag as "I accept that I may be
-   splitting the fleet", because two competing rosters at the same seq is exactly what the
-   fork check exists to catch.
+   Run the Mate's daemon and use direct signing with a nonempty reason. The daemon
+   must report the Captain as `SILENT` and have witnessed a contact or successful
+   dial. At least 30 minutes must have passed since the latest contact, successful
+   dial or inbound mail. Neither `--captain-last-seen` nor the deprecated
+   `--unverified-contact` overrides this check. The active host cannot sign its own
+   failover. The partial signing ceremony refuses documents with a failover note.
 
 4. **Install the new chain on every node in the same window.** A node that keeps the old
    roster is a node the attacker can still speak to. Then verify:

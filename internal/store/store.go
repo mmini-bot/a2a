@@ -883,8 +883,13 @@ func (s *Store) FindIn(id string) (*InRecord, bool) {
 func (s *Store) FindInAll(id string) []*InRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return (&InboxTx{s: s}).FindInAll(id)
+}
+
+// FindInAll returns copies of all rows with this id under the transaction lock.
+func (tx *InboxTx) FindInAll(id string) []*InRecord {
 	var out []*InRecord
-	for _, r := range s.in {
+	for _, r := range tx.s.in {
 		if r.MsgID == id {
 			out = append(out, cloneIn(r))
 		}
@@ -895,8 +900,14 @@ func (s *Store) FindInAll(id string) []*InRecord {
 // UpdateIn applies fn to an inbox row and persists it, keeping the claim index
 // in step with the row it is derived from.
 func (s *Store) UpdateIn(from, id string, fn func(r *InRecord) error) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	return s.WithInbox(func(tx *InboxTx) error {
+		return tx.Update(from, id, fn)
+	})
+}
+
+// Update persists a change under the same lock as the transaction's lookups.
+func (tx *InboxTx) Update(from, id string, fn func(r *InRecord) error) error {
+	s := tx.s
 	cur, ok := s.in[from+"/"+id]
 	if !ok {
 		return ErrNotFound

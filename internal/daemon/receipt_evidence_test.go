@@ -349,3 +349,58 @@ func TestReceiptEvidenceHubPickup(t *testing.T) {
 		t.Fatalf("signed receipt not applied and acknowledged: left %d, state %s, err %v", len(left), after.State, err)
 	}
 }
+
+func signedReceiptPayload(t *testing.T, b *reachNode, rc envelope.Receipt) json.RawMessage {
+	t.Helper()
+	plain, err := json.Marshal(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, raw, err := b.makeEnvelope("a", envelope.KindReceipt, plain, "application/json",
+		envOpts{Deadline: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestReceiptEvidenceRequiresWireTimestamp(t *testing.T) {
+	a, b, _, _ := receiptNodes(t)
+	for _, at := range []string{"", "invalid", "2026-02-30T10:11:12.000Z", "2026-12-04T10:11:12Z", "2026-12-04T10:11:12,000Z", "2026-12-04T10:11:12.000+01:00"} {
+		t.Run(at, func(t *testing.T) {
+			_, id := queueText(t, a, "b", "work")
+			before, _ := a.st.GetOut(id)
+			raw := signedReceiptPayload(t, b, envelope.Receipt{For: id, Stage: envelope.StageAccepted, At: at})
+			ans := a.acceptInbound("b", envelope.Wrapper{Envelope: raw}, pathPull)
+			after, _ := a.st.GetOut(id)
+			if ans.Status != store.AnswerRetry || !reflect.DeepEqual(before, after) || len(a.st.ListIn(nil)) != 0 {
+				t.Fatalf("standalone receipt with timestamp %q was applied or acknowledged: %+v", at, ans)
+			}
+			a.applyAnswer("b", store.Answer{MsgID: id, Status: store.AnswerAccepted, Receipt: raw})
+			after, _ = a.st.GetOut(id)
+			if after.State != envelope.Queued || after.AcceptedAt != "" || len(after.Receipts) != 0 || after.RetryCount != 1 {
+				t.Fatalf("direct receipt with timestamp %q advanced state or skipped retry: %+v", at, after)
+			}
+		})
+	}
+}
+
+func TestReceiptEvidenceFinalOutcomeIsStable(t *testing.T) {
+	a, b, _, _ := receiptNodes(t)
+	_, id := queueText(t, a, "b", "work")
+	done := envelope.Receipt{For: id, Stage: envelope.StageOutcome, Outcome: "done", Detail: "finished", At: ids.Format(time.Now().Add(-time.Minute))}
+	for i, rc := range []envelope.Receipt{
+		done,
+		{For: id, Stage: envelope.StageOutcome, Outcome: "in_progress", Detail: "working", At: ids.Now()},
+		{For: id, Stage: envelope.StageOutcome, Outcome: "failed", Detail: "late failure", At: ids.Now()},
+	} {
+		raw := signedReceiptPayload(t, b, rc)
+		ans := a.acceptInbound("b", envelope.Wrapper{Envelope: raw}, pathPull)
+		o, _ := a.st.GetOut(id)
+		if ans.Status != store.AnswerAccepted || len(o.Receipts) != i+1 || o.State != envelope.Done ||
+			o.Outcome != done.Outcome || o.OutcomeDetail != done.Detail || o.OutcomeAt != done.At {
+			t.Fatalf("after %s: answer %s, state %s, outcome %q, detail %q, time %q, evidence count %d",
+				rc.Outcome, ans.Status, o.State, o.Outcome, o.OutcomeDetail, o.OutcomeAt, len(o.Receipts))
+		}
+	}
+}

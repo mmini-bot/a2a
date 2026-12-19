@@ -1000,7 +1000,7 @@ func runRoster(args []string, stdout, stderr io.Writer) error {
 		failover := fs.Bool("failover", false, "sign while the Captain is unavailable; the roster carries the failover note")
 		reason := fs.String("reason", "", "why this node signs while the Captain is unavailable (required with --failover)")
 		lastSeen := fs.String("captain-last-seen", "", "RFC3339 time for the failover note only (default: this node's latest contact with the Captain)")
-		unverified := fs.Bool("unverified-contact", false, "when no daemon answers, mark the failover note unverified and require stored contact at least 30 minutes old")
+		unverified := fs.Bool("unverified-contact", false, "deprecated, has no effect. Failover requires a live SILENT verdict and 30 minutes of measured silence")
 		if _, err := parse(fs, args); err != nil {
 			return err
 		}
@@ -1086,7 +1086,7 @@ func runRoster(args []string, stdout, stderr io.Writer) error {
 			}
 		}
 		return rosterSign(*dd, signerFiles{captain: *key, mate: *mate, offline: *offline}, *in, *out, *prev, *downgrade,
-			keyPassphrase, failoverRequest{enabled: *failover, reason: *reason, lastSeen: *lastSeen, unverified: *unverified}, stdout, stderr)
+			keyPassphrase, failoverRequest{enabled: *failover, reason: *reason, lastSeen: *lastSeen}, stdout, stderr)
 	case "install":
 		bootstrapSeq := fs.Uint64("bootstrap-seq", 0, "the sequence this node bootstraps from when it holds no roster and is joining an existing chain (default 1, the genesis)")
 		pos, err := parse(fs, args)
@@ -1342,9 +1342,6 @@ type failoverRequest struct {
 	enabled  bool
 	reason   string
 	lastSeen string
-	// unverified is the operator's explicit acceptance that no daemon
-	// answered, so the note rests on the store's contact time.
-	unverified bool
 }
 
 // readPassphraseFile reads a passphrase from a file. One trailing newline (LF
@@ -1414,15 +1411,19 @@ func rowFor(rows []localapi.PathInfo, id string) (localapi.PathInfo, bool) {
 
 // failoverWitness applies SPEC 2 to local evidence only. A SILENT verdict
 // alone can mean just over ten minutes, or that the peer was never heard from.
-// A nil row means no daemon answered, so only retained mail can establish age.
 func failoverWitness(row *localapi.PathInfo, storedRx string, now time.Time) (time.Time, error) {
-	signals := []string{storedRx}
-	if row != nil {
-		if row.Verdict != string(probe.Silent) {
-			return time.Time{}, fmt.Errorf("verdict is %s (mode %s, %s), failover requires SILENT", verdictName(row.Verdict), row.Mode, row.Reason)
-		}
-		signals = append(signals, row.LastContact, row.LastDialOK, row.LastRx)
+	if row == nil {
+		return time.Time{}, errors.New("failover requires a live daemon verdict")
 	}
+	if row.Verdict != string(probe.Silent) {
+		return time.Time{}, fmt.Errorf("verdict is %s (mode %s, %s), failover requires SILENT", verdictName(row.Verdict), row.Mode, row.Reason)
+	}
+	// A newly started daemon restores LastRx from retained mail. Only a
+	// contact or successful dial establishes that it measured the silence.
+	if row.LastContact == "" && row.LastDialOK == "" {
+		return time.Time{}, errors.New("no live contact or successful dial to establish silence")
+	}
+	signals := []string{row.LastContact, row.LastDialOK, row.LastRx, storedRx}
 	var newest time.Time
 	for _, signal := range signals {
 		if signal == "" {
@@ -1446,7 +1447,7 @@ func failoverWitness(row *localapi.PathInfo, storedRx string, now time.Time) (ti
 }
 
 // failoverNote authorizes failover before applying any operator annotations.
-func failoverNote(dataDir string, prevRaw []byte, req failoverRequest, rows []localapi.PathInfo, peerErr error, stderr io.Writer) (*roster.Failover, error) {
+func failoverNote(dataDir string, prevRaw []byte, req failoverRequest, rows []localapi.PathInfo, peerErr error) (*roster.Failover, error) {
 	self, err := config.Load(dataDir)
 	if err != nil {
 		return nil, err
@@ -1465,26 +1466,21 @@ func failoverNote(dataDir string, prevRaw []byte, req failoverRequest, rows []lo
 	if active.ID == self.NodeID {
 		return nil, withCode(ExitRejected, fmt.Errorf("this node (%s) is the active host; a failover roster is signed by the Mate, not by the host it replaces", self.NodeID))
 	}
-	var live *localapi.PathInfo
-	if peerErr == nil {
-		row, ok := rowFor(rows, active.ID)
-		if !ok {
-			return nil, withCode(ExitRejected, fmt.Errorf("the running daemon reports no pair-mode row for the active host %q; refusing to sign failover on an unread view", active.ID))
-		}
-		live = &row
-	} else if !errors.Is(peerErr, localapi.ErrNoDaemon) || errors.Is(peerErr, localapi.ErrRunFilesUnreadable) {
-		return nil, withCode(ExitRejected, fmt.Errorf("cannot verify daemon verdict for %q: %w", active.ID, peerErr))
-	} else if !req.unverified {
-		return nil, withCode(ExitRejected, fmt.Errorf("no running daemon answered for %q; --unverified-contact requires a stored contact at least 30 minutes old", active.ID))
+	if peerErr != nil {
+		return nil, withCode(ExitRejected, fmt.Errorf("failover requires a live SILENT verdict for %q: %w", active.ID, peerErr))
+	}
+	live, ok := rowFor(rows, active.ID)
+	if !ok {
+		return nil, withCode(ExitRejected, fmt.Errorf("the running daemon reports no pair-mode row for the active host %q; refusing to sign failover on an unread view", active.ID))
 	}
 
 	// Retained mail can be newer than the daemon's last probe or dial.
 	fileRows, err := peerview.FromFiles(dataDir)
-	if err != nil && live == nil {
+	if err != nil {
 		return nil, withCode(ExitRejected, fmt.Errorf("cannot read stored contact for %q: %w", active.ID, err))
 	}
 	stored, _ := rowFor(fileRows, active.ID)
-	witness, err := failoverWitness(live, stored.LastRx, time.Now())
+	witness, err := failoverWitness(&live, stored.LastRx, time.Now())
 	if err != nil {
 		return nil, withCode(ExitRejected, fmt.Errorf("refusing failover for active host %q: %w", active.ID, err))
 	}
@@ -1500,19 +1496,8 @@ func failoverNote(dataDir string, prevRaw []byte, req failoverRequest, rows []lo
 		seen = t.UTC().Format(time.RFC3339)
 	}
 	reason := strings.TrimSpace(req.reason)
-	if live == nil {
-		fmt.Fprintf(stderr, "WARN: --unverified-contact: no measured verdict for %q; the failover note rests on the store's contact time\n", active.ID)
-		// Record the missing verdict in the signed reason exactly once.
-		for strings.HasSuffix(reason, unverifiedMarker) {
-			reason = strings.TrimSpace(strings.TrimSuffix(reason, unverifiedMarker))
-		}
-		reason = strings.TrimSpace(reason + unverifiedMarker)
-	}
 	return &roster.Failover{SignedOn: self.NodeID, CaptainLastSeen: seen, Reason: reason}, nil
 }
-
-// unverifiedMarker records the absence of a daemon verdict in the signed note.
-const unverifiedMarker = " [unverified: no daemon verdict]"
 
 // verdictName is a verdict for a message: an empty one is named rather than
 // left as empty quotes, because "measured nothing" is the point.
@@ -1596,7 +1581,7 @@ func rosterSign(dataDir string, files signerFiles, in, out, prevFile, downgrade 
 	}
 	var failover *roster.Failover
 	if fo.enabled {
-		if failover, err = failoverNote(dataDir, prevRaw, fo, peers, peerErr, stderr); err != nil {
+		if failover, err = failoverNote(dataDir, prevRaw, fo, peers, peerErr); err != nil {
 			return err
 		}
 	}

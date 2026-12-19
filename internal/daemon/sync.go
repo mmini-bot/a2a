@@ -223,9 +223,12 @@ func (n *Node) syncOnce(ctx context.Context, p *peer) error {
 	n.applyRosterSegment(p.id, resp.RosterSegment) // carriage, verified by the roster store
 
 	answered := map[string]bool{}
+	var answerErr error
 	for _, a := range resp.Results {
 		answered[a.MsgID] = true
-		n.applyAnswer(p.id, a)
+		if err := n.applyAnswer(p.id, a); err != nil && answerErr == nil {
+			answerErr = err
+		}
 	}
 	var missing []*store.OutRecord
 	for _, o := range recs {
@@ -250,7 +253,7 @@ func (n *Node) syncOnce(ctx context.Context, p *peer) error {
 			"received", len(resp.Envelopes))
 	}
 	n.maybeFetchRoster(p.id, resp.RosterSeq)
-	return nil
+	return answerErr
 }
 
 // handleSync is the responder side of POST /v1/sync. Every envelope is
@@ -271,7 +274,11 @@ func (n *Node) handleSync(w http.ResponseWriter, r *http.Request, peerID string,
 	// window in its next request.
 	n.applyRosterSegment(peerID, req.RosterSegment)
 	for _, a := range req.Acks {
-		n.applyAnswer(peerID, a)
+		if err := n.applyAnswer(peerID, a); err != nil {
+			// The initiator retains its pending acks until a successful sync.
+			http.Error(w, "receipt storage unavailable", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	results := make([]store.Answer, 0, len(req.Envelopes))
 	for _, wr := range req.Envelopes {
@@ -868,12 +875,15 @@ func (n *Node) commitIn(rec *store.InRecord) error {
 	return n.st.WithInbox(func(tx *store.InboxTx) error { return tx.Put(rec) })
 }
 
-// validateReceipt checks the stage and its outcome before recording either.
+// validateReceipt checks the wire timestamp, stage and outcome before use.
 // Duplicate idempotency keys can report work still in progress, and expiry
 // can carry the receiver's "unprocessed" outcome.
 func validateReceipt(rc *envelope.Receipt) error {
 	if rc.For == "" {
 		return errors.New("missing receipt message id")
+	}
+	if at, err := time.Parse(ids.TimeFormat, rc.At); err != nil || ids.Format(at) != rc.At {
+		return errors.New("invalid receipt timestamp")
 	}
 	switch rc.Stage {
 	case envelope.StageAccepted, envelope.StageProcessed, envelope.StageRejected, envelope.StageUndeliverable:
@@ -937,11 +947,13 @@ func (n *Node) invalidReceipt(peerID, msgID, why string) store.Answer {
 }
 
 // applyAnswer records the receiver's answer for one of our envelopes.
-func (n *Node) applyAnswer(peerID string, a store.Answer) {
+// An error means a verified receipt took effect but remains unproven on
+// disk after a retry. The exchange must surface that storage failure.
+func (n *Node) applyAnswer(peerID string, a store.Answer) error {
 	o, ok := n.st.GetOut(a.MsgID)
 	if !ok || o.Peer != peerID {
 		n.invalidReceipt(peerID, a.MsgID, "answer for unknown message or wrong peer")
-		return
+		return nil
 	}
 	// Ordinary mail needs the signed stage corresponding to the answer.
 	// Receipt envelopes themselves get only the authenticated sync answer.
@@ -950,8 +962,17 @@ func (n *Node) applyAnswer(peerID string, a store.Answer) {
 		rc, err := n.verifyAnswerReceipt(peerID, a)
 		if err == nil {
 			err = n.applyReceipt(peerID, rc, a.Receipt)
-			if err == nil || errors.Is(err, store.ErrNotDurable) {
-				return // the write took effect
+			if errors.Is(err, store.ErrNotDurable) {
+				// The state already advanced. Retry the idempotent write, never
+				// requeue the message or discard the signed evidence.
+				if retryErr := n.applyReceipt(peerID, rc, a.Receipt); retryErr != nil {
+					n.audit(map[string]any{"side": "sender", "event": "receipt_not_durable", "msg_id": a.MsgID, "peer": peerID, "stage": rc.Stage})
+					return fmt.Errorf("receipt for %s: %w", a.MsgID, errors.Join(err, retryErr))
+				}
+				return nil
+			}
+			if err == nil {
+				return nil
 			}
 			a = store.Answer{MsgID: a.MsgID, Status: store.AnswerRetry, Reason: "receipt not stored: " + err.Error()}
 		} else {
@@ -998,6 +1019,7 @@ func (n *Node) applyAnswer(peerID string, a store.Answer) {
 		}
 		return nil
 	}))
+	return nil
 }
 
 // nextRetryAt is when to offer an envelope again after its failures-th retry
@@ -1069,10 +1091,10 @@ func (n *Node) applyReceipt(peerID string, rc *envelope.Receipt, raw []byte) err
 				r.SetState(envelope.Processed, "processed receipt")
 			}
 		case envelope.StageOutcome:
-			r.Outcome, r.OutcomeAt, r.OutcomeDetail = rc.Outcome, rc.At, rc.Detail
 			if r.State.Final() {
 				break
 			}
+			r.Outcome, r.OutcomeAt, r.OutcomeDetail = rc.Outcome, rc.At, rc.Detail
 			switch rc.Outcome {
 			case "done":
 				r.SetState(envelope.Done, "outcome receipt: done")
@@ -1237,9 +1259,9 @@ func (n *Node) queueReceiptDurable(peerID, forID string, raw json.RawMessage) bo
 // row; if that is interrupted the next flush, including the one at start-up,
 // finishes the job.
 //
-// fn may return an error to reject the transition; the receipt is then not
-// recorded.
-func (n *Node) commitReceipt(peerID, forID, stage, outcome, detail string, fn func(r *store.InRecord) error) error {
+// check (when selecting by ID alone) and fn run under one inbox lock.
+// Either can refuse the transition before any receipt is recorded.
+func (n *Node) commitReceipt(peerID, forID, stage, outcome, detail string, check func(*store.InboxTx) error, fn func(*store.InRecord) error) error {
 	raw, rerr := n.makeReceipt(peerID, forID, stage, outcome, detail)
 	if rerr != nil {
 		// No receipt can be built (the sender is no longer in the roster, say).
@@ -1248,14 +1270,22 @@ func (n *Node) commitReceipt(peerID, forID, stage, outcome, detail string, fn fu
 		// message unprocessed at its deadline, and the log says why.
 		n.log.Error("receipt cannot be built for a local transition", "for", forID, "peer", peerID,
 			"stage", stage, "err", rerr.Error())
-		return n.st.UpdateIn(peerID, forID, fn)
 	}
-	if err := n.st.UpdateIn(peerID, forID, func(r *store.InRecord) error {
-		if err := fn(r); err != nil {
-			return err
+	if err := n.st.WithInbox(func(tx *store.InboxTx) error {
+		if check != nil {
+			if err := check(tx); err != nil {
+				return err
+			}
 		}
-		r.PendingReceipt = raw
-		return nil
+		return tx.Update(peerID, forID, func(r *store.InRecord) error {
+			if err := fn(r); err != nil {
+				return err
+			}
+			if rerr == nil {
+				r.PendingReceipt = raw
+			}
+			return nil
+		})
 	}); err != nil {
 		return err
 	}

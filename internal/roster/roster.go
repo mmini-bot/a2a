@@ -521,6 +521,10 @@ func SignV1(r *Roster, sk ed25519.PrivateKey, prevRaw []byte, failover *Failover
 	return json.MarshalIndent(r, "", "  ")
 }
 
+// The partial ceremony has no live view of the Captain. Check every entry
+// point because a prepared file or signature can come from another machine.
+var errPartialFailover = errors.New("roster: a failover note requires direct signing with --failover and a measured silence")
+
 // Prepare fills the version fields of a v2 document - seq, prev, issued_at and
 // the node order - and signs nothing. The two-party ceremony needs it: every
 // signer must sign exactly the same bytes, so one machine prepares the document
@@ -528,16 +532,14 @@ func SignV1(r *Roster, sk ed25519.PrivateKey, prevRaw []byte, failover *Failover
 // work internally; this is that step on its own, and the output is byte for
 // byte what Sign would sign.
 func Prepare(r *Roster, prevRaw []byte) ([]byte, error) {
+	if r.Failover != nil {
+		return nil, errPartialFailover
+	}
 	r.RosterV = RosterV2
 	r.Sig = ""
 	r.Sigs = nil
 	r.Signers = nil
-	// A document prepared over one that carries a failover note keeps it. The
-	// note records the signing event, not the mechanism: --failover cannot be
-	// combined directly, so the ceremony is the only way to sign a failover
-	// roster with keys on two machines, and dropping the note here would make
-	// the combined roster say less than the document everyone signed.
-	if err := setVersion(r, prevRaw, r.Failover); err != nil {
+	if err := setVersion(r, prevRaw, nil); err != nil {
 		return nil, err
 	}
 	return json.MarshalIndent(r, "", "  ")
@@ -572,6 +574,9 @@ func SignPartial(raw []byte, sg Signer) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if r.Failover != nil {
+		return nil, errPartialFailover
+	}
 	if r.RosterV < RosterV2 {
 		return nil, fmt.Errorf("roster: this document declares roster_v %d; two-party signing is the v2 ceremony, so prepare it first (a2a roster sign --prepare)", r.RosterV)
 	}
@@ -602,6 +607,9 @@ func CombineSignatures(raw []byte, parts [][]byte, kr Keyring) ([]byte, error) {
 	r, err := Parse(raw)
 	if err != nil {
 		return nil, err
+	}
+	if r.Failover != nil {
+		return nil, errPartialFailover
 	}
 	if r.RosterV < RosterV2 {
 		return nil, fmt.Errorf("roster: the document declares roster_v %d; a combined roster is a v2 roster", r.RosterV)
@@ -650,17 +658,6 @@ func CombineSignatures(raw []byte, parts [][]byte, kr Keyring) ([]byte, error) {
 	}
 	sort.Slice(sigs, func(i, j int) bool { return sigs[i].KeyID < sigs[j].KeyID })
 	r.Sigs = sigs
-	// A prepared document may carry a failover note, and combining keeps it:
-	// --failover is a direct signing step, so the ceremony is how a failover
-	// roster gets signed with the two keys on different machines, and the
-	// note is what the document attests. What combining must not do is
-	// attest to a signer who took no part, so the note has to name one of the
-	// parties this combination contains.
-	if r.Failover != nil {
-		if err := checkFailoverNamesAParty(r); err != nil {
-			return nil, err
-		}
-	}
 	out, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
 		return nil, err
@@ -669,35 +666,6 @@ func CombineSignatures(raw []byte, parts [][]byte, kr Keyring) ([]byte, error) {
 		return nil, err
 	}
 	return out, nil
-}
-
-// checkFailoverNamesAParty refuses a failover note whose signed_on names
-// nothing this combination contains. The note records which node signed while
-// the Captain was away, and a signature records which key signed; the document
-// is the only place the two names meet, so the note must name either a node of
-// the document or a key id among the signatures. Anything else is a claim about
-// a signer who took no part in this roster.
-func checkFailoverNamesAParty(r *Roster) error {
-	on := strings.TrimSpace(r.Failover.SignedOn)
-	if on == "" {
-		return errors.New("roster: the document carries a failover note that names no signed_on; a note says which node signed while the Captain was away")
-	}
-	for _, s := range r.Sigs {
-		if s.KeyID == on {
-			return nil
-		}
-	}
-	for i := range r.Nodes {
-		if r.Nodes[i].ID == on {
-			return nil
-		}
-	}
-	ids := make([]string, 0, len(r.Sigs))
-	for _, s := range r.Sigs {
-		ids = append(ids, s.KeyID)
-	}
-	return fmt.Errorf("roster: the failover note names %q, which is neither a node of this document nor one of the signatures being combined (%s); combining does not attest to a signer who took no part",
-		on, strings.Join(ids, ", "))
 }
 
 // setVersion fills seq, prev, issued_at, the node order and the endpoint rule

@@ -152,7 +152,8 @@ func TestInboxAckCompleteScope(t *testing.T) {
 		{"node-wide", recipients{"a": "", "c": "other"}, "a", http.StatusOK, ""},
 		{"same-agent", recipients{"a": "responder", "c": "responder"}, "", http.StatusConflict, localapi.CodeConflict},
 		{"also-node-wide", recipients{"a": "responder", "c": ""}, "", http.StatusConflict, localapi.CodeConflict},
-		{"foreign-only", recipients{"a": "other"}, "", http.StatusForbidden, localapi.CodeAgentScope},
+		{"foreign-only", recipients{"a": "confidential-agent"}, "", http.StatusForbidden, localapi.CodeAgentScope},
+		{"multiple-foreign", recipients{"a": "confidential-agent", "c": "another-private-agent"}, "", http.StatusForbidden, localapi.CodeAgentScope},
 		{"missing", nil, "", http.StatusNotFound, localapi.CodeNotFound},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
@@ -175,6 +176,12 @@ func TestInboxAckCompleteScope(t *testing.T) {
 				rec := claimTestPost(t, b, tok, op.path, op.body)
 				if rec.Code != tc.status || claimTestCode(t, rec) != tc.code {
 					t.Fatalf("%s: HTTP %d %s, want %d %s", op.path, rec.Code, rec.Body, tc.status, tc.code)
+				}
+				if tc.code == localapi.CodeAgentScope {
+					const want = `{"error":"AGENT_SCOPE","message":"message is outside this bearer's scope"}`
+					if strings.TrimSpace(rec.Body.String()) != want {
+						t.Fatalf("%s exposed foreign row metadata: %s", op.path, rec.Body)
+					}
 				}
 				if tc.status == http.StatusOK {
 					var msg localapi.Message
@@ -205,6 +212,64 @@ func TestInboxAckCompleteScope(t *testing.T) {
 						t.Fatalf("%s changed an unauthorized or ambiguous row: %+v", op.path, row)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestInboxMutationRechecksSelection(t *testing.T) {
+	rs := newRosterSigner(t)
+	a := newReachNodeWith(t, "a", rs.pub, false)
+	b := newReachNodeWith(t, "b", rs.pub, false)
+	c := newReachNodeWith(t, "c", rs.pub, false)
+	rs.publish([]roster.Node{a.pub, b.pub, c.pub}, b)
+
+	const caller = "responder"
+	for _, op := range []string{"ack", "claim", "complete-available", "complete-taken", "sender-changed"} {
+		t.Run(op, func(t *testing.T) {
+			id := ids.UUIDv7()
+			if op == "complete-taken" {
+				putTakenRow(t, b, id, caller, "mine")
+			} else {
+				claimTestMessage(t, b, id)
+			}
+			selected, err := resolveInbox(b.st.FindInAll(id), id, caller)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Commit the other delivery after the handler's snapshot and
+			// before the mutation, without depending on goroutine timing.
+			other := &store.InRecord{From: "c", MsgID: id, Kind: envelope.KindText, ToAgent: caller,
+				State: envelope.RxAvailable, Deadline: time.Now().Add(time.Hour)}
+			if err := b.st.WithInbox(func(tx *store.InboxTx) error {
+				if op == "sender-changed" {
+					// Only c is now in scope. A unique result alone is insufficient.
+					if err := tx.Update("a", id, func(r *store.InRecord) error {
+						r.ToAgent = "other"
+						return nil
+					}); err != nil {
+						return err
+					}
+				}
+				return tx.Put(other)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			beforeA, beforeC := inboxRow(t, b, "a", id), inboxRow(t, b, "c", id)
+			switch op {
+			case "claim":
+				err = b.takeClaim(selected, caller, "mine", false)
+			case "complete-available", "complete-taken":
+				_, err = b.completeInbox(selected, caller, localapi.CompleteRequest{MsgID: id, Outcome: "done", ClaimID: selected.TakenClaim})
+			default:
+				err = b.take(selected, caller)
+			}
+			var api *localapi.Error
+			if !errors.As(err, &api) || api.Code != localapi.CodeConflict {
+				t.Fatalf("expected conflict after second delivery, got %v", err)
+			}
+			if !reflect.DeepEqual(beforeA, inboxRow(t, b, "a", id)) || !reflect.DeepEqual(beforeC, inboxRow(t, b, "c", id)) || receiptRowsFor(b, id) != 0 {
+				t.Fatal("conflict changed an inbox row or created a receipt obligation")
 			}
 		})
 	}
