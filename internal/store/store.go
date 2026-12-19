@@ -97,6 +97,8 @@ type OutRecord struct {
 	OutcomeAt        string               `json:"outcome_at,omitempty"`
 	OutcomeDetail    string               `json:"outcome_detail,omitempty"`
 	Reason           string               `json:"reason,omitempty"`
+	// RequirePath keeps a send that requested direct delivery off the relay.
+	RequirePath bool `json:"require_path,omitempty"`
 	// HubDeposited is when this sealed envelope was deposited at the optional
 	// hub. Zero means it has not been, which is every message while relay is off.
 	// HubNext is the earliest time a failed deposit may be tried again, so one

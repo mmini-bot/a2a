@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -438,4 +439,43 @@ func openBox(t *testing.T) *Mailbox {
 		t.Fatal(err)
 	}
 	return m
+}
+
+func TestPutReportsDurabilityOnWriteAndConfirmation(t *testing.T) {
+	for _, noSync := range []bool{false, true} {
+		if noSync {
+			defer fsutil.InjectNoDirSync()()
+		}
+		m := openBox(t)
+		now := time.Now()
+		raw := sealed(t, "m-grade", "node-a", "node-b", "YQ", now.Add(time.Hour))
+		for _, step := range []string{"write", "indexed duplicate", "unindexed duplicate"} {
+			if step == "unindexed duplicate" {
+				m.recs = nil
+			}
+			grade, err := m.PutWithDurability(raw, now)
+			if err != nil || grade != fsutil.PlatformDurability() {
+				t.Fatalf("%s: grade=%v, want %v, error=%v", step, grade, fsutil.PlatformDurability(), err)
+			}
+		}
+	}
+}
+
+func TestOpenSyncsMailboxParent(t *testing.T) {
+	if fsutil.PlatformDurability() != fsutil.DurabilityFull {
+		t.Skip("directory sync failure injection requires directory sync support")
+	}
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "hub")
+	fail := errors.New("parent sync")
+	restore := fsutil.InjectDirSyncFailure(parent, fail)
+	for range 2 {
+		if _, err := Open(dir); !errors.Is(err, fail) {
+			t.Errorf("Open without durable directory entry: %v", err)
+		}
+	}
+	restore()
+	if _, err := Open(dir); err != nil {
+		t.Fatal(err)
+	}
 }

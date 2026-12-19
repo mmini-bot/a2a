@@ -595,7 +595,7 @@ func (n *Node) sendDecoded(r *http.Request, req localapi.SendRequest) (any, erro
 	o := &store.OutRecord{MsgID: e.MsgID, Peer: to, Kind: kind, FromAgent: req.FromAgent, ToAgent: toAgent,
 		CorrelationID: req.CorrelationID, IdempotencyKey: req.IdempotencyKey, PayloadHash: e.PayloadHash,
 		ContentType: e.Payload.ContentType, ContentTypeKnown: true,
-		BlobHashes: hashes, CreatedAt: e.CreatedAt, Deadline: dl, Envelope: raw}
+		BlobHashes: hashes, CreatedAt: e.CreatedAt, Deadline: dl, Envelope: raw, RequirePath: req.RequirePath}
 	if state == envelope.WaitingPath {
 		o.Reason = why
 	}
