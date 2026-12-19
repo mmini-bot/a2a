@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/localapi"
@@ -91,6 +92,7 @@ func encryptedStandby(t *testing.T) standbyFixture {
 	}
 	fakePeers(t, dd, []localapi.PathInfo{{
 		Peer: "b", Mode: "NO_PATH_MEASURED", Verdict: string(probe.Silent), Reason: "peer silent",
+		LastContact: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
 	}})
 	capPub, err := identity.ParseSignKey(capPubStr)
 	if err != nil {

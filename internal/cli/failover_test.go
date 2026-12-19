@@ -12,11 +12,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/localapi"
 	"github.com/mmini-bot/a2a/internal/probe"
 	"github.com/mmini-bot/a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 // failoverFixture is a node whose current roster designates b as the active
@@ -31,6 +34,24 @@ func failoverFixture(t *testing.T) *chainFixture {
 	}
 	writeChain(t, f.dd, raw)
 	return f
+}
+
+// storeCaptainContact records the Mate's acceptance time, which survives a
+// daemon restart and is the only contact evidence available without a daemon.
+func storeCaptainContact(t *testing.T, dd string, at time.Time) {
+	t.Helper()
+	st, err := store.Open(dd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.WithInbox(func(tx *store.InboxTx) error {
+		return tx.Put(&store.InRecord{
+			From: "b", MsgID: "0190b", FirstSeen: ids.Format(at),
+			Answer: store.Answer{MsgID: "0190b", Status: store.AnswerAccepted},
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func unsignedDoc(t *testing.T, f *chainFixture, failover *roster.Failover) string {
@@ -58,6 +79,7 @@ func failoverSignArgs(t *testing.T, f *chainFixture, dir, doc, out string) []str
 
 func TestFailoverNoteIsSignedAndSurvivesVerify(t *testing.T) {
 	f := failoverFixture(t)
+	storeCaptainContact(t, f.dd, time.Now().Add(-time.Hour))
 	dir := t.TempDir()
 	doc := unsignedDoc(t, f, nil)
 	out := filepath.Join(dir, "roster.json")
@@ -167,9 +189,11 @@ func TestFailoverLastSeenDefaultsToTheStoredContact(t *testing.T) {
 	dir := t.TempDir()
 	doc := unsignedDoc(t, f, nil)
 	out := filepath.Join(dir, "roster.json")
+	now := time.Now().UTC()
+	contact := now.Add(-30 * time.Minute).Format(time.RFC3339)
 	fakePeers(t, f.dd, []localapi.PathInfo{{
 		Peer: "b", Mode: "NO_PATH_MEASURED", Verdict: "SILENT",
-		LastContact: "2026-12-03T08:09:10Z", LastDialOK: "2026-12-02T01:02:03Z",
+		LastContact: contact, LastDialOK: now.Add(-time.Hour).Format(time.RFC3339),
 	}})
 	args := append(failoverSignArgs(t, f, dir, doc, out), "--failover", "--reason", "Captain silent")
 
@@ -185,7 +209,7 @@ func TestFailoverLastSeenDefaultsToTheStoredContact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Failover == nil || r.Failover.CaptainLastSeen != "2026-12-03T08:09:10Z" {
+	if r.Failover == nil || r.Failover.CaptainLastSeen != contact {
 		t.Fatalf("captain_last_seen = %+v, want the newest stored contact", r.Failover)
 	}
 }
@@ -215,6 +239,7 @@ func TestFailoverRefusesWhenNoNodeIsTheActiveHost(t *testing.T) {
 
 func TestFailoverRefusesWithoutAMeasuredVerdict(t *testing.T) {
 	f := failoverFixture(t) // no fakePeers: nothing answers on the local API
+	storeCaptainContact(t, f.dd, time.Now().Add(-time.Hour))
 	dir := t.TempDir()
 	doc := unsignedDoc(t, f, nil)
 	out := filepath.Join(dir, "roster.json")
@@ -227,33 +252,55 @@ func TestFailoverRefusesWithoutAMeasuredVerdict(t *testing.T) {
 		t.Fatal("failover was signed on an unmeasured view: a reachable Captain cannot be ruled out")
 	}
 	if msg := stderr.String() + stdout.String(); !strings.Contains(msg, "--unverified-contact") {
-		t.Errorf("refusal does not name the escape hatch: %q", msg)
+		t.Errorf("refusal does not name the no-daemon flag: %q", msg)
 	}
 }
 
-func TestFailoverSignsUnmeasuredOnlyWhenTheOperatorSaysSo(t *testing.T) {
-	f := failoverFixture(t)
-	dir := t.TempDir()
-	doc := unsignedDoc(t, f, nil)
-	out := filepath.Join(dir, "roster.json")
-	args := append(failoverSignArgs(t, f, dir, doc, out),
-		"--failover", "--reason", "Captain silent", "--captain-last-seen", "2026-12-04T10:11:12Z",
-		"--unverified-contact")
-
-	var stdout, stderr bytes.Buffer
-	if code := Run(args, &stdout, &stderr); code != ExitOK {
-		t.Fatalf("--unverified-contact sign: exit %d, stderr %q", code, stderr.String())
-	}
-	raw, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r, err := roster.Parse(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r.Failover == nil || r.Failover.CaptainLastSeen != "2026-12-04T10:11:12Z" {
-		t.Fatalf("failover note = %+v, want the supplied time", r.Failover)
+func TestFailoverUnverifiedRequiresOldStoredContact(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name   string
+		stored time.Time
+		want   int
+	}{
+		{"missing", time.Time{}, ExitRejected},
+		{"recent", now.Add(-20 * time.Minute), ExitRejected},
+		{"old", now.Add(-time.Hour), ExitOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := failoverFixture(t)
+			if !tc.stored.IsZero() {
+				storeCaptainContact(t, f.dd, tc.stored)
+			}
+			dir := t.TempDir()
+			out := filepath.Join(dir, "roster.json")
+			args := append(failoverSignArgs(t, f, dir, unsignedDoc(t, f, nil), out),
+				"--failover", "--reason", "Captain silent", "--unverified-contact")
+			if tc.want == ExitRejected {
+				args = append(args, "--captain-last-seen", now.Add(-24*time.Hour).Format(time.RFC3339))
+			}
+			var stdout, stderr bytes.Buffer
+			if code := Run(args, &stdout, &stderr); code != tc.want {
+				t.Fatalf("exit %d, want %d, stderr %q", code, tc.want, stderr.String())
+			}
+			if tc.want == ExitRejected {
+				if _, err := os.Stat(out); !os.IsNotExist(err) {
+					t.Fatalf("expected no signed roster, stat error %v", err)
+				}
+				return
+			}
+			raw, err := os.ReadFile(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := roster.Verify(raw, f.keyring())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Failover == nil || r.Failover.CaptainLastSeen != tc.stored.Format(time.RFC3339) || r.Failover.Reason != "Captain silent"+unverifiedMarker {
+				t.Fatalf("want stored time and unverified marker, got %+v", r.Failover)
+			}
+		})
 	}
 }
 
@@ -284,9 +331,41 @@ func writeFailoverChain(t *testing.T, f *chainFixture, note *roster.Failover) {
 	writeChain(t, f.dd, raw)
 }
 
-// Only a verdict that says the Captain is gone may sign a failover roster. UP
-// is refused; STALE, an empty verdict and an unknown one are unmeasured and
-// need --unverified-contact; SILENT and EXPECTED_AWAY sign on their own.
+func TestFailoverWitness(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	cutoff := now.Add(-30 * time.Minute)
+	old := ids.Format(cutoff)
+	recent := ids.Format(cutoff.Add(time.Millisecond))
+	silent := string(probe.Silent)
+	for _, tc := range []struct {
+		name   string
+		row    *localapi.PathInfo
+		stored string
+		wantOK bool
+	}{
+		{"exactly 30 minutes", &localapi.PathInfo{Verdict: silent, LastContact: old}, "", true},
+		{"recent probe", &localapi.PathInfo{Verdict: silent, LastContact: recent, LastDialOK: old}, "", false},
+		{"recent dial", &localapi.PathInfo{Verdict: silent, LastContact: old, LastDialOK: recent}, "", false},
+		{"recent mail", &localapi.PathInfo{Verdict: silent, LastContact: old, LastRx: recent}, "", false},
+		{"newer stored mail", &localapi.PathInfo{Verdict: silent, LastContact: old}, recent, false},
+		{"stored only", nil, old, true},
+		{"recent stored only", nil, recent, false},
+		{"never observed", &localapi.PathInfo{Verdict: silent}, "", false},
+		{"future", &localapi.PathInfo{Verdict: silent, LastContact: ids.Format(now.Add(time.Hour))}, "", false},
+		{"malformed", &localapi.PathInfo{Verdict: silent, LastRx: "invalid"}, old, false},
+		{"up", &localapi.PathInfo{Verdict: string(probe.Up)}, old, false},
+		{"stale", &localapi.PathInfo{Verdict: string(probe.Stale)}, old, false},
+		{"expected away", &localapi.PathInfo{Verdict: string(probe.ExpectedAway)}, old, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := failoverWitness(tc.row, tc.stored, now)
+			if (err == nil) != tc.wantOK || (tc.wantOK && !got.Equal(cutoff)) {
+				t.Fatalf("witness = %v, err = %v, want success = %v", got, err, tc.wantOK)
+			}
+		})
+	}
+}
+
 func TestFailoverSignsOnlyOnAMeasuredSilence(t *testing.T) {
 	cases := []struct {
 		verdict    string
@@ -294,14 +373,16 @@ func TestFailoverSignsOnlyOnAMeasuredSilence(t *testing.T) {
 		want       int
 	}{
 		{string(probe.Silent), false, ExitOK},
-		{string(probe.ExpectedAway), false, ExitOK},
+		{string(probe.ExpectedAway), false, ExitRejected},
+		{string(probe.ExpectedAway), true, ExitRejected},
 		{string(probe.Up), false, ExitRejected},
 		{string(probe.Up), true, ExitRejected}, // the flag never turns UP into a failover
 		{string(probe.Stale), false, ExitRejected},
-		{string(probe.Stale), true, ExitOK},
+		{string(probe.Stale), true, ExitRejected},
 		{"", false, ExitRejected},
-		{"", true, ExitOK},
+		{"", true, ExitRejected},
 		{"MEASURING_NOW", false, ExitRejected},
+		{"MEASURING_NOW", true, ExitRejected},
 	}
 	for _, c := range cases {
 		name := c.verdict
@@ -318,6 +399,7 @@ func TestFailoverSignsOnlyOnAMeasuredSilence(t *testing.T) {
 			out := filepath.Join(dir, "roster.json")
 			fakePeers(t, f.dd, []localapi.PathInfo{{
 				Peer: "b", Mode: "NO_PATH_MEASURED", Verdict: c.verdict, Reason: "test verdict",
+				LastContact: ids.Format(time.Now().Add(-time.Hour)),
 			}})
 			args := append(failoverSignArgs(t, f, dir, doc, out),
 				"--failover", "--reason", "captain gone", "--captain-last-seen", "2026-12-04T10:11:12Z")
@@ -348,11 +430,46 @@ func TestFailoverSignsOnlyOnAMeasuredSilence(t *testing.T) {
 	}
 }
 
+func TestFailoverLastSeenCannotAuthorizeRecentContact(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name string
+		seen time.Time
+	}{
+		{"no flags", time.Time{}},
+		{"old", now.Add(-24 * time.Hour)},
+		{"recent", now.Add(-time.Minute)},
+		{"future", now.Add(time.Hour)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := failoverFixture(t)
+			fakePeers(t, f.dd, []localapi.PathInfo{{
+				Peer: "b", Verdict: string(probe.Silent), LastContact: ids.Format(now.Add(-20 * time.Minute)),
+			}})
+			dir := t.TempDir()
+			out := filepath.Join(dir, "roster.json")
+			args := append(failoverSignArgs(t, f, dir, unsignedDoc(t, f, nil), out),
+				"--failover", "--reason", "Captain silent")
+			if !tc.seen.IsZero() {
+				args = append(args, "--unverified-contact", "--captain-last-seen", tc.seen.Format(time.RFC3339))
+			}
+			var stdout, stderr bytes.Buffer
+			if code := Run(args, &stdout, &stderr); code != ExitRejected || !strings.Contains(stderr.String(), "30 minutes") {
+				t.Fatalf("want rejection for short silence, got exit %d, stderr %q", code, stderr.String())
+			}
+			if _, err := os.Stat(out); !os.IsNotExist(err) {
+				t.Fatalf("expected no signed roster, stat error %v", err)
+			}
+		})
+	}
+}
+
 // The unmeasured fact has to be inside the signed document: without the marker
 // an audit cannot tell a measured silence from an assertion over the store. A
 // reason that already carries the marker is not marked twice.
 func TestUnverifiedContactLeavesTheMarkerInTheSignedReason(t *testing.T) {
 	f := failoverFixture(t)
+	storeCaptainContact(t, f.dd, time.Now().Add(-time.Hour))
 	dir := t.TempDir()
 	doc := unsignedDoc(t, f, nil)
 	out := filepath.Join(dir, "roster.json")
@@ -391,6 +508,7 @@ func TestUnverifiedContactLeavesTheMarkerInTheSignedReason(t *testing.T) {
 	// A measured silence carries no marker, with or without the flag.
 	fakePeers(t, f.dd, []localapi.PathInfo{{
 		Peer: "b", Mode: "NO_PATH_MEASURED", Verdict: string(probe.Silent), Reason: "peer silent",
+		LastContact: ids.Format(time.Now().Add(-time.Hour)),
 	}})
 	if got := signReason(t, "captain gone"); strings.Contains(got, "unverified") {
 		t.Errorf("a measured SILENT verdict wrote the unverified marker into the reason: %q", got)
@@ -445,6 +563,7 @@ func TestAnEncryptedSignerKeyNeedsFailover(t *testing.T) {
 	// verifies under the key that file holds.
 	fakePeers(t, f.dd, []localapi.PathInfo{{
 		Peer: "b", Mode: "NO_PATH_MEASURED", Verdict: string(probe.Silent), Reason: "peer silent",
+		LastContact: ids.Format(time.Now().Add(-time.Hour)),
 	}})
 	stdout.Reset()
 	stderr.Reset()
