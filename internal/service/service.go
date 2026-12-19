@@ -753,12 +753,22 @@ func (p Plan) load(path string) error {
 	r := p.runner()
 	switch p.os() {
 	case "darwin":
+		domain := fmt.Sprintf("gui/%d", p.UID)
 		if p.System {
-			_, err := r.Run("launchctl", "bootstrap", "system", path)
-			return err
+			domain = "system"
 		}
-		_, err := r.Run("launchctl", "bootstrap", fmt.Sprintf("gui/%d", p.UID), path)
-		return err
+		if out, err := r.Run("launchctl", "bootstrap", domain, path); err != nil {
+			// Reinstalling an unchanged unit is idempotent: launchd rejects a
+			// second bootstrap of an already-loaded job with status 5. If the
+			// job is loaded, make sure it is running and let verifyRunning
+			// decide whether the running process is the one just installed.
+			if _, perr := r.Run("launchctl", "print", domain+"/"+DarwinLabel); perr == nil {
+				_, _ = r.Run("launchctl", "kickstart", domain+"/"+DarwinLabel)
+				return nil
+			}
+			return fmt.Errorf("launchctl bootstrap: %v: %s", err, strings.TrimSpace(out))
+		}
+		return nil
 	case "linux":
 		args := []string{}
 		if !p.System {

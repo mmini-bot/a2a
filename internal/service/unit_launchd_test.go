@@ -7,6 +7,7 @@
 package service
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -101,5 +102,38 @@ func TestLaunchDaemonDoesNotRestartARequestedStop(t *testing.T) {
 	}
 	if !strings.Contains(plist, "<key>PathState</key>") || !strings.Contains(plist, "<key>"+p.RunMarker()+"</key>") {
 		t.Fatalf("the LaunchDaemon does not watch the restart marker %s:\n%s", p.RunMarker(), plist)
+	}
+}
+
+// Reinstalling the same unit while launchd already holds the job is idempotent.
+// launchd answers a second bootstrap with exit status 5; the install must
+// recognise the loaded job, ensure it is running, and let verifyRunning check
+// that the process is the one just installed.
+func TestDarwinInstallIsIdempotentWhileLoaded(t *testing.T) {
+	p, r := planFor(t, "darwin", true)
+	if _, err := Install(p); err != nil {
+		t.Fatal(err)
+	}
+	r.reply = func(name string, args []string) (string, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case name == "launchctl" && strings.HasPrefix(joined, "bootstrap"):
+			return "", fmt.Errorf("exit status 5")
+		case name == "launchctl" && strings.HasPrefix(joined, "print"):
+			return fmt.Sprintf("program = %s\narguments = {\n	%s\n	daemon\n	--data-dir\n	%s\n}\npid = 4242\n",
+				p.Binary, p.Binary, p.DataDir), nil
+		case name == "launchctl" && strings.HasPrefix(joined, "kickstart"):
+			return "", nil
+		}
+		return "", nil
+	}
+	if _, err := Install(p); err != nil {
+		t.Fatalf("reinstall while loaded failed: %v", err)
+	}
+	if !r.called("launchctl print system/" + DarwinLabel) {
+		t.Errorf("reinstall did not check whether launchd already loaded the job; calls: %v", r.calls)
+	}
+	if !r.called("launchctl kickstart system/" + DarwinLabel) {
+		t.Errorf("reinstall did not start an already-loaded job; calls: %v", r.calls)
 	}
 }
