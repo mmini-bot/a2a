@@ -41,9 +41,9 @@ A2A has a working foundation for small, trusted deployments. The next priority i
 | Open-source governance | Apache-2.0 license, contribution guide, and security policy | Verify completeness, release provenance, and external contributor experience |
 | Scale | Existing transport and storage mechanisms | Establish measured capacity, resource limits, and recovery behavior |
 
-Optional relay, broadcast, cross-node scoped credentials, public gateway, and enhanced sleep/wake retry are **proposed workstreams**. Their inclusion in a proposal does not establish production readiness.
+Optional relay/hub, broadcast, cross-node scoped credentials, the public gateway, and sleep/wake retry were merged as **default-off, experimental capabilities**. Their presence in the tree does not establish production readiness; qualification requires the Stage 2 integration, abuse-resistance, and failure-isolation tests.
 
-The current specification explicitly excludes relays. Introducing store-and-forward delivery requires an approved extension that preserves the existing direct-delivery contract for deployments that leave it disabled.
+The optional relay contract is in [SPEC.md](SPEC.md) section 12. The default configuration remains no relay, and its guarantees apply only while relay is disabled.
 
 ## 3. Design principles
 
@@ -242,9 +242,9 @@ Deliver this independently of the relay.
 - Expired messages are handled according to the specification.
 - Repeated wake events do not create duplicate logical deliveries or unbounded background workers.
 
-### 2.2. Specify an optional relay extension
+### 2.2. Qualify the optional relay extension
 
-Before implementing relay delivery, approve a protocol extension covering:
+The relay extension is present in [SPEC.md](SPEC.md) section 12 and is default-off. Qualification must verify that it covers:
 
 - Explicit relay selection, trusted relay identities, and permitted routes.
 - Which message kinds and attachment types are eligible for relay delivery.
@@ -259,7 +259,7 @@ A relay stores and forwards opaque, recipient-encrypted messages. It must not re
 
 **Recommended first scope:** one explicitly configured relay, one forwarding hop, and encrypted inline messages. Defer relayed attachments and sensitive message kinds until their storage, expiry, and authorization semantics have separate tests.
 
-### 2.3. Deliver relay functionality in slices
+### 2.3. Qualify relay functionality in slices
 
 | Slice | Deliverable | Acceptance criteria |
 |---|---|---|
