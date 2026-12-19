@@ -139,7 +139,10 @@ cannot read it": you are the operator.
 Prebuilt binaries are attached to the
 [latest release](https://github.com/mmini-bot/a2a/releases/latest). Every asset has a
 `.sha256` checksum; `scripts/install.sh` verifies it. See the
-[Code signing policy](docs/code-signing.md) for signing status and roles.
+[Code signing policy](docs/code-signing.md) for signing status and roles, and
+[`docs/support.md`](docs/support.md) for supported Go versions, platforms, compatibility
+and release provenance. Third-party notices are in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## Code signing policy
 
