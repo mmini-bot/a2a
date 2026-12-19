@@ -12,6 +12,9 @@
   (#22).
 - Support, compatibility, dependency, release provenance and security advisory policy in
   `docs/support.md`, plus `THIRD_PARTY_NOTICES.md`.
+- Diagnostics and recovery reference mapping stable identifiers to safe operator actions
+  in `docs/diagnostics.md`.
+- Out-of-the-box release gate checklist and evidence in `docs/release-gate.md`.
 
 ### Changed
 

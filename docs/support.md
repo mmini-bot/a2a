@@ -71,6 +71,9 @@ release is part of release-candidate checks.
 
 ## Release builds, checksums and provenance
 
+The current out-of-the-box readiness checklist and evidence are tracked in
+[`release-gate.md`](release-gate.md).
+
 - A release is built by `.github/workflows/release.yml` from a tagged commit.
 - Release binaries embed the version and commit; every binary has a companion `.sha256`
   file, and `scripts/install.sh` refuses to install a binary whose checksum is missing

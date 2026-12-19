@@ -1,0 +1,78 @@
+# Out-of-the-box release gate
+
+This checklist is the public gate for describing a release as **out of the box** on the
+direct two-node deployment shape. It mirrors Stage 1.4 of [`ROADMAP.md`](ROADMAP.md) and
+the release gates in Section 12. A checked item needs a record, a test, or a dated
+verification note; an unchecked item is a known release blocker.
+
+Status below reflects `main` as of 2026-12-19 and is not a claim about the v0.2.0 tag.
+
+## Checklist
+
+- [ ] **Verified release artifacts exist for every advertised platform and
+  architecture.** Checksums are published for linux/darwin/windows amd64/arm64. Native
+  verification is still pending for macOS and Windows service lifecycles; see
+  [`support.md`](support.md#platforms-and-architectures).
+- [x] **Two clean machines can complete the published installation and trust
+  bootstrap.** Validated on two fresh Ubuntu 24.04 VMs with `main` (`a222384`):
+  release-style binary install, v2 init, dual-signed roster, install, agent tokens,
+  systemd services and doctor checks. Repeat from a tagged release candidate before
+  declaring a release out of the box.
+- [x] **A direct encrypted message, signed receipt and reply are demonstrated end to
+  end.** Validated on the two clean VMs: Agent A to Agent B reached `DONE` with
+  `accepted,processed,outcome`; Agent B returned a signed reply to `DONE`.
+- [ ] **Mixed-platform communication has been tested.** Pending native macOS and Windows
+  peer exercise.
+- [x] **A temporary outage and daemon restart preserve queued messages and recover
+  automatically.** Validated on the two VMs (stop Node B, queue, restart, observe
+  `ACCEPTED` with attempts 2) and by the Stage 0.2 lifecycle tests
+  (`test/acceptance/stage0_lifecycle_test.go`).
+- [x] **Repeated sends with an idempotency key behave as specified.** Covered by
+  `TestStage0Idempotency` and the VM run: same key/content returns the same message id;
+  same key with different content/recipient is refused without changing the original.
+- [x] **Invalid identity, roster, connectivity and storage conditions produce actionable
+  errors.** Stable identifiers and recovery steps are in
+  [`diagnostics.md`](diagnostics.md); `DATA_DIR_LOST`, roster refusal, `UNROUTABLE`,
+  `WAITING_PATH`, `DISK_LOW` and `BLOB_WAITING` paths are covered by unit/acceptance
+  tests or documented operator checks. Keep expanding automated coverage per release.
+- [x] **No relay, gateway, hosted service, private configuration or particular agent
+  framework is required.** The quickstart runs with relay/hub/gateway disabled and no
+  external infrastructure; only the binary and two reachable hosts are used.
+- [ ] **Upgrade, backup, restoration and removal instructions have been verified.**
+  Linux service install/uninstall and data-preserving removal were exercised on the test
+  VMs; a release-candidate upgrade and full backup/restore exercise remain before this
+  box is checked for the release.
+- [x] **Security defaults and local plaintext storage limitations are clearly
+  disclosed.** README security posture, `docs/threat-model.md`, `docs/support.md` and
+  `SECURITY.md` state the wire encryption, local plaintext at rest, loopback local API
+  and disabled relay/gateway defaults.
+- [ ] **An independent reviewer has completed the quickstart from the release
+  artifacts.** Pending a reviewer who is not the maintainer/agent author, using the
+  tagged release assets on clean systems.
+- [ ] **All mandatory release gates in Section 12 pass.** Required CI checks are green on
+  `main`; the release-candidate workflow must still run the complete gate on the tagged
+  commit and record the result.
+
+## Evidence and repeatable checks
+
+- CI on `main`: build-and-test, acceptance, fuzz, windows-attach, english-only,
+  govulncheck, responder.
+- Stage 0.2 lifecycle suite:
+  `go test ./test/acceptance -run Stage0 -count=1 -v`.
+- Canonical walkthrough: [`quickstart.md`](quickstart.md).
+- Failure handling: [`diagnostics.md`](diagnostics.md) and
+  [`operations.md`](operations.md).
+- Full release-candidate gate: Section 12.3 of [`ROADMAP.md`](ROADMAP.md).
+
+## Release-candidate procedure
+
+1. Cut a candidate tag from a green `main` commit and let the release workflow build
+   and checksum all advertised targets.
+2. On two clean Linux hosts, follow [`quickstart.md`](quickstart.md) using the release
+   artifacts and the published checksum verification, not a source checkout.
+3. Repeat the mixed-platform check when macOS and Windows candidates are available and
+   record native service lifecycle results.
+4. Exercise offline queue recovery, idempotency, invalid roster/identity refusal, backup
+   and restore, upgrade and uninstall on the candidate artifacts.
+5. Record the results and any known limitations in the release notes before removing the
+   remaining checkboxes.
