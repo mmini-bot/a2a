@@ -705,6 +705,14 @@ func runStatus(args []string, stdout, stderr io.Writer) error {
 			fmt.Fprintf(stdout, "WAITING %s to %s: %s\n", s.MsgID, s.Peer, why)
 		}
 	}
+	for _, s := range res {
+		if s.HubCustody {
+			fmt.Fprintf(stdout, "HUB    %s to %s: custody at %s\n", s.MsgID, s.Peer, s.HubDepositedAt)
+		}
+		if s.HubNext != "" {
+			fmt.Fprintf(stdout, "RETRY  %s to %s: next hub deposit %s\n", s.MsgID, s.Peer, s.HubNext)
+		}
+	}
 	// File messages whose blob is not moving, in either direction.
 	for _, s := range res {
 		if s.BlobWait != "" {

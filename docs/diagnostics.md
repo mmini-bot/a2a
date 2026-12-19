@@ -60,8 +60,11 @@ Exit codes are stable: `0` ok, `1` check failed or unhealthy, `2` usage, `3` unr
 ### Configured peer temporarily unreachable
 
 - **Stable identifiers:** outbox state `WAITING_PATH`; `status --json` carries
-  `deadline` and the last dial error; `peers` shows `I_DIAL`/`SILENT` or `DUPLEX`;
-  after the deadline the sender records `FAILED_UNDELIVERED` (no false receipts).
+  `deadline` and the last dial error, plus `hub_custody`, `hub_deposited_at` and
+  `hub_next` when the optional relay is configured; `status` prints `HUB`/`RETRY`
+  lines for custody and the next hub deposit attempt; `peers` shows
+  `I_DIAL`/`SILENT` or `DUPLEX`; after the deadline the sender records
+  `FAILED_UNDELIVERED` (no false receipts).
 - **What it means:** the peer is configured but not currently reachable; the message is
   durably queued on the sender.
 - **Safe action:** check firewall and the peer's service; watch `attempts` and `deadline`.

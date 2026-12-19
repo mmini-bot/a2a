@@ -449,6 +449,12 @@ type Status struct {
 	// left this node, with the seconds since it was accepted.
 	BlobWait     string `json:"blob_wait,omitempty"`
 	BlobWaitAgeS int64  `json:"blob_wait_age_s,omitempty"`
+	// HubCustody is true when this row has been deposited at the optional
+	// relay hub. HubDepositedAt names when custody was confirmed; HubNext is
+	// the earliest next deposit attempt after a failed or refused deposit.
+	HubCustody     bool   `json:"hub_custody,omitempty"`
+	HubDepositedAt string `json:"hub_deposited_at,omitempty"`
+	HubNext        string `json:"hub_next,omitempty"`
 }
 
 // Client talks to the local daemon.
