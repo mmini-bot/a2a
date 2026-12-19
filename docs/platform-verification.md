@@ -76,11 +76,17 @@ job), then `sudo a2a daemon --data-dir /var/lib/a2a`.
 
 ## Windows (Service Control Manager)
 
-Status: not yet verified on a real Windows host. CI builds the target and the fake-SCM
-unit tests cover the service contract; the Windows host used by other agents was not
-modified.
+Status: verified on a GitHub-hosted Windows runner (`windows-latest`, amd64) on
+2026-12-19 by the `service-lifecycle` workflow. That job builds `a2a.exe`, creates a
+one-node v2 roster, runs `service install --system` twice (idempotent for the same data
+directory), verifies `Get-Service a2a` is Running and `service status` shows the pid and
+process, runs `doctor --json` with zero failures, restarts with `Restart-Service` and
+verifies config/marker/key/roster hashes, then uninstalls and verifies `keys/`, `roster/`
+and `state/` remain. Still to verify on real Windows hardware: a full reboot, crash
+recovery actions, ACL/firewall diagnostics on a real network, and the Windows arm64
+target; the Windows host used by other agents was not modified.
 
-Verify from an elevated PowerShell on a clean Windows host:
+Manual clean-Windows procedure:
 
 ```powershell
 a2a.exe service install --system --data-dir C:\a2a\data

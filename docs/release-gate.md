@@ -73,7 +73,8 @@ Status below reflects `main` as of 2026-12-19 and is not a claim about the v0.2.
   reached `ACCEPTED` then `DONE` on 2026-12-19.
 - Native service lifecycle runbook and platform status:
   [`platform-verification.md`](platform-verification.md). macOS runner job:
-  `.github/workflows/service-lifecycle.yml` (green run `50478513794` on 2026-12-19).
+  `.github/workflows/service-lifecycle.yml` (macOS and Windows jobs green on 2026-12-19;
+  latest run `50478962862`).
 - Canonical walkthrough: [`quickstart.md`](quickstart.md).
 - Failure handling: [`diagnostics.md`](diagnostics.md) and
   [`operations.md`](operations.md).

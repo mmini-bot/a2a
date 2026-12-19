@@ -26,11 +26,13 @@
 ### Fixed
 
 - macOS `service install` is idempotent when launchd already holds the job, and waits
-  briefly for launchd's transient xpcproxy helper before verifying the running process
-  (caught by the new macOS service-lifecycle workflow).
+  briefly for launchd's transient xpcproxy helper before verifying the running process.
+- Windows `service install` updates an existing service for the same data directory
+  instead of refusing it, restoring automatic start and rewriting its command line,
+  description and recovery actions.
 - Added `.github/workflows/service-lifecycle.yml` exercising install, idempotent
   reinstall, status, doctor, restart hash preservation and data-preserving uninstall on
-  a GitHub-hosted macOS runner.
+  GitHub-hosted macOS and Windows runners (both jobs green on 2026-12-19).
 
 ### Security
 
@@ -71,11 +73,13 @@
 ### Fixed
 
 - macOS `service install` is idempotent when launchd already holds the job, and waits
-  briefly for launchd's transient xpcproxy helper before verifying the running process
-  (caught by the new macOS service-lifecycle workflow).
+  briefly for launchd's transient xpcproxy helper before verifying the running process.
+- Windows `service install` updates an existing service for the same data directory
+  instead of refusing it, restoring automatic start and rewriting its command line,
+  description and recovery actions.
 - Added `.github/workflows/service-lifecycle.yml` exercising install, idempotent
   reinstall, status, doctor, restart hash preservation and data-preserving uninstall on
-  a GitHub-hosted macOS runner.
+  GitHub-hosted macOS and Windows runners (both jobs green on 2026-12-19).
 
 ### Security
 
