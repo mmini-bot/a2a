@@ -123,6 +123,53 @@ func (winSCM) Install(spec ServiceSpec) error {
 	return nil
 }
 
+// Update changes an existing service in place when install is repeated for
+// the same data directory: image path, display name, description and recovery
+// actions are rewritten and the start type returns to automatic (a service
+// disabled after a configuration refusal becomes enabled by a fresh install).
+func (winSCM) Update(spec ServiceSpec) error {
+	m, err := openSCM(windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseServiceHandle(m)
+	h, err := openService(m, spec.Name, windows.SERVICE_CHANGE_CONFIG|windows.SERVICE_START|windows.SERVICE_QUERY_STATUS)
+	if err != nil {
+		return err
+	}
+	const noChange = 0xffffffff
+	if err := windows.ChangeServiceConfig(h, noChange, windows.SERVICE_AUTO_START, windows.SERVICE_ERROR_NORMAL,
+		windows.StringToUTF16Ptr(spec.ImagePath), nil, nil, nil, nil, nil, windows.StringToUTF16Ptr(spec.DisplayName)); err != nil {
+		windows.CloseServiceHandle(h)
+		return fmt.Errorf("update service %s: %w", spec.Name, err)
+	}
+	if spec.Description != "" {
+		if err := setDescription(h, spec.Description); err != nil {
+			windows.CloseServiceHandle(h)
+			return fmt.Errorf("set the description for service %s: %w", spec.Name, err)
+		}
+	}
+	s := &mgr.Service{Name: spec.Name, Handle: h}
+	actions := make([]mgr.RecoveryAction, 0, spec.FailureCount)
+	for i := 0; i < spec.FailureCount; i++ {
+		actions = append(actions, mgr.RecoveryAction{Type: mgr.ServiceRestart, Delay: spec.FailureRestartDelay})
+	}
+	if len(actions) > 0 {
+		if err := s.SetRecoveryActions(actions, uint32(spec.FailureResetPeriod/time.Second)); err != nil {
+			windows.CloseServiceHandle(h)
+			return fmt.Errorf("set the recovery actions for service %s: %w", spec.Name, err)
+		}
+	}
+	if err := s.SetRecoveryActionsOnNonCrashFailures(false); err != nil {
+		windows.CloseServiceHandle(h)
+		return fmt.Errorf("set the non-crash recovery flag for service %s: %w", spec.Name, err)
+	}
+	if err := s.Close(); err != nil {
+		return fmt.Errorf("close service %s after updating it: %w", spec.Name, err)
+	}
+	return nil
+}
+
 func setDescription(h windows.Handle, desc string) error {
 	d := windows.SERVICE_DESCRIPTION{Description: windows.StringToUTF16Ptr(desc)}
 	return windows.ChangeServiceConfig2(h, windows.SERVICE_CONFIG_DESCRIPTION, (*byte)(unsafe.Pointer(&d)))

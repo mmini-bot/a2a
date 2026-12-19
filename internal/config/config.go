@@ -234,6 +234,11 @@ func CheckLocal(dataDir string, c *Config) error {
 		return fmt.Errorf("%w: %v", ErrDataDirLost, err)
 	}
 	if vol != c.Volume {
+		// Older macOS builds recorded st_dev, which APFS can renumber across a
+		// reboot. Keep those existing nodes working; new nodes record uuid:.
+		if runtime.GOOS == "darwin" && strings.HasPrefix(c.Volume, "dev:") && strings.HasPrefix(vol, "uuid:") {
+			return nil
+		}
 		return fmt.Errorf("%w: volume changed (%s, was %s)", ErrDataDirLost, vol, c.Volume)
 	}
 	return nil

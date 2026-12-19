@@ -474,7 +474,7 @@ func Install(p Plan) (Result, error) {
 		if err := p.load(path); err != nil {
 			return res, fmt.Errorf("the unit is installed at %s but could not be loaded: %w", path, err)
 		}
-		if err := p.verifyRunning(path); err != nil {
+		if err := p.verifyRunningStable(path); err != nil {
 			return res, err
 		}
 		res.Loaded = true
@@ -508,7 +508,7 @@ func Install(p Plan) (Result, error) {
 	// what is actually running - which unit file, which argv, which PID - and
 	// refuse to call an install successful when it is not the configuration
 	// that was asked for (batch twenty-two, item 6).
-	if err := p.verifyRunning(path); err != nil {
+	if err := p.verifyRunningStable(path); err != nil {
 		return res, err
 	}
 	res.Loaded = true
@@ -600,6 +600,24 @@ func (p Plan) verifyRunning(path string) error {
 		return p.verifyProcess(pid)
 	}
 	return nil
+}
+
+// verifyRunningStable retries the macOS post-load check briefly. launchd can
+// report the short-lived xpcproxy helper as the job's pid while it is still
+// starting the daemon; a persistent mismatch still fails.
+func (p Plan) verifyRunningStable(path string) error {
+	err := p.verifyRunning(path)
+	if err == nil || p.os() != "darwin" {
+		return err
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(150 * time.Millisecond)
+		if err = p.verifyRunning(path); err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 // verifyProcess confirms that the PID a supervisor named is the process this
@@ -753,12 +771,22 @@ func (p Plan) load(path string) error {
 	r := p.runner()
 	switch p.os() {
 	case "darwin":
+		domain := fmt.Sprintf("gui/%d", p.UID)
 		if p.System {
-			_, err := r.Run("launchctl", "bootstrap", "system", path)
-			return err
+			domain = "system"
 		}
-		_, err := r.Run("launchctl", "bootstrap", fmt.Sprintf("gui/%d", p.UID), path)
-		return err
+		if out, err := r.Run("launchctl", "bootstrap", domain, path); err != nil {
+			// Reinstalling an unchanged unit is idempotent: launchd rejects a
+			// second bootstrap of an already-loaded job with status 5. If the
+			// job is loaded, make sure it is running and let verifyRunning
+			// decide whether the running process is the one just installed.
+			if _, perr := r.Run("launchctl", "print", domain+"/"+DarwinLabel); perr == nil {
+				_, _ = r.Run("launchctl", "kickstart", domain+"/"+DarwinLabel)
+				return nil
+			}
+			return fmt.Errorf("launchctl bootstrap: %v: %s", err, strings.TrimSpace(out))
+		}
+		return nil
 	case "linux":
 		args := []string{}
 		if !p.System {

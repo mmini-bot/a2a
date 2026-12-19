@@ -45,11 +45,21 @@ Foreground troubleshooting: `sudo systemctl stop a2a; sudo a2a daemon --data-dir
 
 ## macOS (launchd)
 
-Status: not yet verified on a clean native host. CI builds the target and unit-rendering
-tests cover the plist contract; the production host's existing LaunchDaemon was not
-touched.
+Status: verified on a GitHub-hosted macOS runner (`macos-latest`) and on a real Apple
+Silicon Mac (macOS 27) on 2026-12-19. The hardware run installed a test LaunchDaemon,
+rebooted the Mac, confirmed launchd started the daemon at boot, verified
+config/marker/key/roster hashes and `doctor --json` zero failures, tested idempotent
+reinstall, then uninstalled and confirmed `keys/`, `roster/` and `state/` remained. The
+production LaunchDaemon and data directory were restored and verified after the test.
 
-Verify on a clean Mac as an administrator:
+That hardware run found a real macOS bug: APFS `st_dev` can be renumbered across a
+reboot, so configs recording `dev:...` failed with `DATA_DIR_LOST` after reboot. The fix
+identifies the mounted volume by its `diskutil` volume UUID (`uuid:...`) and keeps legacy
+`dev:` configs working on macOS. A repeat reboot verified the fix. Still not covered by
+this run: long-run Local Network permission behavior beyond the restored production
+service's peer contact.
+
+Manual clean-Mac procedure (for the remaining hardware checks):
 
 ```sh
 sudo a2a service install --system --data-dir /var/lib/a2a
@@ -71,11 +81,18 @@ job), then `sudo a2a daemon --data-dir /var/lib/a2a`.
 
 ## Windows (Service Control Manager)
 
-Status: not yet verified on a real Windows host. CI builds the target and the fake-SCM
-unit tests cover the service contract; the Windows host used by other agents was not
-modified.
+Status: verified on a GitHub-hosted Windows runner (`windows-latest`, amd64) and on a
+real Windows 11 host (amd64) on 2026-12-19. The hardware run backed up the production
+service definition, installed a test service for a separate data directory, ran
+idempotent reinstall, `Get-Service a2a`, `doctor --json` zero failures, rebooted the
+host and confirmed the test service started at boot with unchanged
+config/marker/key/roster hashes, then uninstalled and verified data preservation. The
+production service was restored and verified after a second reboot.
 
-Verify from an elevated PowerShell on a clean Windows host:
+Still not covered by this run: crash recovery actions and ACL/firewall diagnostics on a
+real network, and the Windows arm64 target.
+
+Manual clean-Windows procedure:
 
 ```powershell
 a2a.exe service install --system --data-dir C:\a2a\data
