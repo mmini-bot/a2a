@@ -8,10 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/localapi"
 	"github.com/mmini-bot/a2a/internal/store"
 )
@@ -170,5 +172,55 @@ func TestRelayRetireSurvivesRestart(t *testing.T) {
 	// Drain is refused too: the mailbox is gone for good.
 	if _, err := h.apiRelayDrain(relayOpRequest(http.MethodPost, "/local/v1/relay/drain", `{"drain":false}`)); err == nil {
 		t.Fatal("drain was accepted on a retired hub after restart")
+	}
+}
+
+func TestRelayDrainRetirePersistSerializes(t *testing.T) {
+	_, _, h := relayPeers(t, false)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	h.relayControlWrite = func(path string, st relayControlState) error {
+		block := false
+		once.Do(func() { block = true })
+		if block {
+			close(started)
+			<-release
+		}
+		_, err := fsutil.WriteJSONAtomic(path, st, 0o600)
+		return err
+	}
+	drainDone := make(chan error, 1)
+	go func() {
+		_, err := h.apiRelayDrain(relayOpRequest(http.MethodPost, "/local/v1/relay/drain", `{"drain":true}`))
+		drainDone <- err
+	}()
+	<-started
+	retireDone := make(chan error, 1)
+	go func() {
+		_, err := h.apiRelayRetire(relayOpRequest(http.MethodPost, "/local/v1/relay/retire", `{}`))
+		retireDone <- err
+	}()
+	select {
+	case err := <-retireDone:
+		t.Fatalf("retire finished while a drain persist was in flight: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	if err := <-drainDone; err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	if err := <-retireDone; err != nil {
+		t.Fatalf("retire: %v", err)
+	}
+	st, err := loadRelayControl(h.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Drain || !st.Retired {
+		t.Fatalf("persisted control state was overwritten: %+v", st)
+	}
+	if !h.hubDraining() || !h.hubIsRetired() {
+		t.Fatalf("memory control state: draining=%v retired=%v", h.hubDraining(), h.hubIsRetired())
 	}
 }

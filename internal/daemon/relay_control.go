@@ -44,11 +44,16 @@ func loadRelayControl(dataDir string) (relayControlState, error) {
 // persistRelayControl writes the current control state durably. The caller
 // rolls its in-memory change back when this fails, so memory and disk never
 // disagree about a change that was reported to the operator.
+// Callers hold relayCtlMu from the in-memory change through this write.
 func (n *Node) persistRelayControl() error {
 	n.mu.Lock()
 	st := relayControlState{Drain: n.hubDrain, Retired: n.hubRetired}
 	n.mu.Unlock()
-	_, err := fsutil.WriteJSONAtomic(relayControlPath(n.dataDir), st, 0o600)
+	path := relayControlPath(n.dataDir)
+	if n.relayControlWrite != nil {
+		return n.relayControlWrite(path, st)
+	}
+	_, err := fsutil.WriteJSONAtomic(path, st, 0o600)
 	return err
 }
 
@@ -134,6 +139,8 @@ func (n *Node) apiRelayDrain(r *http.Request) (any, error) {
 	if req.Drain != nil {
 		drain = *req.Drain
 	}
+	n.relayCtlMu.Lock()
+	defer n.relayCtlMu.Unlock()
 	n.mu.Lock()
 	if n.hubRetired {
 		n.mu.Unlock()
@@ -163,6 +170,8 @@ func (n *Node) apiRelayRetire(r *http.Request) (any, error) {
 	if !n.isHub() {
 		return nil, apiErr(localapi.CodeBadRequest, "the relay hub role is not enabled on this node")
 	}
+	n.relayCtlMu.Lock()
+	defer n.relayCtlMu.Unlock()
 	n.mu.Lock()
 	draining, retired := n.hubDrain, n.hubRetired
 	n.mu.Unlock()

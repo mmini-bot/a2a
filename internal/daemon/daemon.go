@@ -164,6 +164,12 @@ type Node struct {
 	// persisted in state/relay-control.json, so a restart re-applies them.
 	hubDrain   bool
 	hubRetired bool
+	// relayCtlMu serializes operator control changes and their durable write,
+	// so an older snapshot cannot overwrite a newer drain/retire state on disk.
+	relayCtlMu sync.Mutex
+	// relayControlWrite is a test seam for the control-state writer; nil uses
+	// fsutil.WriteJSONAtomic.
+	relayControlWrite func(path string, st relayControlState) error
 	// creds holds scoped credentials this node issued for other nodes' agents.
 	// It is separate from the vault grant store.
 	creds *credential.Store
