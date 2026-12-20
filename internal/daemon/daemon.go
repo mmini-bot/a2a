@@ -189,6 +189,9 @@ type peer struct {
 	lastRefused                                     time.Time // an endpoint answered but its service said no
 	lastErr                                         string
 	lastErrKind                                     string // kindUnreachable or kindRefused (endpoints.go)
+	denied                                          bool   // auth/config denial; wait for a roster change
+	deniedSeq                                       uint64 // roster seq when the denial was recorded
+	deniedReason                                    string
 	eps                                             map[string]*endpointState
 	evKey                                           string // endpoint set the dial evidence belongs to
 	evKeySet                                        bool
@@ -671,6 +674,15 @@ func (n *Node) ensurePeers() {
 	}
 }
 
+// peerDenied reports whether p is paused on an authentication/trust denial for
+// the current roster. A new roster seq makes the denial stale so the next
+// probe or sync can resume the peer.
+func (n *Node) peerDenied(p *peer) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return p.denied && n.rs.Seq() == p.deniedSeq
+}
+
 func (n *Node) peer(id string) (*peer, bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -869,6 +881,17 @@ func (n *Node) syncFailed(p *peer, err error, floor time.Duration) {
 			n.updateModeLocked(p, now)
 		}
 	}
+	var denied *deniedError
+	if errors.As(err, &denied) {
+		// Authentication or trust denial is not a transient network fault.
+		// Stop dialing until a roster change or restart supplies new trust
+		// material; waking from sleep must not turn this into a retry loop.
+		p.denied = true
+		p.deniedSeq = n.rs.Seq()
+		p.deniedReason = err.Error()
+		n.log.Warn("peer denied this node's requests; pausing retries until the roster changes", "peer", p.id,
+			"reason", err.Error(), "roster_seq", p.deniedSeq)
+	}
 	// Per-retry detail at INFO; the one WARN per failure streak comes from
 	// exchangeFailed (exchangelog.go).
 	n.log.Info("sync failed", "peer", p.id, "err", err.Error(), "failures", p.failures, "retry_in", d.Round(time.Millisecond).String())
@@ -879,6 +902,7 @@ func (n *Node) syncSucceeded(p *peer, peerSeq uint64) {
 	defer n.mu.Unlock()
 	now := time.Now()
 	p.failures, p.notBefore = 0, time.Time{}
+	p.denied, p.deniedReason = false, ""
 	p.lastSync, p.lastDialOK, p.firstContactDone, p.firstSyncDone, p.lastErr, p.lastErrKind = now, now, true, true, "", ""
 	p.peerRosterSeq = peerSeq
 	n.updateModeLocked(p, now)
@@ -909,6 +933,22 @@ func (n *Node) dueCount(id string, now time.Time) int {
 // syncDue decides whether the initiator side should dial p now (SPEC 4).
 func (n *Node) syncDue(p *peer, now time.Time) bool {
 	n.mu.Lock()
+	seq := n.rs.Seq()
+	if p.denied {
+		if seq == p.deniedSeq {
+			n.mu.Unlock()
+			return false
+		}
+		// A new roster may carry the trust or address correction that made the
+		// denial permanent; resume the peer from a clean backoff.
+		p.denied, p.deniedReason = false, ""
+		p.notBefore, p.failures = time.Time{}, 0
+		for _, ep := range p.eps {
+			if ep != nil {
+				ep.notBefore = time.Time{}
+			}
+		}
+	}
 	mode := n.updateModeLocked(p, now)
 	nb, last, acks := p.notBefore, p.lastSync, len(p.pendingAcks)
 	n.mu.Unlock()
@@ -954,7 +994,7 @@ func (n *Node) probeLoop(ctx context.Context, p *peer) {
 	t := time.NewTicker(probe.IntervalSec * time.Second)
 	defer t.Stop()
 	for {
-		if rn, ok := n.rosterNode(p.id); ok && len(rn.Listen) > 0 {
+		if rn, ok := n.rosterNode(p.id); ok && len(rn.Listen) > 0 && !n.peerDenied(p) {
 			n.probeOnce(ctx, p)
 		}
 		select {

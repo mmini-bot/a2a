@@ -83,9 +83,18 @@ Exit codes are stable: `0` ok, `1` check failed or unhealthy, `2` usage, `3` unr
 - **What it means:** distinguish invalid credentials (unknown/expired bearer) from
   insufficient scope (bearer names a different agent/human/operator) and revoked
   authority (credential/grant revoked).
+- **Peer transport denial:** a peer answering HTTP `401`/`403` or a response whose
+  signature cannot be verified is treated as an authentication/trust denial, not a
+  transient network fault. The sender marks that peer refused and pauses sync and probe
+  retries; logs report `peer denied this node's requests; pausing retries until the
+  roster changes`. Installing a newer roster clears the pause and retries once from a
+  clean backoff; a daemon restart also clears it. A timeout or other transport error
+  keeps normal exponential backoff.
 - **Safe action:** run `a2a whoami --token-file FILE` and check the roster grants the
   principal. Remint a token only for a principal the installed roster names. Do not reuse
-  another agent's token; rotate credentials via the documented commands.
+  another agent's token; rotate credentials via the documented commands. For a peer
+  transport denial, compare pinned keys and roster sequence on both nodes and install the
+  corrected signed roster; do not delete state or lower TLS checks to force a retry.
 
 ### Storage pressure or failed persistence
 

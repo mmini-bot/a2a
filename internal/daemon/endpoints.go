@@ -85,6 +85,9 @@ func errorKind(err error) string {
 	if _, ok := err.(*serviceError); ok {
 		return kindRefused
 	}
+	if _, ok := err.(*deniedError); ok {
+		return kindRefused
+	}
 	return kindUnreachable
 }
 
