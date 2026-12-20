@@ -588,12 +588,20 @@ an operator removes it after confirming no sender still expects custody.
 
 `send` with `broadcast` true, or `to` equal to `*`, queues one ordinary
 signed and encrypted envelope per other roster node. Recipients do not
-forward it. A roster of more than 64 other nodes is refused and nothing is
-queued. Receipts and `access.*` kinds cannot be broadcast. A broadcast
-cannot set `in_reply_to`. A peer that is unroutable, or that fails
+forward it. The initial cap is **64 destination nodes**, not 64 agents:
+duplicate roster ids are removed first, the sender is excluded, and a roster
+with more than 64 other nodes is refused before any delivery is created. A
+node that hosts several agents is still one destination and receives one
+copy; supporting hundreds of agents does not imply that one broadcast can
+address every agent. The refusal returns the resolved node count, the
+configured limit, and corrective guidance. A successful broadcast returns an
+aggregate `operation_id`, the resolved count and limit, and per-recipient and
+skipped outcomes. Receipts and `access.*` kinds cannot be broadcast. A
+broadcast cannot set `in_reply_to`. A peer that is unroutable, or that fails
 `--require-path`, is skipped and named. The sender's bearer is the sender
-of every copy. The loop guard is unchanged: a broadcast is not a reply, and
-the daemon does not fan a received message out again.
+of every copy, and normal authorization, idempotency, quota, and deadline
+rules apply to each copy. The loop guard is unchanged: a broadcast is not a
+reply, and the daemon does not fan a received message out again.
 
 ## 14. Public A2A gateway
 

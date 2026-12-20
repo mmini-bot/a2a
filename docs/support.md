@@ -108,6 +108,10 @@ start with `DATA_DIR_LOST` rather than silently creating a new identity.
 - Relay, hub custody, broadcast, scoped external credentials and the public gateway are
   optional and disabled by default; qualification and abuse testing continue in Stage 2
   and later.
+- Broadcast is capped at 64 destination **nodes** (not 64 agents). A broadcast resolves
+  and deduplicates the roster first, excludes the sender, and refuses an over-cap roster
+  before queueing anything. Supporting hundreds of agents does not mean one broadcast
+  can address every agent; use separate sends or smaller recipient sets. See SPEC 13.
 - Native macOS and Windows service lifecycle verification is still in progress; see the
   platform table above.
 - A2A stores received payloads in plaintext in the node's data directory; volume-level

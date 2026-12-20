@@ -52,6 +52,9 @@ func TestBroadcastQueuesOneSignedEnvelopePerPeer(t *testing.T) {
 	if len(resp.Recipients) != 1 || resp.Recipients[0].Peer != "b" || resp.Recipients[0].MsgID == "" {
 		t.Fatalf("broadcast response %+v", resp)
 	}
+	if resp.OperationID == "" || resp.Resolved != 1 || resp.Limit != maxBroadcastRecipients {
+		t.Fatalf("broadcast metadata %+v", resp)
+	}
 	rows := pr.a.st.ListOut(func(o *store.OutRecord) bool { return !o.IsReceipt })
 	if len(rows) != 1 || rows[0].Peer != "b" || len(rows[0].Envelope) == 0 {
 		t.Fatalf("outbox %+v", rows)

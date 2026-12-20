@@ -2,9 +2,11 @@ package daemon
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/localapi"
 )
 
@@ -34,7 +36,7 @@ func broadcastPeerIDs(ids []string, self string) ([]string, error) {
 		return nil, errBroadcastNone
 	}
 	if len(out) > maxBroadcastRecipients {
-		return nil, errBroadcastWide
+		return out, errBroadcastWide
 	}
 	return out, nil
 }
@@ -53,8 +55,13 @@ func (n *Node) broadcastTargets() ([]string, error) {
 	}
 	out, err := broadcastPeerIDs(ids, n.cfg.NodeID)
 	if errors.Is(err, errBroadcastWide) {
-		return nil, apiErr(localapi.CodeBroadcastTooWide,
-			"a broadcast is limited to %d peers; this roster has more, and nothing was queued", maxBroadcastRecipients)
+		return nil, &localapi.Error{
+			Code:     localapi.CodeBroadcastTooWide,
+			Message:  fmt.Sprintf("broadcast resolved %d destination nodes, above the configured limit of %d; nothing was queued", len(out), maxBroadcastRecipients),
+			Resolved: len(out),
+			Limit:    maxBroadcastRecipients,
+			Guidance: "reduce the roster or send separate messages to a subset; the cap counts destination nodes, not agents",
+		}
 	}
 	if err != nil {
 		return nil, apiErr(localapi.CodeBroadcastNone, "the roster has no other node to broadcast to")
@@ -85,7 +92,11 @@ func (n *Node) apiBroadcast(r *http.Request, req localapi.SendRequest) (any, err
 	if err != nil {
 		return nil, err
 	}
-	resp := &localapi.SendResponse{}
+	resp := &localapi.SendResponse{
+		OperationID: ids.UUIDv7(),
+		Resolved:    len(peers),
+		Limit:       maxBroadcastRecipients,
+	}
 	for _, peer := range peers {
 		one := req
 		one.Broadcast = false

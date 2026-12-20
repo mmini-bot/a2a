@@ -59,6 +59,11 @@ type Error struct {
 	// MsgID is set when a local send reused an idempotency key for a different
 	// body: the original message is named, and it was not overwritten.
 	MsgID string `json:"msg_id,omitempty"`
+	// Resolved and Limit are set on BROADCAST_TOO_WIDE: the number of
+	// destination nodes resolved after deduplication, and the configured cap.
+	Resolved int    `json:"resolved,omitempty"`
+	Limit    int    `json:"limit,omitempty"`
+	Guidance string `json:"guidance,omitempty"`
 }
 
 func (e *Error) Error() string { return e.Code + ": " + e.Message }
@@ -309,14 +314,19 @@ type BroadcastSkip struct {
 }
 
 // SendResponse is the answer to send. Recipients and Skipped are set on a
-// broadcast and omitted on a single send.
+// broadcast and omitted on a single send. OperationID is one id for a
+// broadcast fan-out; Resolved and Limit report the deduplicated destination
+// node count and the configured broadcast cap.
 type SendResponse struct {
-	MsgID      string               `json:"msg_id,omitempty"`
-	State      string               `json:"state,omitempty"`
-	Deadline   string               `json:"deadline,omitempty"`
-	Path       PathInfo             `json:"path,omitempty"`
-	Recipients []BroadcastRecipient `json:"recipients,omitempty"`
-	Skipped    []BroadcastSkip      `json:"skipped,omitempty"`
+	OperationID string               `json:"operation_id,omitempty"`
+	Resolved    int                  `json:"resolved,omitempty"`
+	Limit       int                  `json:"limit,omitempty"`
+	MsgID       string               `json:"msg_id,omitempty"`
+	State       string               `json:"state,omitempty"`
+	Deadline    string               `json:"deadline,omitempty"`
+	Path        PathInfo             `json:"path,omitempty"`
+	Recipients  []BroadcastRecipient `json:"recipients,omitempty"`
+	Skipped     []BroadcastSkip      `json:"skipped,omitempty"`
 }
 
 // Message is one inbox item for agents.
