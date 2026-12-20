@@ -4,6 +4,12 @@
 
 ### Added
 
+- Operator-only blob GC: `a2a blob gc [--apply]` / `POST /local/v1/blob/gc`
+  reports unreferenced verified blobs older than 24 h and deletes them only
+  with `apply`; no automatic blob deletion. Stale blob partials/temp files are
+  swept at startup and during cleanup (partial owner gone/terminal or past
+  deadline + 24 h; temp older than 1 h, all at startup).
+
 - `log/audit.log` now rotates at 100 MiB or 30 days (whichever comes first)
   into compressed archives, keeping at most 10 archives. Audit verify/trace
   read archives plus the current log; `outbox_purged` events are recorded and

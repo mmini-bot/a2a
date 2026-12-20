@@ -12,10 +12,14 @@ func (n *Node) apiCleanup(r *http.Request) (any, error) {
 	if err := operatorOnly(r, "cleanup"); err != nil {
 		return nil, err
 	}
-	res := n.st.Purge(wallClock(time.Now()))
+	now := wallClock(time.Now())
+	res := n.st.Purge(now)
+	partials, tmps := n.cleanupStaleBlobs(now, false)
 	return map[string]any{
-		"inbox_removed":  res.Inbox,
-		"outbox_removed": res.Outbox,
-		"idem_removed":   res.Idem,
+		"inbox_removed":         res.Inbox,
+		"outbox_removed":        res.Outbox,
+		"idem_removed":          res.Idem,
+		"blob_partials_removed": partials,
+		"blob_tmp_removed":      tmps,
 	}, nil
 }

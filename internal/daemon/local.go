@@ -66,6 +66,7 @@ func (n *Node) bindLocalAPI() (net.Listener, *http.Server, error) {
 	mux.HandleFunc("GET /local/v1/reach/{peer}", n.local(n.apiReach))
 	mux.HandleFunc("GET /local/v1/health", n.local(n.apiHealth))
 	mux.HandleFunc("POST /local/v1/cleanup", n.local(n.apiCleanup))
+	mux.HandleFunc("POST /local/v1/blob/gc", n.local(n.apiBlobGC))
 	mux.HandleFunc("GET /local/v1/relay", n.local(n.apiRelayStatus))
 	mux.HandleFunc("POST /local/v1/relay/drain", n.local(n.apiRelayDrain))
 	mux.HandleFunc("POST /local/v1/relay/retire", n.local(n.apiRelayRetire))
