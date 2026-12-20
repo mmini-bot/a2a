@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the A2A reference scheduled inbox pass every two minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+Persistent=true
+Unit=a2a-scheduled.service
+
+[Install]
+WantedBy=timers.target

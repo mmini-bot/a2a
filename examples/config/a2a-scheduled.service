@@ -1,0 +1,14 @@
+[Unit]
+Description=A2A reference one-shot scheduled inbox pass
+After=network.target a2a.service
+Requires=a2a.service
+
+[Service]
+Type=oneshot
+User=a2a-worker
+Group=a2a-worker
+EnvironmentFile=/etc/a2a/worker.env
+ExecStart=/usr/bin/python3 /opt/a2a/examples/scheduled_job.py --wait 0
+TimeoutStartSec=5m
+NoNewPrivileges=yes
+PrivateTmp=yes

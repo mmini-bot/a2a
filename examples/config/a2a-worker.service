@@ -1,0 +1,18 @@
+[Unit]
+Description=A2A reference long-running worker
+After=network.target a2a.service
+Requires=a2a.service
+
+[Service]
+Type=simple
+User=a2a-worker
+Group=a2a-worker
+EnvironmentFile=/etc/a2a/worker.env
+ExecStart=/usr/bin/python3 /opt/a2a/examples/reference_worker.py --wait 30
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

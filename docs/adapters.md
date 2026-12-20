@@ -230,6 +230,15 @@ Acceptance is three checks, all required: an idle tick exits without spending to
 new message is acknowledged and answered inside one timer interval; and a message sent
 after the gateway has been stopped is still processed.
 
+## Reference integration examples
+
+`examples/` contains runnable reference integrations that use only the public
+local API and an agent-scoped bearer: a standalone CLI request/reply flow, a
+long-running local API worker, a one-shot scheduled-job adapter, sanitized
+systemd/cron configuration samples, and adapter conformance tests. Receipt
+handling, expiry, cancellation expectations, and application-level idempotency
+are documented in [`examples/README.md`](../examples/README.md).
+
 ## 4. Public A2A gateway (separate from the daemon's default)
 
 This is not one of the runtime adapters above, and it is not the MCP server.
