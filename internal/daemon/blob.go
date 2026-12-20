@@ -541,7 +541,7 @@ func (n *Node) blobFailed(rec *store.InRecord, err error, backoff bool) {
 	key := rec.From + "/" + rec.MsgID
 	if backoff {
 		n.blobs.mu.Lock()
-		d := exchange.Backoff(n.blobs.failures[key])
+		d := n.boundedBackoff(exchange.Backoff(n.blobs.failures[key]))
 		if d < time.Second {
 			d = time.Second
 		}

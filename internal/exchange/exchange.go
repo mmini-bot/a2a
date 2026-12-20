@@ -121,12 +121,25 @@ type Response struct {
 
 // Backoff returns random(0, min(300 s, 2 s x 2^n)) for n consecutive failures.
 func Backoff(n int) time.Duration {
+	return BackoffWithCap(n, BackoffCapSec)
+}
+
+// MaxBackoffCapSec is the largest configured backoff ceiling allowed by SPEC 3.
+const MaxBackoffCapSec = BackoffCapSec
+
+// BackoffWithCap is Backoff with an optional operator ceiling between 1 and
+// MaxBackoffCapSec seconds. A non-positive or oversized value uses the SPEC
+// default (BackoffCapSec).
+func BackoffWithCap(n, capSec int) time.Duration {
+	if capSec <= 0 || capSec > BackoffCapSec {
+		capSec = BackoffCapSec
+	}
 	if n > 20 {
 		n = 20
 	}
 	max := float64(BackoffBaseSec) * float64(int64(1)<<n)
-	if max > BackoffCapSec {
-		max = BackoffCapSec
+	if max > float64(capSec) {
+		max = float64(capSec)
 	}
 	return time.Duration(rand.Float64() * max * float64(time.Second))
 }

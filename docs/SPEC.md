@@ -138,8 +138,9 @@ guarantees in this document apply only while relay is off.
   `accepted`. Redelivered `msg_id`s get their first answer again.
 - **Load limits** (MUST):
   - First contact after start-up is delayed by a random 0 to 30 s.
-  - Backoff is `random(0, min(300 s, 2 s x 2^n))`. A success resets it for
-    that peer only.
+  - Backoff is `random(0, min(backoff_cap_sec or 300 s, 2 s x 2^n))`, where
+    optional `backoff_cap_sec` in `config.json` may lower the ceiling to
+    1..300 seconds. A success resets it for that peer only.
   - At most 4 outbound peer sessions at a time.
   - A listener admits at most 8 concurrent sessions. Above that it answers
     `503` with `Retry-After` set to a random 5 to 30 s, which clients treat

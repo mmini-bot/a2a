@@ -50,3 +50,28 @@ func TestPeerRetryAfterFloorIsBounded(t *testing.T) {
 		})
 	}
 }
+
+func TestConfiguredBackoffCapCapsRetryAfter(t *testing.T) {
+	rs := newRosterSigner(t)
+	a := newReachNode(t, "a", rs.pub)
+	b := newReachNode(t, "b", rs.pub)
+	a.cfg.BackoffCapSec = 2
+	ep := newFakeEndpoint(t, b, http.StatusServiceUnavailable, "999999")
+	rs.publish([]roster.Node{
+		withListen(a.pub, "https://"+a.listen),
+		withListen(b.pub, ep.URL),
+	}, a, b)
+	sendText(t, a, "b", "configured backoff cap")
+	pb, _ := a.peer("b")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := a.syncOnce(ctx, pb); err == nil {
+		t.Fatal("sync against a busy endpoint succeeded")
+	}
+	a.mu.Lock()
+	wait := time.Until(pb.notBefore)
+	a.mu.Unlock()
+	if wait > 3*time.Second {
+		t.Fatalf("configured 2 s cap left a peer wait of %s", wait)
+	}
+}

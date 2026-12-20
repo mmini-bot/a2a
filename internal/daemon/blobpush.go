@@ -277,7 +277,7 @@ func (n *Node) pushScan(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
-				d := exchange.Backoff(n.blobs.pushFails[key])
+				d := n.boundedBackoff(exchange.Backoff(n.blobs.pushFails[key]))
 				if d < time.Second {
 					d = time.Second
 				}
