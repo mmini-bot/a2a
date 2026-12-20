@@ -134,6 +134,9 @@ func (n *Node) validateHubDeposit(peerID string, raw json.RawMessage) (hub.Meta,
 	if err != nil || e.V != envelope.Version {
 		return hub.Meta{}, errors.New("envelope is not a supported signed message")
 	}
+	if envelope.IsProtectedKind(e.Kind) {
+		return hub.Meta{}, envelope.ErrProtectedNotEnabled
+	}
 	if _, ok := n.rosterNode(meta.To); !ok || meta.To == peerID {
 		return hub.Meta{}, errors.New("the envelope recipient is not another roster node")
 	}
@@ -244,6 +247,10 @@ func (n *Node) handleHubFetch(w http.ResponseWriter, r *http.Request, peerID str
 	}
 	encoded := make([]string, 0, len(page.Envelopes))
 	for _, env := range page.Envelopes {
+		if storedProtected(env) {
+			n.log.Warn("hub envelope withheld", "peer", peerID, "reason", envelope.ErrProtectedNotEnabled)
+			continue
+		}
 		encoded = append(encoded, base64.StdEncoding.EncodeToString(env))
 	}
 	reply := map[string]any{"envelopes_b64": encoded}
@@ -317,7 +324,7 @@ func (n *Node) hubDepositWaiting(ctx context.Context) {
 	}
 	now := wallClock(time.Now())
 	pending := n.st.ListOut(func(o *store.OutRecord) bool {
-		if o.RequirePath || !o.HubDeposited.IsZero() || len(o.Envelope) == 0 ||
+		if envelope.IsProtectedKind(o.Kind) || o.RequirePath || !o.HubDeposited.IsZero() || len(o.Envelope) == 0 ||
 			!now.Before(wallClock(o.Deadline)) || now.Before(wallClock(o.HubNext)) {
 			return false
 		}
@@ -585,6 +592,10 @@ func (n *Node) acceptHubPage(raws []json.RawMessage) []hub.Ref {
 	for _, raw := range raws {
 		e, err := envelope.Parse(raw)
 		if err != nil || e.To != n.cfg.NodeID || e.From == "" || e.MsgID == "" {
+			continue
+		}
+		if envelope.IsProtectedKind(e.Kind) {
+			n.log.Warn("hub pickup refused", "msg_id", e.MsgID, "kind", e.Kind, "reason", envelope.ErrProtectedNotEnabled)
 			continue
 		}
 		// The hub is not an authenticated sender. Verify the roster signature

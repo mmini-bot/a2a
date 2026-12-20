@@ -32,6 +32,15 @@ const (
 	pathPull         = peerview.PathPull
 )
 
+// Stored wire bytes can predate the current admission rules. Check the kind
+// before forwarding even when the enclosing row labels them as a receipt.
+func storedProtected(raw json.RawMessage) bool {
+	var header struct {
+		Kind envelope.Kind `json:"kind"`
+	}
+	return len(raw) != 0 && json.Unmarshal(raw, &header) == nil && envelope.IsProtectedKind(header.Kind)
+}
+
 // pendingFor returns envelopes to hand to peer in one exchange, within the
 // batch limits (64 envelopes / 1 MiB on the first exchange after a restart).
 func (n *Node) pendingFor(peerID string, first bool) []*store.OutRecord {
@@ -41,7 +50,8 @@ func (n *Node) pendingFor(peerID string, first bool) []*store.OutRecord {
 	}
 	now := time.Now()
 	all := n.st.ListOutPrefix(func(o *store.OutRecord) bool {
-		return o.Peer == peerID && o.State.Undelivered() && now.Before(o.Deadline) && !now.Before(o.NextAttempt)
+		return o.Peer == peerID && o.State.Undelivered() && now.Before(o.Deadline) && !now.Before(o.NextAttempt) &&
+			!envelope.IsProtectedKind(o.Kind)
 	}, maxN)
 	var res []*store.OutRecord
 	size := 0
@@ -61,6 +71,9 @@ func wrapForSend(recs []*store.OutRecord) []envelope.Wrapper {
 	now := ids.Now()
 	wraps := make([]envelope.Wrapper, 0, len(recs))
 	for _, o := range recs {
+		if envelope.IsProtectedKind(o.Kind) || storedProtected(o.Envelope) {
+			continue
+		}
 		wraps = append(wraps, envelope.Wrapper{Attempt: o.Attempts + 1, SentAt: now, Envelope: o.Envelope})
 	}
 	return wraps
@@ -80,6 +93,10 @@ func (n *Node) markAttempt(recs []*store.OutRecord, path string) []envelope.Wrap
 	for _, o := range recs {
 		var w envelope.Wrapper
 		werr := n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
+			// A responder hands out the current row, not the pendingFor snapshot.
+			if envelope.IsProtectedKind(r.Kind) || storedProtected(r.Envelope) {
+				return envelope.ErrProtectedNotEnabled
+			}
 			now := ids.Now()
 			r.Attempts++
 			if r.FirstAttemptAt == "" {
@@ -317,7 +334,7 @@ type inboundVerdict struct {
 	reason string
 	plain  []byte
 	keyID  string
-	// kind is set when the reason is unknown_kind: the name the sender used.
+	// kind names the kind behind a kind-specific refusal.
 	// A slice-2 node talking to a slice-1 node looks exactly like a typo
 	// otherwise, so the one diagnostic an old build can give is worth carrying.
 	kind string
@@ -331,6 +348,9 @@ type inboundVerdict struct {
 
 // validateInbound returns a verdict on one inbound envelope.
 func (n *Node) validateInbound(peerID string, e *envelope.Envelope, raw []byte) inboundVerdict {
+	if envelope.IsProtectedKind(e.Kind) {
+		return inboundVerdict{reason: envelope.ErrProtectedNotEnabled.Error(), kind: string(e.Kind)}
+	}
 	if e.From != peerID {
 		return inboundVerdict{reason: "from_does_not_match_authenticated_peer"}
 	}
@@ -644,9 +664,17 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 	}
 	var prev *store.InRecord
 	err = n.st.WithInbox(func(tx *store.InboxTx) error {
+		// A disabled kind cannot inherit a cached success for the same ID.
+		// Fall through to the normal refusal, including its audit and receipt.
+		if envelope.IsProtectedKind(e.Kind) {
+			return nil
+		}
 		r, ok := tx.Get(peerID, e.MsgID)
 		if !ok {
 			return nil
+		}
+		if envelope.IsProtectedKind(r.Kind) || storedProtected(r.Answer.Receipt) {
+			return envelope.ErrProtectedNotEnabled
 		}
 		if e.Kind == envelope.KindReceipt && (r.Kind != e.Kind || r.PayloadHash != e.PayloadHash || r.Rejected) {
 			return errors.New("receipt conflicts with stored envelope")
@@ -664,6 +692,9 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 		r.LastSeen = ids.Now()
 		return tx.Put(r)
 	})
+	if errors.Is(err, envelope.ErrProtectedNotEnabled) {
+		return store.Answer{MsgID: e.MsgID, Status: store.AnswerRejected, Reason: err.Error()}
+	}
 	if err != nil && e.Kind == envelope.KindReceipt {
 		return n.retryAnswer(e.MsgID, peerID, err.Error())
 	}
@@ -716,14 +747,17 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 			status, stage, event = store.AnswerUndeliverable, envelope.StageUndeliverable, "undeliverable"
 		}
 		rec.Answer = store.Answer{MsgID: e.MsgID, Status: status, Reason: v.reason}
-		if v.reason != "from_does_not_match_authenticated_peer" {
+		if e.From == peerID {
 			rec.Answer.Receipt, err = n.makeReceiptFor(rec, stage, "", v.reason)
 			if err != nil && path == pathHub {
 				// Do not cache a refusal that can never be returned to the sender.
 				return n.retryAnswer(e.MsgID, peerID, err.Error())
 			}
 		}
-		n.commitIn(rec)
+		// Do not reserve an ID or replace an ordinary row with protected bytes.
+		if !envelope.IsProtectedKind(e.Kind) {
+			n.commitIn(rec)
+		}
 		ev := map[string]any{"side": "receiver", "event": event, "msg_id": e.MsgID, "peer": peerID, "reason": v.reason}
 		if v.kind != "" {
 			ev["kind"] = v.kind
@@ -935,6 +969,9 @@ func (n *Node) verifyAnswerReceipt(peerID string, a store.Answer) (*envelope.Rec
 	if err != nil || header.Payload == nil {
 		return nil, errors.New("malformed receipt envelope")
 	}
+	if envelope.IsProtectedKind(header.Kind) {
+		return nil, envelope.ErrProtectedNotEnabled
+	}
 	key, _, ok := n.encryptionKey(header.Payload.RcptKey)
 	if !ok {
 		return nil, errors.New("receipt decryption key unavailable")
@@ -968,6 +1005,10 @@ func (n *Node) applyAnswer(peerID string, a store.Answer) error {
 	o, ok := n.st.GetOut(a.MsgID)
 	if !ok || o.Peer != peerID {
 		n.invalidReceipt(peerID, a.MsgID, "answer for unknown message or wrong peer")
+		return nil
+	}
+	if envelope.IsProtectedKind(o.Kind) {
+		n.invalidReceipt(peerID, a.MsgID, envelope.ErrProtectedNotEnabled.Error())
 		return nil
 	}
 	// Ordinary mail needs the signed stage corresponding to the answer.
@@ -1089,7 +1130,7 @@ func hasReceipt(r *store.OutRecord, raw []byte) bool {
 // and mismatched peers must not receive an acknowledgement either.
 func (n *Node) applyReceipt(peerID string, rc *envelope.Receipt, raw []byte) error {
 	err := n.st.UpdateOut(rc.For, func(r *store.OutRecord) error {
-		if r.MsgID != rc.For || r.Peer != peerID || r.IsReceipt {
+		if r.MsgID != rc.For || r.Peer != peerID || r.IsReceipt || envelope.IsProtectedKind(r.Kind) {
 			return errReceiptNotApplicable
 		}
 		if hasReceipt(r, raw) {
@@ -1175,6 +1216,9 @@ type envOpts struct {
 
 // makeEnvelope builds, encrypts and signs an envelope to a roster peer.
 func (n *Node) makeEnvelope(to string, kind envelope.Kind, plain []byte, contentType string, o envOpts) (*envelope.Envelope, json.RawMessage, error) {
+	if envelope.IsProtectedKind(kind) {
+		return nil, nil, envelope.ErrProtectedNotEnabled
+	}
 	rn, ok := n.rosterNode(to)
 	if !ok {
 		return nil, nil, fmt.Errorf("node %q not in roster", to)
@@ -1234,6 +1278,10 @@ func (n *Node) queueReceiptDurable(peerID, forID string, raw json.RawMessage) bo
 		n.log.Error("receipt is not an envelope", "for", forID, "err", err)
 		return false
 	}
+	if envelope.IsProtectedKind(e.Kind) {
+		n.log.Warn("receipt withheld", "for", forID, "reason", envelope.ErrProtectedNotEnabled)
+		return false
+	}
 	dl, _ := ids.Parse(e.Deadline)
 	o := &store.OutRecord{MsgID: e.MsgID, Peer: peerID, Kind: envelope.KindReceipt, IsReceipt: true, ReceiptFor: forID,
 		PayloadHash: e.PayloadHash, ContentType: e.Payload.ContentType, ContentTypeKnown: true,
@@ -1270,6 +1318,9 @@ func (n *Node) commitReceipt(peerID, forID, stage, outcome, detail string, check
 			}
 		}
 		return tx.Update(peerID, forID, func(r *store.InRecord) error {
+			if envelope.IsProtectedKind(r.Kind) {
+				return envelope.ErrProtectedNotEnabled
+			}
 			if err := fn(r); err != nil {
 				return err
 			}
@@ -1311,6 +1362,9 @@ func (n *Node) flushReceipts() {
 // flushOwed reports whether all stages on this snapshot are durably queued.
 // Each stage can succeed independently. Clear only the bytes we confirmed.
 func (n *Node) flushOwed(r *store.InRecord) bool {
+	if envelope.IsProtectedKind(r.Kind) {
+		return false
+	}
 	receipt := len(r.PendingReceipt) > 0 && n.queueReceipt(r.From, r.MsgID, r.PendingReceipt)
 	outcome := len(r.PendingOutcome) > 0 && n.queueReceipt(r.From, r.MsgID, r.PendingOutcome)
 	allQueued := (receipt || len(r.PendingReceipt) == 0) && (outcome || len(r.PendingOutcome) == 0)

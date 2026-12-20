@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/jcs"
@@ -74,19 +75,23 @@ var Slice2Kinds = []Kind{
 	KindAccessApproval, KindAccessRedeem, KindAccessResult, KindAccessStatus,
 }
 
-// KnownKinds is every kind this build accepts: slice 1 plus slice 2.
-var KnownKinds = append(append([]Kind{}, Slice1Kinds...), Slice2Kinds...)
+// KindProtected identifies the protected delegation outer envelope.
+const KindProtected Kind = "delegation.protected"
 
-// ValidKind reports whether k is a kind this build accepts. A slice-1 build had
-// the same function over Slice1Kinds alone; growing the set is how a node becomes
-// a slice-2 node.
+// ProtectedKinds are recognised but require separate admission.
+var ProtectedKinds = []Kind{KindProtected}
+
+// KnownKinds lists the names this build recognises, including disabled kinds.
+var KnownKinds = slices.Concat(Slice1Kinds, Slice2Kinds, ProtectedKinds)
+
+// ValidKind reports whether k is recognised. It does not imply admission.
 func ValidKind(k Kind) bool {
-	for _, s := range KnownKinds {
-		if s == k {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(KnownKinds, k)
+}
+
+// IsProtectedKind reports whether k must be excluded from ordinary handling.
+func IsProtectedKind(k Kind) bool {
+	return slices.Contains(ProtectedKinds, k)
 }
 
 // IsAccessKind reports whether k is one of the access.* kinds. The daemon uses it
@@ -275,7 +280,6 @@ func Parse(raw []byte) (*Envelope, error) {
 	return &e, nil
 }
 
-// VerifyRaw checks the signature on raw envelope bytes.
 // VerifyRaw checks the signature on raw envelope bytes, and that the message id
 // is the UUIDv7 shape the dedupe table assumes. The id is checked here rather
 // than in Parse so that reading our own stored records stays tolerant: only what
@@ -284,6 +288,9 @@ func VerifyRaw(raw []byte, pub ed25519.PublicKey) (*Envelope, error) {
 	e, err := Parse(raw)
 	if err != nil {
 		return nil, err
+	}
+	if IsProtectedKind(e.Kind) {
+		return nil, ErrProtectedNotEnabled
 	}
 	if err := ids.ValidateUUIDv7(e.MsgID); err != nil {
 		return nil, err

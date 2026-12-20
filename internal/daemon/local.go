@@ -412,6 +412,8 @@ func (n *Node) sendDecoded(r *http.Request, req localapi.SendRequest) (any, erro
 		kind = envelope.KindText
 	}
 	switch {
+	case envelope.IsProtectedKind(kind):
+		return nil, apiErr(localapi.CodeBadRequest, "kind %q is not enabled", kind)
 	case !envelope.ValidKind(kind) || kind == envelope.KindReceipt:
 		return nil, apiErr(localapi.CodeBadRequest, "kind %q cannot be sent in slice 1", kind)
 	case req.AttachData != "" && req.Attach != "":
@@ -652,7 +654,7 @@ func (n *Node) sendDecoded(r *http.Request, req localapi.SendRequest) (any, erro
 func (n *Node) idemSendResult(existing *store.OutRecord, to, toAgent string, kind envelope.Kind, fromAgent, payloadHash, inReplyTo, corr, ct string, blobs []string) (any, error) {
 	sameThread := false
 	if e, perr := envelope.Parse(existing.Envelope); perr == nil {
-		sameThread = e.InReplyTo == inReplyTo && e.Payload != nil && e.Payload.ContentType == ct
+		sameThread = !envelope.IsProtectedKind(e.Kind) && e.InReplyTo == inReplyTo && e.Payload != nil && e.Payload.ContentType == ct
 	}
 	if sameThread && existing.Peer == to && existing.ToAgent == toAgent && existing.Kind == kind &&
 		existing.CorrelationID == corr &&
@@ -758,6 +760,9 @@ func (n *Node) apiInbox(r *http.Request) (any, error) {
 		}
 		res := []localapi.Message{}
 		for _, m := range n.st.ListIn(opview.InboxFilter(agent, all, now)) {
+			if envelope.IsProtectedKind(m.Kind) {
+				continue
+			}
 			item := opview.InboxItem(m)
 			if len(m.BlobRefs) > 0 && (m.State == envelope.RxAccepted || m.State == envelope.RxBlobWaiting) {
 				item.BlobWait, item.BlobWaitAgeS = n.InboundWait(m, now)
@@ -845,7 +850,8 @@ func (n *Node) waitInbox(ctx context.Context, read func(time.Time) []localapi.Me
 // read, without a new state or a new wire field.
 func (n *Node) staleInbox(agent string) []localapi.Message {
 	threshold, _ := opview.Threshold(n.cfg)
-	return opview.StaleRows(n.st.ListIn(nil), agent, threshold, time.Now())
+	rows := n.st.ListIn(func(m *store.InRecord) bool { return !envelope.IsProtectedKind(m.Kind) })
+	return opview.StaleRows(rows, agent, threshold, time.Now())
 }
 
 // findInbox resolves the ID within the bearer's scope. Only the sender and
@@ -858,7 +864,7 @@ func resolveInbox(rows []*store.InRecord, id, agent string) (*store.InRecord, er
 	var match *store.InRecord
 	var foreign bool
 	for _, m := range rows {
-		if m.Kind == envelope.KindReceipt || m.Rejected {
+		if m.Kind == envelope.KindReceipt || envelope.IsProtectedKind(m.Kind) || m.Rejected {
 			continue
 		}
 		if m.ToAgent != "" && m.ToAgent != agent {
@@ -904,7 +910,7 @@ func (n *Node) inboxResult(m *store.InRecord) (any, error) {
 		updated, _ = tx.Get(m.From, m.MsgID)
 		return nil
 	})
-	if updated == nil || updated.Rejected || updated.Kind == envelope.KindReceipt || updated.ToAgent != m.ToAgent {
+	if updated == nil || updated.Rejected || updated.Kind == envelope.KindReceipt || envelope.IsProtectedKind(updated.Kind) || updated.ToAgent != m.ToAgent {
 		return nil, apiErr(localapi.CodeNotFound, "no inbox message %s", m.MsgID)
 	}
 	return opview.InboxItem(updated), nil
@@ -1151,7 +1157,7 @@ func (n *Node) apiStatus(r *http.Request) (any, error) {
 	id, corr, all := q.Get("msg_id"), q.Get("corr"), q.Get("all") != ""
 	if key := q.Get("idem"); key != "" {
 		o, ok := n.st.FindOutByIdem(key)
-		if !ok {
+		if !ok || envelope.IsProtectedKind(o.Kind) {
 			return localapi.IdemStatus{Status: http.StatusNotFound}, nil
 		}
 		// An idempotency key is caller-private. An agent or human bearer may
@@ -1161,9 +1167,10 @@ func (n *Node) apiStatus(r *http.Request) (any, error) {
 			return localapi.IdemStatus{Status: http.StatusNotFound}, nil
 		}
 		var env struct {
-			InReplyTo string `json:"in_reply_to"`
+			Kind      envelope.Kind `json:"kind"`
+			InReplyTo string        `json:"in_reply_to"`
 		}
-		if err := json.Unmarshal(o.Envelope, &env); err != nil || env.InReplyTo == "" {
+		if err := json.Unmarshal(o.Envelope, &env); err != nil || envelope.IsProtectedKind(env.Kind) || env.InReplyTo == "" {
 			// A row that cannot prove what it answers is not a committed
 			// answer for this key. Fail closed instead of returning 200.
 			return localapi.IdemStatus{Status: http.StatusNotFound}, nil
@@ -1327,7 +1334,7 @@ func (n *Node) relayBacklog(now time.Time) map[string]any {
 	oldest := int64(-1)
 	var next time.Time
 	for _, o := range n.st.ListOut(func(o *store.OutRecord) bool { return o.State.Undelivered() }) {
-		if len(o.Envelope) == 0 || !nowW.Before(wallClock(o.Deadline)) || o.RequirePath {
+		if len(o.Envelope) == 0 || !nowW.Before(wallClock(o.Deadline)) || o.RequirePath || envelope.IsProtectedKind(o.Kind) {
 			continue
 		}
 		eligible := o.State == envelope.WaitingPath

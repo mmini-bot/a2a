@@ -85,6 +85,9 @@ func (n *Node) apiBroadcast(r *http.Request, req localapi.SendRequest) (any, err
 	if kind == "" {
 		kind = envelope.KindText
 	}
+	if envelope.IsProtectedKind(kind) {
+		return nil, apiErr(localapi.CodeBadRequest, "kind %q is not enabled", kind)
+	}
 	if kind == envelope.KindReceipt || envelope.IsAccessKind(kind) || !envelope.ValidKind(kind) {
 		return nil, apiErr(localapi.CodeBadRequest, "kind %q cannot be broadcast", kind)
 	}
