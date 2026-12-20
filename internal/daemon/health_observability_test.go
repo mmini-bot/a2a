@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mmini-bot/a2a/internal/doctor"
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/store"
@@ -87,5 +88,25 @@ func TestHealthQueueObservability(t *testing.T) {
 	}
 	if _, ok := h["inbox_bytes_by_state"].(map[string]int64); !ok {
 		t.Fatal("inbox_bytes_by_state missing or wrong type")
+	}
+	free, ok := h["disk_free_bytes"].(int64)
+	if !ok || free <= 0 {
+		t.Fatalf("disk_free_bytes = %v, want a positive byte count", h["disk_free_bytes"])
+	}
+	low, ok := h["disk_low"].(bool)
+	if !ok || low != (free < doctor.DiskReserve) {
+		t.Fatalf("disk_low = %v for %d bytes, want %v", h["disk_low"], free, free < doctor.DiskReserve)
+	}
+}
+
+func TestDiskLowThreshold(t *testing.T) {
+	if diskLow(doctor.DiskReserve-1) != true {
+		t.Fatal("one byte below DiskReserve should be low")
+	}
+	if diskLow(doctor.DiskReserve) != false {
+		t.Fatal("exactly DiskReserve should not be low")
+	}
+	if diskLow(-1) != false {
+		t.Fatal("unknown free space should not report low")
 	}
 }

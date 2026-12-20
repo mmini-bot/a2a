@@ -3,6 +3,7 @@ package daemon
 import (
 	"time"
 
+	"github.com/mmini-bot/a2a/internal/doctor"
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/ids"
 )
@@ -65,7 +66,13 @@ func (n *Node) queueObservability(now time.Time) map[string]any {
 	if n.conns != nil {
 		openConns = n.conns.OpenCount()
 	}
+	diskFree, diskErr := doctor.FreeBytes(n.dataDir)
+	if diskErr != nil {
+		diskFree = -1
+	}
 	return map[string]any{
+		"disk_free_bytes":             diskFree,
+		"disk_low":                    diskLow(diskFree),
 		"outbox_by_state":             outByState,
 		"outbox_bytes_by_state":       outBytesByState,
 		"inbox_by_state":              inByState,
@@ -84,6 +91,8 @@ func (n *Node) queueObservability(now time.Time) map[string]any {
 		"store_problems":              len(n.st.Problems()),
 	}
 }
+
+func diskLow(free int64) bool { return free >= 0 && free < doctor.DiskReserve }
 
 func ageSinceString(s string, now time.Time) int64 {
 	t, err := ids.Parse(s)

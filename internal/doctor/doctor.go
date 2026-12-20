@@ -664,6 +664,10 @@ func checkStoreIndex(rep *Report, dataDir string) {
 // hold it.
 const DiskReserve = 64 << 20
 
+// FreeBytes returns the space available to unprivileged writers on the volume
+// holding dir. It shares the platform implementation used by the disk check.
+func FreeBytes(dir string) (int64, error) { return freeBytes(dir) }
+
 func checkDisk(rep *Report, dataDir string) {
 	const name = "disk"
 	needed, err := neededBytes(dataDir)
