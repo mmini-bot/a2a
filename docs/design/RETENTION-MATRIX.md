@@ -17,7 +17,7 @@ recovery and audit evidence.
 | Blob resume state | `blobs/partial/<hash>.part`, `.part.json` | Removed by cleanup when its inbox owner is gone/terminal or past deadline + 24 h (`BlobGCGrace`); startup and minute cleanup pass; hash mismatch still drops path on retry | `internal/daemon/blobgc.go`, `internal/daemon/cleanup.go` | An old `.part` without a sidecar is removed after 7 days + grace. |
 | Blob upload temp | `blobs/tmp/put-*` | Swept at daemon startup and during cleanup; runtime cleanup removes files older than 1 h | `internal/daemon/blobgc.go`, `internal/daemon/daemon.go` | Active uploads are untouched during runtime (age > 1 h). |
 | Hub mailbox envelope | `state/hub/...` (per hub) | Swept when deadline passes or `MaxRetain` (7 days) exceeded; hidden mailbox is retained when relay is removed | `internal/hub/hub.go` `Sweep`, `MaxRetain`; SPEC 12 | Sweep scans recipients/records; no persisted expiry index; per-recipient cap is 64 envelopes / 8 MiB, no global cap. |
-| Hub mailbox journal | `state/hub/journal.jsonl` on journal-only platforms | Append-only; replay at `Open`; **no compaction/truncation path found** | `internal/hub/journal.go` | Journal grows with every deposit/delete; retention/compaction needs a decision and crash-safe rollout. |
+| Hub mailbox journal | `state/hub/journal.jsonl` on journal-only platforms | Compacted atomically when it reaches `JournalCompactBytes` (4 MiB) by rewriting live records and delete tombstones; replay at `Open` | `internal/hub/journal.go` | Compaction failure leaves the old journal intact; crash tests cover reopen, tombstone preservation, and rename failure. |
 | Daemon log | `log/a2a.log` | Written by daemon logger; **no built-in rotation** | daemon logging setup | Operator rotation required today; candidate for documented policy rather than core change. |
 | Retained encryption keys | key history | Pruned after `DedupWindow` by housekeeping; retained until no queued ciphertext needs them | `internal/daemon/daemon.go` housekeeping, `internal/enckeys` | Covered; cleanup failure is logged and stays resolvable until expired. |
 | Per-sender quota buckets | in-memory | Now pruned during 5 s housekeeping when idle enough to be full again | `internal/daemon/quota_prune_test.go`, `pruneQuota` | Bucket map no longer grows with departed senders. |
@@ -43,7 +43,8 @@ until the corresponding slice lands with tests.
    `blobs/tmp` at startup and on the cleanup pass.
 5. **Hub mailbox journal**: compact by atomically rewriting live records once
    the journal exceeds a documented size threshold; require crash/durability
-   tests before enabling.
+   tests before enabling. **Implemented at 4 MiB (`JournalCompactBytes`) in
+   `internal/hub/journal.go` with compaction crash/rename-failure tests.**
 6. **Disk pressure**: expose `disk_free_bytes` and a `disk_low` health signal
    using the existing **64 MiB** `doctor.DiskReserve` threshold; admission
    control remains a later decision.

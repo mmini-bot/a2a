@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 
 	"github.com/mmini-bot/a2a/internal/fsutil"
@@ -17,6 +19,11 @@ import (
 // returns, makes deposits and deletions durable and is replayed on Open.
 const journalName = "journal.jsonl"
 
+// JournalCompactBytes is the size at which the mailbox journal is atomically
+// rewritten from its live records. It is deliberately small enough to bound
+// growth while keeping compaction rare.
+const JournalCompactBytes int64 = 4 << 20
+
 type journalEntry struct {
 	Op     string          `json:"op"` // put | delete
 	From   string          `json:"from,omitempty"`
@@ -26,10 +33,11 @@ type journalEntry struct {
 }
 
 type mailboxJournal struct {
-	mu      sync.Mutex
-	f       *os.File
-	recs    map[string]record
-	deleted map[string]bool
+	mu        sync.Mutex
+	f         *os.File
+	recs      map[string]record
+	deleted   map[string]bool
+	compactAt int64
 }
 
 func journalOn() bool {
@@ -50,8 +58,9 @@ func openMailboxJournal(dir string) (*mailboxJournal, error) {
 		return nil, err
 	}
 	j := &mailboxJournal{
-		recs:    map[string]record{},
-		deleted: map[string]bool{},
+		recs:      map[string]record{},
+		deleted:   map[string]bool{},
+		compactAt: JournalCompactBytes,
 	}
 	valid := 0
 	for len(data) > 0 {
@@ -116,14 +125,12 @@ func (j *mailboxJournal) close() error {
 	return err
 }
 
-func (j *mailboxJournal) append(e journalEntry) error {
+func (j *mailboxJournal) appendLocked(e journalEntry) error {
 	b, err := json.Marshal(e)
 	if err != nil {
 		return err
 	}
 	b = append(b, '\n')
-	j.mu.Lock()
-	defer j.mu.Unlock()
 	if _, err := j.f.Write(b); err != nil {
 		return err
 	}
@@ -137,16 +144,113 @@ func (j *mailboxJournal) put(r record) error {
 	if err != nil {
 		return err
 	}
-	if err := j.append(journalEntry{Op: "put", From: r.From, To: r.To, MsgID: r.MsgID, Record: raw}); err != nil {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if err := j.appendLocked(journalEntry{Op: "put", From: r.From, To: r.To, MsgID: r.MsgID, Record: raw}); err != nil {
 		return fmt.Errorf("hub journal put %s: %w", r.MsgID, err)
+	}
+	key := journalKey(r.From, r.To, r.MsgID)
+	j.recs[key] = r
+	delete(j.deleted, key)
+	if err := j.maybeCompactLocked(); err != nil {
+		// The append is already durable in the old journal; an atomic
+		// rewrite failure must not turn a successful deposit into an error.
+		_ = err
 	}
 	return nil
 }
 
 func (j *mailboxJournal) del(r record) error {
-	if err := j.append(journalEntry{Op: "delete", From: r.From, To: r.To, MsgID: r.MsgID}); err != nil {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if err := j.appendLocked(journalEntry{Op: "delete", From: r.From, To: r.To, MsgID: r.MsgID}); err != nil {
 		return fmt.Errorf("hub journal delete %s: %w", r.MsgID, err)
+	}
+	key := journalKey(r.From, r.To, r.MsgID)
+	delete(j.recs, key)
+	j.deleted[key] = true
+	if err := j.maybeCompactLocked(); err != nil {
+		_ = err
 	}
 	return nil
 }
 
+// maybeCompactLocked rewrites the journal from the current live records and
+// delete tombstones once it reaches compactAt. Caller holds j.mu.
+func (j *mailboxJournal) maybeCompactLocked() error {
+	if j.f == nil {
+		return nil
+	}
+	at := j.compactAt
+	if at <= 0 {
+		at = JournalCompactBytes
+	}
+	fi, err := j.f.Stat()
+	if err != nil || fi.Size() < at {
+		return err
+	}
+	return j.compactLocked()
+}
+
+// compactLocked writes the live state to a synced temporary file and replaces
+// journal.jsonl atomically. A crash leaves either the old journal or the new
+// one, both of which replay to the same live records.
+func (j *mailboxJournal) compactLocked() error {
+	path := filepath.Join(filepath.Dir(j.f.Name()), journalName)
+	var buf bytes.Buffer
+	keys := make([]string, 0, len(j.recs))
+	for k := range j.recs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		r := j.recs[k]
+		c := r
+		c.EnvelopeB64 = base64.StdEncoding.EncodeToString(r.Envelope)
+		raw, err := json.Marshal(c)
+		if err != nil {
+			return err
+		}
+		line, err := json.Marshal(journalEntry{Op: "put", From: r.From, To: r.To, MsgID: r.MsgID, Record: raw})
+		if err != nil {
+			return err
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+	}
+	dkeys := make([]string, 0, len(j.deleted))
+	for k := range j.deleted {
+		dkeys = append(dkeys, k)
+	}
+	sort.Strings(dkeys)
+	for _, k := range dkeys {
+		parts := strings.SplitN(k, "\n", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		line, err := json.Marshal(journalEntry{Op: "delete", From: parts[0], To: parts[1], MsgID: parts[2]})
+		if err != nil {
+			return err
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+	}
+	if err := j.f.Close(); err != nil {
+		return err
+	}
+	j.f = nil
+	if _, err := fsutil.WriteFileAtomic(path, buf.Bytes(), 0o600); err != nil {
+		// Reopen the old journal so later appends can continue.
+		f, oerr := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if oerr == nil {
+			j.f = f
+		}
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	j.f = f
+	return nil
+}
