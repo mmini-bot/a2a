@@ -15,7 +15,7 @@ import (
 // no such command exists.
 func TestSubcommandList(t *testing.T) {
 	want := []string{"access", "ack", "agent", "approve", "audit", "blob", "complete", "credential", "daemon", "delegation", "doctor", "fleet", "health", "help",
-		"inbox", "init", "keys", "mcp", "peers", "reach", "roster", "selftest", "send", "service", "status", "stop", "version", "whoami"}
+		"inbox", "init", "keys", "mcp", "peers", "reach", "relay", "roster", "selftest", "send", "service", "status", "stop", "version", "whoami"}
 	if got := Names(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("subcommands = %v, want %v", got, want)
 	}

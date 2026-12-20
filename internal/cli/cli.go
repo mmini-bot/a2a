@@ -98,6 +98,7 @@ var Commands = []Command{
 	{"roster", "2", "keygen | sign | install | rebaseline | show | verify", runRoster},
 	{"audit", "5", "verify | trace | export", runAudit},
 	{"health", "3", "exit non-zero if no peer has observed this host recently", runHealth},
+	{"relay", "12", "status | drain | resume | retire: optional hub mailbox control", runRelay},
 	{"stop", "9", "ask the running daemon to perform its orderly stop", runStop},
 	{"doctor", "9", "read-only health and configuration checks; non-zero exit on any failure", runDoctor},
 	{"selftest", "2", "run the roster ceremony end to end on loopback, one verdict per step", runSelftest},

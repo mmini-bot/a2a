@@ -16,6 +16,10 @@ instead of repeating it; every command accepts both.
   acknowledged with signed receipts that can be checked offline.
 - Roster: one signed document per cluster, chained by sequence number, signed by a
   coordinator key every node pins at install.
+- Optional hub mailbox control (when this node is the relay hub): `a2a relay status`
+  shows mailbox counts and drain/retired state; `a2a relay drain` refuses new deposits
+  while fetch/ack continue; `a2a relay retire` removes the empty mailbox directory after
+  drain, refusing while any envelope remains. These use the authenticated loopback API.
 - NOT a relay, unless you set `relay.enabled`. The default is off. While it is off there is no server in the middle, and no queue that waits for a third party. A message that cannot be delivered stays in the sender's own outbox as `WAITING_PATH` until its deadline (default 24 hours, maximum 7 days). `a2a status` names that state, the deadline, and the last dial error. While that sender is asleep, nobody delivers the message. When the sender wakes, still in the same process, it retries unexpired outbox messages immediately.
 - NOT NAT traversal. The precondition is that two hosts can reach each other in at least
   one direction; if neither direction works, `send` fails and nothing is queued.

@@ -1920,3 +1920,39 @@ func runAudit(args []string, stdout, stderr io.Writer) error {
 	}
 	return usageErr("unknown audit subcommand %q", sub)
 }
+
+// runRelay controls the optional hub mailbox through the authenticated local
+// API: status, drain/resume, and retiring an empty mailbox after drain.
+func runRelay(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		return usageErr("usage: a2a relay status|drain|resume|retire [--data-dir DIR]")
+	}
+	sub := args[0]
+	switch sub {
+	case "status", "drain", "resume", "retire":
+	default:
+		return usageErr("usage: a2a relay status|drain|resume|retire [--data-dir DIR]")
+	}
+	fs, dd, _ := newFlags("relay "+sub, stderr)
+	if _, err := parse(fs, args[1:]); err != nil {
+		return err
+	}
+	c, err := client(*dd)
+	if err != nil {
+		return err
+	}
+	var out map[string]any
+	switch sub {
+	case "status":
+		err = c.Do(http.MethodGet, "/local/v1/relay", nil, &out)
+	case "drain", "resume":
+		err = c.Do(http.MethodPost, "/local/v1/relay/drain", map[string]bool{"drain": sub == "drain"}, &out)
+	case "retire":
+		err = c.Do(http.MethodPost, "/local/v1/relay/retire", map[string]any{}, &out)
+	}
+	if err != nil {
+		return err
+	}
+	printJSON(stdout, out)
+	return nil
+}

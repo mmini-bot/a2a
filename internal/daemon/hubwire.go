@@ -47,6 +47,15 @@ func (n *Node) handleHubDeposit(w http.ResponseWriter, r *http.Request, peerID s
 		http.Error(w, "relay is not enabled on this node", http.StatusNotFound)
 		return
 	}
+	if n.hubIsRetired() {
+		http.Error(w, "the hub mailbox is retired", http.StatusNotFound)
+		return
+	}
+	if n.hubDraining() {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "the hub mailbox is draining; new deposits are paused", http.StatusServiceUnavailable)
+		return
+	}
 	var req hubDepositRequest
 	if json.Unmarshal(body, &req) != nil {
 		http.Error(w, "envelope is required", http.StatusBadRequest)
@@ -101,8 +110,8 @@ func (n *Node) storeHubEnvelope(meta hub.Meta, raw json.RawMessage) (hubDepositR
 
 func (n *Node) reportHubDurability(reply hubDepositReply) {
 	if reply.Durability != fsutil.DurabilityFull.String() {
-		n.warn("hub storage is not proven crash durable", "hub", n.cfg.Relay.Hub,
-			"msg_id", reply.Stored, "durability", reply.Durability)
+		n.warn("hub storage uses journal-only durability; the mailbox journal covers deposits",
+			"hub", n.cfg.Relay.Hub, "msg_id", reply.Stored, "durability", reply.Durability)
 	}
 }
 
@@ -203,6 +212,10 @@ func (n *Node) handleHubFetch(w http.ResponseWriter, r *http.Request, peerID str
 		http.Error(w, "relay is not enabled on this node", http.StatusNotFound)
 		return
 	}
+	if n.hubIsRetired() {
+		http.Error(w, "the hub mailbox is retired", http.StatusNotFound)
+		return
+	}
 	limit, cursor, err := parseHubFetch(body)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -245,6 +258,10 @@ func (n *Node) handleHubAck(w http.ResponseWriter, r *http.Request, peerID strin
 		http.Error(w, "relay is not enabled on this node", http.StatusNotFound)
 		return
 	}
+	if n.hubIsRetired() {
+		http.Error(w, "the hub mailbox is retired", http.StatusNotFound)
+		return
+	}
 	var req struct {
 		Acks []hub.Ref `json:"acks"`
 	}
@@ -282,7 +299,7 @@ func (n *Node) hubExchange(ctx context.Context) {
 	pullCtx, pullCancel := context.WithTimeout(ctx, 8*time.Second)
 	n.hubPull(pullCtx)
 	pullCancel()
-	if n.isHub() {
+	if n.isHub() && !n.hubIsRetired() {
 		if removed, err := n.hub.Sweep(wallClock(time.Now())); err != nil {
 			n.log.Warn("hub sweep failed", "err", err.Error())
 		} else if removed > 0 {
@@ -390,6 +407,9 @@ func (n *Node) depositOneGen(ctx context.Context, raw json.RawMessage) (string, 
 		return "", err
 	}
 	if n.isHub() {
+		if n.hubIsRetired() || n.hubDraining() {
+			return "", &busyError{after: 60 * time.Second}
+		}
 		reply, err := n.storeHubEnvelope(meta, raw)
 		if err != nil {
 			return "", err
@@ -418,14 +438,20 @@ func (n *Node) depositOneGen(ctx context.Context, raw json.RawMessage) (string, 
 }
 
 func (n *Node) hubPull(ctx context.Context) {
+	if n.isHub() && n.hubIsRetired() {
+		return
+	}
 	var fetch func(string) (hub.Page, string, error)
 	var ack func([]hub.Ref) error
 	var localGen string
 	if n.isHub() {
-		localGen = n.hub.Generation()
 		fetch = func(cursor string) (hub.Page, string, error) {
 			page, err := n.hub.ListPage(n.cfg.NodeID, wallClock(time.Now()), hub.MaxPageEntries, cursor)
-			return page, localGen, err
+			gen := localGen
+			if gen == "" && err == nil && len(page.Envelopes) > 0 {
+				gen = n.hub.Generation()
+			}
+			return page, gen, err
 		}
 		ack = func(refs []hub.Ref) error { return n.hub.Ack(n.cfg.NodeID, refs) }
 	} else {

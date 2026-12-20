@@ -158,6 +158,11 @@ type Node struct {
 	// hub is set only when this node is the configured hub. Relay defaults off,
 	// and a node that is not the hub leaves this nil.
 	hub *hub.Mailbox
+	// hubDrain refuses new deposits while existing mail is fetched/acked or
+	// expires. hubRetired means the empty mailbox directory was removed.
+	// Both are operator-controlled through the local API and guarded by mu.
+	hubDrain   bool
+	hubRetired bool
 	// creds holds scoped credentials this node issued for other nodes' agents.
 	// It is separate from the vault grant store.
 	creds *credential.Store

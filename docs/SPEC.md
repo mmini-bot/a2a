@@ -557,6 +557,11 @@ and return HTTP 401 if authentication fails.
 
 ### Mailbox generation
 
+On platforms that cannot sync a directory, the mailbox also keeps a flushed
+append-only journal of deposits and deletions; Open replays it, so a crash
+that undoes a file rename or unlink cannot lose a confirmed deposit or
+resurrect a confirmed deletion.
+
 A mailbox directory has a persistent opaque generation id created with it.
 Senders may ask for this id on deposit (`want_generation`) or fetch
 (`X-A2A-Want-Generation: 1`); replies include `mailbox_generation` when
