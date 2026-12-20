@@ -4,6 +4,13 @@
 
 ### Added
 
+- Stage 4.1 design and threat model for receiver-verifiable delegation credentials in
+  `docs/design/STAGE-4.1-DELEGATED-CREDENTIALS.md`: credential document v2
+  extending the existing credential family, closed v1 operation vocabulary,
+  caller proof of possession, fresh status and optional bounded offline
+  snapshots, issuance/capability/admission endpoints, default-off protected
+  envelope kind, replay and audit requirements, and conformance tests.
+
 - Stage 3 exit status in `docs/design/STAGE-3-EXIT-STATUS.md` and a single-relay
   baseline profile (S7: 32 x 1 KiB A -> H -> B on one host; custody 31.663 s,
   receiver pickup 2.019 s, mailbox 94,486 bytes). The capacity model and
