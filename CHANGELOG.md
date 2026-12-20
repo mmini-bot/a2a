@@ -47,6 +47,10 @@
 - Peer 429/503 `Retry-After` backoff floors are capped at the 300-second
   protocol ceiling, so an excessive value cannot park a peer indefinitely.
 
+- Direct sync selection uses a bounded prefix scan instead of cloning and
+  sorting the whole outbox, and wake from sleep skips rows that are already
+  due instead of rewriting every eligible row.
+
 - Relay deposits now honour a hub's longer Retry-After on quota or busy
   responses instead of always retrying after 30 seconds, capped by the
   message deadline; hub byte and count caps keep sender rows for later drain.

@@ -742,6 +742,40 @@ func (s *Store) ListOut(keep func(r *OutRecord) bool) []*OutRecord {
 	return res
 }
 
+// ListOutPrefix returns copies of at most maxN matching outbox rows with the
+// smallest message IDs, in the same oldest-first order as ListOut. It avoids
+// cloning and sorting the whole outbox when a sync cycle only needs one bounded
+// batch from a potentially large backlog.
+func (s *Store) ListOutPrefix(keep func(r *OutRecord) bool, maxN int) []*OutRecord {
+	if maxN <= 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	selected := make([]*OutRecord, 0, maxN)
+	for _, r := range s.out {
+		if keep != nil && !keep(r) {
+			continue
+		}
+		// r.MsgID is unique because s.out is keyed by it.
+		idx := sort.Search(len(selected), func(i int) bool { return selected[i].MsgID > r.MsgID })
+		if idx >= maxN {
+			continue
+		}
+		selected = append(selected, nil)
+		copy(selected[idx+1:], selected[idx:])
+		selected[idx] = r
+		if len(selected) > maxN {
+			selected = selected[:maxN]
+		}
+	}
+	res := make([]*OutRecord, len(selected))
+	for i, r := range selected {
+		res[i] = cloneOut(r)
+	}
+	return res
+}
+
 // WithInbox runs fn under the store lock with direct access to the inbox
 // lookup and commit functions, so a dedupe check and its commit are atomic.
 func (s *Store) WithInbox(fn func(tx *InboxTx) error) error {

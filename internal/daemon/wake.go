@@ -93,7 +93,7 @@ func (n *Node) retryUnexpiredAfterWake(now time.Time) {
 	if n.st != nil {
 		w := wallClock(now)
 		for _, o := range n.st.ListOut(func(o *store.OutRecord) bool {
-			return w.Before(wallClock(o.Deadline)) && (o.State == envelope.Queued || o.State == envelope.WaitingPath)
+			return w.Before(wallClock(o.Deadline)) && (o.State == envelope.Queued || o.State == envelope.WaitingPath) && !o.NextAttempt.IsZero()
 		}) {
 			n.outboxWritten(o.MsgID, "wake from sleep", n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
 				if r.State == envelope.Queued || r.State == envelope.WaitingPath {
