@@ -3,15 +3,76 @@ package daemon
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/hub"
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/localapi"
 )
+
+// relayControlState is the persisted drain and retire state of the hub
+// mailbox. It is written when an operator changes either flag and reapplied
+// at startup, so a restart cannot silently undo a drain or a retirement
+// (STAGE-2 relay audit, R6).
+type relayControlState struct {
+	Drain   bool `json:"drain,omitempty"`
+	Retired bool `json:"retired,omitempty"`
+}
+
+func relayControlPath(dataDir string) string {
+	return filepath.Join(dataDir, "state", "relay-control.json")
+}
+
+// loadRelayControl reads the persisted control state. A missing file means
+// no drain and no retirement. A file that exists but cannot be read is an
+// error: guessing would silently re-enable deposits.
+func loadRelayControl(dataDir string) (relayControlState, error) {
+	var st relayControlState
+	err := fsutil.ReadJSON(relayControlPath(dataDir), &st)
+	if errors.Is(err, os.ErrNotExist) {
+		return relayControlState{}, nil
+	}
+	return st, err
+}
+
+// persistRelayControl writes the current control state durably. The caller
+// rolls its in-memory change back when this fails, so memory and disk never
+// disagree about a change that was reported to the operator.
+func (n *Node) persistRelayControl() error {
+	n.mu.Lock()
+	st := relayControlState{Drain: n.hubDrain, Retired: n.hubRetired}
+	n.mu.Unlock()
+	_, err := fsutil.WriteJSONAtomic(relayControlPath(n.dataDir), st, 0o600)
+	return err
+}
+
+// openHubMailbox restores the persisted control state and opens the hub
+// mailbox. A retired mailbox is not reopened: retirement removed the mailbox
+// directory and must survive restarts instead of being undone by them.
+func (n *Node) openHubMailbox() error {
+	ctl, err := loadRelayControl(n.dataDir)
+	if err != nil {
+		return fmt.Errorf("relay control state: %w", err)
+	}
+	n.mu.Lock()
+	n.hubDrain, n.hubRetired = ctl.Drain, ctl.Retired
+	n.mu.Unlock()
+	if ctl.Retired {
+		return nil
+	}
+	mb, err := hub.Open(filepath.Join(n.dataDir, "state", "hub"))
+	if err != nil {
+		return err
+	}
+	n.hub = mb
+	return nil
+}
 
 func (n *Node) hubDraining() bool {
 	n.mu.Lock()
@@ -78,8 +139,15 @@ func (n *Node) apiRelayDrain(r *http.Request) (any, error) {
 		n.mu.Unlock()
 		return nil, apiErr(localapi.CodeConflict, "the hub mailbox is already retired")
 	}
+	prev := n.hubDrain
 	n.hubDrain = drain
 	n.mu.Unlock()
+	if err := n.persistRelayControl(); err != nil {
+		n.mu.Lock()
+		n.hubDrain = prev
+		n.mu.Unlock()
+		return nil, fmt.Errorf("the drain change could not be persisted: %w", err)
+	}
 	if drain {
 		n.log.Info("hub draining: new deposits refused; fetch and ack continue")
 	} else {
@@ -116,6 +184,17 @@ func (n *Node) apiRelayRetire(r *http.Request) (any, error) {
 			"the hub mailbox still holds %d envelope(s) for %d recipient(s); fetch/ack or wait for expiry before retiring",
 			stats.Envelopes, stats.Recipients)
 	}
+	// Persist the retirement before removing the directory: a crash between
+	// the two must not let a restart reopen the mailbox.
+	n.mu.Lock()
+	n.hubRetired = true
+	n.mu.Unlock()
+	if err := n.persistRelayControl(); err != nil {
+		n.mu.Lock()
+		n.hubRetired = false
+		n.mu.Unlock()
+		return nil, fmt.Errorf("the retirement could not be persisted: %w", err)
+	}
 	if err := n.hub.Close(); err != nil {
 		return nil, err
 	}
@@ -123,9 +202,6 @@ func (n *Node) apiRelayRetire(r *http.Request) (any, error) {
 	if err := os.RemoveAll(dir); err != nil {
 		return nil, err
 	}
-	n.mu.Lock()
-	n.hubRetired = true
-	n.mu.Unlock()
 	n.log.Warn("hub mailbox retired: the empty mailbox directory was removed", "dir", dir)
 	return n.relayControlView(), nil
 }

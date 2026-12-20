@@ -160,7 +160,8 @@ type Node struct {
 	hub *hub.Mailbox
 	// hubDrain refuses new deposits while existing mail is fetched/acked or
 	// expires. hubRetired means the empty mailbox directory was removed.
-	// Both are operator-controlled through the local API and guarded by mu.
+	// Both are operator-controlled through the local API, guarded by mu and
+	// persisted in state/relay-control.json, so a restart re-applies them.
 	hubDrain   bool
 	hubRetired bool
 	// creds holds scoped credentials this node issued for other nodes' agents.
@@ -394,13 +395,19 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	}
 	n.creds = cs
 	if cfg.Relay.Enabled && cfg.Relay.Hub == cfg.NodeID {
-		mb, err := hub.Open(filepath.Join(dataDir, "state", "hub"))
-		if err != nil {
+		if err := n.openHubMailbox(); err != nil {
 			return cfgErr(fmt.Errorf("hub mailbox: %w", err))
 		}
-		n.hub = mb
-		logger.Info("this node is the optional hub", "hub", cfg.NodeID,
-			"detail", "envelopes are stored sealed and are not decrypted")
+		if n.hubIsRetired() {
+			logger.Warn("this node is the retired hub", "hub", cfg.NodeID,
+				"detail", "the mailbox was removed; new deposits stay refused after restart")
+		} else {
+			logger.Info("this node is the optional hub", "hub", cfg.NodeID,
+				"detail", "envelopes are stored sealed and are not decrypted")
+			if n.hubDraining() {
+				logger.Warn("hub draining resumes after restart: new deposits refused; fetch and ack continue")
+			}
+		}
 	} else if cfg.Relay.Enabled {
 		logger.Info("relay enabled", "hub", cfg.Relay.Hub,
 			"detail", "this node deposits and fetches sealed envelopes; it does not decrypt them")

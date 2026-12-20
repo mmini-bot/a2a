@@ -24,8 +24,11 @@ func (n *Node) relayOn() bool {
 	return n != nil && n.cfg != nil && n.cfg.Relay.Enabled && n.cfg.Relay.Hub != ""
 }
 
+// isHub reports whether this node serves the hub mailbox routes. A retired
+// hub is still the hub: it refuses deposits and fetches explicitly instead
+// of losing the routes, even though its mailbox is gone and never reopened.
 func (n *Node) isHub() bool {
-	return n.relayOn() && n.hub != nil && n.cfg.Relay.Hub == n.cfg.NodeID
+	return n.relayOn() && n.cfg.Relay.Hub == n.cfg.NodeID
 }
 
 type hubDepositRequest struct {
@@ -443,12 +446,15 @@ func (n *Node) hubPull(ctx context.Context) {
 	}
 	var fetch func(string) (hub.Page, string, error)
 	var ack func([]hub.Ref) error
-	var localGen string
 	if n.isHub() {
 		fetch = func(cursor string) (hub.Page, string, error) {
 			page, err := n.hub.ListPage(n.cfg.NodeID, wallClock(time.Now()), hub.MaxPageEntries, cursor)
-			gen := localGen
-			if gen == "" && err == nil && len(page.Envelopes) > 0 {
+			gen := ""
+			if err == nil {
+				// The generation is read even for an empty page: an empty
+				// mailbox after a replacement must still report the new
+				// generation, or stale custody is never reconciled and the
+				// mail is never re-deposited.
 				gen = n.hub.Generation()
 			}
 			return page, gen, err
