@@ -393,10 +393,11 @@ func runSend(args []string, stdout, stderr io.Writer) error {
 
 func runBlob(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return usageErr("usage: a2a blob put <file> | a2a blob get <sha256:hash> <dest>")
+		return usageErr("usage: a2a blob put <file> | a2a blob get <sha256:hash> <dest> | a2a blob gc [--apply]")
 	}
 	sub, args := args[0], args[1:]
 	fs, dd, js := newFlags("blob "+sub, stderr)
+	apply := fs.Bool("apply", false, "delete unreferenced blobs; default is a dry run")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -425,8 +426,19 @@ func runBlob(args []string, stdout, stderr io.Writer) error {
 		if err := c.Do("POST", "/local/v1/blob/get", &localapi.BlobGetRequest{Hash: pos[0], Dest: abs}, &ref); err != nil {
 			return err
 		}
+	case sub == "gc" && len(pos) == 0:
+		var out map[string]any
+		if err := c.Do("POST", "/local/v1/blob/gc", map[string]any{"apply": *apply}, &out); err != nil {
+			return err
+		}
+		if *js {
+			return printJSON(stdout, out)
+		}
+		fmt.Fprintf(stdout, "apply=%v candidates=%v candidate_bytes=%v removed=%v freed_bytes=%v young=%v\n",
+			out["apply"], out["candidates"], out["candidate_bytes"], out["removed"], out["freed_bytes"], out["skipped_young"])
+		return nil
 	default:
-		return usageErr("usage: a2a blob put <file> | a2a blob get <sha256:hash> <dest>")
+		return usageErr("usage: a2a blob put <file> | a2a blob get <sha256:hash> <dest> | a2a blob gc [--apply]")
 	}
 	if *js {
 		return printJSON(stdout, ref)

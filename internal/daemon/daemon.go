@@ -438,6 +438,9 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 		logger.Warn("test fault armed", "fault", "drop_sync_response_after_commit", "count", v)
 	}
 	n.scanIncoming()
+	if partials, tmps := n.cleanupStaleBlobs(time.Now(), true); partials > 0 || tmps > 0 {
+		logger.Info("blob cleanup at startup", "partials_removed", partials, "tmp_removed", tmps)
+	}
 	r, _ := rs.Current()
 	if r == nil {
 		return cfgErr(errors.New("no roster installed (a2a roster install <file>)"))
@@ -1237,6 +1240,9 @@ func (n *Node) sweeper(ctx context.Context) {
 		n.flushReceipts()
 		if now.Sub(lastPurge) > time.Minute {
 			n.st.Purge(now)
+			if partials, tmps := n.cleanupStaleBlobs(wallClock(now), false); partials > 0 || tmps > 0 {
+				n.log.Info("blob cleanup", "partials_removed", partials, "tmp_removed", tmps)
+			}
 			lastPurge = now
 		}
 	}
