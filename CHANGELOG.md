@@ -4,6 +4,11 @@
 
 ### Added
 
+- Idle per-sender quota buckets are pruned during daemon housekeeping so a
+  long-lived node does not retain token buckets for inactive senders.
+  `docs/design/RETENTION-MATRIX.md` records the current retention and cleanup
+  behavior plus the deletion decisions still open for Stage 3.
+
 - Performance profile S2 measures direct serial delivery to 2, 5 and 10 peers
   with an opt-in N-host local acceptance harness (`A2A_PERF=1
   A2A_PERF_SCENARIOS=S2`); docs/performance.md records the first loopback run.
