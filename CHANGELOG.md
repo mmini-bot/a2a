@@ -4,6 +4,12 @@
 
 ### Added
 
+- Reference integration examples under `examples/`: a standalone CLI
+  request/reply flow, a long-running local API worker, a one-shot scheduled
+  job, sanitized systemd/cron configuration samples, and adapter conformance
+  tests. They use an agent-scoped bearer and document receipt handling,
+  expiry/cancellation expectations, and application-level idempotency.
+
 - Cross-host performance profiles over ten PVE VMs (S1/S2/S3/S5) are recorded in
   `docs/performance.md`, with a small manual driver in `scripts/bench-multihost.py`.
 

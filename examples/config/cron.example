@@ -1,0 +1,3 @@
+# Sanitized crontab example. Run as the account that owns the bearer file.
+# * * * * * is intentionally not used; choose a cadence that matches the agent.
+*/2 * * * * /usr/bin/flock -n /tmp/a2a-worker.lock /usr/bin/python3 /opt/a2a/examples/scheduled_job.py --wait 0 >> /var/log/a2a-worker.log 2>&1
