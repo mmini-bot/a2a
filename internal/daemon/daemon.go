@@ -1264,6 +1264,7 @@ func (n *Node) housekeeping(ctx context.Context) {
 			n.fatal <- err
 			return
 		}
+		n.pruneQuota()    // forget buckets idle enough to be full again
 		n.flushReceipts() // finish promoting any receipt a crash left in a row
 		n.scanIncoming()
 		if n.enc != nil {
@@ -1541,6 +1542,10 @@ func (n *Node) encryptionKey(keyID string) (key *ecdh.PrivateKey, retained, ok b
 	}
 	return nil, false, false
 }
+
+// pruneQuota drops idle per-sender token buckets so a long-lived daemon does
+// not retain state for senders that are no longer active.
+func (n *Node) pruneQuota() int { return n.limiter().Prune() }
 
 func (n *Node) limiter() *quota.Limiter {
 	n.quotaOnce.Do(func() {
