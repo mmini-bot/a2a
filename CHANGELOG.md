@@ -35,6 +35,11 @@
 
 ### Fixed
 
+- Direct delivery treats a peer's HTTP `401`/`403` or an unverifiable response
+  signature as an authentication/trust denial: the sender pauses futile sync and
+  probe retries until a new roster sequence or restart supplies corrected trust
+  material, while timeouts keep normal exponential backoff.
+
 - Relay deposits now honour a hub's longer Retry-After on quota or busy
   responses instead of always retrying after 30 seconds, capped by the
   message deadline; hub byte and count caps keep sender rows for later drain.

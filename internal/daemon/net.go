@@ -423,6 +423,25 @@ func (n *Node) call(ctx context.Context, p *peer, method, path string, body []by
 	return rb, err
 }
 
+// deniedError marks an authenticated HTTP request that the peer refused for
+// authorization/trust reasons (401/403 or an unverifiable response signature).
+// Repeating the same request with the same roster cannot make it succeed.
+type deniedError struct {
+	peer   string
+	method string
+	path   string
+	status int
+	reason string
+}
+
+func (e *deniedError) Error() string {
+	if e.status != 0 {
+		msg := fmt.Sprintf("%s %s: HTTP %d: %s", e.method, e.path, e.status, e.reason)
+		return strings.TrimSpace(msg)
+	}
+	return fmt.Sprintf("%s %s: response authentication failed: %s", e.method, e.path, e.reason)
+}
+
 // callOnce makes one pass over the peer's endpoints that are not backing off.
 // Each outcome is recorded against its own endpoint: a transport failure as
 // "cannot reach", an HTTP answer that is not a verified 200 as "reached but
@@ -434,6 +453,7 @@ func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p 
 		return nil, &backedOffError{until: earliest}
 	}
 	var unreachable, refusal error
+	var denial *deniedError
 	for _, base := range try {
 		rb, refused, floor, err := n.callEndpoint(ctx, c, base, p, method, path, body)
 		if err == nil {
@@ -450,11 +470,17 @@ func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p 
 			return nil, err
 		}
 		n.endpointFailed(p, base, err, refused, path == "/v1/probe", floor)
-		if refused {
+		if errors.As(err, &denial) {
+			denial = err.(*deniedError)
+			refusal = err
+		} else if refused {
 			refusal = err
 		} else {
 			unreachable = err
 		}
+	}
+	if denial != nil {
+		return nil, denial
 	}
 	if refusal != nil {
 		return nil, &serviceError{err: refusal}
@@ -512,11 +538,15 @@ func (n *Node) callEndpoint(ctx context.Context, c *http.Client, base string, p 
 		return nil, true, 0, fmt.Errorf("%s %s: redirect refused: the endpoint answered HTTP %d with Location %q; "+
 			"redirects are never followed (policy)", method, path, resp.StatusCode, resp.Header.Get("Location"))
 	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, true, 0, &deniedError{peer: p.id, method: method, path: path, status: resp.StatusCode,
+			reason: strings.TrimSpace(string(rb))}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, true, 0, fmt.Errorf("%s %s: HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(rb)))
 	}
 	if err := auth.VerifyResponse(resp.Header.Get(auth.HeaderName), method, path, rb, n.cfg.NodeID, p.id, nonce, n.keyLookup); err != nil {
-		return nil, true, 0, err
+		return nil, true, 0, &deniedError{peer: p.id, method: method, path: path, reason: err.Error()}
 	}
 	return rb, false, 0, nil
 }
@@ -536,6 +566,12 @@ func (n *Node) probeOnce(ctx context.Context, p *peer) {
 			n.log.Debug("probe skipped: every endpoint is backing off", "peer", p.id, "until", backedOff.until.Format(time.RFC3339))
 		default:
 			n.log.Info("probe failed", "peer", p.id, "kind", errorKind(err), "err", err.Error())
+			var denied *deniedError
+			if errors.As(err, &denied) {
+				n.mu.Lock()
+				p.denied, p.deniedSeq, p.deniedReason = true, n.rs.Seq(), err.Error()
+				n.mu.Unlock()
+			}
 			// A refusal means the peer answered: the network works. Only a
 			// dial that never got an answer counts against the first-round
 			// diagnosis.
@@ -553,6 +589,7 @@ func (n *Node) probeOnce(ctx context.Context, p *peer) {
 	n.mu.Lock()
 	p.peerRosterSeq = resp.RosterSeq
 	p.failures, p.notBefore = 0, time.Time{}
+	p.denied, p.deniedReason = false, ""
 	n.mu.Unlock()
 	n.wakePeer(p.id)
 	if resp.RosterFork {
