@@ -244,12 +244,20 @@ func TestRelayRecordedCustodyAfterDiskLoss(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.hubExchange(t.Context())
-	// The protocol gives A no evidence distinguishing disk loss from B's
-	// legitimate pickup and ack. Only direct delivery or expiry remains.
+	// The new mailbox generation proves the old custody copy is gone, not
+	// merely picked up. A clears the stale custody marker; the next pass
+	// deposits the same sealed envelope into the new mailbox.
 	row, _ := a.st.GetOut(id)
 	got, err := h.hub.List("b", time.Now())
-	if err != nil || len(got) != 0 || row.HubDeposited.IsZero() || row.State != envelope.WaitingPath || len(a.pendingFor("b", true)) != 1 {
-		t.Fatalf("after loss: %d copies, %v, custody=%v state=%s", len(got), err, row.HubDeposited, row.State)
+	if err != nil || len(got) != 0 || !row.HubDeposited.IsZero() || row.State != envelope.WaitingPath || len(a.pendingFor("b", true)) != 1 {
+		t.Fatalf("after loss reconcile: %d copies, %v, custody=%v state=%s", len(got), err, row.HubDeposited, row.State)
+	}
+	a.hubExchange(t.Context())
+	row, _ = a.st.GetOut(id)
+	got, err = h.hub.List("b", time.Now())
+	if err != nil || len(got) != 1 || row.HubDeposited.IsZero() || row.HubGeneration != h.hub.Generation() {
+		t.Fatalf("after re-deposit: %d copies, %v, custody=%v generation=%q want %q",
+			len(got), err, row.HubDeposited, row.HubGeneration, h.hub.Generation())
 	}
 }
 

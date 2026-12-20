@@ -4,6 +4,11 @@
 
 ### Added
 
+- Hub mailbox generations: a persistent mailbox id is returned on opt-in
+  deposit/fetch requests, and a sender that sees a new generation clears stale
+  custody markers for idempotent re-deposit after mailbox loss. Legacy
+  deposit/fetch request and reply shapes are unchanged.
+
 - Optional `backoff_cap_sec` in `config.json` (1..300 seconds) lowers the
   direct-retry backoff and Retry-After ceiling for that node from the 300 s
   protocol maximum; omitted or zero keeps the default.

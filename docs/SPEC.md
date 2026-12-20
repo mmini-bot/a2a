@@ -555,6 +555,18 @@ Unknown pairs are ignored. A recipient skips malformed or unverified
 entries without acknowledging them. Both routes require `A2A-Auth`
 and return HTTP 401 if authentication fails.
 
+### Mailbox generation
+
+A mailbox directory has a persistent opaque generation id created with it.
+Senders may ask for this id on deposit (`want_generation`) or fetch
+(`X-A2A-Want-Generation: 1`); replies include `mailbox_generation` when
+requested. Older senders omit these requests and receive the legacy reply
+unchanged; newer senders talking to older hubs receive no generation and keep
+their prior custody records. A sender records the generation with each
+confirmed custody. If a later fetch reports a different generation, the old
+mailbox is gone: undelivered rows with stale custody are made eligible for a
+fresh deposit, whose duplicate semantics keep redelivery idempotent.
+
 ### Capacity and retirement
 
 A deposit past the recipient's count or byte cap returns HTTP 429 with

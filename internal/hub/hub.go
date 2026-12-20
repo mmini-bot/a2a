@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -121,8 +122,9 @@ type record struct {
 
 // Mailbox is one hub's on-disk queue of sealed envelopes.
 type Mailbox struct {
-	dir string
-	mu  sync.Mutex
+	dir        string
+	generation string
+	mu         sync.Mutex
 	// Each recipient has a separate queue in deposit order. Load it at
 	// startup so even the first fetch only touches its owner's records.
 	recs     map[string][]record
@@ -141,11 +143,40 @@ func Open(dir string) (*Mailbox, error) {
 	if _, err := fsutil.SyncDir(filepath.Dir(filepath.Clean(dir))); err != nil {
 		return nil, err
 	}
-	m := &Mailbox{dir: dir}
+	gen, err := loadOrCreateGeneration(dir)
+	if err != nil {
+		return nil, err
+	}
+	m := &Mailbox{dir: dir, generation: gen}
 	if err := m.ensure(); err != nil {
 		return nil, err
 	}
 	return m, nil
+}
+
+// Generation returns this mailbox directory's persistent identity. If the
+// mailbox directory is lost or replaced, Open creates a new identity, giving
+// senders evidence that previously recorded custody no longer exists.
+func (m *Mailbox) Generation() string { return m.generation }
+
+func loadOrCreateGeneration(dir string) (string, error) {
+	path := filepath.Join(dir, "generation")
+	b, err := os.ReadFile(path)
+	if err == nil {
+		g := strings.TrimSpace(string(b))
+		if g == "" || !safeID(g) {
+			return "", fmt.Errorf("hub: mailbox generation file is invalid")
+		}
+		return g, nil
+	}
+	if !os.IsNotExist(err) {
+		return "", err
+	}
+	g := ids.Random(16)
+	if _, err := fsutil.WriteFileAtomic(path, []byte(g+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	return g, nil
 }
 
 // Put stores raw exactly. The on-disk key is the sender, recipient and message

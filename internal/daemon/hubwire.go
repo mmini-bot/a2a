@@ -33,11 +33,13 @@ type hubDepositRequest struct {
 	Envelope    json.RawMessage `json:"envelope,omitempty"`
 	// Older senders strictly decode the signed reply and only know stored.
 	ReportDurability bool `json:"report_durability,omitempty"`
+	WantGeneration   bool `json:"want_generation,omitempty"`
 }
 
 type hubDepositReply struct {
-	Stored     string `json:"stored"`
-	Durability string `json:"durability,omitempty"`
+	Stored            string `json:"stored"`
+	Durability        string `json:"durability,omitempty"`
+	MailboxGeneration string `json:"mailbox_generation,omitempty"`
 }
 
 func (n *Node) handleHubDeposit(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
@@ -80,6 +82,9 @@ func (n *Node) handleHubDeposit(w http.ResponseWriter, r *http.Request, peerID s
 	if !req.ReportDurability {
 		reply.Durability = ""
 	}
+	if !req.WantGeneration {
+		reply.MailboxGeneration = ""
+	}
 	n.writeSigned(w, r, peerID, f.Nonce, reply)
 }
 
@@ -88,7 +93,8 @@ func (n *Node) storeHubEnvelope(meta hub.Meta, raw json.RawMessage) (hubDepositR
 	if err != nil {
 		return hubDepositReply{}, err
 	}
-	reply := hubDepositReply{Stored: meta.MsgID, Durability: grade.String()}
+	reply := hubDepositReply{Stored: meta.MsgID, Durability: grade.String(),
+		MailboxGeneration: n.hub.Generation()}
 	n.reportHubDurability(reply)
 	return reply, nil
 }
@@ -228,6 +234,9 @@ func (n *Node) handleHubFetch(w http.ResponseWriter, r *http.Request, peerID str
 	if limit != 0 {
 		reply["next_cursor"] = page.NextCursor
 	}
+	if r.Header.Get("X-A2A-Want-Generation") == "1" {
+		reply["mailbox_generation"] = n.hub.Generation()
+	}
 	n.writeSigned(w, r, peerID, f.Nonce, reply)
 }
 
@@ -323,8 +332,9 @@ func (n *Node) hubDepositWaiting(ctx context.Context) {
 		// to RawMessage on reload. Restore the sender's wire encoding on
 		// every attempt, leaving the hub's byte comparison exact.
 		raw, err := json.Marshal(o.Envelope)
+		gen := ""
 		if err == nil {
-			err = n.depositOne(ctx, raw)
+			gen, err = n.depositOneGen(ctx, raw)
 		}
 		if err != nil {
 			n.log.Warn("hub deposit failed; the message stays in this outbox",
@@ -348,6 +358,7 @@ func (n *Node) hubDepositWaiting(ctx context.Context) {
 			}
 			r.HubDeposited = wallClock(time.Now())
 			r.HubNext = time.Time{}
+			r.HubGeneration = gen
 			return nil
 		})
 	}
@@ -369,40 +380,52 @@ func hubRetryDelay(err error) time.Duration {
 }
 
 func (n *Node) depositOne(ctx context.Context, raw json.RawMessage) error {
+	_, err := n.depositOneGen(ctx, raw)
+	return err
+}
+
+func (n *Node) depositOneGen(ctx context.Context, raw json.RawMessage) (string, error) {
 	meta, err := n.validateHubDeposit(n.cfg.NodeID, raw)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if n.isHub() {
-		_, err := n.storeHubEnvelope(meta, raw)
-		return err
+		reply, err := n.storeHubEnvelope(meta, raw)
+		if err != nil {
+			return "", err
+		}
+		return reply.MailboxGeneration, nil
 	}
 	p, ok := n.peer(n.cfg.Relay.Hub)
 	if !ok {
-		return errors.New("the configured hub is not a roster peer")
+		return "", errors.New("the configured hub is not a roster peer")
 	}
-	body, err := json.Marshal(hubDepositRequest{EnvelopeB64: base64.StdEncoding.EncodeToString(raw), ReportDurability: true})
+	body, err := json.Marshal(hubDepositRequest{EnvelopeB64: base64.StdEncoding.EncodeToString(raw),
+		ReportDurability: true, WantGeneration: true})
 	if err != nil {
-		return err
+		return "", err
 	}
 	reply, err := n.call(ctx, p, http.MethodPost, "/v1/hub/deposit", body)
 	if err != nil {
-		return err
+		return "", err
 	}
 	var resp hubDepositReply
 	if jcs.Unmarshal(reply, &resp) != nil || resp.Stored != meta.MsgID {
-		return errors.New("hub did not confirm custody of the submitted message ID")
+		return "", errors.New("hub did not confirm custody of the submitted message ID")
 	}
 	n.reportHubDurability(resp)
-	return nil
+	return resp.MailboxGeneration, nil
 }
 
 func (n *Node) hubPull(ctx context.Context) {
-	var fetch func(string) (hub.Page, error)
+	var fetch func(string) (hub.Page, string, error)
 	var ack func([]hub.Ref) error
+	var localGen string
 	if n.isHub() {
-		fetch = func(cursor string) (hub.Page, error) {
-			return n.hub.ListPage(n.cfg.NodeID, wallClock(time.Now()), hub.MaxPageEntries, cursor)
+		localGen = n.hub.Generation()
+		fetch = func(cursor string) (hub.Page, string, error) {
+			page, err := n.hub.ListPage(n.cfg.NodeID, wallClock(time.Now()), hub.MaxPageEntries, cursor)
+			return page, localGen, err
 		}
 		ack = func(refs []hub.Ref) error { return n.hub.Ack(n.cfg.NodeID, refs) }
 	} else {
@@ -411,7 +434,7 @@ func (n *Node) hubPull(ctx context.Context) {
 			n.log.Warn("relay is configured but the hub is not a roster peer", "hub", n.cfg.Relay.Hub)
 			return
 		}
-		fetch = func(cursor string) (hub.Page, error) {
+		fetch = func(cursor string) (hub.Page, string, error) {
 			return n.fetchHubPage(ctx, p, cursor)
 		}
 		ack = func(refs []hub.Ref) error {
@@ -430,10 +453,13 @@ func (n *Node) hubPull(ctx context.Context) {
 	cursor := ""
 	for len(seen) < hub.MaxEnvelopesPerRecipient && ctx.Err() == nil {
 		seen[cursor] = true
-		page, err := fetch(cursor)
+		page, gen, err := fetch(cursor)
 		if err != nil {
 			n.log.Warn("hub fetch failed; direct delivery is unchanged", "hub", n.cfg.Relay.Hub, "err", err.Error())
 			return
+		}
+		if gen != "" {
+			n.reconcileHubGeneration(gen)
 		}
 		if refs := n.acceptHubPage(page.Envelopes); len(refs) > 0 {
 			if err := ack(refs); err != nil {
@@ -447,23 +473,27 @@ func (n *Node) hubPull(ctx context.Context) {
 	}
 }
 
-func (n *Node) fetchHubPage(ctx context.Context, p *peer, cursor string) (hub.Page, error) {
+func (n *Node) fetchHubPage(ctx context.Context, p *peer, cursor string) (hub.Page, string, error) {
 	req, err := json.Marshal(map[string]any{"limit": hub.MaxPageEntries, "cursor": cursor})
 	if err != nil {
-		return hub.Page{}, err
+		return hub.Page{}, "", err
 	}
-	body, err := n.call(ctx, p, http.MethodPost, "/v1/hub/fetch", req)
+	// The extra header is ignored by older hubs, which keep returning the
+	// legacy reply without a generation. New hubs opt in with the field.
+	body, err := n.callWithHeaders(ctx, p, http.MethodPost, "/v1/hub/fetch", req,
+		map[string]string{"X-A2A-Want-Generation": "1"})
 	if err != nil {
-		return hub.Page{}, err
+		return hub.Page{}, "", err
 	}
 	// Old hubs ignore the request fields and return one complete listing.
 	// Decode each item independently so one bad value cannot hide the tail.
 	var resp struct {
-		Envelopes  []json.RawMessage `json:"envelopes_b64"`
-		NextCursor *string           `json:"next_cursor"`
+		Envelopes         []json.RawMessage `json:"envelopes_b64"`
+		NextCursor        *string           `json:"next_cursor"`
+		MailboxGeneration string            `json:"mailbox_generation"`
 	}
 	if json.Unmarshal(body, &resp) != nil {
-		return hub.Page{}, errors.New("invalid hub mailbox listing")
+		return hub.Page{}, "", errors.New("invalid hub mailbox listing")
 	}
 	var page hub.Page
 	entries, budget := hub.MaxEnvelopesPerRecipient, hub.MaxBytesPerRecipient
@@ -472,7 +502,7 @@ func (n *Node) fetchHubPage(ctx context.Context, p *peer, cursor string) (hub.Pa
 		entries, budget = hub.MaxPageEntries, hub.MaxPageBytes
 	}
 	if len(resp.Envelopes) > entries || len(page.NextCursor) > hub.MaxCursorBytes {
-		return hub.Page{}, errors.New("hub mailbox listing exceeds limits")
+		return hub.Page{}, "", errors.New("hub mailbox listing exceeds limits")
 	}
 	for _, entry := range resp.Envelopes {
 		var enc string
@@ -486,11 +516,36 @@ func (n *Node) fetchHubPage(ctx context.Context, p *peer, cursor string) (hub.Pa
 		}
 		budget -= len(raw)
 		if budget < 0 {
-			return hub.Page{}, errors.New("hub mailbox listing exceeds byte limit")
+			return hub.Page{}, "", errors.New("hub mailbox listing exceeds byte limit")
 		}
 		page.Envelopes = append(page.Envelopes, raw)
 	}
-	return page, nil
+	return page, resp.MailboxGeneration, nil
+}
+
+// reconcileHubGeneration clears recorded custody whose hub mailbox generation
+// no longer exists. The envelope itself stays in the outbox and becomes
+// eligible for a fresh relay deposit; a duplicate deposit is idempotent.
+func (n *Node) reconcileHubGeneration(gen string) {
+	var cleared int
+	rows := n.st.ListOut(func(o *store.OutRecord) bool {
+		return o.State.Undelivered() && !o.HubDeposited.IsZero() && o.HubGeneration != gen
+	})
+	for _, o := range rows {
+		if n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
+			if !r.State.Undelivered() || r.HubDeposited.IsZero() || r.HubGeneration == gen {
+				return nil
+			}
+			r.HubDeposited, r.HubNext, r.HubGeneration = time.Time{}, time.Time{}, ""
+			return nil
+		}) == nil {
+			cleared++
+		}
+	}
+	if cleared > 0 {
+		n.log.Warn("hub mailbox generation changed; clearing prior custody for re-deposit",
+			"hub", n.cfg.Relay.Hub, "rows", cleared)
+	}
 }
 
 func (n *Node) acceptHubPage(raws []json.RawMessage) []hub.Ref {
