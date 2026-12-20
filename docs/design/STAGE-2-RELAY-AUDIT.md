@@ -173,6 +173,9 @@ Merged slices:
   protocol ceiling as ordinary backoff.
 - #48: optional config `backoff_cap_sec` (1..300 s) lowers the direct-retry
   and Retry-After ceiling for that node; defaults to 300 s.
+- #49: direct sync selects a bounded prefix of the outbox without cloning or
+  sorting the whole backlog; wake from sleep skips rows whose retry time is
+  already zero.
 
 Still open before a Stage 2 exit claim:
 
@@ -181,4 +184,3 @@ Still open before a Stage 2 exit claim:
 - Journal-only platforms still need a flushed, replayable mailbox journal.
 - A full authenticated hub drain/removal control flow and its acceptance
   coverage remain to be defined; current behavior is documented in SPEC.
-- Direct recovery still needs bounded wake/cycle work under bursts.

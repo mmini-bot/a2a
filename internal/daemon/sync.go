@@ -40,13 +40,13 @@ func (n *Node) pendingFor(peerID string, first bool) []*store.OutRecord {
 		maxN, maxB = exchange.FirstSyncMaxEnvelopes, exchange.FirstSyncMaxBytes
 	}
 	now := time.Now()
-	all := n.st.ListOut(func(o *store.OutRecord) bool {
+	all := n.st.ListOutPrefix(func(o *store.OutRecord) bool {
 		return o.Peer == peerID && o.State.Undelivered() && now.Before(o.Deadline) && !now.Before(o.NextAttempt)
-	})
+	}, maxN)
 	var res []*store.OutRecord
 	size := 0
 	for _, o := range all {
-		if len(res) >= maxN || size+len(o.Envelope) > maxB {
+		if size+len(o.Envelope) > maxB {
 			break
 		}
 		size += len(o.Envelope)
