@@ -30,6 +30,8 @@ type Summary struct {
 	RequestID        string   `json:"request_id,omitempty"`
 }
 
+var errUnknownVersion = fmt.Errorf("%w: expected version 1 or 2", ErrInvalid)
+
 // documentVersion scans only top-level members. A map would lose duplicate
 // keys, and canonicalizing numbers would turn 2.0 and 2e0 into 2.
 func documentVersion(raw []byte) (int, error) {
@@ -37,7 +39,7 @@ func documentVersion(raw []byte) (int, error) {
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
 		return 0, fmt.Errorf("%w: expected a credential object", ErrInvalid)
 	}
-	var version int
+	var version *int64
 	var value json.RawMessage
 	for dec.More() {
 		key, err := dec.Token()
@@ -45,27 +47,24 @@ func documentVersion(raw []byte) (int, error) {
 			return 0, fmt.Errorf("%w: malformed credential member", ErrInvalid)
 		}
 		// encoding/json also matches "V" to the v1 struct's "v" tag.
-		if key == "V" || (key == "v" && version != 0) {
+		if key == "V" || (key == "v" && version != nil) {
 			return 0, fmt.Errorf("%w: ambiguous credential version", ErrInvalid)
 		}
-		if key == "v" {
-			switch string(value) {
-			case "1":
-				version = 1
-			case "2":
-				version = 2
-			default:
-				return 0, fmt.Errorf("%w: expected version 1 or 2", ErrInvalid)
-			}
+		if key == "v" && (json.Unmarshal(value, &version) != nil || version == nil) {
+			return 0, fmt.Errorf("%w: expected version 1 or 2", ErrInvalid)
 		}
 	}
-	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') || version == 0 {
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') || version == nil {
 		return 0, fmt.Errorf("%w: incomplete credential or missing version", ErrInvalid)
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return 0, fmt.Errorf("%w: trailing credential data", ErrInvalid)
 	}
-	return version, nil
+	// Only a complete document with one integer tag can be an unknown version.
+	if *version != 1 && *version != 2 {
+		return 0, errUnknownVersion
+	}
+	return int(*version), nil
 }
 
 // parseSummary applies the same document checks on insertion and inspection.

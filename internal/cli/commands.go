@@ -117,7 +117,9 @@ func noInstanceResolution(fs *flag.FlagSet) bool {
 	if strings.HasPrefix(name, "service ") {
 		return name != "service status"
 	}
-	return name == "init" || name == "daemon" || name == "doctor" || name == "roster keygen"
+	// Instance resolution can dial the local API. Inventory must stay offline.
+	return name == "init" || name == "daemon" || name == "doctor" || name == "roster keygen" ||
+		name == "credential verify-inventory"
 }
 
 // instancePlan is the plan resolution reads: the running OS, this account and

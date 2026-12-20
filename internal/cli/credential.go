@@ -1,20 +1,24 @@
 package cli
 
 import (
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/credential"
+	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/localapi"
 )
 
 func runCredential(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return usageErr("usage: a2a credential issue|revoke|check|list")
+		return usageErr("usage: a2a credential issue|revoke|check|list|verify-inventory")
 	}
 	sub, args := args[0], args[1:]
 	switch sub {
@@ -26,6 +30,8 @@ func runCredential(args []string, stdout, stderr io.Writer) error {
 		return runCredentialCheck(args, stdout, stderr)
 	case "list":
 		return runCredentialList(args, stdout, stderr)
+	case "verify-inventory":
+		return runCredentialVerifyInventory(args, stdout, stderr)
 	default:
 		return usageErr("unknown credential subcommand %q", sub)
 	}
@@ -177,6 +183,58 @@ func runCredentialList(args []string, stdout, stderr io.Writer) error {
 			state = "expired"
 		}
 		fmt.Fprintf(stdout, "%s %s %s/%s %s\n", state, row.ID, row.SubjectNode, row.SubjectAgent, strings.Join(row.Scope, ","))
+	}
+	return nil
+}
+
+func runCredentialVerifyInventory(args []string, stdout, stderr io.Writer) error {
+	fs, dd, js := newFlags("credential verify-inventory", stderr)
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return usageErr("usage: a2a credential verify-inventory [--data-dir DIR] [--json]")
+	}
+
+	var pub ed25519.PublicKey
+	keyPath := filepath.Join(*dd, "keys", "node.ed25519")
+	// LoadEd25519 uses a blocking read. Reject FIFOs and symlinks before opening.
+	if info, err := os.Lstat(keyPath); err == nil && info.Mode().IsRegular() {
+		if key, err := identity.LoadEd25519(keyPath); err == nil {
+			pub = key.Public().(ed25519.PublicKey)
+		}
+	}
+	dir := filepath.Join(*dd, "state", "credentials")
+	report := credential.VerifyInventoryDir(dir, pub, time.Now())
+	if pub == nil {
+		for i := range report.Problems {
+			p := &report.Problems[i]
+			if p.Kind != credential.ProblemKeyUnavailable {
+				continue
+			}
+			p.File = keyPath
+			p.Detail = "expected an unencrypted Ed25519 signing key in PKCS8 PEM format"
+		}
+	}
+	if *js {
+		if err := printJSON(stdout, report); err != nil {
+			return err
+		}
+	} else {
+		c := report.Counts
+		if _, err := fmt.Fprintf(stdout, "v1=%d v2=%d revoked=%d expired=%d not_yet_valid=%d problems=%d\n",
+			c.V1, c.V2, c.Revoked, c.Expired, c.NotYetValid, c.Problems); err != nil {
+			return err
+		}
+		for _, p := range report.Problems {
+			if _, err := fmt.Fprintf(stdout, "%s %q %q\n", p.Kind, p.File, p.Detail); err != nil {
+				return err
+			}
+		}
+	}
+	if len(report.Problems) != 0 {
+		return withCode(ExitError, errPrinted)
 	}
 	return nil
 }
