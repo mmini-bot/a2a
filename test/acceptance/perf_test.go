@@ -20,7 +20,7 @@ import (
 // `go test ./...` never runs them:
 //
 //	A2A_PERF=1 go test ./test/acceptance -run TestPerformance -v -timeout 90m
-//	A2A_PERF_SCENARIOS=S1,S3    # subset
+//	A2A_PERF_SCENARIOS=S1,S2,S3    # subset
 //	A2A_PERF_OUT=report.md      # also write the table to a file
 //
 // A2A_BENCH is already taken: it selects a multi-host driver that is not built
@@ -47,6 +47,9 @@ func TestPerformance(t *testing.T) {
 	var blocks []string
 	if run("S1") {
 		blocks = append(blocks, perfLatency(t)...)
+	}
+	if run("S2") {
+		blocks = append(blocks, perfPeers(t)...)
 	}
 	if run("S3") {
 		blocks = append(blocks, perfBlob(t)...)
@@ -114,6 +117,59 @@ func perfLatency(t *testing.T) []string {
 		"message (the connection is reused).",
 		"",
 	)
+}
+
+// S2: one sender with 2, 5 and 10 listening peers. Each message is 1 KiB and
+// serial, so p50/p95/p99 describe delivery to any one peer while the overall
+// rate shows how the node behaves as the peer set grows. This is a loopback
+// profile for shape and regressions, not a WAN or 100-node claim.
+func perfPeers(t *testing.T) []string {
+	t.Helper()
+	lines := []string{
+		"### S2 - direct messages vs peer count (serial, 1 KiB, 50 messages per peer)",
+		"",
+		"| peers | messages | elapsed | throughput | p50 | p95 | p99 | CPU, all daemons | peak RSS |",
+		"|---|---|---|---|---|---|---|---|---|",
+	}
+	for _, n := range []int{2, 5, 10} {
+		b := NewLocalBenchN(t, n, PairOptions{ListenA: true, ListenB: true})
+		b.WaitReadyN()
+		c := &http.Client{Timeout: 60 * time.Second}
+		tokA := perfToken(t, b.A.Dir)
+		text := strings.Repeat("z", 1024)
+		const perPeer = 50
+		samples := make([]time.Duration, 0, n*perPeer)
+		cpu0, _, resOK := perfSampleHosts(b.Hosts)
+		start := time.Now()
+		for i := 0; i < perPeer; i++ {
+			for _, peer := range b.Hosts[1:] {
+				t0 := time.Now()
+				id := perfSend(t, c, b.A.API, tokA, map[string]any{
+					"to": peer.Name, "kind": "msg.text", "text": text,
+				})
+				perfWaitState(t, c, b.A.API, tokA, id, 60*time.Second,
+					"ACCEPTED", "PROCESSED", "DONE")
+				samples = append(samples, time.Since(t0))
+			}
+		}
+		elapsed := time.Since(start)
+		row := fmt.Sprintf("| %d | %d | %s | %.1f msg/s | %s | %s | %s |",
+			n, len(samples), elapsed.Round(time.Millisecond), float64(len(samples))/elapsed.Seconds(),
+			perfPct(samples, 0.50), perfPct(samples, 0.95), perfPct(samples, 0.99))
+		if cpu1, rss1, ok := perfSampleHosts(b.Hosts); resOK && ok {
+			row += fmt.Sprintf(" %.2f s | %d MiB |", cpu1-cpu0, rss1/1024)
+		} else {
+			row += " - | - |"
+		}
+		lines = append(lines, row)
+		for _, h := range b.Hosts {
+			h.KillDaemon()
+		}
+	}
+	return append(lines, "",
+		"All nodes run on one host over loopback. Per-message latency is dominated by the",
+		"same durability flushes as S1; as the peer count grows the sender's 4 outbound",
+		"session slots and probe/sync schedule set the shape rather than the network.", "")
 }
 
 // S3: blob transfer, which is what this fleet actually moves (snapshots, documents).

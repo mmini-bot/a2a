@@ -4,6 +4,10 @@
 
 ### Added
 
+- Performance profile S2 measures direct serial delivery to 2, 5 and 10 peers
+  with an opt-in N-host local acceptance harness (`A2A_PERF=1
+  A2A_PERF_SCENARIOS=S2`); docs/performance.md records the first loopback run.
+
 - `a2a health` now reports queue depth and bytes by state for outbox and
   inbox, oldest pending ages, retry/rejection/expiry/duplicate and quota
   refusal totals, open connections and session usage, and stored state
