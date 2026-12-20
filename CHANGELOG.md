@@ -4,6 +4,21 @@
 
 ### Added
 
+- Authenticated hub mailbox control: `GET /local/v1/relay`,
+  `POST /local/v1/relay/drain` and `POST /local/v1/relay/retire`, plus
+  `a2a relay status|drain|resume|retire`. Drain pauses new deposits while
+  fetch/ack continue; retire removes the mailbox directory only after drain
+  and when no envelope remains.
+
+- Optional hub mailbox now keeps a flushed, replayable append-only journal on
+  journal-only platforms, covering deposits and deletions so a crash cannot
+  lose confirmed custody or resurrect deleted mail.
+
+- Hub mailbox generations: a persistent mailbox id is returned on opt-in
+  deposit/fetch requests, and a sender that sees a new generation clears stale
+  custody markers for idempotent re-deposit after mailbox loss. Legacy
+  deposit/fetch request and reply shapes are unchanged.
+
 - Optional `backoff_cap_sec` in `config.json` (1..300 seconds) lowers the
   direct-retry backoff and Retry-After ceiling for that node from the 300 s
   protocol maximum; omitted or zero keeps the default.

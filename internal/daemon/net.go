@@ -398,6 +398,10 @@ func endpointAllowed(base string) error {
 // 4-session outbound limit. It tries the peer's advertised endpoints one by
 // one, skipping any that is backing off (endpoints.go).
 func (n *Node) call(ctx context.Context, p *peer, method, path string, body []byte) ([]byte, error) {
+	return n.callWithHeaders(ctx, p, method, path, body, nil)
+}
+
+func (n *Node) callWithHeaders(ctx context.Context, p *peer, method, path string, body []byte, extra map[string]string) ([]byte, error) {
 	rn, ok := n.rosterNode(p.id)
 	if !ok || len(rn.Listen) == 0 {
 		return nil, &notSentError{errors.New("peer has no listen address")}
@@ -410,7 +414,7 @@ func (n *Node) call(ctx context.Context, p *peer, method, path string, body []by
 	}
 	c := n.httpClient(p, rn.TLSSPKI)
 	kind, began := exchangeKind(method, path), time.Now()
-	rb, err := n.callOnce(ctx, c, rn.Listen, p, method, path, body)
+	rb, err := n.callOnce(ctx, c, rn.Listen, p, method, path, body, extra)
 	var backedOff *backedOffError
 	switch {
 	case errors.As(err, &backedOff):
@@ -447,7 +451,7 @@ func (e *deniedError) Error() string {
 // "cannot reach", an HTTP answer that is not a verified 200 as "reached but
 // the service said no". The first endpoint that answers properly ends the
 // pass. If every endpoint is backing off it sends nothing and says so.
-func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p *peer, method, path string, body []byte) ([]byte, error) {
+func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p *peer, method, path string, body []byte, extra map[string]string) ([]byte, error) {
 	try, earliest := n.endpointsToTry(p, listen, time.Now())
 	if len(try) == 0 {
 		return nil, &backedOffError{until: earliest}
@@ -455,7 +459,7 @@ func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p 
 	var unreachable, refusal error
 	var denial *deniedError
 	for _, base := range try {
-		rb, refused, floor, err := n.callEndpoint(ctx, c, base, p, method, path, body)
+		rb, refused, floor, err := n.callEndpoint(ctx, c, base, p, method, path, body, extra)
 		if err == nil {
 			n.endpointOK(p, base)
 			return rb, nil
@@ -491,7 +495,7 @@ func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p 
 // callEndpoint sends the request to one endpoint. refused is true when the
 // endpoint answered over HTTP but the answer was not a verified 200; floor is
 // the Retry-After the endpoint asked for.
-func (n *Node) callEndpoint(ctx context.Context, c *http.Client, base string, p *peer, method, path string, body []byte) (rb []byte, refused bool, floor time.Duration, err error) {
+func (n *Node) callEndpoint(ctx context.Context, c *http.Client, base string, p *peer, method, path string, body []byte, extra map[string]string) (rb []byte, refused bool, floor time.Duration, err error) {
 	if err := endpointAllowed(base); err != nil {
 		return nil, false, 0, err
 	}
@@ -506,6 +510,9 @@ func (n *Node) callEndpoint(ctx context.Context, c *http.Client, base string, p 
 	}
 	req.Header.Set(auth.HeaderName, hdr)
 	req.Header.Set("Content-Type", "application/json")
+	for k, v := range extra {
+		req.Header.Set(k, v)
+	}
 	resp, err := c.Do(req)
 	if err != nil {
 		return nil, false, 0, err

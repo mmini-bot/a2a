@@ -176,11 +176,15 @@ Merged slices:
 - #49: direct sync selects a bounded prefix of the outbox without cloning or
   sorting the whole backlog; wake from sleep skips rows whose retry time is
   already zero.
+- #50: persistent hub mailbox generations reported on opt-in deposit/fetch;
+  a generation change clears stale custody for safe idempotent re-deposit,
+  while legacy request/reply shapes stay unchanged; journal-only platforms get
+  a flushed, replayable mailbox journal covering deposits and deletions; and
+  authenticated hub control API/CLI (`a2a relay status|drain|resume|retire`)
+  pauses deposits while draining and retires only an empty mailbox. Covered by
+  hub/daemon/acceptance tests.
 
 Still open before a Stage 2 exit claim:
 
-- Disk loss after confirmed custody needs authenticated mailbox-generation
-  evidence before any automatic re-deposit is safe.
-- Journal-only platforms still need a flushed, replayable mailbox journal.
-- A full authenticated hub drain/removal control flow and its acceptance
-  coverage remain to be defined; current behavior is documented in SPEC.
+- No known blocking items from the original audit remain in this appendix;
+  re-audit after the remediation slices for a Stage 2 exit decision.

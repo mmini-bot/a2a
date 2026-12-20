@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -121,8 +122,10 @@ type record struct {
 
 // Mailbox is one hub's on-disk queue of sealed envelopes.
 type Mailbox struct {
-	dir string
-	mu  sync.Mutex
+	dir        string
+	generation string
+	journal    *mailboxJournal
+	mu         sync.Mutex
 	// Each recipient has a separate queue in deposit order. Load it at
 	// startup so even the first fetch only touches its owner's records.
 	recs     map[string][]record
@@ -141,11 +144,64 @@ func Open(dir string) (*Mailbox, error) {
 	if _, err := fsutil.SyncDir(filepath.Dir(filepath.Clean(dir))); err != nil {
 		return nil, err
 	}
-	m := &Mailbox{dir: dir}
+	j, err := openMailboxJournal(dir)
+	if err != nil {
+		return nil, err
+	}
+	m := &Mailbox{dir: dir, journal: j}
 	if err := m.ensure(); err != nil {
 		return nil, err
 	}
 	return m, nil
+}
+
+// Close releases the journal file handle, if one is open, so the mailbox
+// directory can be removed on platforms that require closed handles.
+func (m *Mailbox) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.journal != nil {
+		return m.journal.close()
+	}
+	return nil
+}
+
+// Generation returns this mailbox directory's persistent identity, creating
+// the identity file lazily on first use. If the mailbox directory is lost or
+// replaced, a new identity is created, giving senders evidence that previously
+// recorded custody no longer exists.
+func (m *Mailbox) Generation() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.generation != "" {
+		return m.generation
+	}
+	gen, err := loadOrCreateGeneration(m.dir)
+	if err != nil {
+		return ""
+	}
+	m.generation = gen
+	return m.generation
+}
+
+func loadOrCreateGeneration(dir string) (string, error) {
+	path := filepath.Join(dir, "generation")
+	b, err := os.ReadFile(path)
+	if err == nil {
+		g := strings.TrimSpace(string(b))
+		if g == "" || !safeID(g) {
+			return "", fmt.Errorf("hub: mailbox generation file is invalid")
+		}
+		return g, nil
+	}
+	if !os.IsNotExist(err) {
+		return "", err
+	}
+	g := ids.Random(16)
+	if _, err := fsutil.WriteFileAtomic(path, []byte(g+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	return g, nil
 }
 
 // Put stores raw exactly. The on-disk key is the sender, recipient and message
@@ -159,8 +215,8 @@ func (m *Mailbox) Put(raw json.RawMessage, now time.Time) error {
 }
 
 // PutWithDurability reports the actual write or duplicate confirmation
-// grade. Journal-only means a crash can undo the rename. The mailbox has
-// no separate journal covering this file.
+// grade. Journal-only means a crash can undo the rename; on such platforms
+// the mailbox journal covers this file and is replayed at Open.
 func (m *Mailbox) PutWithDurability(raw json.RawMessage, now time.Time) (fsutil.Durability, error) {
 	meta, err := Inspect(raw)
 	if err != nil {
@@ -183,7 +239,16 @@ func (m *Mailbox) PutWithDurability(raw json.RawMessage, now time.Time) (fsutil.
 		if !bytes.Equal(old.Envelope, raw) {
 			return 0, ErrConflict
 		}
-		return m.confirmStored(path, raw)
+		grade, err := m.confirmStored(path, raw)
+		if err != nil {
+			return 0, err
+		}
+		if m.journal != nil {
+			if err := m.journal.put(old); err != nil {
+				return 0, err
+			}
+		}
+		return grade, nil
 	}
 	prev, rerr := readHubFile(path)
 	if rerr != nil && !os.IsNotExist(rerr) {
@@ -199,6 +264,11 @@ func (m *Mailbox) PutWithDurability(raw json.RawMessage, now time.Time) (fsutil.
 		grade, err := m.confirmStored(path, raw)
 		if err != nil {
 			return 0, err
+		}
+		if m.journal != nil {
+			if err := m.journal.put(old); err != nil {
+				return 0, err
+			}
 		}
 		m.remember(old)
 		return grade, nil
@@ -224,6 +294,11 @@ func (m *Mailbox) PutWithDurability(raw json.RawMessage, now time.Time) (fsutil.
 		return 0, err
 	}
 	grade, err := fsutil.WriteFileAtomic(path, body, 0o600)
+	r.Envelope = bytes.Clone(raw)
+	r.EnvelopeB64 = ""
+	if err == nil && m.journal != nil {
+		err = m.journal.put(r)
+	}
 	if err != nil {
 		// A directory sync can fail after rename. Reconcile this one key
 		// now, without making the next fetch rebuild the entire index.
@@ -237,10 +312,40 @@ func (m *Mailbox) PutWithDurability(raw json.RawMessage, now time.Time) (fsutil.
 		}
 		return 0, err
 	}
-	r.EnvelopeB64 = ""
-	r.Envelope = bytes.Clone(raw)
 	m.remember(r)
 	return grade, nil
+}
+
+// MailboxStats is a read-only summary of the stored envelopes.
+type MailboxStats struct {
+	Recipients int
+	Envelopes  int
+	Bytes      int
+	Oldest     time.Time
+}
+
+// Stats returns the current mailbox counts and payload byte total.
+func (m *Mailbox) Stats() (MailboxStats, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.loaded {
+		return MailboxStats{}, errIndexUnavailable
+	}
+	var s MailboxStats
+	for _, q := range m.recs {
+		if len(q) == 0 {
+			continue
+		}
+		s.Recipients++
+		s.Envelopes += len(q)
+		for _, r := range q {
+			s.Bytes += len(r.Envelope)
+			if s.Oldest.IsZero() || r.DepositedAt.Before(s.Oldest) {
+				s.Oldest = r.DepositedAt
+			}
+		}
+	}
+	return s, nil
 }
 
 // Ref names one stored envelope. Recipient is not part of Ref: the caller
@@ -317,11 +422,18 @@ func (m *Mailbox) remove(recipient string, match func(record) bool) (int, error)
 	var err error
 	for _, r := range queue {
 		if err == nil && match(r) {
-			err = os.Remove(m.file(r.From, r.To, r.MsgID))
-			if err == nil || os.IsNotExist(err) {
-				err = nil
+			rerr := os.Remove(m.file(r.From, r.To, r.MsgID))
+			if rerr == nil || os.IsNotExist(rerr) {
+				if m.journal != nil {
+					if jerr := m.journal.del(r); jerr != nil {
+						err = jerr
+						kept = append(kept, r)
+						continue
+					}
+				}
 				continue
 			}
+			err = rerr
 		}
 		kept = append(kept, r)
 	}
@@ -348,7 +460,19 @@ func (m *Mailbox) ensure() error {
 		return err
 	}
 	m.recs = make(map[string][]record)
+	byKey := make(map[string]record, len(recs))
 	for _, r := range recs {
+		byKey[journalKey(r.From, r.To, r.MsgID)] = r
+	}
+	if m.journal != nil {
+		for key := range m.journal.deleted {
+			delete(byKey, key)
+		}
+		for key, r := range m.journal.recs {
+			byKey[key] = r
+		}
+	}
+	for _, r := range byKey {
 		m.remember(r)
 	}
 	m.loaded = true

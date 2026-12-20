@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -46,7 +47,38 @@ func TestRelayLegacyDepositRequestShape(t *testing.T) {
 	if _, ok := decoded["durability"]; ok {
 		t.Fatalf("legacy sender got durability field: %s", reply)
 	}
+	if _, ok := decoded["mailbox_generation"]; ok {
+		t.Fatalf("legacy sender got mailbox generation field: %s", reply)
+	}
 	if stored, err := h.hub.List("b", time.Now()); err != nil || len(stored) != 1 {
 		t.Fatalf("legacy deposit stored %d envelopes, %v", len(stored), err)
+	}
+}
+
+func TestRelayLegacyHubFetchIgnoresGenerationHeader(t *testing.T) {
+	a, _, _ := relayPeers(t, false)
+	p, ok := a.peer("h")
+	if !ok || p.client == nil {
+		t.Fatal("A has no hub client")
+	}
+	real := p.client.Transport
+	var sawHeader bool
+	p.client.Transport = relayRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v1/hub/fetch" && r.Header.Get("X-A2A-Want-Generation") == "1" {
+			sawHeader = true
+			// Simulate an older hub that ignores the new header.
+			r.Header.Del("X-A2A-Want-Generation")
+		}
+		return real.RoundTrip(r)
+	})
+	_, gen, err := a.fetchHubPage(context.Background(), p, "")
+	if err != nil {
+		t.Fatalf("legacy hub fetch failed: %v", err)
+	}
+	if gen != "" {
+		t.Fatalf("legacy hub returned generation %q", gen)
+	}
+	if !sawHeader {
+		t.Fatal("new sender did not request mailbox generation")
 	}
 }

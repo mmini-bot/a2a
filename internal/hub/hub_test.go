@@ -492,6 +492,36 @@ func TestPutReportsDurabilityOnWriteAndConfirmation(t *testing.T) {
 	}
 }
 
+func TestMailboxGenerationPersistsAndResetsOnReplacement(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "hub")
+	m1, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g1 := m1.Generation()
+	if g1 == "" {
+		t.Fatal("mailbox has no generation")
+	}
+	m2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m2.Generation() != g1 {
+		t.Fatalf("reopening the same mailbox changed generation: %q -> %q", g1, m2.Generation())
+	}
+	if err := os.Rename(dir, dir+".lost"); err != nil {
+		t.Fatal(err)
+	}
+	m3, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m3.Generation() == g1 || m3.Generation() == "" {
+		t.Fatalf("a replacement mailbox kept generation %q", m3.Generation())
+	}
+}
+
 func TestOpenSyncsMailboxParent(t *testing.T) {
 	if fsutil.PlatformDurability() != fsutil.DurabilityFull {
 		t.Skip("directory sync failure injection requires directory sync support")
