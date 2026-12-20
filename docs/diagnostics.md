@@ -66,7 +66,8 @@ Exit codes are stable: `0` ok, `1` check failed or unhealthy, `2` usage, `3` unr
   `relay_pending_deposits`, `relay_in_custody`, `relay_retry_due`,
   `relay_oldest_pending_age_s` and `relay_next_deposit_at`; health also
   reports `outbox_by_state`/`outbox_bytes_by_state`,
-  `inbox_by_state`/`inbox_bytes_by_state`, oldest pending ages, retry,
+  `inbox_by_state`/`inbox_bytes_by_state`, `disk_free_bytes` and `disk_low`
+  (free below the 64 MiB reserve), oldest pending ages, retry,
   rejection, expiry, duplicate and quota-refusal totals, open connections,
   session usage and stored state problems; `peers` shows
   `I_DIAL`/`SILENT` or `DUPLEX`; after the deadline the sender records

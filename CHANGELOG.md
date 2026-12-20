@@ -4,6 +4,9 @@
 
 ### Added
 
+- `a2a health` now reports `disk_free_bytes` and `disk_low` using the existing
+  64 MiB `doctor.DiskReserve` threshold; no admission behavior changes yet.
+
 - Idle per-sender quota buckets are pruned during daemon housekeeping so a
   long-lived node does not retain token buckets for inactive senders.
   `docs/design/RETENTION-MATRIX.md` records the current retention and cleanup

@@ -22,37 +22,38 @@ recovery and audit evidence.
 | Retained encryption keys | key history | Pruned after `DedupWindow` by housekeeping; retained until no queued ciphertext needs them | `internal/daemon/daemon.go` housekeeping, `internal/enckeys` | Covered; cleanup failure is logged and stays resolvable until expired. |
 | Per-sender quota buckets | in-memory | Now pruned during 5 s housekeeping when idle enough to be full again | `internal/daemon/quota_prune_test.go`, `pruneQuota` | Bucket map no longer grows with departed senders. |
 
-## Proposed decisions before any deletion (needs Mark)
+## Decisions (Mark, 2026-12-20)
 
-1. **Terminal outbox rows**: keep all (audit-first), or delete final rows after
-   N days while retaining receipts/audit lines? Candidate: retain 30 days, with
-   an operator command for explicit cleanup. Deleting early could remove the
-   only signed receipt evidence on the sender.
-2. **`log/audit.log`**: rotate by size (for example 100 MiB) and/or age (for
-   example 90 days), with bounded compressed archives? Must keep `audit verify`
-   and `audit trace` working for the retained window; decide whether lost old
-   trace is acceptable.
-3. **Verified blobs**: delete only when no outbox/inbox row references the hash
-   (plus a grace period), or keep an operator-only garbage-collection command?
-   Blob content can be shared by several messages.
-4. **Blob partials and temp files**: delete when the owning inbox row is gone or
-   when the partial has no valid resume owner; startup sweep for `blobs/tmp`.
-   This appears low-risk and can be a separate small slice after the rule is
-   written.
-5. **Hub journal**: compact on a size threshold by rewriting the live records
-   atomically (same durability rules as mailbox writes), or accept append-only
-   growth and document a rotation procedure. Needs a crash/durability test.
-6. **Disk pressure**: expose free/total bytes and a low-space state before
-   adding admission/global caps; define reserve space (for example 10% or one
-   largest blob) so recovery and acknowledgements still work.
+These decisions are recorded for implementation; no deletion behavior changes
+until the corresponding slice lands with tests.
 
-## Safe next slices before decisions
+1. **Terminal outbox rows**: delete final rows after **7 days** while keeping
+   audit records; provide an explicit cleanup command as part of this policy.
+2. **`log/audit.log`**: rotate at **100 MiB or 30 days**, whichever comes first,
+   with bounded compressed archives; keep `audit verify`/`audit trace` working
+   for the retained window and document that older trace is outside retention.
+3. **Verified blobs**: **operator-only garbage collection command**; no automatic
+   blob deletion. The command removes only unreferenced blobs after a grace
+   period and reports what it would remove first.
+4. **Blob partials and temp files**: delete a partial when its owning inbox row
+   is gone or the partial is past its message deadline plus grace; sweep
+   `blobs/tmp` at startup and on the cleanup pass.
+5. **Hub mailbox journal**: compact by atomically rewriting live records once
+   the journal exceeds a documented size threshold; require crash/durability
+   tests before enabling.
+6. **Disk pressure**: expose `disk_free_bytes` and a `disk_low` health signal
+   using the existing **64 MiB** `doctor.DiskReserve` threshold; admission
+   control remains a later decision.
 
-- Add storage/usage visibility (queue bytes, blob bytes, audit log size, free
-  disk where available) and an operator-facing summary.
-- Bound sweeper/Purge scanning after measuring tick latency at large in-memory
-  row counts; avoid changing deletion semantics until this matrix is approved.
-- Add startup cleanup for `blobs/tmp` and stale partials only after the owner
-  rule in decision 4 is approved.
+## Safe next slices
+
+- Add disk/storage visibility (`disk_free_bytes`, `disk_low = free < 64 MiB`)
+  and queue/blob/audit usage summaries without changing deletion semantics.
+- Implement terminal outbox cleanup (7 days) with an explicit cleanup command
+  and audit retention tests.
+- Implement `audit.log` rotation (100 MiB / 30 days) with bounded archives and
+  trace/verify compatibility tests.
+- Add operator blob GC + stale partial/temp cleanup (rules above).
+- Compact the hub mailbox journal with crash tests.
 - Keep `DedupWindow`, `inboxKeep`, hub `MaxRetain`, and existing receipt rules
   unchanged; they are protocol-tested invariants.
