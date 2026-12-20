@@ -64,7 +64,11 @@ Exit codes are stable: `0` ok, `1` check failed or unhealthy, `2` usage, `3` unr
   `hub_next` when the optional relay is configured; `status` prints `HUB`/`RETRY`
   lines for custody and the next hub deposit attempt; `a2a health` reports
   `relay_pending_deposits`, `relay_in_custody`, `relay_retry_due`,
-  `relay_oldest_pending_age_s` and `relay_next_deposit_at`; `peers` shows
+  `relay_oldest_pending_age_s` and `relay_next_deposit_at`; health also
+  reports `outbox_by_state`/`outbox_bytes_by_state`,
+  `inbox_by_state`/`inbox_bytes_by_state`, oldest pending ages, retry,
+  rejection, expiry, duplicate and quota-refusal totals, open connections,
+  session usage and stored state problems; `peers` shows
   `I_DIAL`/`SILENT` or `DUPLEX`; after the deadline the sender records
   `FAILED_UNDELIVERED` (no false receipts).
 - **What it means:** the peer is configured but not currently reachable; the message is

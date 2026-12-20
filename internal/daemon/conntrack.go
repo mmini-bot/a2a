@@ -73,6 +73,19 @@ func (t *connTracker) closed(r *ConnRecord) {
 	}
 }
 
+// OpenCount returns the number of peer connections currently open.
+func (t *connTracker) OpenCount() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := 0
+	for _, r := range t.recs {
+		if r.Open {
+			n++
+		}
+	}
+	return n
+}
+
 // Snapshot returns copies of all records with durations filled in.
 func (t *connTracker) Snapshot() []ConnRecord {
 	t.mu.Lock()

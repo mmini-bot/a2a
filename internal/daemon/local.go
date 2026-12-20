@@ -1288,7 +1288,7 @@ func (n *Node) apiHealth(r *http.Request) (any, error) {
 	n.mu.Unlock()
 	age := ageS(last, now)
 	relay := n.relayBacklog(now)
-	return map[string]any{"node": n.cfg.NodeID, "observed_by_peer_age_s": age,
+	health := map[string]any{"node": n.cfg.NodeID, "observed_by_peer_age_s": age,
 		"ok": age >= 0 && age <= 3*probe.IntervalSec, "roster_seq": n.rs.Seq(), "roster_fork": n.rs.Fork() != nil,
 		"uptime_s": int64(now.Sub(n.start) / time.Second), "max_rss_bytes": maxRSSBytes(),
 		"relay_enabled": relay["enabled"], "relay_hub": relay["hub"], "relay_is_hub": relay["is_hub"],
@@ -1304,7 +1304,11 @@ func (n *Node) apiHealth(r *http.Request) (any, error) {
 		// rotation_pending is non-null while the signed roster still names an
 		// encryption key this node retains but no longer holds as current
 		// (SPEC 9): enc_key, since (the rotation's start) and deadline.
-		"rotation_pending": n.RotationPending()}, nil
+		"rotation_pending": n.RotationPending()}
+	for k, v := range n.queueObservability(now) {
+		health[k] = v
+	}
+	return health, nil
 }
 
 // relayBacklog summarizes sender-side relay work for a2a health. It stays
