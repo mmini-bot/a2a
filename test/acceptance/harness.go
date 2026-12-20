@@ -217,11 +217,12 @@ func (h *Host) LogLines(subs ...string) []string {
 	return res
 }
 
-// Bench is the A, B pair.
+// Bench is the A, B pair, plus any extra hosts (Hosts includes A and B).
 type Bench struct {
-	t    *testing.T
-	Dir  string
-	A, B *Host
+	t     *testing.T
+	Dir   string
+	A, B  *Host
+	Hosts []*Host
 }
 
 // PairOptions configures a local bench.
@@ -299,6 +300,25 @@ func NewLocalBench(t *testing.T, o PairOptions) *Bench {
 	return b
 }
 
+// NewLocalBenchN builds n listening nodes with a coordinator-signed roster and
+// starts every daemon. It is used by the opt-in multi-peer performance profile;
+// ordinary acceptance tests keep using NewLocalBench.
+func NewLocalBenchN(t *testing.T, n int, o PairOptions) *Bench {
+	t.Helper()
+	if n < 2 {
+		t.Fatalf("NewLocalBenchN: need at least 2 nodes, got %d", n)
+	}
+	extra := make([]*Host, 0, n-2)
+	for i := 2; i < n; i++ {
+		extra = append(extra, &Host{Name: fmt.Sprintf("n%d", i)})
+	}
+	b := prepareLocalBench(t, o, extra...)
+	for _, h := range b.Hosts {
+		h.StartDaemon()
+	}
+	return b
+}
+
 // prepareLocalBench installs one signed roster before any daemon starts.
 // Extra listening hosts supply a Name and optionally an Advertised address.
 // The caller controls which hosts are online and when.
@@ -371,6 +391,7 @@ func prepareLocalBench(t *testing.T, o PairOptions, extra ...*Host) *Bench {
 		mk(h, true, h.Env)
 	}
 	hosts := append([]*Host{b.A, b.B}, extra...)
+	b.Hosts = hosts
 	var nodes []json.RawMessage
 	for _, h := range hosts {
 		n := h.Name
@@ -498,6 +519,58 @@ func (b *Bench) WaitReady() time.Duration {
 		}
 		if time.Since(lastLog) >= readiness.LogEvery {
 			b.t.Log(readiness.Progress(elapsed, a, bs))
+			lastLog = time.Now()
+		}
+		time.Sleep(readiness.Poll)
+	}
+}
+
+// WaitReadyN waits until every host in the bench has dialled every other host
+// successfully. It is the multi-peer counterpart of WaitReady and is only used
+// by opt-in multi-peer benchmarks.
+func (b *Bench) WaitReadyN() time.Duration {
+	b.t.Helper()
+	if len(b.Hosts) <= 2 {
+		return b.WaitReady()
+	}
+	start := time.Now()
+	lastLog := start
+	for {
+		ready := true
+		sides := make([]readiness.Side, 0, len(b.Hosts))
+		for _, h := range b.Hosts {
+			s := h.side(false)
+			sides = append(sides, s)
+			if !s.Alive || s.PeersErr != "" || len(s.Peers) != len(b.Hosts)-1 {
+				ready = false
+				continue
+			}
+			for _, p := range s.Peers {
+				if p.LastDialOK == "" {
+					ready = false
+					break
+				}
+			}
+		}
+		if ready {
+			d := time.Since(start)
+			b.t.Logf("N-host bench ready after %s: %d hosts", d.Round(time.Millisecond), len(b.Hosts))
+			return d
+		}
+		elapsed := time.Since(start)
+		if elapsed >= readiness.Bound {
+			var parts []string
+			for _, s := range sides {
+				parts = append(parts, readiness.Summary(s))
+			}
+			b.t.Fatalf("N-host bench not ready after %s (bound %s); %s", elapsed.Round(time.Millisecond), readiness.Bound, strings.Join(parts, "; "))
+		}
+		if time.Since(lastLog) >= readiness.LogEvery {
+			parts := make([]string, 0, len(sides))
+			for _, s := range sides {
+				parts = append(parts, readiness.Summary(s))
+			}
+			b.t.Logf("waiting for N-host bench: %s of at most %s; %s", elapsed.Round(time.Second), readiness.Bound, strings.Join(parts, "; "))
 			lastLog = time.Now()
 		}
 		time.Sleep(readiness.Poll)

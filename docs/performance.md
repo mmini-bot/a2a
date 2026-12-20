@@ -20,7 +20,7 @@ day; the method and the scenarios are the part worth reusing.
 
 ```sh
 A2A_PERF=1 go test ./test/acceptance -run TestPerformance -v -timeout 90m
-A2A_PERF=1 A2A_PERF_SCENARIOS=S1 go test ./test/acceptance -run TestPerformance -v
+A2A_PERF=1 A2A_PERF_SCENARIOS=S1,S2 go test ./test/acceptance -run TestPerformance -v
 ```
 
 `A2A_PERF_OUT=<path>` writes the tables to a file. Nothing runs on a default `go test`: the
@@ -57,6 +57,29 @@ anyone optimises the wrong layer.
 
 The tail matters more than the median for an interactive agent: p99 is 116 ms and the worst
 of 500 was 283 ms, which is one slow flush, not a pattern.
+
+## S2 - direct messages vs peer count
+
+One sender (node `a`) sends 50 one-KiB messages serially to each of 2, 5 and 10
+listening peers, waiting for each receiver's commit before the next message.
+This is the first multi-peer profile: it measures shape and regressions on one
+host over loopback, not WAN or 100-node capacity.
+
+| peers | messages | elapsed | throughput | p50 | p95 | p99 | CPU, all daemons | peak RSS |
+|---|---|---|---|---|---|---|---|---|
+| 2 | 50 | 6.478 s | 7.7 msg/s | 84.0 ms | 264.6 ms | 283.6 ms | 2.96 s | 17 MiB |
+| 5 | 200 | 28.622 s | 7.0 msg/s | 132.5 ms | 332.0 ms | 371.2 ms | 17.32 s | 17 MiB |
+| 10 | 450 | 54.616 s | 8.2 msg/s | 82.0 ms | 277.9 ms | 306.2 ms | 27.67 s | 21 MiB |
+
+Environment for this run: AMD EPYC 7K62 (8 vCPU), Linux 6.8.0-149, Go 1.27.5
+linux/amd64, cage-host, all nodes loopback. Peak RSS is the largest daemon.
+The ~7-8 msg/s overall rate and ~80 ms median track S1's durability cost rather
+than the network; CPU scales with the number of daemons (about 0.5 core on the
+sender plus receivers during the 10-peer run). The 4-outbound-session cap and
+probe/sync schedule bound the shape at this size.
+
+Reproduce just this profile with
+`A2A_PERF=1 A2A_PERF_SCENARIOS=S2 go test ./test/acceptance -run TestPerformance -v -timeout 20m`.
 
 ## S3 - blob transfer
 
@@ -114,29 +137,17 @@ by the protocol's own limits (at most 4 outbound sessions, batch caps of 256 env
 - **One machine, loopback, one day.** No real RTT, no packet loss, no MTU discovery, no
   TLS handshake per message (the connection is reused). Real WAN numbers will be worse and
   are not predicted here.
-- **Two nodes only, and this is the gap that matters most.** Multi-peer scaling
-  (2 / 5 / 10 peers at once) is not measured. A two-node number is not a fleet number, and
-  this file will not pretend it is.
+- **Multi-peer only reaches 2 / 5 / 10 nodes on loopback.** S2 is the first
+  multi-peer profile and it stays on one host; 10-node/100-agent, 100-node/100-agent,
+  100-node/500-agent and real-network profiles are not measured yet. A two-node or
+  ten-node loopback number is not a fleet number, and this file will not pretend it is.
 
-  *Why it is not measured yet.* This fleet is star-shaped and its traffic is sparse: a node
-  talks to a dozen peers at most, and messages arrive seconds to minutes apart. The scenario
-  that would expose the gap - ten peers pushing at the same instant - does not happen here,
-  so a number would describe a workload nobody has. The protocol also caps concurrent
-  outbound sessions at four (SPEC 3), which means the queueing behaviour at ten peers is a
-  property of the design rather than of the machine, and that is deliberate.
-
-  *Where the door is.* `test/acceptance/harness.go`, `NewLocalBench`, builds exactly two
-  hosts (`a` and `b`). Measuring more peers means adding a variant that builds N hosts and
-  a roster naming all of them; the scenario code in `perf_test.go` is written per-pair and
-  does not have to change.
-
-  *What would make it worth doing.* Any node whose `a2a peers` shows more than a handful of
-  warm peers together with a non-empty `backlog`, or a report of "messages arrive slowly
-  when that node is busy". Until one of those is observed, this stays a known gap rather
-  than a pending task.
+  `test/acceptance/harness.go` now has `NewLocalBenchN` and `WaitReadyN` for a
+  local N-host bench; larger and cross-host profiles still need a multi-host driver
+  and budget decisions before they become qualification claims.
 - **Single stream for blobs.** Concurrent blob transfers from several peers are not
   measured.
-- **CPU and memory are sampled for all three scenarios** (S1, S3, S5) from `/proc/<pid>`,
+- **CPU and memory are sampled for all four scenarios** (S1, S2, S3, S5) from `/proc/<pid>`,
   on Linux only; on other platforms the columns are omitted rather than printed as zeros.
 - **The virtual disk is the dominant term in S1.** On a machine with a faster fsync, the
   latency should drop; on a slower one it will rise. The number to carry away is that
