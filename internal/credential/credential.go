@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/fsutil"
@@ -241,21 +242,40 @@ func Open(dir string) (*Store, error) {
 
 // Put stores a signed credential. A revoked id cannot be stored again.
 func (s *Store) Put(raw []byte) error {
-	var c Credential
-	if err := json.Unmarshal(raw, &c); err != nil || !validID(c.ID) {
-		return fmt.Errorf("%w: stored document has no usable id", ErrInvalid)
+	c, err := parseSummary(raw)
+	if err != nil {
+		return err
 	}
-	revoked, err := s.revoked(c.ID)
+	revoked, err := s.RevocationState(c.ID)
 	if err != nil {
 		return err
 	}
 	if revoked {
 		return fmt.Errorf("%w: %s is revoked", ErrInvalid, c.ID)
 	}
-	if _, err := fsutil.WriteFileAtomic(s.path(c.ID), raw, 0o600); err != nil {
+
+	path := s.path(c.ID)
+	existing, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		// Claim a new id atomically. If another writer got there first,
+		// check its version before attempting a replacement.
+		if _, err := fsutil.CreateFileExclusive(path, raw, 0o600); !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		existing, err = os.ReadFile(path)
+	}
+	if err != nil {
 		return err
 	}
-	return nil
+	v, err := documentVersion(existing)
+	if err != nil {
+		return err
+	}
+	if v != c.V {
+		return fmt.Errorf("%w: %s already stores version %d", ErrInvalid, c.ID, v)
+	}
+	_, err = fsutil.WriteFileAtomic(path, raw, 0o600)
+	return err
 }
 
 // Revoke writes the revocation marker. Revoking an id twice is a success.
@@ -264,7 +284,7 @@ func (s *Store) Revoke(id string, now time.Time) error {
 	if !validID(id) {
 		return fmt.Errorf("%w: id", ErrInvalid)
 	}
-	revoked, err := s.revoked(id)
+	revoked, err := s.RevocationState(id)
 	if err != nil {
 		return err
 	}
@@ -279,28 +299,27 @@ func (s *Store) Revoke(id string, now time.Time) error {
 	return err
 }
 
-// statRevocation is os.Stat, replaced in tests that need an unreadable marker.
-var statRevocation = os.Stat
+// A symlink is itself a revocation marker, even if its target is missing.
+var statRevocation = os.Lstat
 
-// Revoked reports whether a revocation marker is present. An error means the
-// marker could not be read; callers must fail closed instead of allowing.
+// Revoked is for display only. It returns false on lookup errors.
+// Use RevocationState when an error must prevent access.
 func (s *Store) Revoked(id string) bool {
-	ok, err := s.revoked(id)
+	ok, err := s.RevocationState(id)
 	return err == nil && ok
 }
 
-func (s *Store) revoked(id string) (bool, error) {
+// RevocationState reports whether either version is revoked for id.
+// Only a missing marker establishes that the id is unrevoked.
+func (s *Store) RevocationState(id string) (bool, error) {
 	if !validID(id) {
 		return false, fmt.Errorf("%w: id", ErrInvalid)
 	}
 	_, err := statRevocation(s.path(id) + ".revoked")
-	if err == nil {
-		return true, nil
-	}
 	if os.IsNotExist(err) {
 		return false, nil
 	}
-	return false, err
+	return err == nil, err
 }
 
 // Get reads the signed document this issuer stored.
@@ -315,11 +334,11 @@ func (s *Store) Get(id string) ([]byte, bool) {
 	return b, true
 }
 
-// Check loads the stored document, verifies it with the issuer's public key,
+// Check loads a version 1 document, verifies it with the issuer's public key,
 // and applies window, revocation, subject, and scope. now is the check clock.
 // requested must be a non-empty subset of the credential's scope.
 func (s *Store) Check(id, issuer, subjectNode, subjectAgent string, requested []string, pub ed25519.PublicKey, now time.Time) Decision {
-	revoked, err := s.revoked(id)
+	revoked, err := s.RevocationState(id)
 	if err != nil {
 		return Decision{Code: CodeUnavailable, Detail: "the revocation state could not be read"}
 	}
@@ -329,6 +348,13 @@ func (s *Store) Check(id, issuer, subjectNode, subjectAgent string, requested []
 	raw, ok := s.Get(id)
 	if !ok {
 		return Decision{Code: CodeUnknown, Detail: "this issuer has no credential with that id"}
+	}
+	// Leave malformed JSON to Verify so it retains the legacy decision code.
+	var header struct {
+		V *int `json:"v"`
+	}
+	if json.Unmarshal(raw, &header) == nil && header.V != nil && *header.V != 1 {
+		return Decision{Code: CodeBadDocument, Detail: "expected a version 1 credential"}
 	}
 	c, err := Verify(raw, pub)
 	if err != nil {
@@ -367,8 +393,8 @@ func (s *Store) Check(id, issuer, subjectNode, subjectAgent string, requested []
 	return Decision{Allow: true, Code: CodeAllow, Detail: "allowed for the named scope; this is not a vault grant"}
 }
 
-// List returns every stored credential, without the signature. Revoked ids are
-// included and marked so an operator can see them.
+// List returns version 1 credentials without signatures, including revoked
+// ids. Use ListAll for both versions and their revocation states.
 func (s *Store) List() ([]Credential, error) {
 	ents, err := os.ReadDir(s.dir)
 	if err != nil {
@@ -377,11 +403,16 @@ func (s *Store) List() ([]Credential, error) {
 	var out []Credential
 	for _, e := range ents {
 		name := e.Name()
-		if e.IsDir() || len(name) < 6 || name[len(name)-5:] != ".json" {
+		id, ok := strings.CutSuffix(name, ".json")
+		if e.IsDir() || !ok || id == "" {
 			continue
 		}
 		body, err := os.ReadFile(filepath.Join(s.dir, name))
 		if err != nil {
+			continue
+		}
+		v, err := documentVersion(body)
+		if err != nil || v != 1 {
 			continue
 		}
 		var c Credential
