@@ -4,6 +4,11 @@
 
 ### Added
 
+- Credential document v2 codec in `internal/credential`: strict JSON parsing,
+  JCS signing/verification, closed v1 operation vocabulary validation, canonical
+  UUIDv7/key-id/digest/timestamp encoding checks, and 120-second validity window
+  enforcement. Existing credential v1 behavior is unchanged.
+
 - Stage 4.1 design and threat model for receiver-verifiable delegation credentials in
   `docs/design/STAGE-4.1-DELEGATED-CREDENTIALS.md`: credential document v2
   extending the existing credential family, closed v1 operation vocabulary,
