@@ -129,8 +129,16 @@ func TestRelayThreeNodeDisabled(t *testing.T) {
 		t.Fatalf("relay disabled: %d outbox rows, %d hub requests", len(rows), calls.Load())
 	}
 	files, err := os.ReadDir(filepath.Join(h.Dir, "state", "hub"))
-	if err != nil || len(files) != 0 {
-		t.Fatalf("relay disabled: H mailbox = %v, err = %v", files, err)
+	// The generation identity and the durability journal are mailbox
+	// metadata, not mail; a used mailbox may hold either.
+	mail := files[:0:0]
+	for _, f := range files {
+		if f.Name() != "generation" && f.Name() != "journal.jsonl" {
+			mail = append(mail, f)
+		}
+	}
+	if err != nil || len(mail) != 0 {
+		t.Fatalf("relay disabled: H mailbox = %v, err = %v", mail, err)
 	}
 }
 

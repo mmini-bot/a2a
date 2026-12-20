@@ -27,7 +27,9 @@ func TestRelayDisabledHubRetainsMailboxUntilReenabled(t *testing.T) {
 		count := func() int {
 			n := 0
 			_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
-				if err == nil && !d.IsDir() {
+				// Only stored envelopes count: the generation identity and
+				// the durability journal are mailbox metadata, not mail.
+				if err == nil && !d.IsDir() && d.Name() != "generation" && d.Name() != "journal.jsonl" {
 					n++
 				}
 				return nil

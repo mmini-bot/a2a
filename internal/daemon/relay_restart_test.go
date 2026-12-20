@@ -261,6 +261,41 @@ func TestRelayRecordedCustodyAfterDiskLoss(t *testing.T) {
 	}
 }
 
+func TestRelayHubSelfDepositReconcilesAfterMailboxReplacement(t *testing.T) {
+	_, _, h := relayPeers(t, false)
+	id := sendText(t, h, "b", "hub self deposit")
+	h.hubDepositWaiting(t.Context())
+	row, _ := h.st.GetOut(id)
+	if got, err := h.hub.List("b", time.Now()); err != nil || len(got) != 1 ||
+		row.HubDeposited.IsZero() || row.HubGeneration != h.hub.Generation() {
+		t.Fatalf("self deposit: %d copies, %v, custody=%v generation=%q want %q",
+			len(got), err, row.HubDeposited, row.HubGeneration, h.hub.Generation())
+	}
+	dir := filepath.Join(h.dataDir, "state", "hub")
+	if err := os.Rename(dir, dir+".lost"); err != nil {
+		t.Fatal(err)
+	}
+	localMailbox(t, h) // a fresh mailbox with a new generation
+	// The hub's own mailbox is empty now. One pass must still read the new
+	// generation and clear the stale custody record.
+	h.hubExchange(t.Context())
+	row, _ = h.st.GetOut(id)
+	if got, err := h.hub.List("b", time.Now()); err != nil || len(got) != 0 ||
+		!row.HubDeposited.IsZero() || row.HubGeneration != "" {
+		t.Fatalf("after replacement reconcile: %d copies, %v, custody=%v generation=%q",
+			len(got), err, row.HubDeposited, row.HubGeneration)
+	}
+	for range 2 {
+		h.hubExchange(t.Context())
+	}
+	row, _ = h.st.GetOut(id)
+	got, err := h.hub.List("b", time.Now())
+	if err != nil || len(got) != 1 || row.HubDeposited.IsZero() || row.HubGeneration != h.hub.Generation() {
+		t.Fatalf("after re-deposit: %d copies, %v, custody=%v generation=%q want %q",
+			len(got), err, row.HubDeposited, row.HubGeneration, h.hub.Generation())
+	}
+}
+
 func TestRelayTheyDialRequirePathStaysDirect(t *testing.T) {
 	a, _, h := relayPeers(t, true)
 	out, err := postSend(t, a, `{"to":"b","text":"direct collection","require_path":true}`)
