@@ -192,7 +192,7 @@ func (n *Node) syncOnce(ctx context.Context, p *peer) error {
 			// The peer is healthy and asked for less traffic. Back off for the
 			// window it gave, and record no failure: this is not a broken path,
 			// and counting it as one would slowly mark a working peer unreachable.
-			floor = qr.after
+			floor = boundedBackoff(qr.after)
 			if floor <= 0 {
 				floor = time.Second
 			}

@@ -169,6 +169,8 @@ Merged slices:
 - #45: direct delivery pauses harmful retries on persistent 401/403 or
   unverifiable response signatures; a newer roster sequence or restart resumes
   from clean backoff.
+- #47: peer 429/503 Retry-After floors are bounded by the same 300-second
+  protocol ceiling as ordinary backoff.
 
 Still open before a Stage 2 exit claim:
 
