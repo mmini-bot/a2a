@@ -8,7 +8,6 @@
 package store
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -1048,6 +1047,8 @@ func (s *Store) Purge(now time.Time) PurgeResult {
 		os.Remove(s.outPath(r.MsgID))
 		delete(s.out, k)
 		res.Outbox++
+		_ = s.Audit(map[string]any{"side": "store", "event": "outbox_purged",
+			"msg_id": r.MsgID, "peer": r.Peer, "state": string(r.State)})
 	}
 	for k, r := range s.idem {
 		if now.Sub(r.At) > DedupWindow {
@@ -1090,6 +1091,7 @@ func (s *Store) Audit(ev map[string]any) error {
 	}
 	s.auditMu.Lock()
 	defer s.auditMu.Unlock()
+	_ = s.rotateAuditLocked(time.Now(), AuditRotateBytes, AuditRetainAge)
 	_, statErr := os.Stat(s.auditLog)
 	created := errors.Is(statErr, os.ErrNotExist)
 	f, err := os.OpenFile(s.auditLog, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
@@ -1121,47 +1123,53 @@ func (s *Store) Audit(ev map[string]any) error {
 // row's file is in place, so an enqueued ID with no outbox row names a row
 // that has since vanished.
 func EnqueuedIDs(dataDir string) ([]string, error) {
-	f, err := os.Open(filepath.Join(dataDir, "log", "audit.log"))
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
 	var ids []string
 	seen := map[string]bool{}
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), 1<<24)
-	for sc.Scan() {
+	purged := map[string]bool{}
+	err := scanAuditFiles(dataDir, func(line []byte) {
 		var ev struct {
 			Side  string `json:"side"`
 			Event string `json:"event"`
 			MsgID string `json:"msg_id"`
 		}
-		if json.Unmarshal(sc.Bytes(), &ev) != nil || ev.Event != "enqueue" || ev.MsgID == "" {
-			continue
+		if json.Unmarshal(line, &ev) != nil || ev.MsgID == "" {
+			return
 		}
-		if seen[ev.MsgID] {
-			continue
+		switch ev.Event {
+		case "enqueue":
+			if !seen[ev.MsgID] {
+				seen[ev.MsgID] = true
+				ids = append(ids, ev.MsgID)
+			}
+		case "outbox_purged":
+			purged[ev.MsgID] = true
 		}
-		seen[ev.MsgID] = true
-		ids = append(ids, ev.MsgID)
+	})
+	if err != nil {
+		return nil, err
 	}
-	return ids, sc.Err()
+	if len(purged) == 0 {
+		return ids, nil
+	}
+	out := ids[:0]
+	for _, id := range ids {
+		if !purged[id] {
+			out = append(out, id)
+		}
+	}
+	return out, nil
 }
 
 // AuditLines returns audit.log lines mentioning msgID.
 func AuditLines(dataDir, msgID string) ([]json.RawMessage, error) {
-	f, err := os.Open(filepath.Join(dataDir, "log", "audit.log"))
+	var res []json.RawMessage
+	err := scanAuditFiles(dataDir, func(line []byte) {
+		if bytes.Contains(line, []byte(msgID)) {
+			res = append(res, json.RawMessage(line))
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	var res []json.RawMessage
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), 1<<24)
-	for sc.Scan() {
-		if strings.Contains(sc.Text(), msgID) {
-			res = append(res, json.RawMessage(append([]byte(nil), sc.Bytes()...)))
-		}
-	}
-	return res, sc.Err()
+	return res, nil
 }
