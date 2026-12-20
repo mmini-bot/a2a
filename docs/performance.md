@@ -81,6 +81,69 @@ probe/sync schedule bound the shape at this size.
 Reproduce just this profile with
 `A2A_PERF=1 A2A_PERF_SCENARIOS=S2 go test ./test/acceptance -run TestPerformance -v -timeout 20m`.
 
+## 10-node cross-host profile (PVE VMs, 2026-12-20)
+
+A first cross-host profile was run on ten Ubuntu cloud VMs on one Proxmox host
+(`jonsbon5`), each 1 vCPU / 1 GiB RAM / 8 GiB disk on the same `vmbr0` bridge
+(`192.168.10.201-210`). The node set was a ten-node roster signed at seq 1;
+`sender = a2a-bench-01` and the other nine VMs were listening peers. The binary
+was built from main `1a94447`. The sender's local API used a keep-alive HTTP
+connection and waited for the sender's `ACCEPTED` state (the receiver's commit
+receipt). The driver is `scripts/bench-multihost.py`; it is a manual cross-host
+driver, not the loopback acceptance harness.
+
+### S1 - single-message round trip across VMs
+
+| peer | messages | elapsed | throughput | p50 | p95 | p99 | max | mean |
+|---|---|---|---|---|---|---|---|---|
+| `a2a-bench-02` | 200 | 16.022 s | 12.5 msg/s | 76.1 ms | 104.0 ms | 120.1 ms | 128.5 ms | 80.1 ms |
+
+### S2 - direct messages vs peer count across VMs
+
+The sender sent 50 one-KiB messages serially to each peer in the subset; the
+`peers` column excludes the sender (so `9 peers` is the full 10-node roster).
+
+| peers | messages | elapsed | throughput | p50 | p95 | p99 |
+|---|---|---|---|---|---|---|
+| 2 | 100 | 8.315 s | 12.0 msg/s | 78.0 ms | 93.9 ms | 127.3 ms |
+| 5 | 250 | 20.473 s | 12.2 msg/s | 78.0 ms | 107.9 ms | 146.1 ms |
+| 9 | 450 | 37.843 s | 11.9 msg/s | 77.9 ms | 102.1 ms | 134.2 ms |
+
+### S3 - blob transfer across two VMs (exploratory)
+
+The sender created 1 / 10 / 100 MiB files under its attach root and waited for
+the receiver's inbox row to become `AVAILABLE`. The first run after a daemon
+restart paid session setup on the 1 MiB row; a warm repeat followed. As with the
+loopback S3, run-to-run variance is large.
+
+| size | cold elapsed | cold MiB/s | warm elapsed | warm MiB/s |
+|---|---|---|---|---|
+| 1 MiB | 19.510 s | 0.1 | 0.134 s | 7.5 |
+| 10 MiB | 2.383 s | 4.2 | 0.183 s | 54.8 |
+| 100 MiB | 5.224 s | 19.1 | 1.206 s | 82.9 |
+
+### S5 - backlog drain after an outage across VMs
+
+The receiver daemon on `a2a-bench-02` was killed, 200 one-KiB messages were
+queued on the sender (3.851 s, 51.9 msg/s; rows were `QUEUED`), and the receiver
+was restarted. Drain from the sender's script start was 24.573 s (8.1 msg/s,
+remaining 0).
+
+### What this does and does not show
+
+- All ten VMs are on the same Proxmox host and the same virtual bridge. This is
+  real multi-process traffic over virtual Ethernet, not loopback, but it is not
+  independent physical hosts, WAN latency, packet loss, or 100-node scale.
+- S1 and S2 are close to the loopback numbers (about 12 msg/s and ~76 ms p50):
+  the cost is still the sender/receiver durability path, not the network. The
+  mesh reached nine outbound dial-OK peers before each run.
+- Process RSS after the runs was 17-18 MiB on the nine peer VMs and 27 MiB on
+  the sender/restarted receiver. CPU deltas were not sampled in this cross-host
+  run.
+- Next: repeat with independent physical hosts/network shaping, add a
+  committed multi-host driver, and keep 100-node/500-agent capacity unclaimed
+  until measured.
+
 ## S3 - blob transfer
 
 One peer, one message at a time, timed until the receiver reports the blob `AVAILABLE` -
@@ -137,14 +200,15 @@ by the protocol's own limits (at most 4 outbound sessions, batch caps of 256 env
 - **One machine, loopback, one day.** No real RTT, no packet loss, no MTU discovery, no
   TLS handshake per message (the connection is reused). Real WAN numbers will be worse and
   are not predicted here.
-- **Multi-peer only reaches 2 / 5 / 10 nodes on loopback.** S2 is the first
-  multi-peer profile and it stays on one host; 10-node/100-agent, 100-node/100-agent,
-  100-node/500-agent and real-network profiles are not measured yet. A two-node or
+- **Multi-peer loopback profiles stop at 2 / 5 / 10 total nodes on one host.** A
+  separate ten-VM run on one Proxmox host is recorded above, but it is still
+  one hypervisor and one virtual bridge; 10-node/100-agent, 100-node/100-agent,
+  100-node/500-agent and real-network/WAN profiles are not measured yet. A two-node or
   ten-node loopback number is not a fleet number, and this file will not pretend it is.
 
   `test/acceptance/harness.go` now has `NewLocalBenchN` and `WaitReadyN` for a
-  local N-host bench; larger and cross-host profiles still need a multi-host driver
-  and budget decisions before they become qualification claims.
+  local N-host bench; larger and cross-host profiles still need a committed
+  multi-host driver and budget decisions before they become qualification claims.
 - **Single stream for blobs.** Concurrent blob transfers from several peers are not
   measured.
 - **CPU and memory are sampled for all four scenarios** (S1, S2, S3, S5) from `/proc/<pid>`,

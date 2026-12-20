@@ -4,6 +4,9 @@
 
 ### Added
 
+- Cross-host performance profiles over ten PVE VMs (S1/S2/S3/S5) are recorded in
+  `docs/performance.md`, with a small manual driver in `scripts/bench-multihost.py`.
+
 - Health now reports storage usage (`storage_blob_files/bytes`,
   `storage_partial_files/bytes`, `storage_tmp_files/bytes`,
   `storage_audit_bytes`, `storage_audit_archive_bytes`). The sweeper selects
