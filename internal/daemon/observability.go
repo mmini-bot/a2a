@@ -1,6 +1,9 @@
 package daemon
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/doctor"
@@ -70,7 +73,7 @@ func (n *Node) queueObservability(now time.Time) map[string]any {
 	if diskErr != nil {
 		diskFree = -1
 	}
-	return map[string]any{
+	res := map[string]any{
 		"disk_free_bytes":             diskFree,
 		"disk_low":                    diskLow(diskFree),
 		"outbox_by_state":             outByState,
@@ -89,6 +92,56 @@ func (n *Node) queueObservability(now time.Time) map[string]any {
 		"outbound_sessions_in_use":    len(n.outSem),
 		"inbound_sessions_in_use":     len(n.inSem),
 		"store_problems":              len(n.st.Problems()),
+	}
+	for k, v := range storageUsage(n.dataDir) {
+		res[k] = v
+	}
+	return res
+}
+
+// storageUsage reads directory sizes only; it never opens queue rows or
+// payloads. Missing directories count as zero.
+func storageUsage(dataDir string) map[string]any {
+	dirFilesBytes := func(dir string) (files int, bytes int64) {
+		_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if info, ierr := d.Info(); ierr == nil {
+				files++
+				bytes += info.Size()
+			}
+			return nil
+		})
+		return files, bytes
+	}
+	blobFiles, blobBytes := dirFilesBytes(filepath.Join(dataDir, "blobs", "sha256"))
+	partFiles, partBytes := dirFilesBytes(filepath.Join(dataDir, "blobs", "partial"))
+	tmpFiles, tmpBytes := dirFilesBytes(filepath.Join(dataDir, "blobs", "tmp"))
+	var auditBytes, archiveBytes int64
+	if info, err := os.Stat(filepath.Join(dataDir, "log", "audit.log")); err == nil {
+		auditBytes = info.Size()
+	}
+	if ents, err := os.ReadDir(filepath.Join(dataDir, "log")); err == nil {
+		for _, e := range ents {
+			if e.IsDir() || !strings.HasPrefix(e.Name(), "audit-") ||
+				(!strings.HasSuffix(e.Name(), ".jsonl.gz") && !strings.HasSuffix(e.Name(), ".jsonl")) {
+				continue
+			}
+			if info, ierr := e.Info(); ierr == nil {
+				archiveBytes += info.Size()
+			}
+		}
+	}
+	return map[string]any{
+		"storage_blob_files":          blobFiles,
+		"storage_blob_bytes":          blobBytes,
+		"storage_partial_files":       partFiles,
+		"storage_partial_bytes":       partBytes,
+		"storage_tmp_files":           tmpFiles,
+		"storage_tmp_bytes":           tmpBytes,
+		"storage_audit_bytes":         auditBytes,
+		"storage_audit_archive_bytes": archiveBytes,
 	}
 }
 

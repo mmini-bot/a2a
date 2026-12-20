@@ -1170,8 +1170,11 @@ func (n *Node) sweeper(ctx context.Context) {
 			default:
 			}
 		}
-		for _, o := range n.st.ListOut(func(o *store.OutRecord) bool { return !o.State.Final() }) {
-			id := o.MsgID
+		for _, id := range n.st.OutIDs(func(o *store.OutRecord) bool { return !o.State.Final() }) {
+			o, ok := n.st.GetOut(id)
+			if !ok || o.State.Final() {
+				continue
+			}
 			expired := now.After(wallClock(o.Deadline))
 			switch {
 			case expired && o.State.Undelivered():
@@ -1213,10 +1216,14 @@ func (n *Node) sweeper(ctx context.Context) {
 				}
 			}
 		}
-		for _, r := range n.st.ListIn(func(r *store.InRecord) bool {
+		for _, ref := range n.st.InRefs(func(r *store.InRecord) bool {
 			return (r.State == envelope.RxAccepted || r.State == envelope.RxAvailable || r.State == envelope.RxBlobWaiting) &&
 				now.After(r.Deadline)
 		}) {
+			r, ok := n.st.GetIn(ref.From, ref.MsgID)
+			if !ok {
+				continue
+			}
 			// The list is a snapshot: an agent may have taken the message
 			// since. Re-check inside the write, and record the receipt it owes
 			// in the same write as the state change.

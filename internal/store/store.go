@@ -742,6 +742,59 @@ func (s *Store) UpdateOut(id string, fn func(r *OutRecord) error) error {
 	return werr
 }
 
+// InRef names one inbox row without cloning its envelope or plaintext.
+type InRef struct {
+	From  string
+	MsgID string
+}
+
+// OutIDs returns the IDs of outbox rows matching keep without cloning rows.
+// keep is called with the store lock held and must not call Store methods.
+func (s *Store) OutIDs(keep func(r *OutRecord) bool) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ids := make([]string, 0)
+	for _, r := range s.out {
+		if keep == nil || keep(r) {
+			ids = append(ids, r.MsgID)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// InRefs returns lightweight references to inbox rows matching keep without
+// cloning rows. keep is called with the store lock held and must not call
+// Store methods.
+func (s *Store) InRefs(keep func(r *InRecord) bool) []InRef {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	refs := make([]InRef, 0)
+	for _, r := range s.in {
+		if keep == nil || keep(r) {
+			refs = append(refs, InRef{From: r.From, MsgID: r.MsgID})
+		}
+	}
+	sort.Slice(refs, func(i, j int) bool {
+		if refs[i].From != refs[j].From {
+			return refs[i].From < refs[j].From
+		}
+		return refs[i].MsgID < refs[j].MsgID
+	})
+	return refs
+}
+
+// GetIn returns a copy of the inbox row for one sender and message id.
+func (s *Store) GetIn(from, id string) (*InRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.in[from+"/"+id]
+	if !ok {
+		return nil, false
+	}
+	return cloneIn(r), true
+}
+
 // ListOut returns copies of outbox rows matching keep, oldest first.
 func (s *Store) ListOut(keep func(r *OutRecord) bool) []*OutRecord {
 	s.mu.Lock()

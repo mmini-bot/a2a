@@ -4,6 +4,12 @@
 
 ### Added
 
+- Health now reports storage usage (`storage_blob_files/bytes`,
+  `storage_partial_files/bytes`, `storage_tmp_files/bytes`,
+  `storage_audit_bytes`, `storage_audit_archive_bytes`). The sweeper selects
+  candidate outbox/inbox rows with lightweight IDs/references instead of
+  cloning every row each second.
+
 - Hub mailbox journal on journal-only platforms now compacts atomically at
   `JournalCompactBytes` (4 MiB), rewriting live records plus delete tombstones;
   append failures and compaction failures leave the old journal intact.

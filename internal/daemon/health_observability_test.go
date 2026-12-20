@@ -97,6 +97,20 @@ func TestHealthQueueObservability(t *testing.T) {
 	if !ok || low != (free < doctor.DiskReserve) {
 		t.Fatalf("disk_low = %v for %d bytes, want %v", h["disk_low"], free, free < doctor.DiskReserve)
 	}
+	for _, key := range []string{"storage_blob_files", "storage_partial_files", "storage_tmp_files"} {
+		if _, ok := h[key].(int); !ok {
+			t.Fatalf("%s missing or wrong type: %v", key, h[key])
+		}
+	}
+	for _, key := range []string{"storage_blob_bytes", "storage_partial_bytes", "storage_tmp_bytes",
+		"storage_audit_bytes", "storage_audit_archive_bytes"} {
+		if v, ok := h[key].(int64); !ok || v < 0 {
+			t.Fatalf("%s missing or negative: %v", key, h[key])
+		}
+	}
+	if h["storage_audit_bytes"].(int64) <= 0 {
+		t.Fatal("storage_audit_bytes should include the enqueue audit lines")
+	}
 }
 
 func TestDiskLowThreshold(t *testing.T) {
