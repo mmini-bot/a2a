@@ -856,8 +856,8 @@ func (n *Node) noteRx(id string, rx peerview.Reception) {
 func (n *Node) syncFailed(p *peer, err error, floor time.Duration) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	d := exchange.Backoff(p.failures)
-	if d < floor {
+	d := boundedBackoff(exchange.Backoff(p.failures))
+	if floor = boundedBackoff(floor); d < floor {
 		d = floor
 	}
 	now := time.Now()
@@ -895,6 +895,20 @@ func (n *Node) syncFailed(p *peer, err error, floor time.Duration) {
 	// Per-retry detail at INFO; the one WARN per failure streak comes from
 	// exchangeFailed (exchangelog.go).
 	n.log.Info("sync failed", "peer", p.id, "err", err.Error(), "failures", p.failures, "retry_in", d.Round(time.Millisecond).String())
+}
+
+// boundedBackoff caps a node-level wait at SPEC's 300 s ceiling. A peer's
+// Retry-After is honoured up to that ceiling; a hostile or broken value cannot
+// park a peer indefinitely.
+func boundedBackoff(d time.Duration) time.Duration {
+	cap := time.Duration(exchange.BackoffCapSec) * time.Second
+	if d > cap {
+		return cap
+	}
+	if d < 0 {
+		return 0
+	}
+	return d
 }
 
 func (n *Node) syncSucceeded(p *peer, peerSeq uint64) {
