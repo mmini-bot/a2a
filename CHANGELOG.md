@@ -4,6 +4,11 @@
 
 ### Added
 
+- `a2a health` now reports queue depth and bytes by state for outbox and
+  inbox, oldest pending ages, retry/rejection/expiry/duplicate and quota
+  refusal totals, open connections and session usage, and stored state
+  problems; existing fields remain unchanged.
+
 - Authenticated hub mailbox control: `GET /local/v1/relay`,
   `POST /local/v1/relay/drain` and `POST /local/v1/relay/retire`, plus
   `a2a relay status|drain|resume|retire`. Drain pauses new deposits while

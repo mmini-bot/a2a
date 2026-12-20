@@ -930,7 +930,7 @@ daemon over the loopback API, with the bearer token in `run/api.token`:
 
 | Command | Endpoint | Answers |
 |---|---|---|
-| `a2a peers`, `reach`, `fleet`, `health` | `GET /local/v1/peers`, `/reach/<peer>`, `/health` | pair mode, evidence, liveness |
+| `a2a peers`, `reach`, `fleet`, `health` | `GET /local/v1/peers`, `/reach/<peer>`, `/health` | pair mode, evidence, liveness, queue/retry counters |
 | `a2a inbox`, `status` | `GET /local/v1/inbox`, `/status` | queues |
 | `a2a keys retained` | `GET /local/v1/keys` | retained keys and queued ciphertext |
 | `a2a delegation show <id>` | `GET /local/v1/delegation/<id>` | the verified chain |
