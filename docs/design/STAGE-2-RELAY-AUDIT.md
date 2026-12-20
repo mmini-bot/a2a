@@ -166,6 +166,9 @@ Merged slices:
 - #41: legacy deposit request compatibility.
 - #42: ack failure redelivery without duplicate inbox rows or receipt drift.
 - #43: disabled hub mailbox retention and explicit re-enable sweep.
+- #45: direct delivery pauses harmful retries on persistent 401/403 or
+  unverifiable response signatures; a newer roster sequence or restart resumes
+  from clean backoff.
 
 Still open before a Stage 2 exit claim:
 
@@ -174,6 +177,5 @@ Still open before a Stage 2 exit claim:
 - Journal-only platforms still need a flushed, replayable mailbox journal.
 - A full authenticated hub drain/removal control flow and its acceptance
   coverage remain to be defined; current behavior is documented in SPEC.
-- Direct recovery still needs configurable backoff ceilings, bounded wake/cycle
-  work under bursts, and permanent-denial gating that resumes after trust or
-  configuration remediation.
+- Direct recovery still needs configurable backoff ceilings and bounded
+  wake/cycle work under bursts.
