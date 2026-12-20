@@ -1956,3 +1956,22 @@ func runRelay(args []string, stdout, stderr io.Writer) error {
 	printJSON(stdout, out)
 	return nil
 }
+
+// runCleanup asks the daemon to run one queue cleanup pass now and prints the
+// removed counts. Automatic cleanup still runs in the daemon's own sweeper.
+func runCleanup(args []string, stdout, stderr io.Writer) error {
+	fs, dd, _ := newFlags("cleanup", stderr)
+	if _, err := parse(fs, args); err != nil {
+		return err
+	}
+	c, err := client(*dd)
+	if err != nil {
+		return err
+	}
+	var out map[string]any
+	if err := c.Do(http.MethodPost, "/local/v1/cleanup", map[string]any{}, &out); err != nil {
+		return err
+	}
+	printJSON(stdout, out)
+	return nil
+}
