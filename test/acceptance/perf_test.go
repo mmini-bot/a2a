@@ -57,6 +57,9 @@ func TestPerformance(t *testing.T) {
 	if run("S5") {
 		blocks = append(blocks, perfBacklog(t)...)
 	}
+	if run("S6") {
+		blocks = append(blocks, perfScaleSim(t)...)
+	}
 
 	report := strings.Join(blocks, "\n")
 	t.Logf("\n%s", report)
@@ -170,6 +173,61 @@ func perfPeers(t *testing.T) []string {
 		"All nodes run on one host over loopback. Per-message latency is dominated by the",
 		"same durability flushes as S1; as the peer count grows the sender's 4 outbound",
 		"session slots and probe/sync schedule set the shape rather than the network.", "")
+}
+
+// S6: a local simulation of 100 nodes and 100 agents. Every node is a real
+// daemon over loopback with a full 100-node roster. It is a protocol-shape and
+// resource simulation, not a multi-host production capacity claim.
+func perfScaleSim(t *testing.T) []string {
+	t.Helper()
+	const nodes = 100
+	lines := []string{
+		"### S6 - 100-node / 100-agent local simulation",
+		"",
+		"| metric | value |",
+		"|---|---|",
+	}
+	start := time.Now()
+	b := NewLocalBenchN(t, nodes, PairOptions{ListenA: true, ListenB: true})
+	ready := b.WaitReadyN()
+	lines = append(lines, fmt.Sprintf("| nodes | %d |", nodes))
+	lines = append(lines, fmt.Sprintf("| cold ready time | %s |", ready.Round(time.Millisecond)))
+	lines = append(lines, fmt.Sprintf("| total start through ready | %s |", time.Since(start).Round(time.Millisecond)))
+	cpu0, rss0, resOK := perfSampleHosts(b.Hosts)
+	c := &http.Client{Timeout: 60 * time.Second}
+	tokA := perfToken(t, b.A.Dir)
+	text := strings.Repeat("s", 1024)
+	const rounds = 20
+	samples := make([]time.Duration, 0, rounds)
+	for i := 0; i < rounds; i++ {
+		t0 := time.Now()
+		id := perfSend(t, c, b.A.API, tokA, map[string]any{
+			"to": b.B.Name, "kind": "msg.text", "text": text,
+		})
+		perfWaitState(t, c, b.A.API, tokA, id, 60*time.Second, "ACCEPTED", "PROCESSED", "DONE")
+		samples = append(samples, time.Since(t0))
+	}
+	lines = append(lines,
+		fmt.Sprintf("| direct 1 KiB messages | %d serial to %s |", rounds, b.B.Name),
+		fmt.Sprintf("| direct p50 | %s |", perfPct(samples, 0.50)),
+		fmt.Sprintf("| direct p95 | %s |", perfPct(samples, 0.95)),
+		fmt.Sprintf("| direct p99 | %s |", perfPct(samples, 0.99)),
+	)
+	if cpu1, rss1, ok := perfSampleHosts(b.Hosts); resOK && ok {
+		lines = append(lines,
+			fmt.Sprintf("| CPU, all %d daemons | %.2f s |", nodes, cpu1-cpu0),
+			fmt.Sprintf("| largest daemon RSS, start -> end | %d MiB -> %d MiB |", rss0/1024, rss1/1024),
+		)
+	} else {
+		lines = append(lines, "| CPU / RSS | unavailable on this platform |")
+	}
+	for _, h := range b.Hosts {
+		h.KillDaemon()
+	}
+	return append(lines, "",
+		"All 100 nodes are separate daemon processes on one host over loopback with a fully",
+		"connected 100-node roster. The profile measures startup/readiness and resource shape;",
+		"it is not an independent multi-host or WAN capacity claim.", "")
 }
 
 // S3: blob transfer, which is what this fleet actually moves (snapshots, documents).
