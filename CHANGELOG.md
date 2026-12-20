@@ -4,6 +4,10 @@
 
 ### Added
 
+- Hub mailbox journal on journal-only platforms now compacts atomically at
+  `JournalCompactBytes` (4 MiB), rewriting live records plus delete tombstones;
+  append failures and compaction failures leave the old journal intact.
+
 - Operator-only blob GC: `a2a blob gc [--apply]` / `POST /local/v1/blob/gc`
   reports unreferenced verified blobs older than 24 h and deletes them only
   with `apply`; no automatic blob deletion. Stale blob partials/temp files are
