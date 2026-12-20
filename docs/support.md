@@ -117,7 +117,7 @@ raw profiles in [`performance.md`](performance.md).
 | 10 nodes, 100 agents | none | Untested |
 | 100 nodes, 100 agents | S6 simulation: 100 daemon processes on one host/loopback | Simulated only; not a multi-host claim |
 | 100 nodes, 500 agents | none | Untested |
-| Relay capacity | correctness tests only | Unmeasured capacity |
+| Single-relay batch | S7: 32 x 1 KiB A -> H -> B on one host (custody 31.663 s, pickup 2.019 s) | Baseline measured; sustained/large unmeasured |
 
 Broadcast is a separate bound: one broadcast has at most 64 destination
 nodes, not 64 agents.
