@@ -222,6 +222,30 @@ WAN conditions, total RAM, or a sustained soak. See
 `docs/design/STAGE-3-CAPACITY-MODEL.md` for the consolidated model and support
 matrix.
 
+## S7 - single-relay baseline (2026-12-20)
+
+A three-node loopback baseline uses sender A and receiver B with no listeners;
+all delivery goes through the configured hub H's mailbox. It measures a
+32-message batch of 1 KiB text, not a sustained or multi-recipient relay load.
+Run with
+`A2A_PERF=1 A2A_PERF_SCENARIOS=S7 go test ./test/acceptance -run TestPerformance -v -timeout 10m`.
+
+| metric | value |
+|---|---|
+| messages | 32 x 1 KiB |
+| sender enqueue API calls | 648 ms |
+| enqueue start to all envelopes in H mailbox | 31.663 s |
+| hub mailbox bytes | 94,486 |
+| B start to all messages AVAILABLE in inbox | 2.019 s |
+| CPU, all 3 daemons | 0.38 s |
+| largest daemon RSS, start -> end | 12 MiB -> 16 MiB |
+
+The deposit time reflects the relay's bounded pass design: `hubPassLimit` is 16
+envelopes per pass and the hub deposit/pull loop runs on the 30 s cadence
+(plus an immediate pass), so two batches of 16 span about 31 s. Receiver pickup
+walks paged fetches and took 2 s for the 32-message batch. This is a baseline
+for a single relay on one host, not a relay throughput or fairness claim.
+
 ## Known limits of these numbers
 
 - **One machine, loopback, one day.** No real RTT, no packet loss, no MTU discovery, no
@@ -229,9 +253,10 @@ matrix.
   are not predicted here.
 - **Multi-peer loopback profiles stop at 2 / 5 / 10 total nodes on one host.** A
   separate ten-VM run on one Proxmox host is recorded above, and S6 is a
-  100-node/100-agent simulation on one host. Neither is independent multi-host
-  production capacity: 10-node/100-agent, 100-node/500-agent and WAN profiles
-  are not measured yet. See `docs/design/STAGE-3-CAPACITY-MODEL.md`.
+  100-node/100-agent simulation on one host. S7 is a 32-message single-relay
+  baseline on one host. None is independent multi-host production capacity:
+  10-node/100-agent, 100-node/500-agent, sustained relay and WAN profiles are
+  not measured yet. See `docs/design/STAGE-3-CAPACITY-MODEL.md`.
 
   `test/acceptance/harness.go` now has `NewLocalBenchN` and `WaitReadyN` for a
   local N-host bench; larger and cross-host profiles still need a committed

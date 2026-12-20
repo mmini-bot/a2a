@@ -54,7 +54,24 @@ host):
 The near-identical S1/S2 rates to Local-2 show that serial delivery is bounded
 by the sender/receiver durability path, not by this virtual network.
 
-### 2.3 100-node local simulation (Sim-100, S6)
+### 2.3 Single-relay baseline (S7)
+
+A three-node loopback run with sender A and receiver B having no listeners and
+one configured hub H (S7):
+
+- 32 x 1 KiB messages: enqueue API calls 648 ms; enqueue start to all
+  envelopes in H's mailbox 31.663 s; hub mailbox bytes 94,486; B start to all
+  messages AVAILABLE in inbox 2.019 s; CPU all 3 daemons 0.38 s; largest
+  daemon RSS 12 -> 16 MiB.
+- The 31.7 s custody time is the protocol's bounded pass: `hubPassLimit = 16`
+  envelopes per pass and the hub exchange loop runs on a 30 s cadence (plus
+  an immediate pass), so 32 messages take two batches. Receiver pickup walks
+  paged fetches and took 2 s.
+- This is a single-host baseline with one relay and a small batch. Sustained
+  relay throughput, per-recipient fairness, many-recipient mailboxes, and
+  relay storage growth are still unmeasured.
+
+### 2.4 100-node local simulation (Sim-100, S6)
 
 Command on the Sim-100 VM:
 
@@ -114,7 +131,12 @@ The working model for a self-hosted direct fleet is:
    nodes (not 64 agents); it creates up to 64 ordinary deliveries and is
    refused before enqueue above the cap. It does not change the single-message
    model except for amplification of storage, queue, and receipt work.
-6. **Memory is modest per daemon in the measured range.** 17-27 MiB on 10 VMs;
+6. **Single-relay custody is pass-cadenced.** With default `hubPassLimit = 16`
+   and a 30 s exchange loop (plus an immediate pass), a burst larger than 16
+   messages waits for later passes; S7 measured 32 messages in 31.7 s to all
+   custody and 2 s for receiver pickup. Plan relay throughput around that
+   bounded pass design until a sustained profile is measured.
+7. **Memory is modest per daemon in the measured range.** 17-27 MiB on 10 VMs;
    a 100-node simulation daemon peaked at 26 MiB. Disk growth per message and
    sustained-growth curves remain unmeasured.
 
@@ -156,7 +178,7 @@ Current status against the draft budgets:
 | 100 nodes, 500 agents | none | Untested |
 | Offline backlog 1k/10k | none (200-message result only) | Untested |
 | Abuse/contention | none | Untested |
-| Single relay capacity | correctness tests only | Unmeasured capacity |
+| Single relay capacity | S7 32-message single-host baseline (custody 31.663 s, pickup 2.019 s) | Baseline measured; sustained/large unmeasured |
 
 ## 6. Remaining gaps
 

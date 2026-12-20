@@ -4,6 +4,11 @@
 
 ### Added
 
+- Stage 3 exit status in `docs/design/STAGE-3-EXIT-STATUS.md` and a single-relay
+  baseline profile (S7: 32 x 1 KiB A -> H -> B on one host; custody 31.663 s,
+  receiver pickup 2.019 s, mailbox 94,486 bytes). The capacity model and
+  support matrix now include the relay baseline and its pass-cadence limit.
+
 - Stage 3.1 capacity model and support matrix in
   `docs/design/STAGE-3-CAPACITY-MODEL.md`, consolidating baseline, 10-VM
   cross-host, and S6 100-node/100-agent simulation results with draft budgets

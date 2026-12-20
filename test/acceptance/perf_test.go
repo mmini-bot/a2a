@@ -60,6 +60,9 @@ func TestPerformance(t *testing.T) {
 	if run("S6") {
 		blocks = append(blocks, perfScaleSim(t)...)
 	}
+	if run("S7") {
+		blocks = append(blocks, perfRelay(t)...)
+	}
 
 	report := strings.Join(blocks, "\n")
 	t.Logf("\n%s", report)
@@ -228,6 +231,86 @@ func perfScaleSim(t *testing.T) []string {
 		"All 100 nodes are separate daemon processes on one host over loopback with a fully",
 		"connected 100-node roster. The profile measures startup/readiness and resource shape;",
 		"it is not an independent multi-host or WAN capacity claim.", "")
+}
+
+// S7: single-relay baseline. Sender A and receiver B do not listen; the
+// configured hub H holds the mailbox. It measures how long messages take to
+// reach hub custody, how long the receiver takes to pull them, and hub disk
+// bytes for a fixed batch.
+func perfRelay(t *testing.T) []string {
+	t.Helper()
+	const messages = 32
+	h := &Host{Name: "h"}
+	b := prepareLocalBench(t, PairOptions{}, h)
+	a, dest := b.A, b.B
+	for _, host := range []*Host{a, h, dest} {
+		configureRelay(t, host, true)
+	}
+	h.StartDaemon()
+	a.StartDaemon()
+	c := &http.Client{Timeout: 60 * time.Second}
+	tokA := perfToken(t, a.Dir)
+	text := strings.Repeat("r", 1024)
+	cpu0, rss0, resOK := perfSampleHosts([]*Host{a, h})
+	sendStart := time.Now()
+	for i := 0; i < messages; i++ {
+		perfSend(t, c, a.API, tokA, map[string]any{
+			"to": "b", "kind": "msg.text", "text": text,
+		})
+	}
+	enqueue := time.Since(sendStart)
+	waitRelay(t, 180*time.Second, "all messages in hub mailbox", func() bool {
+		return len(relayMail(t, h, dest)) == messages
+	})
+	custody := time.Since(sendStart)
+	hubBytes := dirBytes(filepath.Join(h.Dir, "state", "hub"))
+	dest.StartDaemon()
+	pickupStart := time.Now()
+	waitRelay(t, 180*time.Second, "receiver pulls all messages", func() bool {
+		so, _, code := dest.Run("inbox", "--json")
+		if code != 0 {
+			return false
+		}
+		var rows []Message
+		return json.Unmarshal([]byte(so), &rows) == nil && len(rows) >= messages
+	})
+	pickup := time.Since(pickupStart)
+	cpu1, rss1, ok := perfSampleHosts([]*Host{a, h, dest})
+	lines := []string{
+		"### S7 - single-relay baseline (A -> H -> B, no direct listeners)",
+		"",
+		"| metric | value |",
+		"|---|---|",
+		fmt.Sprintf("| messages | %d x 1 KiB |", messages),
+		fmt.Sprintf("| sender enqueue API calls | %s |", enqueue.Round(time.Millisecond)),
+		fmt.Sprintf("| enqueue start to all envelopes in H mailbox | %s |", custody.Round(time.Millisecond)),
+		fmt.Sprintf("| hub mailbox bytes | %d |", hubBytes),
+		fmt.Sprintf("| B start to all messages AVAILABLE in inbox | %s |", pickup.Round(time.Millisecond)),
+	}
+	if resOK && ok {
+		lines = append(lines,
+			fmt.Sprintf("| CPU, all 3 daemons | %.2f s |", cpu1-cpu0),
+			fmt.Sprintf("| largest daemon RSS, start -> end | %d MiB -> %d MiB |", rss0/1024, rss1/1024),
+		)
+	}
+	for _, host := range []*Host{a, h, dest} {
+		host.KillDaemon()
+	}
+	return append(lines, "",
+		"A and B have no listeners; delivery uses only H's mailbox. The run uses a single",
+		"relay on one host and a 32-message batch; it is a baseline, not a sustained soak.",
+		"")
+}
+
+func dirBytes(dir string) int64 {
+	var total int64
+	_ = filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && info != nil && !info.IsDir() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
 }
 
 // S3: blob transfer, which is what this fleet actually moves (snapshots, documents).
