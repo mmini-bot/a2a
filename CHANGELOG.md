@@ -4,6 +4,13 @@
 
 ### Added
 
+- Stage 3.1 capacity model and support matrix in
+  `docs/design/STAGE-3-CAPACITY-MODEL.md`, consolidating baseline, 10-VM
+  cross-host, and S6 100-node/100-agent simulation results with draft budgets
+  and unmeasured gaps. S6 is opt-in
+  (`A2A_PERF=1 A2A_PERF_SCENARIOS=S6`) and explicitly a single-host
+  simulation; `docs/support.md` carries the public matrix.
+
 - Reference integration examples under `examples/`: a standalone CLI
   request/reply flow, a long-running local API worker, a one-shot scheduled
   job, sanitized systemd/cron configuration samples, and adapter conformance

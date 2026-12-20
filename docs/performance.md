@@ -195,16 +195,43 @@ The rate is lower than S1's serial 13.3 msg/s, and that is expected: the drain i
 by the protocol's own limits (at most 4 outbound sessions, batch caps of 256 envelopes or
 8 MiB, backoff between attempts), not by the machine. It is a property of the design.
 
+## S6 - 100-node / 100-agent local simulation (2026-12-20)
+
+A separate opt-in profile starts 100 real daemon processes on one host over
+loopback, each with a signed full-mesh 100-node roster and one agent per node.
+It is a protocol-shape and resource simulation, not a multi-host production
+capacity claim. Run with
+`A2A_PERF=1 A2A_PERF_SCENARIOS=S6 go test ./test/acceptance -run TestPerformance -v -timeout 60m`.
+
+Environment: Proxmox VM, 16 vCPU / 16 GiB RAM / 40 GiB disk, Ubuntu noble,
+Go 1.26.0 linux/amd64.
+
+| metric | value |
+|---|---|
+| nodes / agents | 100 / 100 |
+| cold ready time (all 100 hosts report all 99 peers dial-ok) | 59.526 s |
+| start-through-ready including roster setup and process startup | 1m48.064 s |
+| serial 1 KiB direct messages A -> B | 20 |
+| direct p50 / p95 / p99 | 204.067 / 290.081 / 290.081 ms |
+| CPU, all 100 daemons during the 20-message window | 13.76 s |
+| largest daemon RSS, start -> end | 26 MiB -> 26 MiB |
+
+All 100 processes share one kernel, loopback interface, and disk. The 16 vCPU
+/ 16 GiB VM completed the run, but this does not qualify 100 independent hosts,
+WAN conditions, total RAM, or a sustained soak. See
+`docs/design/STAGE-3-CAPACITY-MODEL.md` for the consolidated model and support
+matrix.
+
 ## Known limits of these numbers
 
 - **One machine, loopback, one day.** No real RTT, no packet loss, no MTU discovery, no
   TLS handshake per message (the connection is reused). Real WAN numbers will be worse and
   are not predicted here.
 - **Multi-peer loopback profiles stop at 2 / 5 / 10 total nodes on one host.** A
-  separate ten-VM run on one Proxmox host is recorded above, but it is still
-  one hypervisor and one virtual bridge; 10-node/100-agent, 100-node/100-agent,
-  100-node/500-agent and real-network/WAN profiles are not measured yet. A two-node or
-  ten-node loopback number is not a fleet number, and this file will not pretend it is.
+  separate ten-VM run on one Proxmox host is recorded above, and S6 is a
+  100-node/100-agent simulation on one host. Neither is independent multi-host
+  production capacity: 10-node/100-agent, 100-node/500-agent and WAN profiles
+  are not measured yet. See `docs/design/STAGE-3-CAPACITY-MODEL.md`.
 
   `test/acceptance/harness.go` now has `NewLocalBenchN` and `WaitReadyN` for a
   local N-host bench; larger and cross-host profiles still need a committed

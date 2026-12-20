@@ -1,6 +1,8 @@
 # Stage 3 capacity and bounds audit
 
 Status: read-only audit for Stage 3 planning, 2026-12-20, based on `main` `1c9df15`.
+Follow-up: measured results and the consolidated support matrix are in
+`docs/design/STAGE-3-CAPACITY-MODEL.md`.
 Source of truth: `docs/ROADMAP.md` section 9. This audit does not change protocol
 behavior or claim capacity numbers.
 

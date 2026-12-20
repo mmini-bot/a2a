@@ -103,6 +103,25 @@ roster history, protect private keys and `run/` tokens, and never restore the sa
 identity onto two live hosts. A node whose data directory loses its identity refuses to
 start with `DATA_DIR_LOST` rather than silently creating a new identity.
 
+## Measured deployment range (support matrix)
+
+The current measured range is described in
+[`design/STAGE-3-CAPACITY-MODEL.md`](design/STAGE-3-CAPACITY-MODEL.md) and the
+raw profiles in [`performance.md`](performance.md).
+
+| Deployment shape | Evidence | Status |
+|---|---|---|
+| 2 nodes, 2 agents | loopback baseline S1/S3/S5; 10-VM cross-host baseline | Measured |
+| 10 nodes, 10 agents | S1/S2/S3/S5 on ten PVE VMs, one host/bridge | Measured (single hypervisor) |
+| 10 nodes, 20 agents | none | Untested |
+| 10 nodes, 100 agents | none | Untested |
+| 100 nodes, 100 agents | S6 simulation: 100 daemon processes on one host/loopback | Simulated only; not a multi-host claim |
+| 100 nodes, 500 agents | none | Untested |
+| Relay capacity | correctness tests only | Unmeasured capacity |
+
+Broadcast is a separate bound: one broadcast has at most 64 destination
+nodes, not 64 agents.
+
 ## Known limitations
 
 - Relay, hub custody, broadcast, scoped external credentials and the public gateway are
