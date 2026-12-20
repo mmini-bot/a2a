@@ -83,7 +83,7 @@ var Commands = []Command{
 	{"inbox", "5", "list messages available to this host's agents", runInbox},
 	{"ack", "5", "mark a message taken; sends a processed receipt", runAck},
 	{"complete", "5", "record an outcome; sends an outcome receipt", runComplete},
-	{"credential", "15", "issue, revoke, check, or list a scoped credential for another node's agent", runCredential},
+	{"credential", "15", "issue | revoke | check | list | verify-inventory (offline)", runCredential},
 	{"status", "5", "delivery state of sent messages", runStatus},
 	{"whoami", "3", "the principal this bearer names", runWhoami},
 	{"peers", "4", "roster view with pair mode and liveness", runPeers},
