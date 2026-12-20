@@ -192,7 +192,7 @@ func (n *Node) syncOnce(ctx context.Context, p *peer) error {
 			// The peer is healthy and asked for less traffic. Back off for the
 			// window it gave, and record no failure: this is not a broken path,
 			// and counting it as one would slowly mark a working peer unreachable.
-			floor = boundedBackoff(qr.after)
+			floor = n.boundedBackoff(qr.after)
 			if floor <= 0 {
 				floor = time.Second
 			}
@@ -1026,7 +1026,7 @@ func (n *Node) applyAnswer(peerID string, a store.Answer) error {
 			// backoff, until its deadline.
 			if r.State.Undelivered() {
 				r.RetryCount++
-				r.NextAttempt = nextRetryAt(r.RetryCount-1, time.Now(), r.Deadline)
+				r.NextAttempt = n.nextRetryAt(r.RetryCount-1, time.Now(), r.Deadline)
 				r.Reason = a.Reason
 				r.SetState(n.initialState(r.Peer), fmt.Sprintf("%s asked to retry (%s); next attempt %s",
 					peerID, a.Reason, ids.Format(r.NextAttempt)))
@@ -1043,7 +1043,15 @@ func (n *Node) applyAnswer(peerID string, a store.Answer) error {
 // before the deadline, so the message keeps being tried until its deadline
 // and the sweeper, not this function, ends it there.
 func nextRetryAt(failures int, now, deadline time.Time) time.Time {
-	next := now.Add(exchange.Backoff(failures))
+	return nextRetryAtWithCap(failures, now, deadline, exchange.BackoffCapSec)
+}
+
+func (n *Node) nextRetryAt(failures int, now, deadline time.Time) time.Time {
+	return nextRetryAtWithCap(failures, now, deadline, int(n.backoffCap()/time.Second))
+}
+
+func nextRetryAtWithCap(failures int, now, deadline time.Time, capSec int) time.Time {
+	next := now.Add(exchange.BackoffWithCap(failures, capSec))
 	if last := deadline.Add(-time.Second); next.After(last) {
 		next = last
 	}

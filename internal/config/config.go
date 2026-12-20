@@ -113,6 +113,9 @@ type Config struct {
 	// off so an existing host keeps working; `a2a doctor` names how many agents
 	// are still on the host key either way.
 	RequireAgentKeys bool `json:"require_agent_keys,omitempty"`
+	// BackoffCapSec optionally lowers the direct-retry backoff ceiling from
+	// the SPEC default of 300 s. Zero means 300 s; valid values are 1..300.
+	BackoffCapSec int `json:"backoff_cap_sec,omitempty"`
 	// InboxBacklogWarn is how old an unacknowledged inbox message may be
 	// before `a2a doctor` warns about it, as a duration ("12h", "2h"). Empty
 	// means half the protocol's message lifetime. The threshold is per node
@@ -131,6 +134,16 @@ type Config struct {
 	GoogleA2A GoogleA2AConfig `json:"google_a2a,omitempty"`
 	Marker    string          `json:"marker"`
 	Volume    string          `json:"volume"`
+}
+
+// BackoffCap returns the configured direct-retry backoff ceiling (SPEC 3).
+// Zero or an invalid value falls back to the 300 s protocol ceiling.
+func (c *Config) BackoffCap() time.Duration {
+	n := c.BackoffCapSec
+	if n <= 0 || n > 300 {
+		n = 300
+	}
+	return time.Duration(n) * time.Second
 }
 
 // Keyring returns the roster keys this node pins: the coordinator (captain)
@@ -215,6 +228,9 @@ func Load(dataDir string) (*Config, error) {
 			return nil, fmt.Errorf("%w: %s has no config.json (run `a2a init` once; the daemon never re-creates a store)", ErrDataDirLost, dataDir)
 		}
 		return nil, err
+	}
+	if c.BackoffCapSec < 0 || c.BackoffCapSec > 300 {
+		return nil, fmt.Errorf("backoff_cap_sec %d is outside 1..300", c.BackoffCapSec)
 	}
 	return &c, nil
 }

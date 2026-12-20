@@ -101,12 +101,19 @@ func endpointSetKey(listen []string) string {
 // endpointBackoff is the wait after the failures-th consecutive failure
 // (counting from 1) of one endpoint.
 func endpointBackoff(failures int) time.Duration {
-	d := exchange.Backoff(failures - 1)
+	return endpointBackoffWithCap(failures, exchange.BackoffCapSec)
+}
+
+func endpointBackoffWithCap(failures, capSec int) time.Duration {
+	d := exchange.BackoffWithCap(failures-1, capSec)
 	if d < endpointBackoffMin {
 		d = endpointBackoffMin
 	}
 	if d > endpointBackoffCap {
 		d = endpointBackoffCap
+	}
+	if cap := time.Duration(capSec) * time.Second; d > cap {
+		d = cap
 	}
 	return d
 }
@@ -211,9 +218,13 @@ func (n *Node) endpointFailed(p *peer, base string, err error, refused, evidence
 	st := p.epLocked(base)
 	first := st.failures == 0
 	st.failures++
-	d := endpointBackoff(st.failures)
+	cap := n.backoffCap()
+	d := endpointBackoffWithCap(st.failures, int(cap/time.Second))
 	if floor > endpointRetryAfterCap {
 		floor = endpointRetryAfterCap
+	}
+	if floor > cap {
+		floor = cap
 	}
 	if floor > d {
 		d = floor

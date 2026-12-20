@@ -856,8 +856,8 @@ func (n *Node) noteRx(id string, rx peerview.Reception) {
 func (n *Node) syncFailed(p *peer, err error, floor time.Duration) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	d := boundedBackoff(exchange.Backoff(p.failures))
-	if floor = boundedBackoff(floor); d < floor {
+	d := n.boundedBackoff(exchange.Backoff(p.failures))
+	if floor = n.boundedBackoff(floor); d < floor {
 		d = floor
 	}
 	now := time.Now()
@@ -897,11 +897,19 @@ func (n *Node) syncFailed(p *peer, err error, floor time.Duration) {
 	n.log.Info("sync failed", "peer", p.id, "err", err.Error(), "failures", p.failures, "retry_in", d.Round(time.Millisecond).String())
 }
 
-// boundedBackoff caps a node-level wait at SPEC's 300 s ceiling. A peer's
+// backoffCap is this node's configured direct-retry ceiling (SPEC 3).
+func (n *Node) backoffCap() time.Duration {
+	if n.cfg != nil {
+		return n.cfg.BackoffCap()
+	}
+	return time.Duration(exchange.BackoffCapSec) * time.Second
+}
+
+// boundedBackoff caps a node-level wait at its configured ceiling. A peer's
 // Retry-After is honoured up to that ceiling; a hostile or broken value cannot
 // park a peer indefinitely.
-func boundedBackoff(d time.Duration) time.Duration {
-	cap := time.Duration(exchange.BackoffCapSec) * time.Second
+func (n *Node) boundedBackoff(d time.Duration) time.Duration {
+	cap := n.backoffCap()
 	if d > cap {
 		return cap
 	}
