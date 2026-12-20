@@ -188,3 +188,22 @@ Still open before a Stage 2 exit claim:
 
 - No known blocking items from the original audit remain in this appendix;
   re-audit after the remediation slices for a Stage 2 exit decision.
+
+## Stage 2 exit status (2026-12-20)
+
+Stage 2 relay qualification is complete for the audited scope. The five release
+blocker slices above are closed by #31-#50, and the full 10-job CI (build and
+unit tests, acceptance, fuzz, English-only, vulnerability check, responder,
+and macOS/Windows service lifecycle) is green through #50 on `main`.
+
+- Three-node acceptance with H only online: #31.
+- Admission, custody IDs, receipt durability and staged receipts: #32, #33, #42.
+- Crash boundaries, wire faults, quota/capacity, membership/key rotation and
+  mailbox loss: #33, #35, #36, #38, #39, #43, #50.
+- Bounded retrieval and direct recovery: #34, #45, #47, #48, #49.
+- Operator visibility, safe removal, drain controls and mixed-version
+  compatibility: #37, #40, #41, #43, #50.
+
+The original audit's remaining nice-to-have items (longer randomized outage
+sequences, more backlog sizes, clock-gap boundary sweeps) are coverage depth,
+not open release blockers.
