@@ -103,8 +103,8 @@ type OutRecord struct {
 	// hub. Zero means it has not been, which is every message while relay is off.
 	// HubNext is the earliest time a failed deposit may be tried again, so one
 	// recipient's full mailbox does not occupy every deposit slot.
-	HubDeposited    time.Time `json:"hub_deposited,omitempty"`
-	HubNext         time.Time `json:"hub_next,omitempty"`
+	HubDeposited time.Time `json:"hub_deposited,omitempty"`
+	HubNext      time.Time `json:"hub_next,omitempty"`
 	// HubGeneration is the hub mailbox generation that confirmed custody.
 	HubGeneration string            `json:"hub_generation,omitempty"`
 	Receipts      []json.RawMessage `json:"receipts,omitempty"` // receiver-signed, verbatim
@@ -207,6 +207,19 @@ const DedupWindow = 30 * 24 * time.Hour
 // inboxKeep is how long an inbox row outlives its deadline before Purge
 // removes it (SPEC 5: the dedupe window).
 const inboxKeep = 120*time.Second + 24*time.Hour
+
+// OutboxRetention is how long a final outbox row (including its receipts) is
+// kept after its final transition. Stage 3 retention decision (Mark,
+// 2026-12-20): purge after 7 days while the audit log keeps the event lines.
+const OutboxRetention = 7 * 24 * time.Hour
+
+// PurgeResult reports what one Purge pass removed. Counts are best effort for
+// operator visibility; the state files remain the source of truth.
+type PurgeResult struct {
+	Inbox  int
+	Outbox int
+	Idem   int
+}
 
 // claimOrphanLocked reports whether ir names a row that should still exist
 // but does not. Caller holds s.mu.
@@ -1005,9 +1018,10 @@ func (s *Store) ListIn(keep func(r *InRecord) bool) []*InRecord {
 // 30-day idempotency window survives the shorter inbox retention. If that
 // write fails the row is kept and the next purge tries again; losing the claim
 // would let a legitimate retry become a second task.
-func (s *Store) Purge(now time.Time) {
+func (s *Store) Purge(now time.Time) PurgeResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var res PurgeResult
 	for k, r := range s.in {
 		if now.After(r.Deadline.Add(inboxKeep)) {
 			if r.Claim != nil && r.Claim.Key != "" {
@@ -1020,14 +1034,45 @@ func (s *Store) Purge(now time.Time) {
 			}
 			os.Remove(s.inPath(r.From, r.MsgID))
 			delete(s.in, k)
+			res.Inbox++
 		}
+	}
+	for k, r := range s.out {
+		if !r.State.Final() {
+			continue
+		}
+		at, ok := outboxFinalAt(r)
+		if !ok || now.Sub(at) <= OutboxRetention {
+			continue
+		}
+		os.Remove(s.outPath(r.MsgID))
+		delete(s.out, k)
+		res.Outbox++
 	}
 	for k, r := range s.idem {
 		if now.Sub(r.At) > DedupWindow {
 			os.Remove(s.idemPath(r.From, r.Key))
 			delete(s.idem, k)
+			res.Idem++
 		}
 	}
+	return res
+}
+
+// outboxFinalAt is when an outbox row entered its final state. History is
+// written with every transition; row fields from older builds are fallbacks.
+func outboxFinalAt(r *OutRecord) (time.Time, bool) {
+	for i := len(r.History) - 1; i >= 0; i-- {
+		if t, err := ids.Parse(r.History[i].At); err == nil {
+			return t, true
+		}
+	}
+	for _, raw := range []string{r.OutcomeAt, r.AcceptedAt, r.CreatedAt} {
+		if t, err := ids.Parse(raw); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // Audit appends one JSON line to log/audit.log and does not return until the

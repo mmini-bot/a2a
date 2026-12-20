@@ -4,6 +4,11 @@
 
 ### Added
 
+- Final outbox rows (including receipts) are now purged 7 days after their
+  final transition while `log/audit.log` keeps the audit lines. `a2a cleanup`
+  (operator-only) and `POST /local/v1/cleanup` run one cleanup pass immediately
+  and report removed inbox/outbox/idempotency counts.
+
 - `a2a health` now reports `disk_free_bytes` and `disk_low` using the existing
   64 MiB `doctor.DiskReserve` threshold; no admission behavior changes yet.
 
