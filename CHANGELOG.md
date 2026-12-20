@@ -4,6 +4,11 @@
 
 ### Added
 
+- `log/audit.log` now rotates at 100 MiB or 30 days (whichever comes first)
+  into compressed archives, keeping at most 10 archives. Audit verify/trace
+  read archives plus the current log; `outbox_purged` events are recorded and
+  excluded from enqueue checks.
+
 - Final outbox rows (including receipts) are now purged 7 days after their
   final transition while `log/audit.log` keeps the audit lines. `a2a cleanup`
   (operator-only) and `POST /local/v1/cleanup` run one cleanup pass immediately

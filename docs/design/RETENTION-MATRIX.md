@@ -12,7 +12,7 @@ recovery and audit evidence.
 | Inbox row | `state/inbox/<from>/<id>.json` | Removed after deadline + 120 s + 1 day (`inboxKeep`) by `Store.Purge` every minute; a claim is promoted to a retained idempotency record first | `internal/store/store.go` `inboxKeep`, `Store.Purge`; `internal/daemon/daemon.go` sweeper | Scan is in-memory over every inbox row each minute; no persisted expiry index. |
 | Idempotency claim | `state/idem/<from>/<key>.json` | 30-day `DedupWindow`; removed by `Store.Purge` | `internal/store/store.go` `DedupWindow`, `Store.Purge` | Scan is over every claim; no persisted expiry index. |
 | Outbox row and receipts | `state/outbox/<id>.json` | Final rows (`DONE`, `FAILED_*`, `REJECTED`) are removed after `OutboxRetention` (7 days from the final transition) by `Store.Purge` every minute; `a2a cleanup` / `POST /local/v1/cleanup` runs a pass immediately. Audit log lines stay | `internal/store/store.go` `OutboxRetention`, `outboxFinalAt`; `internal/daemon/cleanup.go`; `internal/cli/commands.go` | Pending rows are never removed; the scan is still in-memory. |
-| Audit log | `log/audit.log` | Append-only, durable per line, **no rotation or retention** | `internal/store/store.go` `Audit` | Unbounded growth; operator has no built-in size/age limit. `audit verify`/trace reads this log, so rotation must preserve required evidence. |
+| Audit log | `log/audit.log` + `log/audit-*.jsonl.gz` | Rotated at 100 MiB or 30 days (first reached); at most 10 compressed archives retained, oldest pruned; readers (`audit verify`/`trace`) read archives plus current log | `internal/store/audit_rotate.go`, `internal/store/store.go` `Audit`, `EnqueuedIDs`, `AuditLines` | Trace older than the retained archives is outside retention; archive pruning is count-based (10 archives). |
 | Verified blob | `blobs/sha256/<2>/<64>` | Content-addressed and immutable; **no garbage collection** | `internal/blob/blob.go` | An unreferenced blob remains forever after its message is completed or deleted; per-blob max is 2 GiB but there is no total budget. |
 | Blob resume state | `blobs/partial/<hash>.part`, `.part.json` | Kept for resume; hash mismatch removes path on retry; **no stale-partial cleanup** | `internal/blob/blob.go`, `internal/daemon/blob.go` | A message that expires or is abandoned can leave a partial indefinitely. |
 | Blob upload temp | `blobs/tmp/put-*` | Normal path removes on defer; no startup sweep found | `internal/blob/blob.go` `PutReader` | A crash can leave temp files; small but unbounded over time. |
@@ -30,8 +30,11 @@ until the corresponding slice lands with tests.
 1. **Terminal outbox rows**: delete final rows after **7 days** while keeping
    audit records; provide an explicit cleanup command as part of this policy.
 2. **`log/audit.log`**: rotate at **100 MiB or 30 days**, whichever comes first,
-   with bounded compressed archives; keep `audit verify`/`audit trace` working
-   for the retained window and document that older trace is outside retention.
+   with bounded compressed archives (10 archives); keep `audit verify`/`audit
+   trace` working for the retained window and document that older trace is
+   outside retention. **Implemented in `internal/store/audit_rotate.go`.**
+   Outbox purge events are written to the audit log and excluded from
+   `EnqueuedIDs`, so `audit verify` does not flag legally purged rows.
 3. **Verified blobs**: **operator-only garbage collection command**; no automatic
    blob deletion. The command removes only unreferenced blobs after a grace
    period and reports what it would remove first.
