@@ -153,7 +153,7 @@ func (b *bench) sent(k *identity.Keys) string {
 	}
 	id := ids.UUIDv7()
 	o := &store.OutRecord{MsgID: id, Peer: "b", Kind: envelope.KindText, CreatedAt: ids.Now(),
-		Deadline: time.Now().Add(time.Hour), Envelope: json.RawMessage(`{}`),
+		Deadline: time.Now().Add(time.Hour), Envelope: json.RawMessage(`{"msg_id":"` + id + `","from":"a","to":"b","kind":"msg.text"}`),
 		Receipts: []json.RawMessage{b.receiptFrom(k, id)}, ReceiptStages: []string{envelope.StageAccepted}}
 	o.SetState(envelope.Accepted, "test")
 	if err := st.PutOut(o); err != nil {
@@ -337,4 +337,29 @@ func mentions(lines []string, word string) bool {
 		}
 	}
 	return false
+}
+
+func TestAuditSelectsMessagesByEnvelope(t *testing.T) {
+	b := newBench(t)
+	k := b.peerKey()
+	b.publish(k)
+	id := b.sent(k)
+	hidden := b.sent(k)
+	st, err := store.Open(b.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateOut(id, func(o *store.OutRecord) error { o.IsReceipt = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateOut(hidden, func(o *store.OutRecord) error {
+		o.Envelope = json.RawMessage(`{"msg_id":"` + hidden + `","from":"a","to":"b","kind":"delegation.protected"}`)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rep, _ := b.verify(id)
+	if len(rep.Rows) != 1 {
+		t.Fatalf("unexpected audit rows: %+v", rep.Rows)
+	}
 }

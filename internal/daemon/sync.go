@@ -1269,7 +1269,7 @@ func (n *Node) queueReceipt(peerID, forID string, raw json.RawMessage) bool {
 
 func (n *Node) queueReceiptDurable(peerID, forID string, raw json.RawMessage) bool {
 	e := envelope.ParseOrdinaryStored(raw, envelope.KindReceipt)
-	if e == nil {
+	if e == nil || e.From != n.cfg.NodeID || e.To != peerID {
 		n.log.Warn("receipt withheld", "for", forID, "reason", "invalid stored receipt")
 		return false
 	}

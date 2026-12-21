@@ -425,6 +425,14 @@ func TestWithheldStandaloneClaimAfterPurge(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.st = fresh
+	if err := fresh.WithInbox(func(tx *store.InboxTx) error {
+		if _, ok := tx.Idem("a", key); ok {
+			return errors.New("standalone claim survived purge")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	next := mintOutbound(t, a, "b", "later", key)
 	if ans := b.acceptInbound("a", wrapFor(t, a, next), pathPull); ans.Status != store.AnswerAccepted {
 		t.Fatal(ans)
@@ -450,14 +458,49 @@ func TestStoredReceiptEvidence(t *testing.T) {
 	if o, _ := a.st.GetOut(id); o.State == envelope.Accepted || ordinaryOut(o) {
 		t.Fatal("receipt flag bypassed verification")
 	}
-	if err := b.st.UpdateIn("a", id, func(r *store.InRecord) error {
-		r.Answer.Receipt = []byte(`{"msg_id":"r","from":"b","to":"a","kind":"receipt"}`)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	r, _ := b.st.GetIn("a", id)
+	raw := r.Answer.Receipt
+	if envelope.ParseOrdinaryStored(raw, envelope.KindReceipt) == nil {
+		t.Fatal("valid receipt withheld")
 	}
-	if ans := b.acceptInbound("a", w, pathPull); ans.Status != store.AnswerRejected || len(ans.Receipt) > 0 {
-		t.Fatal("returned payloadless receipt")
+	for name, change := range map[string]func(*envelope.Envelope){
+		"missing payload":       func(e *envelope.Envelope) { e.Payload = nil },
+		"stub":                  func(e *envelope.Envelope) { e.Payload = &envelope.Payload{CT: "x", ContentType: "application/json"} },
+		"short ciphertext":      func(e *envelope.Envelope) { e.Payload.CT = "YQ==" },
+		"invalid base64":        func(e *envelope.Envelope) { e.Payload.CT += "!" },
+		"wrong enc":             func(e *envelope.Envelope) { e.Payload.Enc = "wrong" },
+		"missing recipient key": func(e *envelope.Envelope) { e.Payload.RcptKey = "" },
+		"bad fingerprint":       func(e *envelope.Envelope) { e.Payload.RcptKey = "sha256:" + strings.Repeat("z", 32) },
+		"negative size":         func(e *envelope.Envelope) { e.Payload.Size = -1 },
+		"long content type":     func(e *envelope.Envelope) { e.Payload.ContentType = strings.Repeat("é", 128) },
+		"missing key id":        func(e *envelope.Envelope) { e.KeyID = "" },
+		"short signature":       func(e *envelope.Envelope) { e.Sig = "YQ==" },
+		"created":               func(e *envelope.Envelope) { e.CreatedAt = "2026-01-01T00:00:00Z" },
+		"deadline":              func(e *envelope.Envelope) { e.Deadline = "2026-01-01T00:00:00.000+00:00" },
+		"message id":            func(e *envelope.Envelope) { e.MsgID = "r" },
+		"sender":                func(e *envelope.Envelope) { e.From = "bad id" },
+		"recipient":             func(e *envelope.Envelope) { e.To = "bad id" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, err := envelope.Parse(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			change(e)
+			bad, err := json.Marshal(e)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if envelope.ParseOrdinaryStored(bad, envelope.KindReceipt) != nil {
+				t.Fatal("accepted malformed receipt")
+			}
+			if err := b.st.UpdateIn("a", id, func(r *store.InRecord) error { r.Answer.Receipt = bad; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if ans := b.acceptInbound("a", w, pathPull); ans.Status != store.AnswerRejected || len(ans.Receipt) > 0 {
+				t.Fatal("returned malformed receipt")
+			}
+		})
 	}
 }
 
@@ -480,5 +523,59 @@ func TestStoredQueueAndPartialOwnership(t *testing.T) {
 	q := b.queueObservability(now)
 	if q["inbox_by_state"].(map[string]int)[string(envelope.RxBlobWaiting)] != 1 || q["outbox_by_state"].(map[string]int)[string(envelope.Queued)] != 1 || opview.Compute(b.st.ListIn(nil), time.Hour, now).Unacknowledged != 1 {
 		t.Fatal("wrong queue counts", q)
+	}
+}
+
+func TestStoredReceiptRouting(t *testing.T) {
+	a, b, _, _ := receiptNodes(t)
+	id := ids.UUIDv7()
+	raw, err := b.makeReceipt("a", id, envelope.StageAccepted, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.queueReceiptDurable("c", id, raw) || a.queueReceiptDurable("a", id, raw) || len(b.st.ListOut(nil))+len(a.st.ListOut(nil)) != 0 {
+		t.Fatal("queued receipt with wrong route")
+	}
+	if !b.queueReceiptDurable("a", id, raw) {
+		t.Fatal("valid route withheld")
+	}
+	e, err := envelope.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := b.st.GetOut(e.MsgID)
+	r := &store.InRecord{From: "a", MsgID: id, Kind: envelope.KindText, Envelope: fixtureEnvelope("a", "b", id, envelope.KindText), PendingReceipt: raw}
+	if err := b.st.WithInbox(func(tx *store.InboxTx) error { return tx.Put(r) }); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"peer", "receipt_for"} {
+		t.Run(field, func(t *testing.T) {
+			if err := b.st.UpdateOut(e.MsgID, func(o *store.OutRecord) error {
+				o.Peer, o.ReceiptFor = want.Peer, want.ReceiptFor
+				if field == "peer" {
+					o.Peer = "c"
+				} else {
+					o.ReceiptFor = ids.UUIDv7()
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.st.PutOutDurable(want); !errors.Is(err, store.ErrDuplicate) {
+				t.Fatalf("got %v, want ErrDuplicate", err)
+			}
+			if b.flushOwed(r) {
+				t.Fatal("confirmed mismatched receipt")
+			}
+			if got, ok := b.st.GetIn("a", id); !ok || len(got.PendingReceipt) == 0 {
+				t.Fatal("lost obligation")
+			}
+		})
+	}
+	if err := b.st.UpdateOut(e.MsgID, func(o *store.OutRecord) error { o.ReceiptFor = id; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !b.flushOwed(r) {
+		t.Fatal("matching duplicate withheld")
 	}
 }

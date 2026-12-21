@@ -15,7 +15,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
+
+	"github.com/mmini-bot/a2a/internal/identity"
 
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/jcs"
@@ -426,6 +429,13 @@ func OrdinaryStored(raw []byte, label Kind) bool {
 	return ParseOrdinaryStored(raw, label) != nil
 }
 
+var receiptFingerprint = regexp.MustCompile(`^sha256:[0-9a-f]{32}$`)
+
+func canonicalTimestamp(s string) bool {
+	t, err := ids.Parse(s)
+	return err == nil && ids.Format(t) == s
+}
+
 // ParseOrdinaryStored returns nil for withheld rows. A receipt must carry
 // its encrypted payload, even when read from a cached answer.
 func ParseOrdinaryStored(raw []byte, label Kind) *Envelope {
@@ -435,7 +445,19 @@ func ParseOrdinaryStored(raw []byte, label Kind) *Envelope {
 	}
 	if e.Kind == KindReceipt {
 		p := e.Payload
-		if p == nil || p.CT == "" || p.ContentType == "" || len(p.ContentType) > 255 {
+		if p == nil || p.Enc != EncScheme || !receiptFingerprint.MatchString(p.RcptKey) ||
+			p.Size < 0 || p.ContentType == "" || len(p.ContentType) > 255 || e.KeyID == "" ||
+			ids.ValidateUUIDv7(e.MsgID) != nil || !identity.ValidNodeID(e.From) || !identity.ValidNodeID(e.To) ||
+			!canonicalTimestamp(e.CreatedAt) || !canonicalTimestamp(e.Deadline) {
+			return nil
+		}
+		sig, err := base64.StdEncoding.DecodeString(e.Sig)
+		if err != nil || len(sig) != ed25519.SignatureSize {
+			return nil
+		}
+		ct, err := base64.StdEncoding.DecodeString(p.CT)
+		// X25519 ephemeral public key, GCM nonce and authentication tag.
+		if err != nil || len(ct) < 32+12+16 {
 			return nil
 		}
 	}

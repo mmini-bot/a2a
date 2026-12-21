@@ -576,7 +576,8 @@ func (s *Store) PutOutDurable(r *OutRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if existing, ok := s.out[r.MsgID]; ok {
-		if existing.Kind != r.Kind || existing.IsReceipt != r.IsReceipt {
+		if existing.Kind != r.Kind || existing.IsReceipt != r.IsReceipt ||
+			existing.Peer != r.Peer || existing.ReceiptFor != r.ReceiptFor {
 			return ErrDuplicate
 		}
 		if err := s.confirmOutboxDurableLocked(r.MsgID, r.Envelope); err != nil {

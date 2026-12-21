@@ -116,9 +116,10 @@ func Verify(dataDir string) (*Report, error) {
 	present := map[string]bool{}
 	for _, o := range st.ListOut(nil) {
 		present[o.MsgID] = true
-	}
-	for _, o := range st.ListOut(func(o *store.OutRecord) bool { return !o.IsReceipt }) {
-		present[o.MsgID] = true
+		e := envelope.ParseOrdinaryStored(o.Envelope, o.Kind)
+		if e == nil || e.Kind == envelope.KindReceipt {
+			continue
+		}
 		row := Row{MsgID: o.MsgID, Peer: o.Peer, State: string(o.State), Attempts: o.Attempts, Receipts: len(o.Receipts), Stages: []string{}}
 		have := map[string]string{}
 		for i, raw := range o.Receipts {

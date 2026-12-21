@@ -300,6 +300,20 @@ func TestDepositRejectsACorruptedSignatureOnly(t *testing.T) {
 	}
 }
 
+func signedStoredReceipt(t *testing.T) (json.RawMessage, *envelope.Envelope) {
+	t.Helper()
+	_, b, _, _ := receiptNodes(t)
+	raw, err := b.makeReceipt("a", "orig", envelope.StageAccepted, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := envelope.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw, e
+}
+
 func TestReceiptDuplicateDoesNotAckUntilDurable(t *testing.T) {
 	dir := t.TempDir()
 	st, err := store.Open(dir)
@@ -310,7 +324,7 @@ func TestReceiptDuplicateDoesNotAckUntilDurable(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw := json.RawMessage(`{"kind":"receipt","msg_id":"m-rcpt-1","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
+	raw, _ := signedStoredReceipt(t)
 	outbox := filepath.Join(dir, "state", "outbox")
 	restore := fsutil.InjectDirSyncFailure(outbox, errors.New("sync failed"))
 	first := n.queueReceiptDurable("a", "orig", raw)
@@ -337,20 +351,24 @@ func TestReceiptDuplicateRejectsMismatchedOrMissingBytes(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw := json.RawMessage(`{"kind":"receipt","msg_id":"m-rcpt-1","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
-	other := json.RawMessage(`{"kind":"receipt","msg_id":"m-rcpt-1","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"bb"}}`)
+	raw, e := signedStoredReceipt(t)
+	e.Payload.CT = base64.StdEncoding.EncodeToString(make([]byte, 60))
+	other, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !n.queueReceiptDurable("a", "orig", raw) {
 		t.Fatal("the first receipt was not stored")
 	}
 	if n.queueReceiptDurable("a", "orig", other) {
 		t.Fatal("a duplicate with different bytes was acknowledged")
 	}
-	path := filepath.Join(dir, "state", "outbox", "m-rcpt-1.json")
+	path := filepath.Join(dir, "state", "outbox", e.MsgID+".json")
 	body, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rewritten := bytes.Replace(body, []byte(`"ct": "aa"`), []byte(`"ct": "zz"`), 1)
+	rewritten := bytes.Replace(body, []byte(`"ct": "`), []byte(`"ct": "zzzz`), 1)
 	if bytes.Equal(rewritten, body) {
 		t.Fatal("the stored receipt did not contain the envelope bytes")
 	}
@@ -378,7 +396,7 @@ func TestReceiptDuplicateSyncFailureAfterReadBack(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw := json.RawMessage(`{"kind":"receipt","msg_id":"m-rcpt-2","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
+	raw, _ := signedStoredReceipt(t)
 	if !n.queueReceiptDurable("a", "orig", raw) {
 		t.Fatal("the first receipt was not stored")
 	}
@@ -409,11 +427,11 @@ func TestReceiptDuplicateRejectsMetadataCorruption(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw := json.RawMessage(`{"kind":"receipt","msg_id":"m-rcpt-3","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
+	raw, e := signedStoredReceipt(t)
 	if !n.queueReceiptDurable("a", "orig", raw) {
 		t.Fatal("the first receipt was not stored")
 	}
-	path := filepath.Join(dir, "state", "outbox", "m-rcpt-3.json")
+	path := filepath.Join(dir, "state", "outbox", e.MsgID+".json")
 	body, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -440,7 +458,7 @@ func TestReceiptDuplicateConfirmsAfterReload(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw := json.RawMessage(`{"kind":"receipt","msg_id":"m-rcpt-4","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
+	raw, _ := signedStoredReceipt(t)
 	if !n.queueReceiptDurable("a", "orig", raw) {
 		t.Fatal("the first receipt was not stored")
 	}
