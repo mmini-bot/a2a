@@ -760,7 +760,7 @@ func (n *Node) apiInbox(r *http.Request) (any, error) {
 		}
 		res := []localapi.Message{}
 		visible := opview.InboxFilter(agent, all, now)
-		for _, m := range n.st.ListIn(func(m *store.InRecord) bool { return ordinaryIn(m) && visible(m) }) {
+		for _, m := range n.st.ListIn(visible) {
 			item := opview.InboxItem(m)
 			if len(m.BlobRefs) > 0 && (m.State == envelope.RxAccepted || m.State == envelope.RxBlobWaiting) {
 				item.BlobWait, item.BlobWaitAgeS = n.InboundWait(m, now)
@@ -848,7 +848,7 @@ func (n *Node) waitInbox(ctx context.Context, read func(time.Time) []localapi.Me
 // read, without a new state or a new wire field.
 func (n *Node) staleInbox(agent string) []localapi.Message {
 	threshold, _ := opview.Threshold(n.cfg)
-	rows := n.st.ListIn(ordinaryIn)
+	rows := n.st.ListIn(nil)
 	return opview.StaleRows(rows, agent, threshold, time.Now())
 }
 

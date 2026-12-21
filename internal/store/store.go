@@ -704,11 +704,25 @@ func (s *Store) putOut(r *OutRecord, once bool) (stored *OutRecord, reused bool,
 	return cloneOut(r), false, err
 }
 
+// Ordinary reports whether the bytes agree with both outbox labels.
+func (r *OutRecord) Ordinary() bool {
+	return r.OrdinaryEnvelope() != nil
+}
+
+// OrdinaryEnvelope also checks the receipt role before returning parsed bytes.
+func (r *OutRecord) OrdinaryEnvelope() *envelope.Envelope {
+	e := envelope.ParseOrdinaryStored(r.Envelope, r.Kind)
+	if e == nil || r.IsReceipt != (e.Kind == envelope.KindReceipt) {
+		return nil
+	}
+	return e
+}
+
 // outByIdem is the oldest non-receipt row with key. Caller holds s.mu.
 func (s *Store) outByIdem(key string) *OutRecord {
 	var best *OutRecord
 	for _, r := range s.out {
-		if r.IsReceipt || r.IdempotencyKey != key || !envelope.OrdinaryStored(r.Envelope, r.Kind) {
+		if r.IsReceipt || r.IdempotencyKey != key || !r.Ordinary() {
 			continue
 		}
 		if best == nil || r.MsgID < best.MsgID {
@@ -1086,15 +1100,39 @@ func (s *Store) Purge(now time.Time) PurgeResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var res PurgeResult
+	legacy := make(map[string][]*IdemRecord)
+	for _, ir := range s.idem {
+		owner := ir.From + "/" + ir.MsgID
+		if row := s.in[owner]; row != nil && now.After(row.Deadline.Add(inboxKeep)) {
+			legacy[owner] = append(legacy[owner], ir)
+		}
+	}
+	tx := InboxTx{s: s}
+purgeRows:
 	for k, r := range s.in {
 		if now.After(r.Deadline.Add(inboxKeep)) {
-			if r.Claim != nil && r.Claim.Key != "" && envelope.OrdinaryStored(r.Envelope, r.Kind) {
+			ordinary := envelope.OrdinaryStored(r.Envelope, r.Kind)
+			// Resolve legacy standalone claims before removing their evidence.
+			// Keep the owner if the on-disk change fails so purge can retry.
+			for _, ir := range legacy[k] {
+				if !ordinary {
+					if err := tx.DeleteIdem(ir.From, ir.Key); err != nil {
+						continue purgeRows
+					}
+				} else if r.Claim == nil || r.Claim.Key != ir.Key {
+					tomb := *ir
+					tomb.Retained = true
+					if err := tx.PutIdem(&tomb); err != nil {
+						continue purgeRows
+					}
+				}
+			}
+			if ordinary && r.Claim != nil && r.Claim.Key != "" {
 				tomb := &IdemRecord{From: r.From, Key: r.Claim.Key, MsgID: r.MsgID, At: r.Claim.At,
 					Outcome: r.Claim.Outcome, Detail: r.Claim.Detail, Retained: true}
-				if err := s.write(s.idemPath(r.From, r.Claim.Key), tomb); err != nil {
+				if err := tx.PutIdem(tomb); err != nil {
 					continue
 				}
-				s.idem[r.From+"/"+r.Claim.Key] = tomb
 			}
 			os.Remove(s.inPath(r.From, r.MsgID))
 			delete(s.in, k)

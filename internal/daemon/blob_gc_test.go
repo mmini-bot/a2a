@@ -84,11 +84,11 @@ func TestCleanupStaleBlobsPartialsAndTmp(t *testing.T) {
 	}
 	if err := a.st.WithInbox(func(tx *store.InboxTx) error {
 		if err := tx.Put(&store.InRecord{From: "b", MsgID: "active-msg", Kind: envelope.KindFile,
-			State: envelope.RxAccepted, CreatedAt: ids.Now(), Deadline: now.Add(time.Hour), PayloadHash: "p1", Envelope: []byte(`"x"`)}); err != nil {
+			State: envelope.RxAccepted, CreatedAt: ids.Now(), Deadline: now.Add(time.Hour), PayloadHash: "p1", Envelope: fixtureEnvelope("b", "a", "active-msg", envelope.KindFile)}); err != nil {
 			return err
 		}
 		return tx.Put(&store.InRecord{From: "b", MsgID: "expired-msg", Kind: envelope.KindFile,
-			State: envelope.RxAccepted, CreatedAt: ids.Now(), Deadline: now.Add(-BlobGCGrace - time.Hour), PayloadHash: "p2", Envelope: []byte(`"x"`)})
+			State: envelope.RxAccepted, CreatedAt: ids.Now(), Deadline: now.Add(-BlobGCGrace - time.Hour), PayloadHash: "p2", Envelope: fixtureEnvelope("b", "a", "expired-msg", envelope.KindFile)})
 	}); err != nil {
 		t.Fatal(err)
 	}

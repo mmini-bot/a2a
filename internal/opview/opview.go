@@ -75,21 +75,8 @@ type KeysReport struct {
 	NeedsAttention int `json:"needs_attention"`
 }
 
-// envelopeKey returns the recipient key id a stored envelope names. An
-// envelope that is absent, unparsable or names no key is an error, not an
-// empty id: the caller shows it as unreadable instead of dropping the row.
-func envelopeKey(raw json.RawMessage) (string, error) {
-	if len(raw) == 0 {
-		return "", errors.New("the row carries no stored envelope")
-	}
-	var e struct {
-		Payload *struct {
-			RcptKey string `json:"rcpt_key"`
-		} `json:"payload"`
-	}
-	if err := json.Unmarshal(raw, &e); err != nil {
-		return "", fmt.Errorf("the stored envelope is unreadable: %v", err)
-	}
+// envelopeKey reads a recipient only from a classified envelope.
+func envelopeKey(e *envelope.Envelope) (string, error) {
 	if e.Payload == nil {
 		return "", errors.New("the stored envelope has no payload")
 	}
@@ -145,8 +132,11 @@ func Keys(dataDir string) (KeysReport, error) {
 	if err != nil {
 		return KeysReport{}, err
 	}
-	add := func(side, msgID, peer, state string, raw json.RawMessage) {
-		keyID, kerr := envelopeKey(raw)
+	add := func(side, msgID, peer, state string, e *envelope.Envelope) {
+		if e == nil {
+			return
+		}
+		keyID, kerr := envelopeKey(e)
 		if kerr != nil {
 			rep.Queued = append(rep.Queued, QueuedView{Side: side, MsgID: msgID, Peer: peer, State: state,
 				Problem: kerr.Error()})
@@ -176,10 +166,10 @@ func Keys(dataDir string) (KeysReport, error) {
 		rep.Queued = append(rep.Queued, q)
 	}
 	for _, o := range st.ListOut(func(r *store.OutRecord) bool { return r.State.Undelivered() }) {
-		add("outbox", o.MsgID, o.Peer, string(o.State), o.Envelope)
+		add("outbox", o.MsgID, o.Peer, string(o.State), o.OrdinaryEnvelope())
 	}
 	for _, in := range st.ListIn(keyStillQueued) {
-		add("inbox", in.MsgID, in.From, string(in.State), in.Envelope)
+		add("inbox", in.MsgID, in.From, string(in.State), envelope.ParseOrdinaryStored(in.Envelope, in.Kind))
 	}
 	return rep, nil
 }
@@ -224,22 +214,28 @@ func messageDelegation(dataDir, msgID string) (side, peer string, rec string, er
 	if err != nil {
 		return "", "", "", err
 	}
-	var raw json.RawMessage
+	var e *envelope.Envelope
 	if o, ok := st.GetOut(msgID); ok {
-		side, peer, raw = "outbox", o.Peer, o.Envelope
-	} else if rows := st.FindInAll(msgID); len(rows) > 0 {
-		if len(rows) > 1 {
-			return "", "", "", &localapi.Error{Code: localapi.CodeConflict,
-				Message: fmt.Sprintf("ambiguous inbox message %s: multiple senders", msgID)}
+		e = o.OrdinaryEnvelope()
+		if e != nil {
+			side, peer = "outbox", o.Peer
 		}
-		side, peer, raw = "inbox", rows[0].From, rows[0].Envelope
-	} else {
+	}
+	if e == nil {
+		for _, r := range st.FindInAll(msgID) {
+			candidate := envelope.ParseOrdinaryStored(r.Envelope, r.Kind)
+			if candidate == nil {
+				continue
+			}
+			if e != nil {
+				return "", "", "", &localapi.Error{Code: localapi.CodeConflict, Message: fmt.Sprintf("ambiguous inbox message %s: multiple senders", msgID)}
+			}
+			side, peer, e = "inbox", r.From, candidate
+		}
+	}
+	if e == nil {
 		return "", "", "", &localapi.Error{Code: localapi.CodeNotFound,
 			Message: fmt.Sprintf("no outbox or inbox row for message %s", msgID)}
-	}
-	var e envelope.Envelope
-	if err := json.Unmarshal(raw, &e); err != nil {
-		return "", "", "", fmt.Errorf("message %s: its stored envelope is unreadable: %v", msgID, err)
 	}
 	if e.Delegation == "" {
 		return "", "", "", &localapi.Error{Code: localapi.CodeConflict,

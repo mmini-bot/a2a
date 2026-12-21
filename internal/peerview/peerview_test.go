@@ -30,10 +30,13 @@ func TestLastRxKeepsPathOfNewestAcceptance(t *testing.T) {
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	mail := func(offset time.Duration, path string) *store.InRecord {
 		return &store.InRecord{
+			Kind: "msg.text", Envelope: []byte(`{"from":"b","to":"a","msg_id":"m","kind":"msg.text"}`),
 			From: "b", FirstSeen: ids.Format(at.Add(offset)), Path: path,
 			Answer: store.Answer{Status: store.AnswerAccepted},
 		}
 	}
+	withheld := mail(time.Second, "push")
+	withheld.Kind = "msg.task"
 	pull := mail(0, PathPull)
 	push := mail(0, "pushed-by-peer")
 	rejected := mail(time.Second, "pushed-by-peer")
@@ -48,7 +51,7 @@ func TestLastRxKeepsPathOfNewestAcceptance(t *testing.T) {
 		rows   []*store.InRecord
 		pulled bool
 	}{
-		{"newer pull", []*store.InRecord{pull, mail(-time.Second, "pushed-by-peer"), rejected, retry, other}, true},
+		{"newer pull", []*store.InRecord{pull, withheld, mail(-time.Second, "pushed-by-peer"), rejected, retry, other}, true},
 		{"newer push", []*store.InRecord{mail(-time.Second, PathPull), push}, false},
 		{"unknown path", []*store.InRecord{mail(-time.Second, PathPull), mail(0, "")}, false},
 		{"tied push first", []*store.InRecord{push, pull}, false},

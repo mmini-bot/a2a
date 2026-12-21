@@ -38,7 +38,9 @@ type blobGCResult struct {
 	CandidateHashes []string `json:"candidate_hashes"`
 }
 
-func (n *Node) blobRefSet() map[string]bool {
+// retainedBlobRefs conservatively prevents deletion even for unreadable
+// or withheld rows. These hints never authorize ownership or blob service.
+func (n *Node) retainedBlobRefs() map[string]bool {
 	refs := map[string]bool{}
 	add := func(refsList []envelope.BlobRef) {
 		for _, r := range refsList {
@@ -73,7 +75,7 @@ func (n *Node) blobRefSet() map[string]bool {
 // gcBlobs reports (and with apply, removes) verified blobs that no current
 // outbox or inbox row references and whose files are older than BlobGCGrace.
 func (n *Node) gcBlobs(apply bool, now time.Time) (blobGCResult, error) {
-	refs := n.blobRefSet()
+	refs := n.retainedBlobRefs()
 	res := blobGCResult{Apply: apply, CandidateHashes: []string{}}
 	root := filepath.Join(n.dataDir, "blobs", "sha256")
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
@@ -206,7 +208,7 @@ func (n *Node) partialStillOwned(p *blob.Partial, now time.Time) bool {
 		return false
 	}
 	for _, r := range n.st.FindInAll(p.MsgID) {
-		if r.From != p.From {
+		if !ordinaryIn(r) || r.From != p.From {
 			continue
 		}
 		if r.State != envelope.RxAccepted && r.State != envelope.RxBlobWaiting {

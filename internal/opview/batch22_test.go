@@ -20,7 +20,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/store"
 )
 
-// A queued ciphertext whose envelope will not parse, or which is sealed to a
+// A queued ciphertext whose envelope lacks a payload, or which is sealed to a
 // key this node does not hold, is exactly the row that needs attention. It used
 // to become an empty key id and vanish from the view (item 14).
 func TestQueuedCiphertextThatCannotBeReadIsShown(t *testing.T) {
@@ -33,16 +33,20 @@ func TestQueuedCiphertextThatCannotBeReadIsShown(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows := []*store.OutRecord{
+		{MsgID: "unsafe", Peer: "beta", Kind: envelope.KindText, State: envelope.WaitingPath, Envelope: []byte(`{"msg_id":"unsafe","from":"alpha","to":"beta","kind":"msg.task","delegation":"fake","payload":{"rcpt_key":"untrusted"}}`)},
 		{MsgID: "broken", Peer: "beta", Kind: envelope.KindText, State: envelope.WaitingPath,
-			Deadline: time.Now().Add(time.Hour), Envelope: []byte(`{"payload": 5}`)},
+			Deadline: time.Now().Add(time.Hour), Envelope: []byte(`{"msg_id":"broken","from":"alpha","to":"beta","kind":"msg.text"}`)},
 		{MsgID: "foreign", Peer: "beta", Kind: envelope.KindText, State: envelope.WaitingPath,
 			Deadline: time.Now().Add(time.Hour),
-			Envelope: []byte(`{"payload":{"rcpt_key":"x25519:aa11bb22cc33dd44"}}`)},
+			Envelope: []byte(`{"msg_id":"foreign","from":"alpha","to":"beta","kind":"msg.text","payload":{"rcpt_key":"x25519:aa11bb22cc33dd44"}}`)},
 	}
 	for _, r := range rows {
 		if err := st.PutOut(r); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, _, link, err := messageDelegation(dir, "unsafe"); err == nil || link != "" {
+		t.Fatal("mismatched row supplied delegation")
 	}
 	rep, err := Keys(dir)
 	if err != nil {
@@ -55,7 +59,7 @@ func TestQueuedCiphertextThatCannotBeReadIsShown(t *testing.T) {
 	for _, q := range rep.Queued {
 		seen[q.MsgID] = q
 	}
-	if q, ok := seen["broken"]; !ok || !strings.Contains(q.Problem, "unreadable") {
+	if q, ok := seen["broken"]; !ok || !strings.Contains(q.Problem, "no payload") {
 		t.Fatalf("the row with an unreadable envelope is missing or unexplained: %+v", seen)
 	}
 	if q, ok := seen["foreign"]; !ok || !strings.Contains(q.Problem, "does not hold") {

@@ -423,6 +423,21 @@ func hkdf(secret, salt, info []byte, n int) []byte {
 // OrdinaryStored strictly parses a stored document before trusting its label.
 // Matching protected rows are also withheld until a separate handler exists.
 func OrdinaryStored(raw []byte, label Kind) bool {
+	return ParseOrdinaryStored(raw, label) != nil
+}
+
+// ParseOrdinaryStored returns nil for withheld rows. A receipt must carry
+// its encrypted payload, even when read from a cached answer.
+func ParseOrdinaryStored(raw []byte, label Kind) *Envelope {
 	e, err := Parse(raw)
-	return err == nil && e.Kind != "" && e.Kind == label && !IsProtectedKind(e.Kind)
+	if err != nil || e.Kind == "" || e.Kind != label || IsProtectedKind(e.Kind) {
+		return nil
+	}
+	if e.Kind == KindReceipt {
+		p := e.Payload
+		if p == nil || p.CT == "" || p.ContentType == "" || len(p.ContentType) > 255 {
+			return nil
+		}
+	}
+	return e
 }

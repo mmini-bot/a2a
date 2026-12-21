@@ -33,7 +33,7 @@ const (
 )
 
 func ordinaryIn(r *store.InRecord) bool   { return envelope.OrdinaryStored(r.Envelope, r.Kind) }
-func ordinaryOut(o *store.OutRecord) bool { return envelope.OrdinaryStored(o.Envelope, o.Kind) }
+func ordinaryOut(o *store.OutRecord) bool { return o.Ordinary() }
 
 // pendingFor returns envelopes to hand to peer in one exchange, within the
 // batch limits (64 envelopes / 1 MiB on the first exchange after a restart).
@@ -819,7 +819,7 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 			// orphan and claims nothing.
 			if ir, ok := tx.Idem(peerID, e.IdempotencyKey); ok && ir.MsgID != e.MsgID && !tx.IdemOrphan(ir, now) {
 				// A retained claim can outlive its row after purge.
-				if owner, present := tx.Get(peerID, ir.MsgID); !present || ordinaryIn(owner) {
+				if owner, present := tx.Get(peerID, ir.MsgID); present && ordinaryIn(owner) || !present && ir.Retained {
 					dupOf = ir
 				}
 			}
@@ -1268,13 +1268,9 @@ func (n *Node) queueReceipt(peerID, forID string, raw json.RawMessage) bool {
 }
 
 func (n *Node) queueReceiptDurable(peerID, forID string, raw json.RawMessage) bool {
-	e, err := envelope.Parse(raw)
-	if err != nil || e.Payload == nil {
-		n.log.Error("receipt is not an envelope", "for", forID, "err", err)
-		return false
-	}
-	if e.Kind != envelope.KindReceipt {
-		n.log.Warn("receipt withheld", "for", forID, "reason", envelope.ErrProtectedNotEnabled)
+	e := envelope.ParseOrdinaryStored(raw, envelope.KindReceipt)
+	if e == nil {
+		n.log.Warn("receipt withheld", "for", forID, "reason", "invalid stored receipt")
 		return false
 	}
 	dl, _ := ids.Parse(e.Deadline)
@@ -1285,7 +1281,7 @@ func (n *Node) queueReceiptDurable(peerID, forID string, raw json.RawMessage) bo
 	// Insert and, when the id is already stored, the read-back and directory
 	// sync are one store operation. There is no gap in which the row can
 	// change between the duplicate check and the durability proof.
-	err = n.st.PutOutDurable(o)
+	err := n.st.PutOutDurable(o)
 	if err != nil {
 		if errors.Is(err, store.ErrDuplicate) {
 			n.log.Warn("receipt duplicate is not acknowledged", "msg_id", e.MsgID, "err", err.Error())

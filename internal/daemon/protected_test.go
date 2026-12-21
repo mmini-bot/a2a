@@ -12,10 +12,12 @@ import (
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/auth"
+	"github.com/mmini-bot/a2a/internal/blob"
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/exchange"
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/localapi"
+	"github.com/mmini-bot/a2a/internal/opview"
 	"github.com/mmini-bot/a2a/internal/store"
 )
 
@@ -250,6 +252,9 @@ func TestStoredKindMismatch(t *testing.T) {
 				t.Fatal(err)
 			}
 			row, _ := b.st.GetIn("a", id)
+			if opview.InboxFilter("", true, time.Now())(row) || len(opview.StaleRows([]*store.InRecord{row}, "", time.Hour, time.Now())) != 0 {
+				t.Fatal("offline release")
+			}
 			if agentVisible(t, b) != 0 || len(b.staleInbox("")) != 0 {
 				t.Fatal("listed unsafe row")
 			}
@@ -306,30 +311,34 @@ func TestStoredKindMismatch(t *testing.T) {
 }
 
 func TestStoredKindBatchAndRelay(t *testing.T) {
-	a, _, h := relayPeers(t, false)
-	for i := 0; i < exchange.FirstSyncMaxEnvelopes; i++ {
-		id := fmt.Sprintf("000-%03d", i)
-		label, kind := envelope.KindText, envelope.KindProtected
-		if i%2 != 0 {
-			label, kind = kind, label
-		}
-		o := &store.OutRecord{MsgID: id, Peer: "b", Kind: label, Envelope: fixtureEnvelope("a", "b", id, kind), Deadline: time.Now().Add(time.Hour), State: envelope.WaitingPath}
-		if err := a.st.PutOut(o); err != nil {
-			t.Fatal(err)
-		}
-	}
-	id := sendText(t, a, "b", "normal")
-	if batch := a.pendingFor("b", true); len(batch) != 1 || batch[0].MsgID != id {
-		t.Fatal("unsafe prefix displaced normal mail")
-	}
-	a.hubDepositWaiting(t.Context())
-	if rows, err := h.hub.List("b", time.Now()); err != nil || len(rows) != 1 {
-		t.Fatalf("relay delivered %d rows: %v", len(rows), err)
-	}
-	for _, o := range a.st.ListOut(nil) {
-		if o.MsgID != id && (!o.HubNext.IsZero() || !o.HubDeposited.IsZero()) {
-			t.Fatal("relay attempted unsafe row")
-		}
+	for _, reverse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reverse=%t", reverse), func(t *testing.T) {
+			a, _, h := relayPeers(t, false)
+			for i := 0; i < exchange.FirstSyncMaxEnvelopes; i++ {
+				id := fmt.Sprintf("000-%03d", i)
+				label, kind := envelope.KindText, envelope.KindProtected
+				if reverse {
+					label, kind = kind, label
+				}
+				o := &store.OutRecord{MsgID: id, Peer: "b", Kind: label, Envelope: fixtureEnvelope("a", "b", id, kind), Deadline: time.Now().Add(time.Hour), State: envelope.WaitingPath}
+				if err := a.st.PutOut(o); err != nil {
+					t.Fatal(err)
+				}
+			}
+			id := sendText(t, a, "b", "normal")
+			if batch := a.pendingFor("b", true); len(batch) != 1 || batch[0].MsgID != id {
+				t.Fatal("unsafe prefix displaced normal mail")
+			}
+			a.hubDepositWaiting(t.Context())
+			if rows, err := h.hub.List("b", time.Now()); err != nil || len(rows) != 1 {
+				t.Fatalf("relay delivered %d rows: %v", len(rows), err)
+			}
+			for _, o := range a.st.ListOut(nil) {
+				if o.MsgID != id && (!o.HubNext.IsZero() || !o.HubDeposited.IsZero()) {
+					t.Fatal("relay attempted unsafe row")
+				}
+			}
+		})
 	}
 }
 
@@ -392,5 +401,84 @@ func TestStoredKindRequiresStrictDocument(t *testing.T) {
 		if !envelope.OrdinaryStored(fixtureEnvelope("a", "b", "m", kind), kind) {
 			t.Errorf("could not classify %q", kind)
 		}
+	}
+}
+
+func TestWithheldStandaloneClaimAfterPurge(t *testing.T) {
+	a, b, _, _ := receiptNodes(t)
+	key := ids.UUIDv7()
+	id := ids.UUIDv7()
+	deadline := time.Now().Add(-48 * time.Hour)
+	if err := b.st.WithInbox(func(tx *store.InboxTx) error {
+		if err := tx.Put(&store.InRecord{From: "a", MsgID: id, Kind: envelope.KindText, Envelope: fixtureEnvelope("a", "b", id, envelope.KindProtected), Deadline: deadline}); err != nil {
+			return err
+		}
+		return tx.PutIdem(&store.IdemRecord{From: "a", Key: key, MsgID: id, At: deadline, Deadline: deadline})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if b.st.Purge(time.Now()).Inbox != 1 {
+		t.Fatal("owner not purged")
+	}
+	fresh, err := store.Open(b.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.st = fresh
+	next := mintOutbound(t, a, "b", "later", key)
+	if ans := b.acceptInbound("a", wrapFor(t, a, next), pathPull); ans.Status != store.AnswerAccepted {
+		t.Fatal(ans)
+	}
+	if r, ok := b.st.GetIn("a", next); !ok || r.DuplicateOf != "" || r.Claim == nil {
+		t.Fatal("purged owner suppressed delivery")
+	}
+}
+
+func TestStoredReceiptEvidence(t *testing.T) {
+	a, b, _, _ := receiptNodes(t)
+	id := mintOutbound(t, a, "b", "text", "")
+	w := wrapFor(t, a, id)
+	if ans := b.acceptInbound("a", w, pathPull); ans.Status != store.AnswerAccepted {
+		t.Fatal(ans)
+	}
+	if err := a.st.UpdateOut(id, func(o *store.OutRecord) error { o.IsReceipt = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.applyAnswer("b", store.Answer{MsgID: id, Status: store.AnswerAccepted}); err != nil {
+		t.Fatal(err)
+	}
+	if o, _ := a.st.GetOut(id); o.State == envelope.Accepted || ordinaryOut(o) {
+		t.Fatal("receipt flag bypassed verification")
+	}
+	if err := b.st.UpdateIn("a", id, func(r *store.InRecord) error {
+		r.Answer.Receipt = []byte(`{"msg_id":"r","from":"b","to":"a","kind":"receipt"}`)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ans := b.acceptInbound("a", w, pathPull); ans.Status != store.AnswerRejected || len(ans.Receipt) > 0 {
+		t.Fatal("returned payloadless receipt")
+	}
+}
+
+func TestStoredQueueAndPartialOwnership(t *testing.T) {
+	_, b, _, _ := receiptNodes(t)
+	now := time.Now()
+	for _, kind := range []envelope.Kind{envelope.KindText, envelope.KindProtected} {
+		id := string(kind)
+		r := &store.InRecord{From: "a", MsgID: id, Kind: envelope.KindText, Envelope: fixtureEnvelope("a", "b", id, kind), State: envelope.RxBlobWaiting, Deadline: now.Add(time.Hour), FirstSeen: ids.Format(now)}
+		if err := b.st.WithInbox(func(tx *store.InboxTx) error { return tx.Put(r) }); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.st.PutOut(&store.OutRecord{MsgID: id, Peer: "a", Kind: envelope.KindText, Envelope: fixtureEnvelope("b", "a", id, kind), State: envelope.Queued}); err != nil {
+			t.Fatal(err)
+		}
+		if b.partialStillOwned(&blob.Partial{From: "a", MsgID: id}, now) != (kind == envelope.KindText) {
+			t.Fatal("wrong partial owner", kind)
+		}
+	}
+	q := b.queueObservability(now)
+	if q["inbox_by_state"].(map[string]int)[string(envelope.RxBlobWaiting)] != 1 || q["outbox_by_state"].(map[string]int)[string(envelope.Queued)] != 1 || opview.Compute(b.st.ListIn(nil), time.Hour, now).Unacknowledged != 1 {
+		t.Fatal("wrong queue counts", q)
 	}
 }

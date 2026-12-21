@@ -164,6 +164,7 @@ func (s *Store) replayJournalRecord(rec *journalRecord, file string) {
 	}
 	r := rec.Row
 	if !envelope.OrdinaryStored(r.Envelope, r.Kind) {
+		s.warn(fmt.Sprintf("journal %s: skipped unsafe envelope", file))
 		return
 	}
 	// An inbox row past its retention is one Purge has removed (or will
@@ -186,6 +187,7 @@ func (s *Store) replayJournalRecord(rec *journalRecord, file string) {
 		return
 	}
 	if !envelope.OrdinaryStored(cur.Envelope, cur.Kind) {
+		s.warn(fmt.Sprintf("journal %s: skipped repair of unsafe row", file))
 		return
 	}
 	if cur.Claim == nil && r.Claim != nil {
