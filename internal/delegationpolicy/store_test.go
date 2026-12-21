@@ -206,6 +206,85 @@ func TestStoreConflictAndFork(t *testing.T) {
 	}
 }
 
+func TestStoreConflictAtSupersededSequence(t *testing.T) {
+	f := newFixture(t)
+	s, _ := OpenStore(t.TempDir())
+	raws := chain(t, f, 3)
+	for _, raw := range raws {
+		if _, err := s.Install(raw, f.policyPub); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A conflicting valid successor of seq 1, presented after seq 3 is the head.
+	conflict := signedPolicy(t, f, func(p *Policy) {
+		p.Seq = 2
+		p.Prev = digestOf(t, raws[0], f.policyPub)
+		p.Rules[0].DestinationAgent = "agent-c"
+	})
+	if _, err := s.Install(conflict, f.policyPub); !errors.Is(err, ErrConflict) {
+		t.Fatalf("superseded conflict: got %v", err)
+	}
+	if forked, err := s.Forked(); err != nil || !forked {
+		t.Fatalf("fork not marked: %v %v", forked, err)
+	}
+	if head, _ := s.Head(); head == nil || head.Seq != 3 {
+		t.Fatalf("head moved on conflict: %v", head)
+	}
+	// The installed history is unchanged and further installs are refused.
+	if _, err := s.Install(raws[0], f.policyPub); !errors.Is(err, ErrForked) {
+		t.Fatalf("install while forked: got %v", err)
+	}
+	if err := s.ResolveFork(); err != nil {
+		t.Fatal(err)
+	}
+	next := signedPolicy(t, f, func(p *Policy) {
+		p.Seq = 4
+		p.Prev = digestOf(t, raws[2], f.policyPub)
+	})
+	if _, err := s.Install(next, f.policyPub); err != nil {
+		t.Fatalf("install after resolve: %v", err)
+	}
+}
+
+func TestStoreConcurrentConflictAndSuccessor(t *testing.T) {
+	f := newFixture(t)
+	for i := 0; i < 200; i++ {
+		s, _ := OpenStore(t.TempDir())
+		raw1 := signedPolicy(t, f, nil)
+		if _, err := s.Install(raw1, f.policyPub); err != nil {
+			t.Fatal(err)
+		}
+		d1 := digestOf(t, raw1, f.policyPub)
+		successor := signedPolicy(t, f, func(p *Policy) { p.Seq = 2; p.Prev = d1 })
+		conflict := signedPolicy(t, f, func(p *Policy) { p.Rules[0].DestinationAgent = "agent-c" })
+		var wg sync.WaitGroup
+		var succErr, confErr error
+		wg.Add(2)
+		go func() { defer wg.Done(); _, succErr = s.Install(successor, f.policyPub) }()
+		go func() { defer wg.Done(); _, confErr = s.Install(conflict, f.policyPub) }()
+		wg.Wait()
+		if !errors.Is(confErr, ErrConflict) {
+			t.Fatalf("iter %d: conflict install: %v", i, confErr)
+		}
+		if succErr != nil && !errors.Is(succErr, ErrForked) {
+			t.Fatalf("iter %d: successor install: %v", i, succErr)
+		}
+		head, err := s.Head()
+		if err != nil || head == nil {
+			t.Fatalf("iter %d: head: %v %v", i, head, err)
+		}
+		if succErr == nil && head.Seq != 2 {
+			t.Fatalf("iter %d: successor reported success but head is %d", i, head.Seq)
+		}
+		if errors.Is(succErr, ErrForked) && head.Seq != 1 {
+			t.Fatalf("iter %d: successor refused but head is %d", i, head.Seq)
+		}
+		if forked, _ := s.Forked(); !forked {
+			t.Fatalf("iter %d: fork not marked", i)
+		}
+	}
+}
+
 func TestStoreConcurrentInstallSameSequence(t *testing.T) {
 	f := newFixture(t)
 	s, _ := OpenStore(t.TempDir())

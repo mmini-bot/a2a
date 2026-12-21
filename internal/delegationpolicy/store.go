@@ -53,11 +53,21 @@ func OpenStore(dir string) (*Store, error) {
 // Install verifies raw against the pinned policy signing key and installs it
 // when it continues the chain. Installing the policy that is already the head
 // again is a success and returns the installed policy.
+//
+// The whole check-then-write runs under an exclusive lock on the store
+// directory, so a fork conflict and a successor cannot interleave: either the
+// successor is installed before the fork is recorded, or it is refused with
+// ErrForked.
 func (s *Store) Install(raw []byte, policyKey ed25519.PublicKey) (*Policy, error) {
 	p, err := Verify(raw, policyKey)
 	if err != nil {
 		return nil, err
 	}
+	unlock, err := lockStore(s.lockPath())
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	forked, err := s.Forked()
 	if err != nil {
 		return nil, err
@@ -79,16 +89,30 @@ func (s *Store) Install(raw []byte, policyKey ed25519.PublicKey) (*Policy, error
 	if err != nil {
 		return nil, err
 	}
+	digest, err := p.Digest()
+	if err != nil {
+		return nil, err
+	}
 	switch {
 	case p.Seq < head.Seq:
+		stored, err := s.readPolicy(p.Seq)
+		if err != nil {
+			return nil, err
+		}
+		if stored == nil {
+			return nil, fmt.Errorf("%w: seq %d is missing from the chain", ErrInvalid, p.Seq)
+		}
+		storedDigest, err := stored.Digest()
+		if err != nil {
+			return nil, err
+		}
+		if storedDigest != digest {
+			return nil, s.markFork(p.Seq, storedDigest, digest)
+		}
 		return nil, fmt.Errorf("%w: seq %d is superseded by seq %d", ErrRollback, p.Seq, head.Seq)
 	case p.Seq > head.Seq+1:
 		return nil, fmt.Errorf("%w: seq %d is ahead of installed seq %d", ErrGap, p.Seq, head.Seq)
 	case p.Seq == head.Seq:
-		digest, err := p.Digest()
-		if err != nil {
-			return nil, err
-		}
 		if digest == headDigest {
 			return head, nil
 		}
@@ -238,3 +262,5 @@ func (s *Store) policyPath(seq int64) string {
 }
 
 func (s *Store) forkPath() string { return filepath.Join(s.dir, forkFileName) }
+
+func (s *Store) lockPath() string { return filepath.Join(s.dir, ".lock") }
