@@ -97,6 +97,40 @@ func TestStoreInstallChain(t *testing.T) {
 	}
 }
 
+func TestOpenStoreValidatesHistory(t *testing.T) {
+	f := newFixture(t)
+	dir := t.TempDir()
+	s, err := OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range chain(t, f, 3) {
+		if _, err := s.Install(raw, f.policyPub); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := OpenStore(dir); err != nil {
+		t.Fatal(err)
+	}
+	path := s.policyPath(1)
+	replacement := signedPolicy(t, f, func(p *Policy) { p.Rules[0].DestinationAgent = "agent-c" })
+	if err := os.WriteFile(path, replacement, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenStore(dir); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("broken link: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenStore(dir); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("policy directory: %v", err)
+	}
+}
+
 func TestStoreFirstPolicyMustBeSeqOne(t *testing.T) {
 	f := newFixture(t)
 	s, _ := OpenStore(t.TempDir())

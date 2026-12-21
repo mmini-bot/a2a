@@ -183,6 +183,16 @@ func newKFixture(t *testing.T) kfixture {
 	}
 }
 
+func TestIssueRequestDigestRequiresSignature(t *testing.T) {
+	req := newKFixture(t).req
+	for _, sig := range []string{"", strings.Repeat("!", 88), strings.Repeat("A", 88), strings.Repeat("A", 85) + "B=="} {
+		req.Sig = sig
+		if _, err := req.Digest(); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("digest with signature %q: %v", sig, err)
+		}
+	}
+}
+
 func TestIssueRequestAndResponseHappy(t *testing.T) {
 	f := newKFixture(t)
 	req, err := VerifyIssueRequest(f.reqRaw, f.callerPub, f.issuerPub)

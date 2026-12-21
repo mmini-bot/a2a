@@ -97,11 +97,15 @@ func TestActionParseAllSchemas(t *testing.T) {
 	a := newTextAction(t)
 	a.Operation = "send.reply"
 	a.MessageKind = "msg.reply"
-	corr := "corr-1"
+	corr := strings.Repeat("\u00e9", 64)
 	a.Parameters = Parameters{V: 1, Schema: "reply", ContentType: TextContentType,
 		InReplyTo: ids.UUIDv7(), CorrelationID: &corr}
 	if _, err := ParseAction(actionRaw(t, a)); err != nil {
-		t.Fatalf("reply with correlation_id: %v", err)
+		t.Fatalf("reply with 128-byte correlation_id: %v", err)
+	}
+	corr += "a"
+	if _, err := ParseAction(actionRaw(t, a)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("reply with 129-byte correlation_id: %v", err)
 	}
 }
 

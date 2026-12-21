@@ -190,6 +190,8 @@ A policy MUST be rejected if it contains duplicate rule identifiers, ambiguous k
 
 Multiple enabled rules matching the same requested authorization tuple MUST be rejected unless the deployment can establish one unambiguous effective rule. V1 requires the policy author to resolve such overlaps before installation.
 
+For this check the authorization tuple is `subject_node`, `subject_agent`, `represented_agent`, `audience_node`, `destination_agent`, `operation`, and `message_kind`; two enabled rules that differ only in `issuer` are treated as overlapping and rejected in v1.
+
 The trust-domain identifier MUST be established through local configuration and authenticated policy installation. A credential cannot introduce a new domain.
 
 ### 2.4 Caller registration
@@ -862,6 +864,8 @@ The receiver MUST require `from` to equal the authenticated requesting node and 
 | `sig` | Signature | Receiver node signature |
 
 The response is signed by the receiver node in addition to existing transport response authentication.
+
+`protocol_versions`, `credential_versions`, and `freshness` MUST each contain at least one value and MUST NOT repeat a value.
 
 A sender MUST verify:
 

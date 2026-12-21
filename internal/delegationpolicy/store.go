@@ -42,12 +42,33 @@ type Store struct {
 	dir string
 }
 
-// OpenStore creates the policy directory.
+// OpenStore creates the policy directory and checks the entire stored chain.
 func OpenStore(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	return &Store{dir: dir}, nil
+	s := &Store{dir: dir}
+	seqs, err := s.History()
+	if err != nil {
+		return nil, err
+	}
+	var prev *Policy
+	for _, seq := range seqs {
+		cur, err := s.readPolicy(seq)
+		if err != nil {
+			return nil, err
+		}
+		if cur == nil {
+			return nil, fmt.Errorf("%w: missing policy at seq %d", ErrInvalid, seq)
+		}
+		if prev != nil {
+			if err := CheckSuccessor(prev, cur); err != nil {
+				return nil, err
+			}
+		}
+		prev = cur
+	}
+	return s, nil
 }
 
 // Install verifies raw against the pinned policy signing key and installs it
@@ -181,6 +202,11 @@ func (s *Store) Forked() (bool, error) {
 // ResolveFork removes the fork marker. It is an operator decision made after
 // inspecting the conflicting documents; the installed chain is left as it was.
 func (s *Store) ResolveFork() error {
+	unlock, err := lockStore(s.lockPath())
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if err := os.Remove(s.forkPath()); err != nil && !os.IsNotExist(err) {
 		return err
 	}

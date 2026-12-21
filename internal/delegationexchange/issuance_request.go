@@ -134,6 +134,9 @@ func (r *IssueRequest) Digest() (string, error) {
 	if r == nil {
 		return "", invalidf("nil issue request")
 	}
+	if _, err := r.signature(); err != nil {
+		return "", invalidf("issue request is not signed")
+	}
 	if err := r.validate(); err != nil {
 		return "", err
 	}
@@ -158,12 +161,20 @@ func (r *IssueRequest) decode(raw []byte) (map[string]any, []byte, error) {
 	if err := r.validate(); err != nil {
 		return nil, nil, err
 	}
+	sig, err := r.signature()
+	if err != nil {
+		return nil, nil, err
+	}
+	return doc, sig, nil
+}
+
+func (r *IssueRequest) signature() ([]byte, error) {
 	if len(r.Sig) != base64.StdEncoding.EncodedLen(ed25519.SignatureSize) {
-		return nil, nil, invalidf("missing or invalid signature length")
+		return nil, invalidf("missing or invalid signature length")
 	}
 	sig, err := base64.StdEncoding.Strict().DecodeString(r.Sig)
 	if err != nil || len(sig) != ed25519.SignatureSize {
-		return nil, nil, invalidf("invalid signature encoding")
+		return nil, invalidf("invalid signature encoding")
 	}
-	return doc, sig, nil
+	return sig, nil
 }
