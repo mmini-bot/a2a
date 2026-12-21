@@ -731,13 +731,13 @@ func TestStoredReceiptEditedBinding(t *testing.T) {
 }
 
 func TestLegacyReceiptRecovery(t *testing.T) {
-	for _, mode := range []string{"pending outcome", "pending receipt outcome", "pending receipt outcome promoted", "processed", "expired", "promoted", "missing inbox", "both", "multiple", "cached", "changed owner", "missing claim", "accepted", "rejected"} {
+	for _, mode := range []string{"pending outcome", "pending receipt outcome", "pending receipt outcome promoted", "modern processed", "processed", "expired", "promoted", "missing inbox", "both", "multiple", "cached", "changed owner", "missing claim", "accepted", "rejected"} {
 		t.Run(mode, func(t *testing.T) {
 			a, b, _, _ := receiptNodes(t)
 			id := mintOutbound(t, a, "b", "original", "")
 			stage := envelope.StageOutcome
 			switch mode {
-			case "processed":
+			case "processed", "modern processed":
 				stage = envelope.StageProcessed
 			case "expired":
 				stage = envelope.StageExpired
@@ -779,6 +779,8 @@ func TestLegacyReceiptRecovery(t *testing.T) {
 						r.PendingOutcome = legacy
 					case "pending receipt outcome", "pending receipt outcome promoted":
 						r.PendingReceipt = legacy
+					case "modern processed":
+						r.PendingReceipt = receiptBytes(t, b, id, envelope.StageProcessed, "", "")
 					case "expired":
 						r.State, r.PendingReceipt = envelope.RxExpired, legacy
 					case "accepted":

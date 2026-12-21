@@ -88,12 +88,13 @@ func (n *Node) promotePending(r *store.InRecord, outcome bool) bool {
 	// Before the two slots were separated an owed outcome lived in
 	// PendingReceipt as well. A completed row with no PendingOutcome keeps
 	// that meaning for a legacy receipt.
-	legacyOutcome := !outcome && r.State == envelope.RxCompleted && len(r.PendingOutcome) == 0
+	legacy := n.legacyReceipt(r.From, r.MsgID, raw) != nil
+	legacyOutcome := !outcome && legacy && r.State == envelope.RxCompleted && len(r.PendingOutcome) == 0
 	stage := transitionStage(r)
 	if outcome || legacyOutcome {
 		stage = envelope.StageOutcome
 	}
-	if n.legacyReceipt(r.From, r.MsgID, raw) != nil {
+	if legacy {
 		fresh, err := n.rebuildReceipt(r, stage)
 		if err != nil {
 			return false
@@ -113,8 +114,19 @@ func (n *Node) promotePending(r *store.InRecord, outcome bool) bool {
 		raw = fresh
 	}
 	e := n.storedReceipt(r.From, r.MsgID, raw)
-	if e == nil || (e.CorrelationID == envelope.StageOutcome) != (outcome || legacyOutcome) {
+	if e == nil {
 		return false
+	}
+	if outcome {
+		if e.CorrelationID != envelope.StageOutcome {
+			return false
+		}
+	} else {
+		// The receipt slot owes a non-outcome receipt, except for a legacy
+		// outcome that this row keeps there when PendingOutcome is empty.
+		if e.CorrelationID == envelope.StageOutcome && !(r.State == envelope.RxCompleted && len(r.PendingOutcome) == 0) {
+			return false
+		}
 	}
 	return n.queueReceiptDurable(r.From, r.MsgID, e.CorrelationID, raw)
 }
