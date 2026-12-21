@@ -75,16 +75,47 @@ func TestAdmissionRoundTrip(t *testing.T) {
 	if err := r.CheckBindings(q); err != nil {
 		t.Fatal(err)
 	}
-	other, priv := newKey(t)
+	_, priv := newKey(t)
 	if _, err := SignAdmissionResponse(&f.resp, priv); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("foreign signing key: %v", err)
-	}
-	if _, err := VerifyAdmissionResponse(raw, other); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("foreign verification key: %v", err)
 	}
 	tampered := strings.Replace(string(raw), "original", "modified", 1)
 	if _, err := VerifyAdmissionResponse([]byte(tampered), f.pub); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("tampered receipt: %v", err)
+	}
+}
+
+func TestAdmissionForeignKey(t *testing.T) {
+	f := newAdmissionFixture(t)
+	pinned := f.pub
+	f.pub, f.key = newKey(t)
+	f.resp.KeyID = identity.Fingerprint(f.pub)
+	raw := f.signed(t)
+	if _, err := VerifyAdmissionResponse(raw, f.pub); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyAdmissionResponse(raw, pinned); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "key_id") {
+		t.Fatalf("expected foreign key_id rejection, got %v", err)
+	}
+}
+
+func TestSignAdmissionResponseDepth(t *testing.T) {
+	f := newAdmissionFixture(t)
+	f.resp.Receipt = json.RawMessage(strings.Repeat(`{"x":`, MaxDepth) + "{}" + strings.Repeat("}", MaxDepth))
+	if raw, err := SignAdmissionResponse(&f.resp, f.key); !errors.Is(err, ErrInvalid) || raw != nil {
+		t.Fatalf("deep response returned %d bytes, %v", len(raw), err)
+	}
+}
+
+func TestSignAdmissionResponseOversize(t *testing.T) {
+	f := newAdmissionFixture(t)
+	f.resp.Sig = "previous"
+	f.resp.Receipt = json.RawMessage(`{"x":"` + strings.Repeat("x", MaxResponseBytes-8) + `"}`)
+	if raw, err := SignAdmissionResponse(&f.resp, f.key); !errors.Is(err, ErrInvalid) || raw != nil {
+		t.Fatalf("oversized response returned %d bytes, %v", len(raw), err)
+	}
+	if f.resp.Sig != "previous" {
+		t.Fatalf("signing failure changed Sig to %q", f.resp.Sig)
 	}
 }
 

@@ -123,20 +123,21 @@ func SignAdmissionResponse(r *AdmissionResponse, priv ed25519.PrivateKey) ([]byt
 	if r.KeyID != identity.Fingerprint(priv.Public().(ed25519.PublicKey)) {
 		return nil, invalidf("key_id must match the receiver signing key")
 	}
-	unsigned := *r
-	unsigned.Sig = ""
-	body, err := jcs.Marshal(unsigned)
+	candidate := *r
+	candidate.Sig = ""
+	body, err := jcs.Marshal(candidate)
 	if err != nil {
 		return nil, invalidf("%v", err)
 	}
-	r.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, body))
-	out, err := jcs.Marshal(r)
+	candidate.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, body))
+	out, err := jcs.Marshal(candidate)
 	if err != nil {
 		return nil, invalidf("%v", err)
 	}
-	if err := checkSize(out, MaxResponseBytes); err != nil {
+	if _, err := ParseAdmissionResponse(out); err != nil {
 		return nil, err
 	}
+	r.Sig = candidate.Sig
 	return out, nil
 }
 
