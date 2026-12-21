@@ -24,6 +24,8 @@ func TestResolveQuery(t *testing.T) {
 	dir := t.TempDir()
 	s := openTestStore(t, dir)
 	r := sampleRecord()
+	r.ActionDigest = "sha256:" + strings.Repeat("11", 32)
+	r.EnvelopeDigest = "sha256:" + strings.Repeat("22", 32)
 	q := queryFor(r)
 	if d, receipt, err := s.ResolveQuery(&q); err != nil || d != delegationexchange.DecisionUnseen || receipt != nil {
 		t.Fatalf("empty store: %q, %s, %v", d, receipt, err)
@@ -54,6 +56,19 @@ func TestResolveQuery(t *testing.T) {
 			}
 		})
 	}
+	otherDomain := q
+	otherDomain.Domain = "other.test"
+	if d, receipt, err := s.ResolveQuery(&otherDomain); err != nil || d != delegationexchange.DecisionConflict || receipt != nil {
+		t.Fatalf("reused message across domains: %q, %s, %v", d, receipt, err)
+	}
+	for _, fresh := range []delegationexchange.AdmissionQuery{otherDomain, q} {
+		fresh.RequestID = ids.UUIDv7()
+		fresh.MsgID = ids.UUIDv7()
+		if d, receipt, err := s.ResolveQuery(&fresh); err != nil || d != delegationexchange.DecisionUnseen || receipt != nil {
+			t.Fatalf("fresh identifiers in %s: %q, %s, %v", fresh.Domain, d, receipt, err)
+		}
+	}
+
 	q.From = "node-d"
 	if d, receipt, err := s.ResolveQuery(&q); err != nil || d != delegationexchange.DecisionUnseen || receipt != nil {
 		t.Fatalf("other origin: %q, %s, %v", d, receipt, err)
@@ -65,16 +80,16 @@ func TestResolveQueryErrors(t *testing.T) {
 	s := openTestStore(t, dir)
 	r := sampleRecord()
 	q := queryFor(r)
-	if _, _, err := (*Store)(nil).ResolveQuery(&q); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("nil store: %v", err)
+	if d, receipt, err := (*Store)(nil).ResolveQuery(&q); !errors.Is(err, ErrInvalid) || d != "" || receipt != nil {
+		t.Fatalf("nil store: %q, %s, %v", d, receipt, err)
 	}
-	if _, _, err := s.ResolveQuery(nil); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("nil query: %v", err)
+	if d, receipt, err := s.ResolveQuery(nil); !errors.Is(err, ErrInvalid) || d != "" || receipt != nil {
+		t.Fatalf("nil query: %q, %s, %v", d, receipt, err)
 	}
 	invalid := q
 	invalid.Challenge = ""
-	if _, _, err := s.ResolveQuery(&invalid); !errors.Is(err, delegationexchange.ErrInvalid) {
-		t.Fatalf("invalid challenge: %v", err)
+	if d, receipt, err := s.ResolveQuery(&invalid); !errors.Is(err, delegationexchange.ErrInvalid) || d != "" || receipt != nil {
+		t.Fatalf("invalid challenge: %q, %s, %v", d, receipt, err)
 	}
 	admitNew(t, openTestStore(t, dir), r, 1)
 	if d, receipt, err := s.ResolveQuery(&q); err == nil || err.Error() != "admission journal changed: reopen store" || d != "" || receipt != nil {
