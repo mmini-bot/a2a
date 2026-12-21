@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -464,12 +466,28 @@ func TestStoredReceiptEvidence(t *testing.T) {
 	if envelope.ParseOrdinaryStored(raw, envelope.KindReceipt) == nil {
 		t.Fatal("valid receipt withheld")
 	}
+	e, rc, err := envelope.VerifyReceipt(raw, b.keys.Sign.Public().(ed25519.PublicKey), "b", "a", a.keys.Enc)
+	if err != nil || e.InReplyTo != id || rc.For != id {
+		t.Fatalf("receipt binding failed verification: %v", err)
+	}
 	signed := resignReceipt(t, raw, agent, func(e *envelope.Envelope) { e.FromAgent = "worker" })
 	if envelope.ParseOrdinaryStored(signed, envelope.KindReceipt) == nil {
 		t.Fatal("agent-signed receipt withheld")
 	}
+	if err := b.st.UpdateIn("a", id, func(r *store.InRecord) error { r.Answer.Receipt = signed; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if ans := b.acceptInbound("a", w, pathPull); ans.Status != store.AnswerAccepted || !bytes.Equal(ans.Receipt, signed) {
+		t.Fatal("agent-signed receipt withheld on redelivery")
+	}
+	if !b.queueReceiptDurable("a", id, signed) {
+		t.Fatal("agent-signed receipt not queued")
+	}
+	if sent := b.markAttempt(b.pendingFor("a", false), pathPulledByPeer); len(sent) != 1 || !bytes.Equal(sent[0].Envelope, signed) {
+		t.Fatal("agent-signed receipt not transmitted")
+	}
 	for contentType, plain := range map[string][]byte{"text/plain": []byte("ok"), "application/octet-stream": nil} {
-		_, valid, err := b.makeEnvelope("a", envelope.KindReceipt, plain, contentType, envOpts{Deadline: time.Now().Add(time.Hour)})
+		_, valid, err := b.makeEnvelope("a", envelope.KindReceipt, plain, contentType, envOpts{InReplyTo: id, Deadline: time.Now().Add(time.Hour)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -478,6 +496,8 @@ func TestStoredReceiptEvidence(t *testing.T) {
 		}
 	}
 	for name, change := range map[string]func(*envelope.Envelope){
+		"legacy receipt":        func(e *envelope.Envelope) { e.InReplyTo = "" },
+		"invalid binding":       func(e *envelope.Envelope) { e.InReplyTo = "bad" },
 		"version":               func(e *envelope.Envelope) { e.V = 0 },
 		"empty hash":            func(e *envelope.Envelope) { e.PayloadHash = "" },
 		"uppercase hash":        func(e *envelope.Envelope) { e.PayloadHash = "sha256:" + strings.Repeat("A", 64) },
@@ -610,6 +630,18 @@ func TestStoredReceiptRouting(t *testing.T) {
 	if err := b.st.WithInbox(func(tx *store.InboxTx) error { return tx.Put(r) }); err != nil {
 		t.Fatal(err)
 	}
+	other, err := b.makeReceipt("a", id, envelope.StageAccepted, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.st.UpdateOut(e.MsgID, func(o *store.OutRecord) error { o.Envelope = other; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	substituted, _ := b.st.GetOut(e.MsgID)
+	checkWithheld(t, b, substituted)
+	if err := b.st.UpdateOut(e.MsgID, func(o *store.OutRecord) error { o.Envelope = raw; return nil }); err != nil {
+		t.Fatal(err)
+	}
 	for _, field := range []string{"peer", "receipt_for"} {
 		t.Run(field, func(t *testing.T) {
 			if err := b.st.UpdateOut(e.MsgID, func(o *store.OutRecord) error {
@@ -623,10 +655,8 @@ func TestStoredReceiptRouting(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if field == "peer" {
-				bad, _ := b.st.GetOut(e.MsgID)
-				checkWithheld(t, b, bad)
-			}
+			bad, _ := b.st.GetOut(e.MsgID)
+			checkWithheld(t, b, bad)
 			if err := b.st.PutOutDurable(want); !errors.Is(err, store.ErrDuplicate) {
 				t.Fatalf("got %v, want ErrDuplicate", err)
 			}

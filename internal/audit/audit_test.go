@@ -134,7 +134,7 @@ func (b *bench) receiptFrom(k *identity.Keys, msgID string) json.RawMessage {
 	if err != nil {
 		b.t.Fatal(err)
 	}
-	e := &envelope.Envelope{V: envelope.Version, MsgID: ids.UUIDv7(), From: "b", To: "a", Kind: envelope.KindReceipt,
+	e := &envelope.Envelope{V: envelope.Version, MsgID: ids.UUIDv7(), From: "b", To: "a", Kind: envelope.KindReceipt, InReplyTo: msgID,
 		CreatedAt: ids.Now(), Deadline: ids.Format(time.Now().Add(time.Hour)), Payload: p,
 		PayloadHash: envelope.PayloadHash(plain), KeyID: k.KeyID()}
 	raw, err := envelope.Sign(e, k.Sign)

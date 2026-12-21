@@ -674,7 +674,7 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 		if len(r.Answer.Receipt) != 0 {
 			// The cached answer travels back to the original sender.
 			rc := envelope.ParseOrdinaryStored(r.Answer.Receipt, envelope.KindReceipt)
-			if rc == nil || rc.From != n.cfg.NodeID || rc.To != peerID {
+			if rc == nil || rc.From != n.cfg.NodeID || rc.To != peerID || rc.InReplyTo != e.MsgID {
 				return envelope.ErrProtectedNotEnabled
 			}
 		}
@@ -1269,7 +1269,7 @@ func (n *Node) makeReceiptFor(r *store.InRecord, stage, outcome, detail string) 
 		deadline = r.Deadline
 	}
 	_, raw, err := n.makeEnvelope(r.From, envelope.KindReceipt, plain, "application/json",
-		envOpts{Deadline: deadline})
+		envOpts{InReplyTo: r.MsgID, Deadline: deadline})
 	return raw, err
 }
 
@@ -1281,7 +1281,7 @@ func (n *Node) queueReceipt(peerID, forID string, raw json.RawMessage) bool {
 
 func (n *Node) queueReceiptDurable(peerID, forID string, raw json.RawMessage) bool {
 	e := envelope.ParseOrdinaryStored(raw, envelope.KindReceipt)
-	if e == nil || e.From != n.cfg.NodeID || e.To != peerID {
+	if e == nil || e.From != n.cfg.NodeID || e.To != peerID || e.InReplyTo != forID {
 		n.log.Warn("receipt withheld", "for", forID, "reason", "invalid stored receipt")
 		return false
 	}

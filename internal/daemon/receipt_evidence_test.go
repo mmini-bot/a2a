@@ -357,7 +357,7 @@ func signedReceiptPayload(t *testing.T, b *reachNode, rc envelope.Receipt) json.
 		t.Fatal(err)
 	}
 	_, raw, err := b.makeEnvelope("a", envelope.KindReceipt, plain, "application/json",
-		envOpts{Deadline: time.Now().Add(time.Hour)})
+		envOpts{InReplyTo: rc.For, Deadline: time.Now().Add(time.Hour)})
 	if err != nil {
 		t.Fatal(err)
 	}

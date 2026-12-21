@@ -88,7 +88,7 @@ func receiptRowsFor(n *reachNode, msgID string) int {
 
 func TestCompletePreClaimTakenRow(t *testing.T) {
 	a, b, tok := claimGapNode(t)
-	const id = "m-preclaim-taken"
+	const id = "01900000-0000-7000-8000-000000000301"
 	const claim = "00000000-0000-4000-a000-000000000301"
 	putTakenRow(t, b, id, "", "")
 	beforeReceipts := totalReceipts(b)
@@ -270,7 +270,7 @@ func TestPreClaimTakenRowIsNotSeizableByAForeignClaim(t *testing.T) {
 
 	const first = "00000000-0000-4000-a000-000000000601"
 	const foreign = "00000000-0000-4000-a000-000000000602"
-	const id = "m-migrate-negative"
+	const id = "01900000-0000-7000-8000-000000000603"
 	putTakenRowTo(t, b, id, "", "", "")
 
 	t.Run("ack-cannot-adopt-the-migration-row", func(t *testing.T) {

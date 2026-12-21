@@ -445,6 +445,10 @@ func ParseOrdinaryStored(raw []byte, label Kind) *Envelope {
 		return nil
 	}
 	if e.Kind == KindReceipt {
+		// Withhold legacy receipts without a binding to the original message.
+		if ids.ValidateUUIDv7(e.InReplyTo) != nil {
+			return nil
+		}
 		p := e.Payload
 		if e.V != Version || !receiptPayloadHash.MatchString(e.PayloadHash) ||
 			p == nil || p.Enc != EncScheme || !receiptFingerprint.MatchString(p.RcptKey) ||
