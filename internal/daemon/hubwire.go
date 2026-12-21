@@ -324,7 +324,7 @@ func (n *Node) hubDepositWaiting(ctx context.Context) {
 	}
 	now := wallClock(time.Now())
 	pending := n.st.ListOut(func(o *store.OutRecord) bool {
-		if !ordinaryOut(o) || o.RequirePath || !o.HubDeposited.IsZero() ||
+		if !n.canSendStored(o) || o.RequirePath || !o.HubDeposited.IsZero() ||
 			!now.Before(wallClock(o.Deadline)) || now.Before(wallClock(o.HubNext)) {
 			return false
 		}

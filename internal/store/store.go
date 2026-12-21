@@ -710,10 +710,10 @@ func (r *OutRecord) Ordinary() bool {
 	return r.OrdinaryEnvelope() != nil
 }
 
-// OrdinaryEnvelope also checks the receipt role before returning parsed bytes.
+// OrdinaryEnvelope also checks the receipt role and destination before returning parsed bytes.
 func (r *OutRecord) OrdinaryEnvelope() *envelope.Envelope {
 	e := envelope.ParseOrdinaryStored(r.Envelope, r.Kind)
-	if e == nil || r.IsReceipt != (e.Kind == envelope.KindReceipt) {
+	if e == nil || r.IsReceipt != (e.Kind == envelope.KindReceipt) || (r.IsReceipt && e.To != r.Peer) {
 		return nil
 	}
 	return e

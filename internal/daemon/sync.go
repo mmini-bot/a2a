@@ -35,6 +35,11 @@ const (
 func ordinaryIn(r *store.InRecord) bool   { return envelope.OrdinaryStored(r.Envelope, r.Kind) }
 func ordinaryOut(o *store.OutRecord) bool { return o.Ordinary() }
 
+func (n *Node) canSendStored(o *store.OutRecord) bool {
+	e := o.OrdinaryEnvelope()
+	return e != nil && (!o.IsReceipt || e.From == n.cfg.NodeID)
+}
+
 // pendingFor returns envelopes to hand to peer in one exchange, within the
 // batch limits (64 envelopes / 1 MiB on the first exchange after a restart).
 func (n *Node) pendingFor(peerID string, first bool) []*store.OutRecord {
@@ -44,7 +49,7 @@ func (n *Node) pendingFor(peerID string, first bool) []*store.OutRecord {
 	}
 	now := time.Now()
 	all := n.st.ListOutPrefix(func(o *store.OutRecord) bool {
-		return ordinaryOut(o) && o.Peer == peerID && o.State.Undelivered() && now.Before(o.Deadline) && !now.Before(o.NextAttempt)
+		return o.Peer == peerID && n.canSendStored(o) && o.State.Undelivered() && now.Before(o.Deadline) && !now.Before(o.NextAttempt)
 	}, maxN)
 	var res []*store.OutRecord
 	size := 0
@@ -60,11 +65,11 @@ func (n *Node) pendingFor(peerID string, first bool) []*store.OutRecord {
 
 // wrapForSend wraps records for one exchange without counting an attempt.
 // The attempt number it carries is the one markAttempt will record.
-func wrapForSend(recs []*store.OutRecord) []envelope.Wrapper {
+func (n *Node) wrapForSend(recs []*store.OutRecord) []envelope.Wrapper {
 	now := ids.Now()
 	wraps := make([]envelope.Wrapper, 0, len(recs))
 	for _, o := range recs {
-		if !ordinaryOut(o) {
+		if !n.canSendStored(o) {
 			continue
 		}
 		wraps = append(wraps, envelope.Wrapper{Attempt: o.Attempts + 1, SentAt: now, Envelope: o.Envelope})
@@ -87,7 +92,7 @@ func (n *Node) markAttempt(recs []*store.OutRecord, path string) []envelope.Wrap
 		var w envelope.Wrapper
 		werr := n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
 			// A responder hands out the current row, not the pendingFor snapshot.
-			if !ordinaryOut(r) {
+			if r.Peer != o.Peer || !n.canSendStored(r) {
 				return envelope.ErrProtectedNotEnabled
 			}
 			now := ids.Now()
@@ -159,7 +164,7 @@ func (n *Node) syncOnce(ctx context.Context, p *peer) error {
 
 	recs := n.pendingFor(p.id, first)
 	req := exchange.Request{From: n.cfg.NodeID, To: p.id, RosterSeq: n.rs.Seq(),
-		Envelopes: wrapForSend(recs), Acks: acks,
+		Envelopes: n.wrapForSend(recs), Acks: acks,
 		// If we know the peer is behind on the roster, carry the next window
 		// of versions so it never has to dial us for them.
 		RosterSegment: n.rosterSegmentFor(peerSeq)}
@@ -666,7 +671,14 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 		if !ok {
 			return nil
 		}
-		if !ordinaryIn(r) || len(r.Answer.Receipt) != 0 && !envelope.OrdinaryStored(r.Answer.Receipt, envelope.KindReceipt) {
+		if len(r.Answer.Receipt) != 0 {
+			// The cached answer travels back to the original sender.
+			rc := envelope.ParseOrdinaryStored(r.Answer.Receipt, envelope.KindReceipt)
+			if rc == nil || rc.From != n.cfg.NodeID || rc.To != peerID {
+				return envelope.ErrProtectedNotEnabled
+			}
+		}
+		if !ordinaryIn(r) {
 			return envelope.ErrProtectedNotEnabled
 		}
 		if e.Kind == envelope.KindReceipt && (r.Kind != e.Kind || r.PayloadHash != e.PayloadHash || r.Rejected) {

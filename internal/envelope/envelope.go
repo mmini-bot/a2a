@@ -429,6 +429,7 @@ func OrdinaryStored(raw []byte, label Kind) bool {
 	return ParseOrdinaryStored(raw, label) != nil
 }
 
+var receiptPayloadHash = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 var receiptFingerprint = regexp.MustCompile(`^sha256:[0-9a-f]{32}$`)
 
 func canonicalTimestamp(s string) bool {
@@ -445,7 +446,8 @@ func ParseOrdinaryStored(raw []byte, label Kind) *Envelope {
 	}
 	if e.Kind == KindReceipt {
 		p := e.Payload
-		if p == nil || p.Enc != EncScheme || !receiptFingerprint.MatchString(p.RcptKey) ||
+		if e.V != Version || !receiptPayloadHash.MatchString(e.PayloadHash) ||
+			p == nil || p.Enc != EncScheme || !receiptFingerprint.MatchString(p.RcptKey) ||
 			p.Size < 0 || p.ContentType == "" || len(p.ContentType) > 255 || e.KeyID == "" ||
 			ids.ValidateUUIDv7(e.MsgID) != nil || !identity.ValidNodeID(e.From) || !identity.ValidNodeID(e.To) ||
 			!canonicalTimestamp(e.CreatedAt) || !canonicalTimestamp(e.Deadline) {

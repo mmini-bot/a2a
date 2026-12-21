@@ -18,6 +18,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/localapi"
 	"github.com/mmini-bot/a2a/internal/opview"
+	"github.com/mmini-bot/a2a/internal/roster"
 	"github.com/mmini-bot/a2a/internal/store"
 )
 
@@ -185,12 +186,12 @@ func TestProtectedRelayAndStoredMail(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows := []*store.OutRecord{o}
-	if len(a.pendingFor("b", false)) != 0 || len(wrapForSend(rows)) != 0 || len(a.markAttempt(rows, pathPulledByPeer)) != 0 {
+	if len(a.pendingFor("b", false)) != 0 || len(a.wrapForSend(rows)) != 0 || len(a.markAttempt(rows, pathPulledByPeer)) != 0 {
 		t.Fatal("stored protected envelope offered on sync")
 	}
 	// The bytes themselves must not be forwarded under a receipt label.
 	o.Kind = envelope.KindReceipt
-	if len(wrapForSend(rows)) != 0 {
+	if len(a.wrapForSend(rows)) != 0 {
 		t.Fatal("protected bytes escaped under a receipt label")
 	}
 }
@@ -297,7 +298,7 @@ func TestStoredKindMismatch(t *testing.T) {
 				t.Fatal(err)
 			}
 			bad, _ := a.st.GetOut(id)
-			if bad.State == envelope.Accepted || len(wrapForSend([]*store.OutRecord{bad})) != 0 || len(a.markAttempt([]*store.OutRecord{bad}, pathPull)) != 0 {
+			if bad.State == envelope.Accepted || len(a.wrapForSend([]*store.OutRecord{bad})) != 0 || len(a.markAttempt([]*store.OutRecord{bad}, pathPull)) != 0 {
 				t.Fatal("unsafe outbox row progressed")
 			}
 			if a.pendingCount("b", true) != 1 || a.dueCount("b", time.Now()) != 1 {
@@ -443,7 +444,7 @@ func TestWithheldStandaloneClaimAfterPurge(t *testing.T) {
 }
 
 func TestStoredReceiptEvidence(t *testing.T) {
-	a, b, _, _ := receiptNodes(t)
+	a, b, _, agent := receiptNodes(t)
 	id := mintOutbound(t, a, "b", "text", "")
 	w := wrapFor(t, a, id)
 	if ans := b.acceptInbound("a", w, pathPull); ans.Status != store.AnswerAccepted {
@@ -463,7 +464,24 @@ func TestStoredReceiptEvidence(t *testing.T) {
 	if envelope.ParseOrdinaryStored(raw, envelope.KindReceipt) == nil {
 		t.Fatal("valid receipt withheld")
 	}
+	signed := resignReceipt(t, raw, agent, func(e *envelope.Envelope) { e.FromAgent = "worker" })
+	if envelope.ParseOrdinaryStored(signed, envelope.KindReceipt) == nil {
+		t.Fatal("agent-signed receipt withheld")
+	}
+	for contentType, plain := range map[string][]byte{"text/plain": []byte("ok"), "application/octet-stream": nil} {
+		_, valid, err := b.makeEnvelope("a", envelope.KindReceipt, plain, contentType, envOpts{Deadline: time.Now().Add(time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if envelope.ParseOrdinaryStored(valid, envelope.KindReceipt) == nil {
+			t.Fatal("withheld", contentType)
+		}
+	}
 	for name, change := range map[string]func(*envelope.Envelope){
+		"version":               func(e *envelope.Envelope) { e.V = 0 },
+		"empty hash":            func(e *envelope.Envelope) { e.PayloadHash = "" },
+		"uppercase hash":        func(e *envelope.Envelope) { e.PayloadHash = "sha256:" + strings.Repeat("A", 64) },
+		"short hash":            func(e *envelope.Envelope) { e.PayloadHash = e.PayloadHash[:70] },
 		"missing payload":       func(e *envelope.Envelope) { e.Payload = nil },
 		"stub":                  func(e *envelope.Envelope) { e.Payload = &envelope.Payload{CT: "x", ContentType: "application/json"} },
 		"short ciphertext":      func(e *envelope.Envelope) { e.Payload.CT = "YQ==" },
@@ -526,6 +544,36 @@ func TestStoredQueueAndPartialOwnership(t *testing.T) {
 	}
 }
 
+func TestCachedReceiptRouting(t *testing.T) {
+	rs := newRosterSigner(t)
+	a := newReachNodeWith(t, "a", rs.pub, false)
+	b := newReachNodeWith(t, "b", rs.pub, false)
+	c := newReachNodeWith(t, "c", rs.pub, false)
+	rs.publish([]roster.Node{a.pub, b.pub, c.pub}, a, b, c)
+	id := mintOutbound(t, a, "b", "text", "")
+	w := wrapFor(t, a, id)
+	for i := 0; i < 2; i++ {
+		if ans := b.acceptInbound("a", w, pathPull); ans.Status != store.AnswerAccepted || len(ans.Receipt) == 0 {
+			t.Fatal(ans)
+		}
+	}
+	for _, route := range []struct {
+		from *reachNode
+		to   string
+	}{{b, "c"}, {c, "a"}} {
+		raw, err := route.from.makeReceipt(route.to, id, envelope.StageAccepted, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.st.UpdateIn("a", id, func(r *store.InRecord) error { r.Answer.Receipt = raw; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if ans := b.acceptInbound("a", w, pathPull); ans.Status != store.AnswerRejected || len(ans.Receipt) != 0 {
+			t.Fatal("returned misrouted receipt")
+		}
+	}
+}
+
 func TestStoredReceiptRouting(t *testing.T) {
 	a, b, _, _ := receiptNodes(t)
 	id := ids.UUIDv7()
@@ -544,6 +592,20 @@ func TestStoredReceiptRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	want, _ := b.st.GetOut(e.MsgID)
+	if len(b.pendingFor("a", false)) != 1 {
+		t.Fatal("valid receipt not selected")
+	}
+	checkWithheld := func(t *testing.T, n *reachNode, o *store.OutRecord) {
+		t.Helper()
+		rows := []*store.OutRecord{o}
+		if len(n.pendingFor(o.Peer, false)) != 0 || len(n.wrapForSend(rows)) != 0 || len(n.markAttempt(rows, pathPulledByPeer)) != 0 {
+			t.Fatal("misrouted receipt eligible for transmission")
+		}
+	}
+	if err := a.st.PutOut(want); err != nil {
+		t.Fatal(err)
+	}
+	checkWithheld(t, a, want)
 	r := &store.InRecord{From: "a", MsgID: id, Kind: envelope.KindText, Envelope: fixtureEnvelope("a", "b", id, envelope.KindText), PendingReceipt: raw}
 	if err := b.st.WithInbox(func(tx *store.InboxTx) error { return tx.Put(r) }); err != nil {
 		t.Fatal(err)
@@ -560,6 +622,10 @@ func TestStoredReceiptRouting(t *testing.T) {
 				return nil
 			}); err != nil {
 				t.Fatal(err)
+			}
+			if field == "peer" {
+				bad, _ := b.st.GetOut(e.MsgID)
+				checkWithheld(t, b, bad)
 			}
 			if err := b.st.PutOutDurable(want); !errors.Is(err, store.ErrDuplicate) {
 				t.Fatalf("got %v, want ErrDuplicate", err)
