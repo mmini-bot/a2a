@@ -731,7 +731,7 @@ func TestStoredReceiptEditedBinding(t *testing.T) {
 }
 
 func TestLegacyReceiptRecovery(t *testing.T) {
-	for _, mode := range []string{"pending outcome", "processed", "expired", "promoted", "missing inbox", "both", "multiple", "cached", "changed owner", "missing claim", "accepted", "rejected"} {
+	for _, mode := range []string{"pending outcome", "pending receipt outcome", "pending receipt outcome promoted", "processed", "expired", "promoted", "missing inbox", "both", "multiple", "cached", "changed owner", "missing claim", "accepted", "rejected"} {
 		t.Run(mode, func(t *testing.T) {
 			a, b, _, _ := receiptNodes(t)
 			id := mintOutbound(t, a, "b", "original", "")
@@ -777,6 +777,8 @@ func TestLegacyReceiptRecovery(t *testing.T) {
 						r.PendingOutcome = legacy
 					case "pending outcome", "both":
 						r.PendingOutcome = legacy
+					case "pending receipt outcome", "pending receipt outcome promoted":
+						r.PendingReceipt = legacy
 					case "expired":
 						r.State, r.PendingReceipt = envelope.RxExpired, legacy
 					case "accepted":
@@ -803,7 +805,7 @@ func TestLegacyReceiptRecovery(t *testing.T) {
 					t.Fatal("hub did not acknowledge replacement")
 				}
 			}
-			if mode == "promoted" || mode == "missing inbox" || mode == "both" || mode == "multiple" {
+			if mode == "promoted" || mode == "pending receipt outcome promoted" || mode == "missing inbox" || mode == "both" || mode == "multiple" {
 				if mode == "multiple" {
 					second, raw, err := b.makeEnvelope("a", envelope.KindReceipt, plain, "application/json", envOpts{InReplyTo: id, Deadline: deadline})
 					if err != nil {
