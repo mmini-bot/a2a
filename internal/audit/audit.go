@@ -116,8 +116,22 @@ func Verify(dataDir string) (*Report, error) {
 	present := map[string]bool{}
 	for _, o := range st.ListOut(nil) {
 		present[o.MsgID] = true
+		if pe, err := envelope.Parse(o.Envelope); err == nil && envelope.IsProtectedKind(pe.Kind) {
+			// A protected payload is withheld completely, not reported as a
+			// message; a row with missing or mismatched ordinary bytes is
+			// still reported below.
+			continue
+		}
 		e := envelope.ParseOrdinaryStored(o.Envelope, o.Kind)
-		if e == nil || e.Kind == envelope.KindReceipt {
+		if e == nil {
+			// A row whose bytes disagree with its label is still reported:
+			// dropping it would hide a planted or damaged outbox row.
+			rep.Failures++
+			rep.Rows = append(rep.Rows, Row{MsgID: o.MsgID, Peer: o.Peer, State: string(o.State), Attempts: o.Attempts, Receipts: len(o.Receipts), Stages: []string{},
+				Problems: []string{"stored envelope does not match the stored kind"}})
+			continue
+		}
+		if e.Kind == envelope.KindReceipt {
 			continue
 		}
 		row := Row{MsgID: o.MsgID, Peer: o.Peer, State: string(o.State), Attempts: o.Attempts, Receipts: len(o.Receipts), Stages: []string{}}
