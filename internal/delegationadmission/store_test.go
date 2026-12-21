@@ -1,0 +1,280 @@
+package delegationadmission
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mmini-bot/a2a/internal/ids"
+)
+
+func sampleRecord() Record {
+	d := "sha256:" + strings.Repeat("ab", 32)
+	return Record{
+		Domain: "example.test", OriginNode: "node-a", ReceiverNode: "node-b", SubjectNode: "node-c",
+		Agent: "agent-a", Destination: "agent-b", RequestID: ids.UUIDv7(),
+		CredentialID: ids.UUIDv7(), CredentialIssuer: "hub", CredentialDigest: d,
+		CredentialNotAfter: "2026-12-20T10:01:00Z", ProofID: ids.UUIDv7(), CallerKey: d[:39],
+		MsgID: ids.UUIDv7(), From: "agent-a@node-a", IdempotencyKey: ids.UUIDv7(),
+		ActionDigest: d, EnvelopeDigest: d, Heads: Heads{7, d, 3, d},
+		Receipt: json.RawMessage(`{"signed":true}`), AdmittedAt: "2026-12-20T10:00:00Z",
+	}
+}
+
+func openTestStore(t *testing.T, dir string) *Store {
+	t.Helper()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			t.Error(err)
+		}
+	})
+	return s
+}
+
+func admitNew(t *testing.T, s *Store, r Record, seq uint64) *Record {
+	t.Helper()
+	got, created, err := s.Admit(r, time.Time{})
+	r.Seq = seq
+	if err != nil || !created || !reflect.DeepEqual(got, &r) {
+		t.Fatalf("Admit = %+v, %v, %v", got, created, err)
+	}
+	return got
+}
+
+func checkLookup(t *testing.T, s *Store, r Record) {
+	t.Helper()
+	got, ok, err := s.Lookup(r.Domain, r.OriginNode, r.RequestID)
+	if err != nil || !ok || !reflect.DeepEqual(got, &r) {
+		t.Fatalf("Lookup = %+v, %v, %v", got, ok, err)
+	}
+	got.Receipt[0] = '!'
+}
+
+func TestAdmission(t *testing.T) {
+	s := openTestStore(t, filepath.Join(t.TempDir(), "store"))
+	r := sampleRecord()
+	r.Seq = 99
+	if got, ok, err := s.Lookup(r.Domain, r.OriginNode, r.RequestID); got != nil || ok || err != nil {
+		t.Fatalf("missing: %v %v %v", got, ok, err)
+	}
+	got := admitNew(t, s, r, 1)
+	want := got.clone()
+	got.Receipt[0] = '!'
+	r.Receipt[0] = '!'
+	checkLookup(t, s, *want)
+	r.Receipt = json.RawMessage(`{"other":true}`)
+	r.Heads.PolicySeq++
+	r.AdmittedAt = r.CredentialNotAfter
+	retry, created, err := s.Admit(r, time.Now())
+	if err != nil || created || !reflect.DeepEqual(retry, want) {
+		t.Fatalf("retry: %+v %v %v", retry, created, err)
+	}
+	retry.Receipt[0] = '!'
+	checkLookup(t, s, *want)
+	r.EnvelopeDigest = "sha256:" + strings.Repeat("c", 64)
+	if _, _, err := s.Admit(r, time.Time{}); !errors.Is(err, ErrRequestConflict) {
+		t.Fatal(err)
+	}
+}
+
+func TestConflicts(t *testing.T) {
+	s := openTestStore(t, t.TempDir())
+	old := sampleRecord()
+	admitNew(t, s, old, 1)
+	for _, tc := range []struct {
+		name   string
+		change func(*Record)
+		want   error
+	}{
+		{"credential", func(r *Record) { r.CredentialID = old.CredentialID }, ErrReplay},
+		{"proof", func(r *Record) { r.ProofID = old.ProofID }, ErrReplay},
+		{"subject", func(r *Record) { r.OriginNode = "node-d"; r.RequestID = old.RequestID }, ErrRequestConflict},
+		{"message", func(r *Record) { r.MsgID = old.MsgID }, ErrRequestConflict},
+		{"idempotency", func(r *Record) { r.IdempotencyKey = old.IdempotencyKey }, ErrRequestConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := sampleRecord()
+			tc.change(&r)
+			if got, created, err := s.Admit(r, time.Time{}); got != nil || created || !errors.Is(err, tc.want) {
+				t.Fatalf("%v %v %v", got, created, err)
+			}
+		})
+	}
+	other := old
+	other.Domain = "other.test"
+	other.From = "other"
+	admitNew(t, s, other, 2)
+}
+
+func TestValidation(t *testing.T) {
+	s := openTestStore(t, t.TempDir())
+	for name, change := range map[string]func(*Record){
+		"domain":            func(r *Record) { r.Domain = "" },
+		"utf8":              func(r *Record) { r.Domain = "\xff" },
+		"length":            func(r *Record) { r.Domain = strings.Repeat("a", 129) },
+		"origin":            func(r *Record) { r.OriginNode = "" },
+		"receiver":          func(r *Record) { r.ReceiverNode = "" },
+		"subject":           func(r *Record) { r.SubjectNode = "" },
+		"agent":             func(r *Record) { r.Agent = "" },
+		"request":           func(r *Record) { r.RequestID = "bad" },
+		"message":           func(r *Record) { r.MsgID = "bad" },
+		"idempotency":       func(r *Record) { r.IdempotencyKey = "bad" },
+		"credential digest": func(r *Record) { r.CredentialDigest = r.CallerKey },
+		"action":            func(r *Record) { r.ActionDigest = "bad" },
+		"envelope":          func(r *Record) { r.EnvelopeDigest = "bad" },
+		"roster":            func(r *Record) { r.Heads.RosterDigest = "bad" },
+		"policy":            func(r *Record) { r.Heads.PolicyDigest = "bad" },
+		"caller":            func(r *Record) { r.CallerKey = r.ActionDigest },
+		"credential":        func(r *Record) { r.CredentialID = "a b" },
+		"proof":             func(r *Record) { r.ProofID = "a\x00" },
+		"destination":       func(r *Record) { r.Destination = "" },
+		"issuer":            func(r *Record) { r.CredentialIssuer = strings.Repeat("a", 129) },
+		"expiry":            func(r *Record) { r.CredentialNotAfter = "bad" },
+		"admission":         func(r *Record) { r.AdmittedAt = "bad" },
+		"missing":           func(r *Record) { r.Receipt = nil },
+		"array":             func(r *Record) { r.Receipt = []byte("[]") },
+		"broken":            func(r *Record) { r.Receipt = []byte("{") },
+		"large":             func(r *Record) { r.Receipt = []byte("{" + strings.Repeat(" ", 65535) + "}") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := sampleRecord()
+			change(&r)
+			if _, created, err := s.Admit(r, time.Time{}); created || !errors.Is(err, ErrInvalid) {
+				t.Fatalf("%v %v", created, err)
+			}
+		})
+	}
+	admitNew(t, s, sampleRecord(), 1)
+}
+
+func TestReopen(t *testing.T) {
+	for _, tail := range []string{"normal", "torn", "missing newline"} {
+		t.Run(tail, func(t *testing.T) {
+			dir := t.TempDir()
+			s := openTestStore(t, dir)
+			first := admitNew(t, s, sampleRecord(), 1)
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "admission.journal")
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch tail {
+			case "torn":
+				data = append(data, `{"seq":2`...)
+			case "missing newline":
+				data = data[:len(data)-1]
+			}
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			s = openTestStore(t, dir)
+			checkLookup(t, s, *first)
+			conflict := sampleRecord()
+			conflict.ProofID = first.ProofID
+			if _, _, err := s.Admit(conflict, time.Time{}); !errors.Is(err, ErrReplay) {
+				t.Fatal(err)
+			}
+			second := admitNew(t, s, sampleRecord(), 2)
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			s = openTestStore(t, dir)
+			checkLookup(t, s, *first)
+			checkLookup(t, s, *second)
+		})
+	}
+}
+
+func TestCorrupt(t *testing.T) {
+	a, b := sampleRecord(), sampleRecord()
+	a.Seq, b.Seq = 1, 2
+	line := func(r Record) string {
+		raw, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw) + "\n"
+	}
+	dup, gap := b, b
+	dup.ProofID = a.ProofID
+	gap.Seq = 3
+	for name, body := range map[string]string{
+		"middle":    line(a) + "bad\n" + line(b),
+		"duplicate": line(a) + line(dup),
+		"gap":       line(a) + line(gap),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "admission.journal"), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Open(dir); !errors.Is(err, ErrCorrupt) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestConcurrentAdmission(t *testing.T) {
+	for _, mode := range []string{"proof", "identical"} {
+		t.Run(mode, func(t *testing.T) {
+			s := openTestStore(t, t.TempDir())
+			base := sampleRecord()
+			type result struct {
+				created bool
+				err     error
+			}
+			results := make(chan result, 100)
+			for range 100 {
+				go func() {
+					r := base
+					if mode == "proof" {
+						r = sampleRecord()
+						r.ProofID = base.ProofID
+					}
+					_, created, err := s.Admit(r, time.Time{})
+					results <- result{created, err}
+				}()
+			}
+			count := 0
+			for range 100 {
+				res := <-results
+				if res.created {
+					count++
+				}
+				var want error
+				if !res.created && mode == "proof" {
+					want = ErrReplay
+				}
+				if !errors.Is(res.err, want) {
+					t.Errorf("created=%v error=%v", res.created, res.err)
+				}
+			}
+			if count != 1 {
+				t.Fatalf("created %d", count)
+			}
+		})
+	}
+}
+
+func TestStaleWriter(t *testing.T) {
+	dir := t.TempDir()
+	a, b := openTestStore(t, dir), openTestStore(t, dir)
+	first := admitNew(t, a, sampleRecord(), 1)
+	if _, created, err := b.Admit(sampleRecord(), time.Time{}); created || err == nil {
+		t.Fatal("stale writer accepted a claim")
+	}
+	checkLookup(t, openTestStore(t, dir), *first)
+}
