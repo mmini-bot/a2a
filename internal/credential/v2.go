@@ -3,7 +3,6 @@ package credential
 import (
 	"crypto/ed25519"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
@@ -68,7 +67,7 @@ func SignV2(c *CredentialV2, priv ed25519.PrivateKey) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	c.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, body))
-	return json.Marshal(c)
+	return jcs.Marshal(c)
 }
 
 // ParseV2 checks the document and required signature encoding.
@@ -168,8 +167,8 @@ func (c *CredentialV2) validateBody() error {
 	}
 	// Check before marshaling too, since encoding/json replaces invalid UTF-8.
 	for _, s := range []string{c.Domain, c.RuleID} {
-		if s == "" || !utf8.ValidString(s) {
-			return fmt.Errorf("%w: domain and rule_id must be nonempty UTF-8", ErrInvalid)
+		if s == "" || len(s) > 128 || !utf8.ValidString(s) {
+			return fmt.Errorf("%w: domain and rule_id must be nonempty UTF-8 within 128 bytes", ErrInvalid)
 		}
 	}
 	if c.Issuer == c.SubjectNode || c.AudienceNode != c.DestinationNode {

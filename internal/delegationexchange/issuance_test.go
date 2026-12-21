@@ -116,47 +116,47 @@ func TestIssueQueryStrictShape(t *testing.T) {
 	}
 	bad := clone(t, doc)
 	bad["extra"] = true
-	expectIssueRefused(t, "unknown member", mustJSON(t, bad))
+	expectIssueQueryRefused(t, "unknown member", mustJSON(t, bad))
 
 	bad = clone(t, doc)
 	bad["Domain"] = f.qs.Domain
 	delete(bad, "domain")
-	expectIssueRefused(t, "wrong-case member", mustJSON(t, bad))
+	expectIssueQueryRefused(t, "wrong-case member", mustJSON(t, bad))
 
 	for _, name := range issueQMembers {
 		bad = clone(t, doc)
 		delete(bad, name)
-		expectIssueRefused(t, "missing "+name, mustJSON(t, bad))
+		expectIssueQueryRefused(t, "missing "+name, mustJSON(t, bad))
 		bad = clone(t, doc)
 		bad[name] = nil
-		expectIssueRefused(t, "null "+name, mustJSON(t, bad))
+		expectIssueQueryRefused(t, "null "+name, mustJSON(t, bad))
 	}
 	bad = clone(t, doc)
 	bad["action"] = "not-an-object"
-	expectIssueRefused(t, "string action", mustJSON(t, bad))
+	expectIssueQueryRefused(t, "string action", mustJSON(t, bad))
 
 	// The embedded action is validated as an action.
 	bad = clone(t, doc)
 	act := clone(t, doc["action"].(map[string]any))
 	act["payload_digest"] = "sha256:12"
 	bad["action"] = act
-	expectIssueRefused(t, "bad nested action digest", mustJSON(t, bad))
+	expectIssueQueryRefused(t, "bad nested action digest", mustJSON(t, bad))
 
 	bad = clone(t, doc)
 	act = clone(t, doc["action"].(map[string]any))
 	act["Domain"] = "evil.test"
 	bad["action"] = act
-	expectIssueRefused(t, "nested action domain case", mustJSON(t, bad))
+	expectIssueQueryRefused(t, "nested action domain case", mustJSON(t, bad))
 
 	bad = clone(t, doc)
 	act = clone(t, doc["action"].(map[string]any))
 	act["domain"] = "other.test"
 	bad["action"] = act
-	expectIssueRefused(t, "nested action domain differs", mustJSON(t, bad))
+	expectIssueQueryRefused(t, "nested action domain differs", mustJSON(t, bad))
 
 	dup := strings.Replace(string(raw), `"domain":"example.test"`, `"domain":"example.test","domain":"example.test"`, 1)
-	expectIssueRefused(t, "duplicate member", []byte(dup))
-	expectIssueRefused(t, "trailing data", append(append([]byte{}, raw...), []byte("{}")...))
+	expectIssueQueryRefused(t, "duplicate member", []byte(dup))
+	expectIssueQueryRefused(t, "trailing data", append(append([]byte{}, raw...), []byte("{}")...))
 }
 
 func TestIssueQueryValidation(t *testing.T) {
@@ -223,8 +223,13 @@ func TestIssueChallengeSignVerify(t *testing.T) {
 	var doc map[string]any
 	json.Unmarshal(raw, &doc)
 	doc["challenge"] = strings.Repeat("34", 32)
-	expectIssueRefused(t, "tampered challenge", mustJSON(t, doc))
-	expectIssueRefused2(t, "tampered challenge verify", mustJSON(t, doc), f.pub)
+	tampered := mustJSON(t, doc)
+	if _, err := ParseIssueChallenge(tampered); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyIssueChallenge(tampered, f.pub); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("tampered challenge verification: %v", err)
+	}
 }
 
 func TestIssueChallengeStrictShape(t *testing.T) {
@@ -236,24 +241,24 @@ func TestIssueChallengeStrictShape(t *testing.T) {
 	}
 	bad := clone(t, doc)
 	bad["extra"] = 1
-	expectIssueRefused(t, "unknown member", mustJSON(t, bad))
+	expectIssueChallengeRefused(t, "unknown member", mustJSON(t, bad))
 
 	bad = clone(t, doc)
 	bad["Domain"] = f.ch.Domain
 	delete(bad, "domain")
-	expectIssueRefused(t, "wrong-case member", mustJSON(t, bad))
+	expectIssueChallengeRefused(t, "wrong-case member", mustJSON(t, bad))
 
 	for _, name := range issueCMembers {
 		bad = clone(t, doc)
 		delete(bad, name)
-		expectIssueRefused(t, "missing "+name, mustJSON(t, bad))
+		expectIssueChallengeRefused(t, "missing "+name, mustJSON(t, bad))
 		bad = clone(t, doc)
 		bad[name] = nil
-		expectIssueRefused(t, "null "+name, mustJSON(t, bad))
+		expectIssueChallengeRefused(t, "null "+name, mustJSON(t, bad))
 	}
 	dup := strings.Replace(string(raw), `"domain":"example.test"`, `"domain":"example.test","domain":"example.test"`, 1)
-	expectIssueRefused(t, "duplicate member", []byte(dup))
-	expectIssueRefused(t, "trailing data", append(append([]byte{}, raw...), []byte("{}")...))
+	expectIssueChallengeRefused(t, "duplicate member", []byte(dup))
+	expectIssueChallengeRefused(t, "trailing data", append(append([]byte{}, raw...), []byte("{}")...))
 }
 
 func TestIssueChallengeValidation(t *testing.T) {
@@ -345,19 +350,16 @@ func TestIssueChallengeBindings(t *testing.T) {
 	}
 }
 
-func expectIssueRefused(t *testing.T, name string, raw []byte) {
+func expectIssueQueryRefused(t *testing.T, name string, raw []byte) {
 	t.Helper()
-	if _, err := ParseIssueChallenge(raw); !errors.Is(err, ErrInvalid) {
-		// It may be a query document instead.
-		if _, qerr := ParseIssueQuery(raw); !errors.Is(qerr, ErrInvalid) {
-			t.Fatalf("%s: accepted as query or challenge (challenge err %v)", name, err)
-		}
+	if _, err := ParseIssueQuery(raw); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("%s: accepted or wrong error: %v", name, err)
 	}
 }
 
-func expectIssueRefused2(t *testing.T, name string, raw []byte, pub ed25519.PublicKey) {
+func expectIssueChallengeRefused(t *testing.T, name string, raw []byte) {
 	t.Helper()
-	if _, err := VerifyIssueChallenge(raw, pub); !errors.Is(err, ErrInvalid) {
+	if _, err := ParseIssueChallenge(raw); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("%s: accepted or wrong error: %v", name, err)
 	}
 }

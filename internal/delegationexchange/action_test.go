@@ -83,6 +83,9 @@ func TestActionParseAllSchemas(t *testing.T) {
 				t.Fatalf("digest not stable")
 			}
 			// Digest equals H(JCS of the received document).
+			if want := sha256Hex(t, raw); d1 != want {
+				t.Fatalf("digest = %s, want %s", d1, want)
+			}
 			if got2, err := ParseAction(raw); err != nil {
 				t.Fatal(err)
 			} else if d3, _ := got2.Digest(); d3 != d1 {
@@ -100,6 +103,12 @@ func TestActionParseAllSchemas(t *testing.T) {
 	if _, err := ParseAction(actionRaw(t, a)); err != nil {
 		t.Fatalf("reply with correlation_id: %v", err)
 	}
+}
+
+func TestActionSizeLimit(t *testing.T) {
+	raw := actionRaw(t, newTextAction(t))
+	raw = append(raw, strings.Repeat(" ", MaxIssuanceBytes+1-len(raw))...)
+	expectActionRefused(t, "oversized action", raw)
 }
 
 func TestActionStrictShape(t *testing.T) {
@@ -145,6 +154,11 @@ func TestActionParameterShape(t *testing.T) {
 	params := doc["parameters"].(map[string]any)
 
 	bad := clone(t, doc)
+	bad["parameters"] = []any{}
+	expectActionRefused(t, "non-object parameters", mustJSON(t, bad))
+	expectActionRefused(t, "duplicate parameter", []byte(strings.Replace(string(raw), `"schema":`, `"schema":"text","schema":`, 1)))
+	expectActionRefused(t, "wrong-case parameter", []byte(strings.Replace(string(raw), `"content_type":`, `"Content_Type":`, 1)))
+
 	bp := clone(t, params)
 	bp["extra"] = 1
 	bad["parameters"] = bp

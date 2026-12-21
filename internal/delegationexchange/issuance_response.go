@@ -56,7 +56,7 @@ func (r *IssueResponse) validate() error {
 	}
 	cred, err := credential.ParseV2(r.Credential)
 	if err != nil {
-		return invalidf("credential: %v", err)
+		return invalidf("%v", err)
 	}
 	if cred.Issuer != r.Issuer || cred.IssuerKID != r.IssuerKID {
 		return invalidf("credential issuer does not match the response")
@@ -121,14 +121,14 @@ func VerifyIssueResponse(raw []byte, issuerKey ed25519.PublicKey) (*IssueRespons
 		return nil, invalidf("bad signature")
 	}
 	if _, err := credential.VerifyV2(r.Credential, issuerKey); err != nil {
-		return nil, invalidf("credential: %v", err)
+		return nil, invalidf("%v", err)
 	}
 	return &r, nil
 }
 
-// CheckBindings checks that the response answers this signed request:
-// request_digest is the digest of the complete signed request and the
-// challenge equals the issuer challenge the request carries.
+// CheckBindings checks the response digest, challenge and issuer identity
+// against the signed request and binds the credential to the request,
+// issuer challenge and query action. It does not verify signatures.
 func (r *IssueResponse) CheckBindings(req *IssueRequest) error {
 	if r == nil || req == nil {
 		return invalidf("both an issue response and an issue request are required")
@@ -146,6 +146,84 @@ func (r *IssueResponse) CheckBindings(req *IssueRequest) error {
 	}
 	if r.Challenge != ch.Challenge {
 		return invalidf("challenge does not match the issuer challenge")
+	}
+	if r.Domain != req.Domain {
+		return invalidf("response domain does not match request")
+	}
+	if r.Issuer != ch.Issuer {
+		return invalidf("response issuer does not match challenge")
+	}
+	if r.IssuerKID != ch.IssuerKID {
+		return invalidf("response issuer_kid does not match challenge")
+	}
+	q, err := ParseIssueQuery(req.Query)
+	if err != nil {
+		return err
+	}
+	ad, err := q.Action.Digest()
+	if err != nil {
+		return err
+	}
+	cred, err := credential.ParseV2(r.Credential)
+	if err != nil {
+		return invalidf("%v", err)
+	}
+	if cred.Domain != req.Domain {
+		return invalidf("credential domain mismatch")
+	}
+	if cred.Issuer != req.Issuer {
+		return invalidf("credential issuer mismatch")
+	}
+	if cred.IssuerKID != ch.IssuerKID {
+		return invalidf("credential issuer_kid mismatch")
+	}
+	if cred.RuleID != req.RuleID || cred.RuleID != ch.RuleID {
+		return invalidf("credential rule_id mismatch")
+	}
+	if cred.CallerKID != req.CallerKID || cred.CallerKID != ch.CallerKID {
+		return invalidf("credential caller_kid mismatch")
+	}
+	if cred.RequestID != ch.RequestID || cred.RequestID != q.Action.RequestID {
+		return invalidf("credential request_id mismatch")
+	}
+	if cred.ActionDigest != ch.ActionDigest || cred.ActionDigest != ad {
+		return invalidf("credential action_digest mismatch")
+	}
+	if cred.RosterSeq != uint64(ch.RosterSeq) {
+		return invalidf("credential roster_seq mismatch")
+	}
+	if cred.RosterDigest != ch.RosterDigest {
+		return invalidf("credential roster_digest mismatch")
+	}
+	if cred.PolicySeq != uint64(ch.PolicySeq) {
+		return invalidf("credential policy_seq mismatch")
+	}
+	if cred.PolicyDigest != ch.PolicyDigest {
+		return invalidf("credential policy_digest mismatch")
+	}
+	if cred.SubjectNode != ch.SubjectNode {
+		return invalidf("credential subject_node mismatch")
+	}
+	if cred.SubjectAgent != ch.SubjectAgent {
+		return invalidf("credential subject_agent mismatch")
+	}
+	if cred.RepresentedAgent != q.Action.RepresentedAgent {
+		return invalidf("credential represented_agent mismatch")
+	}
+	if cred.AudienceNode != q.Action.AudienceNode {
+		return invalidf("credential audience_node mismatch")
+	}
+	if cred.DestinationNode != q.Action.DestinationNode {
+		return invalidf("credential destination_node mismatch")
+	}
+	if cred.DestinationAgent != q.Action.DestinationAgent {
+		return invalidf("credential destination_agent mismatch")
+	}
+	if cred.Operation != q.Action.Operation {
+		return invalidf("credential operation mismatch")
+	}
+	if cred.MessageKind != q.Action.MessageKind {
+		return invalidf("credential message_kind mismatch")
 	}
 	return nil
 }

@@ -70,6 +70,9 @@ type Parameters struct {
 // duplicate, wrong-case, missing, null and wrong-type members refused, the
 // parameter object must contain exactly the members of its schema.
 func ParseAction(raw []byte) (*Action, error) {
+	if err := checkSize(raw, MaxIssuanceBytes); err != nil {
+		return nil, err
+	}
 	var a Action
 	if _, err := strictObject(raw, actionMembers); err != nil {
 		return nil, err
