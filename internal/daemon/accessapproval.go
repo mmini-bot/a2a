@@ -168,7 +168,7 @@ type storedRequest struct {
 
 // findStoredRequest looks for an access.request this host accepted, by request id.
 func (n *Node) findStoredRequest(requestID string) (*storedRequest, bool) {
-	for _, r := range n.st.ListIn(func(r *store.InRecord) bool { return r.Kind == envelope.KindAccessRequest }) {
+	for _, r := range n.st.ListIn(func(r *store.InRecord) bool { return ordinaryIn(r) && r.Kind == envelope.KindAccessRequest }) {
 		var req access.Request
 		if json.Unmarshal(r.Plaintext, &req) != nil {
 			continue

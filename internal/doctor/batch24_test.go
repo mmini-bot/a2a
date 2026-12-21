@@ -6,6 +6,7 @@ package doctor
 // queue must not turn a healthy node into a failed deployment.
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ func putInboxRow(t *testing.T, dir, id, from string, firstSeen time.Time, state 
 		FirstSeen: firstSeen.UTC().Format("2006-01-02T15:04:05.000Z"),
 		LastSeen:  firstSeen.UTC().Format("2006-01-02T15:04:05.000Z"),
 		Path:      "push", Answer: store.Answer{MsgID: id, Status: store.AnswerAccepted}}
+	r.Envelope, _ = json.Marshal(envelope.Envelope{From: from, To: "local", MsgID: id, Kind: r.Kind})
 	r.SetState(state, "test")
 	if err := st.WithInbox(func(tx *store.InboxTx) error { return tx.Put(r) }); err != nil {
 		t.Fatal(err)

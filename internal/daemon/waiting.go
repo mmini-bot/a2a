@@ -40,7 +40,12 @@ func (n *Node) waitingForPeer(peer string, deadline time.Time) string {
 // updateOutIf persists fn when it returns nil. errOutMoved and a missing row
 // are not failures: the snapshot the caller held is no longer the row.
 func (n *Node) updateOutIf(id, what string, fn func(*store.OutRecord) error) bool {
-	err := n.st.UpdateOut(id, fn)
+	err := n.st.UpdateOut(id, func(o *store.OutRecord) error {
+		if !ordinaryOut(o) {
+			return errOutMoved
+		}
+		return fn(o)
+	})
 	if errors.Is(err, errOutMoved) || errors.Is(err, store.ErrNotFound) {
 		return false
 	}

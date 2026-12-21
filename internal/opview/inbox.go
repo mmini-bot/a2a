@@ -33,7 +33,7 @@ func InboxItem(r *store.InRecord) localapi.Message {
 // that agent may see. Receipts and rejected rows are never inbox rows.
 func InboxFilter(agent string, all bool, now time.Time) func(*store.InRecord) bool {
 	return func(m *store.InRecord) bool {
-		if m.Kind == envelope.KindReceipt || m.Rejected {
+		if !envelope.OrdinaryStored(m.Envelope, m.Kind) || m.Kind == envelope.KindReceipt || m.Rejected {
 			return false
 		}
 		if agent != "" && m.ToAgent != "" && m.ToAgent != agent {

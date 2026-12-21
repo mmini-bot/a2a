@@ -23,10 +23,10 @@ func TestHealthQueueObservability(t *testing.T) {
 	deadline := time.Now().Add(time.Hour)
 	if err := a.st.WithInbox(func(tx *store.InboxTx) error {
 		rows := []*store.InRecord{
-			{From: "b", MsgID: "m1", Kind: envelope.KindText, State: envelope.RxAccepted, CreatedAt: created, Deadline: deadline, PayloadHash: "p1", Envelope: []byte(`{"a":1}`)},
-			{From: "b", MsgID: "m2", Kind: envelope.KindText, Rejected: true, CreatedAt: created, Deadline: deadline, PayloadHash: "p2", Envelope: []byte(`{"a":2}`)},
-			{From: "b", MsgID: "m3", Kind: envelope.KindText, State: envelope.RxExpired, CreatedAt: created, Deadline: deadline, PayloadHash: "p3", Envelope: []byte(`{"a":3}`)},
-			{From: "b", MsgID: "m4", Kind: envelope.KindText, State: envelope.RxAvailable, DuplicateOf: "m1", CreatedAt: created, Deadline: deadline, PayloadHash: "p4", Envelope: []byte(`{"a":4}`)},
+			{From: "b", MsgID: "m1", Kind: envelope.KindText, State: envelope.RxAccepted, CreatedAt: created, Deadline: deadline, PayloadHash: "p1", Envelope: fixtureEnvelope("b", "a", "m1", envelope.KindText)},
+			{From: "b", MsgID: "m2", Kind: envelope.KindText, Rejected: true, CreatedAt: created, Deadline: deadline, PayloadHash: "p2", Envelope: fixtureEnvelope("b", "a", "m2", envelope.KindText)},
+			{From: "b", MsgID: "m3", Kind: envelope.KindText, State: envelope.RxExpired, CreatedAt: created, Deadline: deadline, PayloadHash: "p3", Envelope: fixtureEnvelope("b", "a", "m3", envelope.KindText)},
+			{From: "b", MsgID: "m4", Kind: envelope.KindText, State: envelope.RxAvailable, DuplicateOf: "m1", CreatedAt: created, Deadline: deadline, PayloadHash: "p4", Envelope: fixtureEnvelope("b", "a", "m4", envelope.KindText)},
 		}
 		for _, r := range rows {
 			if err := tx.Put(r); err != nil {

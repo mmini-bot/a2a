@@ -94,7 +94,7 @@ func FormatAge(d time.Duration) string {
 // message was received and not taken, completed, or expired. Receipts are not
 // work, and a rejected row was never accepted.
 func Unacknowledged(r *store.InRecord) bool {
-	if r.Rejected || r.Kind == envelope.KindReceipt {
+	if !envelope.OrdinaryStored(r.Envelope, r.Kind) || r.Rejected || r.Kind == envelope.KindReceipt {
 		return false
 	}
 	switch r.State {

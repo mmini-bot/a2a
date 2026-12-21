@@ -38,7 +38,7 @@ func (rx *Reception) Observe(next Reception) {
 func LastRx(rows []*store.InRecord, peer string) Reception {
 	var last Reception
 	for _, r := range rows {
-		if r.From != peer || r.Rejected || r.Answer.Status != store.AnswerAccepted {
+		if !envelope.OrdinaryStored(r.Envelope, r.Kind) || r.From != peer || r.Rejected || r.Answer.Status != store.AnswerAccepted {
 			continue
 		}
 		if t, err := ids.Parse(r.FirstSeen); err == nil {
@@ -110,7 +110,7 @@ func FromFiles(dir string) ([]localapi.PathInfo, error) {
 			row.Endpoints = append(row.Endpoints, localapi.EndpointInfo{Endpoint: listen})
 		}
 		row.OutboxPending = len(st.ListOut(func(o *store.OutRecord) bool {
-			if o.Peer != rn.ID || !now.Before(o.Deadline) {
+			if !o.Ordinary() || o.Peer != rn.ID || !now.Before(o.Deadline) {
 				return false
 			}
 			return o.State == envelope.Queued || o.State == envelope.WaitingPath || o.State == envelope.InFlight

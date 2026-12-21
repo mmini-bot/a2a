@@ -247,7 +247,7 @@ func (n *Node) handleHubFetch(w http.ResponseWriter, r *http.Request, peerID str
 	}
 	encoded := make([]string, 0, len(page.Envelopes))
 	for _, env := range page.Envelopes {
-		if storedProtected(env) {
+		if e, err := envelope.Parse(env); err != nil || e.Kind == "" || envelope.IsProtectedKind(e.Kind) {
 			n.log.Warn("hub envelope withheld", "peer", peerID, "reason", envelope.ErrProtectedNotEnabled)
 			continue
 		}
@@ -324,7 +324,7 @@ func (n *Node) hubDepositWaiting(ctx context.Context) {
 	}
 	now := wallClock(time.Now())
 	pending := n.st.ListOut(func(o *store.OutRecord) bool {
-		if envelope.IsProtectedKind(o.Kind) || o.RequirePath || !o.HubDeposited.IsZero() || len(o.Envelope) == 0 ||
+		if !n.canSendStored(o) || o.RequirePath || !o.HubDeposited.IsZero() ||
 			!now.Before(wallClock(o.Deadline)) || now.Before(wallClock(o.HubNext)) {
 			return false
 		}
@@ -568,11 +568,11 @@ func (n *Node) fetchHubPage(ctx context.Context, p *peer, cursor string) (hub.Pa
 func (n *Node) reconcileHubGeneration(gen string) {
 	var cleared int
 	rows := n.st.ListOut(func(o *store.OutRecord) bool {
-		return o.State.Undelivered() && !o.HubDeposited.IsZero() && o.HubGeneration != gen
+		return ordinaryOut(o) && o.State.Undelivered() && !o.HubDeposited.IsZero() && o.HubGeneration != gen
 	})
 	for _, o := range rows {
 		if n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
-			if !r.State.Undelivered() || r.HubDeposited.IsZero() || r.HubGeneration == gen {
+			if !ordinaryOut(r) || !r.State.Undelivered() || r.HubDeposited.IsZero() || r.HubGeneration == gen {
 				return nil
 			}
 			r.HubDeposited, r.HubNext, r.HubGeneration = time.Time{}, time.Time{}, ""
@@ -613,7 +613,12 @@ func (n *Node) acceptHubPage(raws []json.RawMessage) []hub.Ref {
 			continue
 		}
 		// Only a receipt itself can be acknowledged without a signed answer.
-		if e.Kind != envelope.KindReceipt && (len(ans.Receipt) == 0 || !n.queueReceiptDurable(e.From, e.MsgID, ans.Receipt)) {
+		if ans.Status == store.AnswerRejected && ans.Reason == errLegacyAnswer.Error() && len(ans.Receipt) == 0 {
+			n.log.Error("retiring unrecoverable legacy answer", "msg_id", e.MsgID, "peer", e.From)
+			acked = append(acked, hub.Ref{From: e.From, MsgID: e.MsgID})
+			continue
+		}
+		if e.Kind != envelope.KindReceipt && (len(ans.Receipt) == 0 || !n.queueReceiptDurable(e.From, e.MsgID, answerStage(ans.Status), ans.Receipt)) {
 			n.log.Warn("hub pickup receipt was not queued; the envelope stays at the hub",
 				"msg_id", e.MsgID, "from", e.From)
 			continue

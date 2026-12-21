@@ -27,6 +27,7 @@ func journalRow(id, key string, deadline time.Time) *InRecord {
 	r := &InRecord{From: "a", MsgID: id, Kind: envelope.KindText, IdempotencyKey: key,
 		CreatedAt: "2026-11-29T00:00:00.000Z", Deadline: deadline, FirstSeen: "2026-11-29T00:00:00.000Z",
 		LastSeen: "2026-11-29T00:00:00.000Z", Path: "push", Answer: Answer{MsgID: id, Status: AnswerAccepted}}
+	r.Envelope, _ = json.Marshal(envelope.Envelope{MsgID: id, From: "a", To: "b", Kind: r.Kind})
 	r.SetState(envelope.RxAvailable, "test")
 	if key != "" {
 		r.Claim = &Claim{Key: key, At: time.Now(), Deadline: deadline}
@@ -299,5 +300,43 @@ func TestJournalWritesOneCompleteRecordPerLine(t *testing.T) {
 	}
 	if rec.T != "accept" || rec.Row == nil || rec.Row.MsgID != "m1" {
 		t.Fatalf("journal line = %+v, want an accept record for m1", rec)
+	}
+}
+
+func TestJournalRestartWithholdsMismatches(t *testing.T) {
+	dir := t.TempDir()
+	st, err := OpenJournaled(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"label", "bytes", "normal"} {
+		r := journalRow(id, id, time.Now().Add(time.Hour))
+		switch id {
+		case "label":
+			r.Kind = envelope.KindProtected
+		case "bytes":
+			r.Envelope, _ = json.Marshal(envelope.Envelope{From: "a", To: "b", MsgID: id, Kind: envelope.KindProtected})
+		}
+		r.Plaintext = []byte("private-marker")
+		if err := st.WithInbox(func(tx *InboxTx) error { return tx.Put(r) }); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(st.inPath("a", id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fresh, err := OpenJournaled(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows := fresh.ListIn(nil); len(rows) != 1 || rows[0].MsgID != "normal" {
+		t.Fatal("wrong rows recovered")
+	}
+	if len(fresh.idem) != 1 || fresh.idem["a/normal"] == nil {
+		t.Fatal("wrong claims recovered")
+	}
+	warnings := strings.Join(fresh.Warnings(), " ")
+	if strings.Count(warnings, "skipped unsafe envelope") != 2 || strings.Contains(warnings, "private-marker") {
+		t.Fatal("unexpected warnings", warnings)
 	}
 }

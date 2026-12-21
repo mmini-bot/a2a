@@ -63,7 +63,7 @@ func TestWakeFromSleepRetriesWithoutRestart(t *testing.T) {
 	}
 	base := time.Unix(1_700_000_000, 0).UTC()
 	waiting := &store.OutRecord{
-		MsgID: "m-wait", Peer: "b", Kind: envelope.KindText, State: envelope.Queued,
+		MsgID: "m-wait", Envelope: fixtureEnvelope("a", "b", "m-wait", envelope.KindText), Peer: "b", Kind: envelope.KindText, State: envelope.Queued,
 		Deadline: base.Add(3 * time.Hour), NextAttempt: base.Add(90 * time.Minute),
 	}
 	waiting.SetState(envelope.Queued, "test")

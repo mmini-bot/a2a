@@ -3,6 +3,7 @@
 package store
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ func testInRow(id, key string, deadline time.Time) *InRecord {
 	r := &InRecord{From: "a", MsgID: id, Kind: envelope.KindText, IdempotencyKey: key,
 		CreatedAt: "2026-11-28T00:00:00.000Z", Deadline: deadline, FirstSeen: "2026-11-28T00:00:00.000Z",
 		LastSeen: "2026-11-28T00:00:00.000Z", Path: "push", Answer: Answer{MsgID: id, Status: AnswerAccepted}}
+	r.Envelope, _ = json.Marshal(envelope.Envelope{MsgID: id, From: "a", To: "b", Kind: r.Kind})
 	r.SetState(envelope.RxAvailable, "test")
 	if key != "" {
 		r.Claim = &Claim{Key: key, At: time.Now(), Deadline: deadline}
@@ -107,5 +109,30 @@ func TestLegacyClaimWithoutRowIsAnOrphan(t *testing.T) {
 	}
 	if n := st.RepairClaims(time.Now()); n != 1 {
 		t.Errorf("RepairClaims removed %d claim(s), want 1", n)
+	}
+}
+
+func TestUnsafeClaimDoesNotSurvivePurge(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := testInRow("m", "k", time.Now().Add(-48*time.Hour))
+	if err := st.WithInbox(func(tx *InboxTx) error { return tx.Put(row) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateIn("a", "m", func(r *InRecord) error { r.Kind = envelope.KindProtected; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	st.Purge(time.Now())
+	fresh, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []*Store{st, fresh} {
+		if s.idem["a/k"] != nil {
+			t.Fatal("unsafe claim survived purge")
+		}
 	}
 }

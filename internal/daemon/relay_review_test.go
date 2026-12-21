@@ -21,6 +21,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/hub"
+	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/localapi"
 	"github.com/mmini-bot/a2a/internal/roster"
 	"github.com/mmini-bot/a2a/internal/store"
@@ -127,13 +128,13 @@ func TestDepositRetryDoesNotBlockOtherRecipients(t *testing.T) {
 	later := now.Add(time.Hour)
 	for i := 0; i < hubPassLimit; i++ {
 		id := "m-later-" + string(rune('a'+i))
-		row := &store.OutRecord{MsgID: id, Peer: "b", Kind: envelope.KindText, Deadline: now.Add(2 * time.Hour), HubNext: later, Envelope: []byte(`{}`)}
+		row := &store.OutRecord{MsgID: id, Peer: "b", Kind: envelope.KindText, Deadline: now.Add(2 * time.Hour), HubNext: later, Envelope: fixtureEnvelope("a", "b", id, envelope.KindText)}
 		row.SetState(envelope.WaitingPath, "test")
 		if err := st.PutOut(row); err != nil {
 			t.Fatal(err)
 		}
 	}
-	due := &store.OutRecord{MsgID: "m-due", Peer: "c", Kind: envelope.KindText, Deadline: now.Add(2 * time.Hour), Envelope: []byte(`{"msg_id":"m-due","from":"a","to":"c","deadline":"2026-12-18T18:00:00Z","payload":{"ct":"eA"}}`)}
+	due := &store.OutRecord{MsgID: "m-due", Peer: "c", Kind: envelope.KindText, Deadline: now.Add(2 * time.Hour), Envelope: []byte(`{"kind":"msg.text","msg_id":"m-due","from":"a","to":"c","deadline":"2026-12-18T18:00:00Z","payload":{"ct":"eA"}}`)}
 	due.SetState(envelope.WaitingPath, "test")
 	if err := st.PutOut(due); err != nil {
 		t.Fatal(err)
@@ -300,6 +301,21 @@ func TestDepositRejectsACorruptedSignatureOnly(t *testing.T) {
 	}
 }
 
+func signedStoredReceipt(t *testing.T, n *Node) (json.RawMessage, *envelope.Envelope) {
+	t.Helper()
+	_, b, _, _ := receiptNodes(t)
+	n.rs = b.rs
+	raw, err := b.makeReceipt("a", ids.UUIDv7(), envelope.StageAccepted, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := envelope.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw, e
+}
+
 func TestReceiptDuplicateDoesNotAckUntilDurable(t *testing.T) {
 	dir := t.TempDir()
 	st, err := store.Open(dir)
@@ -310,11 +326,11 @@ func TestReceiptDuplicateDoesNotAckUntilDurable(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw := json.RawMessage(`{"msg_id":"m-rcpt-1","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
+	raw, e := signedStoredReceipt(t, n)
 	outbox := filepath.Join(dir, "state", "outbox")
 	restore := fsutil.InjectDirSyncFailure(outbox, errors.New("sync failed"))
-	first := n.queueReceiptDurable("a", "orig", raw)
-	second := n.queueReceiptDurable("a", "orig", raw)
+	first := n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw)
+	second := n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw)
 	restore()
 	if first || second {
 		if first && second && fsutil.PlatformDurability() != fsutil.DurabilityFull {
@@ -322,7 +338,7 @@ func TestReceiptDuplicateDoesNotAckUntilDurable(t *testing.T) {
 		}
 		t.Fatalf("undurable receipt was treated as durable: first=%v second=%v", first, second)
 	}
-	if !n.queueReceiptDurable("a", "orig", raw) {
+	if !n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("the receipt was not acknowledged after the directory sync succeeded")
 	}
 }
@@ -337,33 +353,37 @@ func TestReceiptDuplicateRejectsMismatchedOrMissingBytes(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw := json.RawMessage(`{"msg_id":"m-rcpt-1","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
-	other := json.RawMessage(`{"msg_id":"m-rcpt-1","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"bb"}}`)
-	if !n.queueReceiptDurable("a", "orig", raw) {
+	raw, e := signedStoredReceipt(t, n)
+	e.Payload.CT = base64.StdEncoding.EncodeToString(make([]byte, 60))
+	other, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("the first receipt was not stored")
 	}
-	if n.queueReceiptDurable("a", "orig", other) {
+	if n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, other) {
 		t.Fatal("a duplicate with different bytes was acknowledged")
 	}
-	path := filepath.Join(dir, "state", "outbox", "m-rcpt-1.json")
+	path := filepath.Join(dir, "state", "outbox", e.MsgID+".json")
 	body, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rewritten := bytes.Replace(body, []byte(`"ct": "aa"`), []byte(`"ct": "zz"`), 1)
+	rewritten := bytes.Replace(body, []byte(`"ct": "`), []byte(`"ct": "zzzz`), 1)
 	if bytes.Equal(rewritten, body) {
 		t.Fatal("the stored receipt did not contain the envelope bytes")
 	}
 	if err := os.WriteFile(path, rewritten, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if n.queueReceiptDurable("a", "orig", raw) {
+	if n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("a duplicate whose file bytes differ was acknowledged")
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if n.queueReceiptDurable("a", "orig", raw) {
+	if n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("a duplicate whose file is gone was acknowledged")
 	}
 }
@@ -378,13 +398,13 @@ func TestReceiptDuplicateSyncFailureAfterReadBack(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw := json.RawMessage(`{"msg_id":"m-rcpt-2","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
-	if !n.queueReceiptDurable("a", "orig", raw) {
+	raw, e := signedStoredReceipt(t, n)
+	if !n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("the first receipt was not stored")
 	}
 	outbox := filepath.Join(dir, "state", "outbox")
 	restore := fsutil.InjectDirSyncFailure(outbox, errors.New("sync failed"))
-	acked := n.queueReceiptDurable("a", "orig", raw)
+	acked := n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw)
 	restore()
 	if fsutil.PlatformDurability() != fsutil.DurabilityFull {
 		if acked {
@@ -394,7 +414,7 @@ func TestReceiptDuplicateSyncFailureAfterReadBack(t *testing.T) {
 	if acked {
 		t.Fatal("a duplicate was acknowledged although the directory sync failed after the read-back")
 	}
-	if !n.queueReceiptDurable("a", "orig", raw) {
+	if !n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("the receipt was not acknowledged after the directory sync succeeded")
 	}
 }
@@ -409,11 +429,11 @@ func TestReceiptDuplicateRejectsMetadataCorruption(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw := json.RawMessage(`{"msg_id":"m-rcpt-3","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
-	if !n.queueReceiptDurable("a", "orig", raw) {
+	raw, e := signedStoredReceipt(t, n)
+	if !n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("the first receipt was not stored")
 	}
-	path := filepath.Join(dir, "state", "outbox", "m-rcpt-3.json")
+	path := filepath.Join(dir, "state", "outbox", e.MsgID+".json")
 	body, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -425,7 +445,7 @@ func TestReceiptDuplicateRejectsMetadataCorruption(t *testing.T) {
 	if err := os.WriteFile(path, rewritten, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if n.queueReceiptDurable("a", "orig", raw) {
+	if n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("metadata-only corruption was acknowledged")
 	}
 }
@@ -440,8 +460,8 @@ func TestReceiptDuplicateConfirmsAfterReload(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw := json.RawMessage(`{"msg_id":"m-rcpt-4","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
-	if !n.queueReceiptDurable("a", "orig", raw) {
+	raw, e := signedStoredReceipt(t, n)
+	if !n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("the first receipt was not stored")
 	}
 	reloaded, err := store.Open(dir)
@@ -449,7 +469,7 @@ func TestReceiptDuplicateConfirmsAfterReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.st = reloaded
-	if !n.queueReceiptDurable("a", "orig", raw) {
+	if !n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("a reloaded duplicate was not confirmed")
 	}
 }
@@ -518,5 +538,41 @@ func TestReceiptDuplicateRejectsJSONThatOnlyLooksEqual(t *testing.T) {
 				t.Fatalf("the original envelope was not confirmed after reload: %v", err)
 			}
 		})
+	}
+}
+
+func TestHubWithholdsCachedReceiptForAnotherMessage(t *testing.T) {
+	a, b, _, _ := receiptNodes(t)
+	x := mintOutbound(t, a, "b", "text", "")
+	w := wrapFor(t, a, x)
+	if ans := b.acceptInbound("a", w, pathPull); ans.Status != store.AnswerAccepted {
+		t.Fatal(ans)
+	}
+	other, err := b.makeReceipt("a", ids.UUIDv7(), envelope.StageAccepted, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.st.UpdateIn("a", x, func(r *store.InRecord) error { r.Answer.Receipt = other; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if ans := b.acceptInbound("a", w, pathPull); ans.Status != store.AnswerRejected || len(ans.Receipt) != 0 {
+		t.Fatal("returned another message's receipt")
+	}
+	if b.queueReceiptDurable("a", x, envelope.StageAccepted, other) {
+		t.Fatal("queued another message's receipt")
+	}
+	mb, err := hub.Open(filepath.Join(b.dataDir, "state", "hub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.hub = mb
+	b.cfg.Relay = config.RelayConfig{Enabled: true, Hub: "b"}
+	if err := mb.Put(w.Envelope, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	b.hubPull(context.Background())
+	left, err := mb.List("b", time.Now())
+	if err != nil || len(left) != 1 || !bytes.Equal(left[0], w.Envelope) || len(b.st.ListOut(nil)) != 0 {
+		t.Fatalf("unexpected pickup with substituted receipt: %d left, %v", len(left), err)
 	}
 }

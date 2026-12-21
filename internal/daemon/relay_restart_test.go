@@ -46,8 +46,10 @@ func relayPeers(t *testing.T, senderListens bool) (a, b, h *reachNode) {
 	for _, n := range []*reachNode{a, b} {
 		n.cfg.Relay = config.RelayConfig{Enabled: true, Hub: "h"}
 		p, _ := n.peer("h")
+		n.mu.Lock()
 		p.pin = h.pub.TLSSPKI
 		p.client = &http.Client{Transport: relayTransport(mux.ServeHTTP)}
+		n.mu.Unlock()
 	}
 	return a, b, h
 }

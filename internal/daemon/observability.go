@@ -22,7 +22,7 @@ func (n *Node) queueObservability(now time.Time) map[string]any {
 	oldestOut := int64(-1)
 	oldestIn := int64(-1)
 	retries := 0
-	for _, o := range n.st.ListOut(nil) {
+	for _, o := range n.st.ListOut(ordinaryOut) {
 		state := string(o.State)
 		if state == "" {
 			state = "UNKNOWN"
@@ -37,7 +37,7 @@ func (n *Node) queueObservability(now time.Time) map[string]any {
 		}
 	}
 	rejected, expired, duplicates := 0, 0, 0
-	for _, r := range n.st.ListIn(nil) {
+	for _, r := range n.st.ListIn(ordinaryIn) {
 		state := string(r.State)
 		if r.Rejected {
 			state = "REJECTED"

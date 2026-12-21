@@ -462,7 +462,16 @@ func (s *Store) indexClaimLocked(r *InRecord) {
 	if r.Claim == nil || r.Claim.Key == "" {
 		return
 	}
-	s.idem[r.From+"/"+r.Claim.Key] = &IdemRecord{From: r.From, Key: r.Claim.Key, MsgID: r.MsgID,
+	key := r.From + "/" + r.Claim.Key
+	// A row can become unreadable after its claim was indexed. Do not let
+	// that index entry survive the row or displace a newer valid owner.
+	if !envelope.OrdinaryStored(r.Envelope, r.Kind) {
+		if prev := s.idem[key]; prev != nil && prev.MsgID == r.MsgID {
+			delete(s.idem, key)
+		}
+		return
+	}
+	s.idem[key] = &IdemRecord{From: r.From, Key: r.Claim.Key, MsgID: r.MsgID,
 		At: r.Claim.At, Deadline: r.Claim.Deadline, Outcome: r.Claim.Outcome, Detail: r.Claim.Detail}
 }
 
@@ -566,7 +575,11 @@ func (s *Store) PutOutDurable(r *OutRecord) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.out[r.MsgID]; ok {
+	if existing, ok := s.out[r.MsgID]; ok {
+		if existing.Kind != r.Kind || existing.IsReceipt != r.IsReceipt ||
+			existing.Peer != r.Peer || existing.ReceiptFor != r.ReceiptFor || (r.IsReceipt && existing.CorrelationID != r.CorrelationID) {
+			return ErrDuplicate
+		}
 		if err := s.confirmOutboxDurableLocked(r.MsgID, r.Envelope); err != nil {
 			return fmt.Errorf("%w: %w", ErrDuplicate, err)
 		}
@@ -692,11 +705,26 @@ func (s *Store) putOut(r *OutRecord, once bool) (stored *OutRecord, reused bool,
 	return cloneOut(r), false, err
 }
 
+// Ordinary reports whether the bytes agree with both outbox labels.
+func (r *OutRecord) Ordinary() bool {
+	return r.OrdinaryEnvelope() != nil
+}
+
+// OrdinaryEnvelope also checks the receipt role and destination before returning parsed bytes.
+func (r *OutRecord) OrdinaryEnvelope() *envelope.Envelope {
+	e := envelope.ParseOrdinaryStored(r.Envelope, r.Kind)
+	if e == nil || r.IsReceipt != (e.Kind == envelope.KindReceipt) ||
+		(r.IsReceipt && (e.To != r.Peer || e.MsgID != r.MsgID || e.InReplyTo != r.ReceiptFor || e.CorrelationID != r.CorrelationID)) {
+		return nil
+	}
+	return e
+}
+
 // outByIdem is the oldest non-receipt row with key. Caller holds s.mu.
 func (s *Store) outByIdem(key string) *OutRecord {
 	var best *OutRecord
 	for _, r := range s.out {
-		if r.IsReceipt || r.IdempotencyKey != key {
+		if r.IsReceipt || r.IdempotencyKey != key || !r.Ordinary() {
 			continue
 		}
 		if best == nil || r.MsgID < best.MsgID {
@@ -1074,15 +1102,39 @@ func (s *Store) Purge(now time.Time) PurgeResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var res PurgeResult
+	legacy := make(map[string][]*IdemRecord)
+	for _, ir := range s.idem {
+		owner := ir.From + "/" + ir.MsgID
+		if row := s.in[owner]; row != nil && now.After(row.Deadline.Add(inboxKeep)) {
+			legacy[owner] = append(legacy[owner], ir)
+		}
+	}
+	tx := InboxTx{s: s}
+purgeRows:
 	for k, r := range s.in {
 		if now.After(r.Deadline.Add(inboxKeep)) {
-			if r.Claim != nil && r.Claim.Key != "" {
+			ordinary := envelope.OrdinaryStored(r.Envelope, r.Kind)
+			// Resolve legacy standalone claims before removing their evidence.
+			// Keep the owner if the on-disk change fails so purge can retry.
+			for _, ir := range legacy[k] {
+				if !ordinary {
+					if err := tx.DeleteIdem(ir.From, ir.Key); err != nil {
+						continue purgeRows
+					}
+				} else if r.Claim == nil || r.Claim.Key != ir.Key {
+					tomb := *ir
+					tomb.Retained = true
+					if err := tx.PutIdem(&tomb); err != nil {
+						continue purgeRows
+					}
+				}
+			}
+			if ordinary && r.Claim != nil && r.Claim.Key != "" {
 				tomb := &IdemRecord{From: r.From, Key: r.Claim.Key, MsgID: r.MsgID, At: r.Claim.At,
 					Outcome: r.Claim.Outcome, Detail: r.Claim.Detail, Retained: true}
-				if err := s.write(s.idemPath(r.From, r.Claim.Key), tomb); err != nil {
+				if err := tx.PutIdem(tomb); err != nil {
 					continue
 				}
-				s.idem[r.From+"/"+r.Claim.Key] = tomb
 			}
 			os.Remove(s.inPath(r.From, r.MsgID))
 			delete(s.in, k)

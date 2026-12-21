@@ -93,7 +93,7 @@ func (n *Node) handleBlobPush(w http.ResponseWriter, r *http.Request, peerID str
 		return nil
 	})
 	referenced := false
-	if rec != nil && !rec.Rejected {
+	if rec != nil && ordinaryIn(rec) && !rec.Rejected {
 		for _, ref := range rec.BlobRefs {
 			if ref.Hash == req.Hash && ref.Size == req.Size {
 				referenced = true
@@ -209,7 +209,13 @@ func (n *Node) handleBlobPut(w http.ResponseWriter, r *http.Request, peerID stri
 	if cerr == nil && part.Offset == part.Size {
 		if ferr := n.finishBlob(peerID, s.msgID, part, "push"); ferr != nil {
 			resp = putResponse{Offset: 0, Error: ferr.Error()}
-			_ = n.st.UpdateIn(peerID, s.msgID, func(r *store.InRecord) error { r.BlobError = ferr.Error(); return nil })
+			_ = n.st.UpdateIn(peerID, s.msgID, func(r *store.InRecord) error {
+				if !ordinaryIn(r) {
+					return envelope.ErrProtectedNotEnabled
+				}
+				r.BlobError = ferr.Error()
+				return nil
+			})
 		} else {
 			resp.Done = true
 			n.markAvailable(peerID, s.msgID)
@@ -243,7 +249,7 @@ func (n *Node) pushLoop(ctx context.Context) {
 func (n *Node) pushScan(ctx context.Context) {
 	now := time.Now()
 	for _, o := range n.st.ListOut(func(o *store.OutRecord) bool {
-		return !o.IsReceipt && len(o.BlobHashes) > 0 && (o.State == envelope.Accepted || o.State == envelope.BlobWaiting) &&
+		return ordinaryOut(o) && !o.IsReceipt && len(o.BlobHashes) > 0 && (o.State == envelope.Accepted || o.State == envelope.BlobWaiting) &&
 			now.Before(o.Deadline)
 	}) {
 		n.senderStall(o, now)
@@ -560,6 +566,10 @@ func (n *Node) receiverStall(rec *store.InRecord, now time.Time) {
 	switch {
 	case rec.State == envelope.RxAccepted && stalled:
 		_ = n.st.UpdateIn(rec.From, rec.MsgID, func(r *store.InRecord) error {
+			if !ordinaryIn(r) {
+				return envelope.ErrProtectedNotEnabled
+			}
+
 			if r.State == envelope.RxAccepted {
 				r.SetState(envelope.RxBlobWaiting, why)
 			}
@@ -571,6 +581,10 @@ func (n *Node) receiverStall(rec *store.InRecord, now time.Time) {
 		n.blobs.mu.Unlock()
 	case rec.State == envelope.RxBlobWaiting && !stalled:
 		_ = n.st.UpdateIn(rec.From, rec.MsgID, func(r *store.InRecord) error {
+			if !ordinaryIn(r) {
+				return envelope.ErrProtectedNotEnabled
+			}
+
 			if r.State == envelope.RxBlobWaiting {
 				r.SetState(envelope.RxAccepted, "blob bytes arriving again")
 			}
@@ -642,6 +656,10 @@ func (n *Node) senderStall(o *store.OutRecord, now time.Time) {
 	if done || now.Sub(last) <= blobStallGrace {
 		if o.State == envelope.BlobWaiting {
 			n.outboxWritten(o.MsgID, "blob moving again", n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
+				if !ordinaryOut(r) {
+					return envelope.ErrProtectedNotEnabled
+				}
+
 				if r.State == envelope.BlobWaiting {
 					r.SetState(envelope.Accepted, "blob moving again")
 				}
@@ -654,6 +672,10 @@ func (n *Node) senderStall(o *store.OutRecord, now time.Time) {
 	why, age := n.OutboundWait(o, now)
 	if o.State == envelope.Accepted {
 		n.outboxWritten(o.MsgID, "blob waiting", n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
+			if !ordinaryOut(r) {
+				return envelope.ErrProtectedNotEnabled
+			}
+
 			if r.State == envelope.Accepted {
 				r.SetState(envelope.BlobWaiting, why)
 			}

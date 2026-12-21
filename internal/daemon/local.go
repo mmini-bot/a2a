@@ -654,7 +654,7 @@ func (n *Node) sendDecoded(r *http.Request, req localapi.SendRequest) (any, erro
 func (n *Node) idemSendResult(existing *store.OutRecord, to, toAgent string, kind envelope.Kind, fromAgent, payloadHash, inReplyTo, corr, ct string, blobs []string) (any, error) {
 	sameThread := false
 	if e, perr := envelope.Parse(existing.Envelope); perr == nil {
-		sameThread = !envelope.IsProtectedKind(e.Kind) && e.InReplyTo == inReplyTo && e.Payload != nil && e.Payload.ContentType == ct
+		sameThread = e.Kind == existing.Kind && !envelope.IsProtectedKind(e.Kind) && e.InReplyTo == inReplyTo && e.Payload != nil && e.Payload.ContentType == ct
 	}
 	if sameThread && existing.Peer == to && existing.ToAgent == toAgent && existing.Kind == kind &&
 		existing.CorrelationID == corr &&
@@ -759,10 +759,8 @@ func (n *Node) apiInbox(r *http.Request) (any, error) {
 			return n.staleInbox(agent)
 		}
 		res := []localapi.Message{}
-		for _, m := range n.st.ListIn(opview.InboxFilter(agent, all, now)) {
-			if envelope.IsProtectedKind(m.Kind) {
-				continue
-			}
+		visible := opview.InboxFilter(agent, all, now)
+		for _, m := range n.st.ListIn(visible) {
 			item := opview.InboxItem(m)
 			if len(m.BlobRefs) > 0 && (m.State == envelope.RxAccepted || m.State == envelope.RxBlobWaiting) {
 				item.BlobWait, item.BlobWaitAgeS = n.InboundWait(m, now)
@@ -850,7 +848,7 @@ func (n *Node) waitInbox(ctx context.Context, read func(time.Time) []localapi.Me
 // read, without a new state or a new wire field.
 func (n *Node) staleInbox(agent string) []localapi.Message {
 	threshold, _ := opview.Threshold(n.cfg)
-	rows := n.st.ListIn(func(m *store.InRecord) bool { return !envelope.IsProtectedKind(m.Kind) })
+	rows := n.st.ListIn(nil)
 	return opview.StaleRows(rows, agent, threshold, time.Now())
 }
 
@@ -864,7 +862,7 @@ func resolveInbox(rows []*store.InRecord, id, agent string) (*store.InRecord, er
 	var match *store.InRecord
 	var foreign bool
 	for _, m := range rows {
-		if m.Kind == envelope.KindReceipt || envelope.IsProtectedKind(m.Kind) || m.Rejected {
+		if !ordinaryIn(m) || m.Kind == envelope.KindReceipt || m.Rejected {
 			continue
 		}
 		if m.ToAgent != "" && m.ToAgent != agent {
@@ -910,7 +908,7 @@ func (n *Node) inboxResult(m *store.InRecord) (any, error) {
 		updated, _ = tx.Get(m.From, m.MsgID)
 		return nil
 	})
-	if updated == nil || updated.Rejected || updated.Kind == envelope.KindReceipt || envelope.IsProtectedKind(updated.Kind) || updated.ToAgent != m.ToAgent {
+	if updated == nil || !ordinaryIn(updated) || updated.Rejected || updated.Kind == envelope.KindReceipt || updated.ToAgent != m.ToAgent {
 		return nil, apiErr(localapi.CodeNotFound, "no inbox message %s", m.MsgID)
 	}
 	return opview.InboxItem(updated), nil
@@ -1157,7 +1155,7 @@ func (n *Node) apiStatus(r *http.Request) (any, error) {
 	id, corr, all := q.Get("msg_id"), q.Get("corr"), q.Get("all") != ""
 	if key := q.Get("idem"); key != "" {
 		o, ok := n.st.FindOutByIdem(key)
-		if !ok || envelope.IsProtectedKind(o.Kind) {
+		if !ok || !ordinaryOut(o) {
 			return localapi.IdemStatus{Status: http.StatusNotFound}, nil
 		}
 		// An idempotency key is caller-private. An agent or human bearer may
@@ -1166,11 +1164,8 @@ func (n *Node) apiStatus(r *http.Request) (any, error) {
 		if p := principalOf(r); !p.IsOperator() && o.FromAgent != p.Actor() {
 			return localapi.IdemStatus{Status: http.StatusNotFound}, nil
 		}
-		var env struct {
-			Kind      envelope.Kind `json:"kind"`
-			InReplyTo string        `json:"in_reply_to"`
-		}
-		if err := json.Unmarshal(o.Envelope, &env); err != nil || envelope.IsProtectedKind(env.Kind) || env.InReplyTo == "" {
+		env, err := envelope.Parse(o.Envelope)
+		if err != nil || env.InReplyTo == "" {
 			// A row that cannot prove what it answers is not a committed
 			// answer for this key. Fail closed instead of returning 200.
 			return localapi.IdemStatus{Status: http.StatusNotFound}, nil
@@ -1179,14 +1174,14 @@ func (n *Node) apiStatus(r *http.Request) (any, error) {
 	}
 	if id != "" {
 		o, ok := n.st.GetOut(id)
-		if !ok {
+		if !ok || !ordinaryOut(o) {
 			return nil, apiErr(localapi.CodeNotFound, "no outbox message %s", id)
 		}
 		return []localapi.Status{n.statusOf(o)}, nil
 	}
 	res := []localapi.Status{}
 	for _, o := range n.st.ListOut(func(o *store.OutRecord) bool {
-		return (all || !o.IsReceipt) && (corr == "" || o.CorrelationID == corr)
+		return ordinaryOut(o) && (all || !o.IsReceipt) && (corr == "" || o.CorrelationID == corr)
 	}) {
 		res = append(res, n.statusOf(o))
 	}
@@ -1278,7 +1273,7 @@ func (n *Node) apiBacklog(r *http.Request) (any, error) {
 		return nil, err
 	}
 	threshold, _ := opview.Threshold(n.cfg)
-	return opview.Compute(n.st.ListIn(nil), threshold, time.Now()), nil
+	return opview.Compute(n.st.ListIn(ordinaryIn), threshold, time.Now()), nil
 }
 
 func (n *Node) apiHealth(r *http.Request) (any, error) {
@@ -1333,8 +1328,8 @@ func (n *Node) relayBacklog(now time.Time) map[string]any {
 	pending, custody, due := 0, 0, 0
 	oldest := int64(-1)
 	var next time.Time
-	for _, o := range n.st.ListOut(func(o *store.OutRecord) bool { return o.State.Undelivered() }) {
-		if len(o.Envelope) == 0 || !nowW.Before(wallClock(o.Deadline)) || o.RequirePath || envelope.IsProtectedKind(o.Kind) {
+	for _, o := range n.st.ListOut(func(o *store.OutRecord) bool { return ordinaryOut(o) && o.State.Undelivered() }) {
+		if !nowW.Before(wallClock(o.Deadline)) || o.RequirePath {
 			continue
 		}
 		eligible := o.State == envelope.WaitingPath

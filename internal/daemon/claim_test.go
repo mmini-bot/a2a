@@ -43,7 +43,7 @@ func putTakenRow(t *testing.T, b *reachNode, id, takenBy, takenClaim string) {
 func putTakenRowTo(t *testing.T, b *reachNode, id, toAgent, takenBy, takenClaim string) {
 	t.Helper()
 	if err := b.st.WithInbox(func(tx *store.InboxTx) error {
-		return tx.Put(&store.InRecord{From: "a", MsgID: id, Kind: envelope.KindText,
+		return tx.Put(&store.InRecord{From: "a", MsgID: id, Kind: envelope.KindText, Envelope: fixtureEnvelope("a", "b", id, envelope.KindText),
 			ToAgent: toAgent, State: envelope.RxTaken, TakenAt: "2026-01-01T00:00:00Z",
 			TakenBy: takenBy, TakenClaim: takenClaim, Deadline: time.Now().Add(time.Hour)})
 	}); err != nil {
@@ -57,7 +57,7 @@ func putTakenRowTo(t *testing.T, b *reachNode, id, toAgent, takenBy, takenClaim 
 func putCompletedRow(t *testing.T, b *reachNode, id, takenBy, takenClaim string) {
 	t.Helper()
 	if err := b.st.WithInbox(func(tx *store.InboxTx) error {
-		return tx.Put(&store.InRecord{From: "a", MsgID: id, Kind: envelope.KindText,
+		return tx.Put(&store.InRecord{From: "a", MsgID: id, Kind: envelope.KindText, Envelope: fixtureEnvelope("a", "b", id, envelope.KindText),
 			ToAgent: "responder", State: envelope.RxCompleted, TakenAt: "2026-01-01T00:00:00Z",
 			TakenBy: takenBy, TakenClaim: takenClaim, Outcome: "done",
 			OutcomeDetail: "the first answer", OutcomeAt: "2026-01-01T00:05:00Z",
@@ -88,7 +88,7 @@ func receiptRowsFor(n *reachNode, msgID string) int {
 
 func TestCompletePreClaimTakenRow(t *testing.T) {
 	a, b, tok := claimGapNode(t)
-	const id = "m-preclaim-taken"
+	const id = "01900000-0000-7000-8000-000000000301"
 	const claim = "00000000-0000-4000-a000-000000000301"
 	putTakenRow(t, b, id, "", "")
 	beforeReceipts := totalReceipts(b)
@@ -270,7 +270,7 @@ func TestPreClaimTakenRowIsNotSeizableByAForeignClaim(t *testing.T) {
 
 	const first = "00000000-0000-4000-a000-000000000601"
 	const foreign = "00000000-0000-4000-a000-000000000602"
-	const id = "m-migrate-negative"
+	const id = "01900000-0000-7000-8000-000000000603"
 	putTakenRowTo(t, b, id, "", "", "")
 
 	t.Run("ack-cannot-adopt-the-migration-row", func(t *testing.T) {

@@ -573,13 +573,13 @@ func TestForeignMsgIDRefusedForAckCompleteGuard(t *testing.T) {
 		}
 		if err := st.WithInbox(func(tx *store.InboxTx) error {
 			rows := []*store.InRecord{
-				{From: "a", MsgID: "m-mine", Kind: envelope.KindText, ToAgent: "mcp", State: envelope.RxAvailable, Deadline: time.Now().Add(time.Hour), CreatedAt: ids.Now()},
+				{From: "a", MsgID: "m-mine", Kind: envelope.KindText, Envelope: mcpFixtureEnvelope("a", "scratch", "m-mine"), ToAgent: "mcp", State: envelope.RxAvailable, Deadline: time.Now().Add(time.Hour), CreatedAt: ids.Now()},
 				// Another agent's row: if the fallback were unscoped, the
 				// guard would run for it. This row is the assertion.
-				{From: "a", MsgID: "m-theirs", Kind: envelope.KindText, ToAgent: "other", State: envelope.RxAvailable, Deadline: time.Now().Add(time.Hour), CreatedAt: ids.Now()},
+				{From: "a", MsgID: "m-theirs", Kind: envelope.KindText, Envelope: mcpFixtureEnvelope("a", "scratch", "m-theirs"), ToAgent: "other", State: envelope.RxAvailable, Deadline: time.Now().Add(time.Hour), CreatedAt: ids.Now()},
 				// Own row past ack, only visible with all=1: pins the flag
 				// order of inboxFromFiles(stale, all).
-				{From: "a", MsgID: "m-mine-taken", Kind: envelope.KindText, ToAgent: "mcp", State: envelope.RxTaken, Deadline: time.Now().Add(time.Hour), CreatedAt: ids.Now()},
+				{From: "a", MsgID: "m-mine-taken", Kind: envelope.KindText, Envelope: mcpFixtureEnvelope("a", "scratch", "m-mine-taken"), ToAgent: "mcp", State: envelope.RxTaken, Deadline: time.Now().Add(time.Hour), CreatedAt: ids.Now()},
 			}
 			for _, r := range rows {
 				if err := tx.Put(r); err != nil {
@@ -798,6 +798,20 @@ func TestInboxFileFallbackIsScopedToTheBearer(t *testing.T) {
 	}
 	if err := st.WithInbox(func(tx *store.InboxTx) error {
 		for _, r := range rows {
+			r.Envelope, _ = json.Marshal(envelope.Envelope{From: r.From, To: "scratch", MsgID: r.MsgID, Kind: r.Kind})
+		}
+		for _, pair := range [][2]envelope.Kind{{envelope.KindText, envelope.KindProtected}, {envelope.KindProtected, envelope.KindText}, {envelope.KindProtected, envelope.KindProtected}, {envelope.KindText, ""}} {
+			r := *rows[4]
+			r.MsgID = ids.UUIDv7()
+			r.Kind = pair[0]
+			r.Plaintext = []byte("withheld")
+			r.Envelope, _ = json.Marshal(envelope.Envelope{From: r.From, To: "scratch", MsgID: r.MsgID, Kind: pair[1]})
+			if pair[1] == "" {
+				r.Envelope = []byte(`{"kind":"msg.text"}`)
+			}
+			rows = append(rows, &r)
+		}
+		for _, r := range rows {
 			if err := tx.Put(r); err != nil {
 				return err
 			}
@@ -840,4 +854,11 @@ func TestInboxFileFallbackIsScopedToTheBearer(t *testing.T) {
 	if ids(got) != "m-stale-own" {
 		t.Fatalf("the stale fallback returned %q, want only the bearer's own stale row", ids(got))
 	}
+}
+
+// mcpFixtureEnvelope builds a stored envelope whose kind matches the row label
+// so the offline inbox readers accept the row.
+func mcpFixtureEnvelope(from, to, id string) json.RawMessage {
+	raw, _ := json.Marshal(envelope.Envelope{From: from, To: to, MsgID: id, Kind: envelope.KindText})
+	return raw
 }

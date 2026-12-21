@@ -15,7 +15,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
+
+	"github.com/mmini-bot/a2a/internal/identity"
 
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/jcs"
@@ -330,6 +333,9 @@ func VerifyReceipt(raw []byte, signer ed25519.PublicKey, from, to string, encPri
 	if err := jcs.Unmarshal(plain, &rc); err != nil {
 		return nil, nil, err
 	}
+	if e.CorrelationID != "" && e.CorrelationID != rc.Stage {
+		return nil, nil, errors.New("receipt stage mismatch")
+	}
 	return e, &rc, nil
 }
 
@@ -418,4 +424,56 @@ func hkdf(secret, salt, info []byte, n int) []byte {
 		out = append(out, t...)
 	}
 	return out[:n]
+}
+
+// OrdinaryStored strictly parses a stored document before trusting its label.
+// Matching protected rows are also withheld until a separate handler exists.
+func OrdinaryStored(raw []byte, label Kind) bool {
+	return ParseOrdinaryStored(raw, label) != nil
+}
+
+var receiptPayloadHash = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+var receiptFingerprint = regexp.MustCompile(`^sha256:[0-9a-f]{32}$`)
+
+func canonicalTimestamp(s string) bool {
+	t, err := ids.Parse(s)
+	return err == nil && ids.Format(t) == s
+}
+
+// ParseOrdinaryStored returns nil for withheld rows. A receipt must carry
+// its encrypted payload, even when read from a cached answer.
+func ParseOrdinaryStored(raw []byte, label Kind) *Envelope {
+	e, err := Parse(raw)
+	if err != nil || e.Kind == "" || e.Kind != label || IsProtectedKind(e.Kind) {
+		return nil
+	}
+	if e.Kind == KindReceipt {
+		// Withhold legacy receipts without a binding to the original message.
+		switch e.CorrelationID {
+		case StageAccepted, StageProcessed, StageOutcome, StageRejected, StageExpired, StageUndeliverable:
+		default:
+			return nil
+		}
+		if ids.ValidateUUIDv7(e.InReplyTo) != nil {
+			return nil
+		}
+		p := e.Payload
+		if e.V != Version || !receiptPayloadHash.MatchString(e.PayloadHash) ||
+			p == nil || p.Enc != EncScheme || !receiptFingerprint.MatchString(p.RcptKey) ||
+			p.Size < 0 || p.ContentType == "" || len(p.ContentType) > 255 || e.KeyID == "" ||
+			ids.ValidateUUIDv7(e.MsgID) != nil || !identity.ValidNodeID(e.From) || !identity.ValidNodeID(e.To) ||
+			!canonicalTimestamp(e.CreatedAt) || !canonicalTimestamp(e.Deadline) {
+			return nil
+		}
+		sig, err := base64.StdEncoding.DecodeString(e.Sig)
+		if err != nil || len(sig) != ed25519.SignatureSize {
+			return nil
+		}
+		ct, err := base64.StdEncoding.DecodeString(p.CT)
+		// X25519 ephemeral public key, GCM nonce and authentication tag.
+		if err != nil || len(ct) < 32+12+16 {
+			return nil
+		}
+	}
+	return e
 }

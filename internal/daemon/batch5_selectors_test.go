@@ -118,7 +118,7 @@ func batch5Session(t *testing.T, a, b *reachNode, hash, msgID string) string {
 func batch5OutRow(t *testing.T, n *reachNode, peer, msgID, hash string, size int64, deadline time.Time) {
 	t.Helper()
 	o := &store.OutRecord{MsgID: msgID, Peer: peer, Kind: envelope.KindFile, CreatedAt: ids.Now(),
-		Deadline: deadline, PayloadHash: hash, BlobHashes: []string{hash}, Envelope: json.RawMessage(`{}`)}
+		Deadline: deadline, PayloadHash: hash, BlobHashes: []string{hash}, Envelope: fixtureEnvelope(n.cfg.NodeID, peer, msgID, envelope.KindFile)}
 	o.SetState(envelope.Queued, "test")
 	if err := n.st.PutOut(o); err != nil {
 		t.Fatal(err)
@@ -131,7 +131,7 @@ func batch5InRow(t *testing.T, n *reachNode, peer, msgID, hash string, size int6
 	t.Helper()
 	r := &store.InRecord{From: peer, MsgID: msgID, Kind: envelope.KindFile, CreatedAt: ids.Now(),
 		Deadline: time.Now().Add(time.Hour), Path: "pushed-by-peer", PayloadHash: hash,
-		BlobRefs: []envelope.BlobRef{{Hash: hash, Size: size}}, Envelope: json.RawMessage(`{}`)}
+		BlobRefs: []envelope.BlobRef{{Hash: hash, Size: size}}, Envelope: fixtureEnvelope(peer, n.cfg.NodeID, msgID, envelope.KindFile)}
 	r.SetState(envelope.RxAccepted, "test")
 	if err := n.st.WithInbox(func(tx *store.InboxTx) error { return tx.Put(r) }); err != nil {
 		t.Fatal(err)

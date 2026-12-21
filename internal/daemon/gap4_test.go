@@ -47,7 +47,7 @@ func putIdemRow(t *testing.T, n *reachNode, msgID, fromAgent, key string) {
 	t.Helper()
 	if err := n.st.PutOut(&store.OutRecord{MsgID: msgID, Peer: "a", Kind: envelope.KindText,
 		FromAgent: fromAgent, IdempotencyKey: key, State: envelope.Accepted,
-		Envelope:  []byte(`{"msg_id":"` + msgID + `","in_reply_to":"in-` + msgID + `"}`),
+		Envelope:  []byte(`{"from":"b","to":"a","kind":"msg.text","msg_id":"` + msgID + `","in_reply_to":"in-` + msgID + `"}`),
 		CreatedAt: "2026-01-01T00:00:00Z", Deadline: time.Now().Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}

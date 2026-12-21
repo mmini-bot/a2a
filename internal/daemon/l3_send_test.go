@@ -191,7 +191,7 @@ func TestSendL3AttachRefused(t *testing.T) {
 	}
 	// A reply inherits the class, and inherits the no-bytes rule with it.
 	if err := a.st.WithInbox(func(tx *store.InboxTx) error {
-		return tx.Put(&store.InRecord{From: "b", MsgID: "m-l3-parent", Kind: envelope.KindTask,
+		return tx.Put(&store.InRecord{From: "b", MsgID: "m-l3-parent", Kind: envelope.KindTask, Envelope: fixtureEnvelope("b", "a", "m-l3-parent", envelope.KindTask),
 			ContentType: l3scan.MediaRef, State: envelope.RxAvailable, Deadline: time.Now().Add(time.Hour)})
 	}); err != nil {
 		t.Fatal(err)
@@ -546,7 +546,7 @@ func TestReplyInheritsL3FromParent(t *testing.T) {
 	// A row with the same id in the inbox does not mask the L3 outbox row:
 	// both stores are consulted and either verdict of L3 wins.
 	if err := a.st.WithInbox(func(tx *store.InboxTx) error {
-		return tx.Put(&store.InRecord{From: "b", MsgID: parent.MsgID, Kind: envelope.KindTask,
+		return tx.Put(&store.InRecord{From: "b", MsgID: parent.MsgID, Kind: envelope.KindTask, Envelope: fixtureEnvelope("b", "a", parent.MsgID, envelope.KindTask),
 			ContentType: "application/json", State: envelope.RxAvailable,
 			Deadline: time.Now().Add(time.Hour)})
 	}); err != nil {
@@ -570,13 +570,13 @@ func TestReplyInheritsL3FromParent(t *testing.T) {
 	// peer's L3 thread, so every row with that id is consulted.
 	shared := "m-shared-342a"
 	if err := a.st.WithInbox(func(tx *store.InboxTx) error {
-		if err := tx.Put(&store.InRecord{From: "c", MsgID: shared, Kind: envelope.KindTask,
+		if err := tx.Put(&store.InRecord{From: "c", MsgID: shared, Kind: envelope.KindTask, Envelope: fixtureEnvelope("c", "a", shared, envelope.KindTask),
 			ContentType: l3scan.MediaRef, State: envelope.RxAvailable,
 			Deadline: time.Now().Add(time.Hour)}); err != nil {
 			return err
 		}
 		for _, peer := range []string{"p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"} {
-			if err := tx.Put(&store.InRecord{From: peer, MsgID: shared, Kind: envelope.KindText,
+			if err := tx.Put(&store.InRecord{From: peer, MsgID: shared, Kind: envelope.KindText, Envelope: fixtureEnvelope(peer, "a", shared, envelope.KindText),
 				ContentType: "text/plain; charset=utf-8", State: envelope.RxAvailable,
 				Deadline: time.Now().Add(time.Hour)}); err != nil {
 				return err
@@ -594,7 +594,7 @@ func TestReplyInheritsL3FromParent(t *testing.T) {
 	// A stored marker variant is still L3: the class is not escapable by a
 	// spelling, whether this node wrote the row or a peer did.
 	if err := a.st.WithInbox(func(tx *store.InboxTx) error {
-		return tx.Put(&store.InRecord{From: "c", MsgID: "m-variant", Kind: envelope.KindTask,
+		return tx.Put(&store.InRecord{From: "c", MsgID: "m-variant", Kind: envelope.KindTask, Envelope: fixtureEnvelope("c", "a", "m-variant", envelope.KindTask),
 			ContentType: " " + l3scan.MediaOutcome, State: envelope.RxAvailable,
 			Deadline: time.Now().Add(time.Hour)})
 	}); err != nil {
@@ -637,7 +637,7 @@ func TestL3CompletionVocabulary(t *testing.T) {
 	a, _ := l3Cluster(t)
 	plant := func(id string) {
 		if err := a.st.WithInbox(func(tx *store.InboxTx) error {
-			return tx.Put(&store.InRecord{From: "b", MsgID: id, Kind: envelope.KindTask,
+			return tx.Put(&store.InRecord{From: "b", MsgID: id, Kind: envelope.KindTask, Envelope: fixtureEnvelope("b", "a", id, envelope.KindTask),
 				ContentType: l3scan.MediaOutcome, State: envelope.RxAvailable,
 				Deadline: time.Now().Add(time.Hour)})
 		}); err != nil {
@@ -686,7 +686,7 @@ func TestL3CompletionVocabulary(t *testing.T) {
 	// A stored marker variant is treated as L3 for completion too: a peer
 	// cannot hand this node prose to complete by spelling the marker oddly.
 	if err := a.st.WithInbox(func(tx *store.InboxTx) error {
-		return tx.Put(&store.InRecord{From: "b", MsgID: "m-l3-variant", Kind: envelope.KindTask,
+		return tx.Put(&store.InRecord{From: "b", MsgID: "m-l3-variant", Kind: envelope.KindTask, Envelope: fixtureEnvelope("b", "a", "m-l3-variant", envelope.KindTask),
 			ContentType: " " + l3scan.MediaOutcome, State: envelope.RxAvailable,
 			Deadline: time.Now().Add(time.Hour)})
 	}); err != nil {

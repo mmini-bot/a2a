@@ -224,14 +224,14 @@ func asL3Refuse(err error, sentence string) error {
 func (n *Node) replyParentIsL3(msgID string) (isL3 bool, found bool) {
 	for _, in := range n.st.FindInAll(msgID) {
 		found = true
-		if l3scan.StoredIsL3(in.ContentType) {
+		if !ordinaryIn(in) || l3scan.StoredIsL3(in.ContentType) {
 			isL3 = true
 		}
 	}
 	if out, ok := n.st.GetOut(msgID); ok {
 		found = true
 		e, err := envelope.Parse(out.Envelope)
-		if err != nil || e.Payload == nil {
+		if err != nil || e.Kind != out.Kind || envelope.IsProtectedKind(e.Kind) || e.Payload == nil {
 			isL3 = true
 		} else if l3scan.StoredIsL3(e.Payload.ContentType) {
 			isL3 = true
