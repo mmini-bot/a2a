@@ -32,7 +32,7 @@ func claimTestNode(t *testing.T) (*reachNode, string) {
 func claimTestMessage(t *testing.T, b *reachNode, id string) {
 	t.Helper()
 	if err := b.st.WithInbox(func(tx *store.InboxTx) error {
-		return tx.Put(&store.InRecord{From: "a", MsgID: id, Kind: envelope.KindText,
+		return tx.Put(&store.InRecord{From: "a", MsgID: id, Kind: envelope.KindText, Envelope: fixtureEnvelope("a", "b", id, envelope.KindText),
 			ToAgent: "responder", State: envelope.RxAvailable, Deadline: time.Now().Add(time.Hour)})
 	}); err != nil {
 		t.Fatal(err)
@@ -95,7 +95,7 @@ func TestClaimedCompleteAcceptsLegacyTakenRow(t *testing.T) {
 	b, tok := claimTestNode(t)
 	id := "m-legacy-taken"
 	if err := b.st.WithInbox(func(tx *store.InboxTx) error {
-		return tx.Put(&store.InRecord{From: "a", MsgID: id, Kind: envelope.KindText,
+		return tx.Put(&store.InRecord{From: "a", MsgID: id, Kind: envelope.KindText, Envelope: fixtureEnvelope("a", "b", id, envelope.KindText),
 			ToAgent: "responder", State: envelope.RxTaken, TakenAt: "2026-01-01T00:00:00Z",
 			TakenBy: "responder", Deadline: time.Now().Add(time.Hour)})
 	}); err != nil {
@@ -116,7 +116,7 @@ func TestClaimedCompleteRefusesForeignLegacyRow(t *testing.T) {
 	b, tok := claimTestNode(t)
 	id := "m-foreign-taken"
 	if err := b.st.WithInbox(func(tx *store.InboxTx) error {
-		return tx.Put(&store.InRecord{From: "a", MsgID: id, Kind: envelope.KindText,
+		return tx.Put(&store.InRecord{From: "a", MsgID: id, Kind: envelope.KindText, Envelope: fixtureEnvelope("a", "b", id, envelope.KindText),
 			ToAgent: "responder", State: envelope.RxTaken, TakenAt: "2026-01-01T00:00:00Z",
 			TakenBy: "other-agent", Deadline: time.Now().Add(time.Hour)})
 	}); err != nil {
@@ -137,7 +137,7 @@ func TestIdemStatusFailsClosedOnUnboundEnvelope(t *testing.T) {
 		want int
 	}{
 		{"no reply binding", `{"msg_id":"out-no-reply"}`, 404},
-		{"valid binding", `{"in_reply_to":"m-asked"}`, 200},
+		{"valid binding", `{"msg_id":"out-valid-binding","from":"b","to":"a","kind":"msg.text","in_reply_to":"m-asked"}`, 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key := "idem-" + strings.ReplaceAll(tc.name, " ", "-")

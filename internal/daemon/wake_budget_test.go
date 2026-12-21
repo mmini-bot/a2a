@@ -27,7 +27,7 @@ func TestPendingForSelectsBoundedFirstBatch(t *testing.T) {
 	for i := 0; i < 200; i++ {
 		rec := &store.OutRecord{
 			MsgID: fmt.Sprintf("m-%03d", i), Peer: "b", Kind: envelope.KindText,
-			Deadline: now.Add(time.Hour), Envelope: []byte(`"x"`),
+			Deadline: now.Add(time.Hour), Envelope: fixtureEnvelope("a", "b", fmt.Sprintf("m-%03d", i), envelope.KindText),
 		}
 		rec.SetState(envelope.Queued, "test")
 		if err := st.PutOut(rec); err != nil {

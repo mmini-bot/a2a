@@ -1,9 +1,12 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -207,5 +210,187 @@ func TestProtectedStoredInbox(t *testing.T) {
 	}
 	if ans := b.acceptInbound("a", w, pathPull); ans.Status != store.AnswerRejected || ans.Reason != "protected_not_enabled" {
 		t.Fatal("returned a cached acceptance for protected mail")
+	}
+}
+
+func fixtureEnvelope(from, to, id string, kind envelope.Kind) json.RawMessage {
+	raw, _ := json.Marshal(envelope.Envelope{From: from, To: to, MsgID: id, Kind: kind})
+	return raw
+}
+
+// Start with genuine accepted evidence, then corrupt only the stored kind or
+// document. The cached receipt and the redelivered offer remain valid.
+func TestStoredKindMismatch(t *testing.T) {
+	for _, label := range []envelope.Kind{envelope.KindText, envelope.KindProtected} {
+		t.Run(string(label), func(t *testing.T) {
+			a, b, _, _ := receiptNodes(t)
+			key := ids.UUIDv7()
+			id := mintOutbound(t, a, "b", "first", key)
+			w := wrapFor(t, a, id)
+			ans := b.acceptInbound("a", w, pathPull)
+			if ans.Status != store.AnswerAccepted || len(ans.Receipt) == 0 {
+				t.Fatal(ans)
+			}
+			raw := w.Envelope
+			if label == envelope.KindText {
+				e, _ := protectedOffer(t, a, b)
+				e.MsgID = id
+				var err error
+				raw, err = envelope.Sign(e, a.keys.Sign)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := b.st.UpdateIn("a", id, func(r *store.InRecord) error {
+				r.Kind, r.Envelope = label, raw
+				r.PendingReceipt, r.PendingOutcome = ans.Receipt, ans.Receipt
+				r.FirstSeen = ids.Format(time.Now().Add(-72 * time.Hour))
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			row, _ := b.st.GetIn("a", id)
+			if agentVisible(t, b) != 0 || len(b.staleInbox("")) != 0 {
+				t.Fatal("listed unsafe row")
+			}
+			if _, err := b.inboxResult(row); err == nil {
+				t.Fatal("returned unsafe row")
+			}
+			if _, err := resolveInbox([]*store.InRecord{row}, id, ""); err == nil {
+				t.Fatal("resolved unsafe row")
+			}
+			req := httptest.NewRequest("POST", "/local/v1/ack", strings.NewReader(fmt.Sprintf(`{"msg_id":%q}`, id)))
+			if _, err := b.apiAck(req); err == nil {
+				t.Fatal("ack succeeded")
+			}
+			if got := b.acceptInbound("a", w, pathPull); got.Status != store.AnswerRejected || len(got.Receipt) != 0 {
+				t.Fatalf("cached answer: %+v", got)
+			}
+			b.flushReceipts()
+			got, _ := b.st.GetIn("a", id)
+			if got.AttemptsSeen != 1 || got.State != envelope.RxAvailable || len(got.PendingReceipt) == 0 || len(got.PendingOutcome) == 0 || len(b.st.ListOut(nil)) != 0 {
+				t.Fatal("unsafe row advanced or promoted a receipt")
+			}
+			// Even an independent legacy index entry must be checked against its owner.
+			if err := b.st.WithInbox(func(tx *store.InboxTx) error {
+				return tx.PutIdem(&store.IdemRecord{From: "a", Key: key, MsgID: id, At: time.Now(), Deadline: row.Deadline})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			next := mintOutbound(t, a, "b", "next", key)
+			if got := b.acceptInbound("a", wrapFor(t, a, next), pathPull); got.Status != store.AnswerAccepted {
+				t.Fatal(got)
+			}
+			delivered, _ := b.st.GetIn("a", next)
+			if delivered.DuplicateOf != "" || delivered.Claim == nil || agentVisible(t, b) != 1 {
+				t.Fatal("unsafe claim suppressed normal delivery")
+			}
+			if err := a.st.UpdateOut(id, func(o *store.OutRecord) error { o.Kind, o.Envelope = label, raw; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.applyAnswer("b", ans); err != nil {
+				t.Fatal(err)
+			}
+			bad, _ := a.st.GetOut(id)
+			if bad.State == envelope.Accepted || len(wrapForSend([]*store.OutRecord{bad})) != 0 || len(a.markAttempt([]*store.OutRecord{bad}, pathPull)) != 0 {
+				t.Fatal("unsafe outbox row progressed")
+			}
+			if a.pendingCount("b", true) != 1 || a.dueCount("b", time.Now()) != 1 {
+				t.Fatal("unsafe row counted")
+			}
+			if batch := a.pendingFor("b", true); len(batch) != 1 || batch[0].MsgID != next {
+				t.Fatal("wrong batch")
+			}
+		})
+	}
+}
+
+func TestStoredKindBatchAndRelay(t *testing.T) {
+	a, _, h := relayPeers(t, false)
+	for i := 0; i < exchange.FirstSyncMaxEnvelopes; i++ {
+		id := fmt.Sprintf("000-%03d", i)
+		label, kind := envelope.KindText, envelope.KindProtected
+		if i%2 != 0 {
+			label, kind = kind, label
+		}
+		o := &store.OutRecord{MsgID: id, Peer: "b", Kind: label, Envelope: fixtureEnvelope("a", "b", id, kind), Deadline: time.Now().Add(time.Hour), State: envelope.WaitingPath}
+		if err := a.st.PutOut(o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := sendText(t, a, "b", "normal")
+	if batch := a.pendingFor("b", true); len(batch) != 1 || batch[0].MsgID != id {
+		t.Fatal("unsafe prefix displaced normal mail")
+	}
+	a.hubDepositWaiting(t.Context())
+	if rows, err := h.hub.List("b", time.Now()); err != nil || len(rows) != 1 {
+		t.Fatalf("relay delivered %d rows: %v", len(rows), err)
+	}
+	for _, o := range a.st.ListOut(nil) {
+		if o.MsgID != id && (!o.HubNext.IsZero() || !o.HubDeposited.IsZero()) {
+			t.Fatal("relay attempted unsafe row")
+		}
+	}
+}
+
+func TestStoredKindSweeper(t *testing.T) {
+	a, b, _, _ := receiptNodes(t)
+	expired := time.Now().Add(-time.Minute)
+	for i, label := range []envelope.Kind{envelope.KindText, envelope.KindProtected, envelope.KindText} {
+		id := fmt.Sprint(i)
+		kind := envelope.KindText
+		if i == 0 {
+			kind = envelope.KindProtected
+		}
+		raw := fixtureEnvelope("a", "b", id, kind)
+		if err := a.st.PutOut(&store.OutRecord{MsgID: id, Peer: "b", Kind: label, Envelope: raw, Deadline: expired, State: envelope.Queued}); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.st.WithInbox(func(tx *store.InboxTx) error {
+			return tx.Put(&store.InRecord{MsgID: id, From: "a", Kind: label, Envelope: raw, Deadline: expired, State: envelope.RxAvailable})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{}, 2)
+	for _, n := range []*reachNode{a, b} {
+		go func() { n.sweeper(ctx); done <- struct{}{} }()
+	}
+	defer func() { cancel(); <-done; <-done }()
+	until := time.Now().Add(5 * time.Second)
+	for {
+		out, _ := a.st.GetOut("2")
+		in, _ := b.st.GetIn("a", "2")
+		if out.State == envelope.FailedUndelivered && in.State == envelope.RxExpired {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("normal deadlines did not advance")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, id := range []string{"0", "1"} {
+		out, _ := a.st.GetOut(id)
+		in, _ := b.st.GetIn("a", id)
+		if out.State != envelope.Queued || in.State != envelope.RxAvailable || receiptRowsFor(b, id) != 0 {
+			t.Fatal("unsafe row expired")
+		}
+	}
+}
+
+func TestStoredKindRequiresStrictDocument(t *testing.T) {
+	for _, raw := range []string{"", "null", "{", `{"kind":"msg.text"}`,
+		`{"from":"a","to":"b","msg_id":"m","kind":"delegation.protected","kind":"msg.text"}`,
+		`{"from":"a","to":"b","msg_id":"m","kind":"msg.text","Kind":"msg.text"}`,
+		`{"from":"a","to":"b","msg_id":"m","kind":"msg.task"}`} {
+		if envelope.OrdinaryStored([]byte(raw), envelope.KindText) {
+			t.Errorf("trusted %q", raw)
+		}
+	}
+	for _, kind := range []envelope.Kind{envelope.KindText, envelope.KindAccessRequest, "future.kind"} {
+		if !envelope.OrdinaryStored(fixtureEnvelope("a", "b", "m", kind), kind) {
+			t.Errorf("could not classify %q", kind)
+		}
 	}
 }

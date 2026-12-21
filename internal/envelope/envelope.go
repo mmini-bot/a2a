@@ -419,3 +419,10 @@ func hkdf(secret, salt, info []byte, n int) []byte {
 	}
 	return out[:n]
 }
+
+// OrdinaryStored strictly parses a stored document before trusting its label.
+// Matching protected rows are also withheld until a separate handler exists.
+func OrdinaryStored(raw []byte, label Kind) bool {
+	e, err := Parse(raw)
+	return err == nil && e.Kind != "" && e.Kind == label && !IsProtectedKind(e.Kind)
+}

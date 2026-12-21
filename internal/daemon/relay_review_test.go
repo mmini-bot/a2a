@@ -127,13 +127,13 @@ func TestDepositRetryDoesNotBlockOtherRecipients(t *testing.T) {
 	later := now.Add(time.Hour)
 	for i := 0; i < hubPassLimit; i++ {
 		id := "m-later-" + string(rune('a'+i))
-		row := &store.OutRecord{MsgID: id, Peer: "b", Kind: envelope.KindText, Deadline: now.Add(2 * time.Hour), HubNext: later, Envelope: []byte(`{}`)}
+		row := &store.OutRecord{MsgID: id, Peer: "b", Kind: envelope.KindText, Deadline: now.Add(2 * time.Hour), HubNext: later, Envelope: fixtureEnvelope("a", "b", id, envelope.KindText)}
 		row.SetState(envelope.WaitingPath, "test")
 		if err := st.PutOut(row); err != nil {
 			t.Fatal(err)
 		}
 	}
-	due := &store.OutRecord{MsgID: "m-due", Peer: "c", Kind: envelope.KindText, Deadline: now.Add(2 * time.Hour), Envelope: []byte(`{"msg_id":"m-due","from":"a","to":"c","deadline":"2026-12-18T18:00:00Z","payload":{"ct":"eA"}}`)}
+	due := &store.OutRecord{MsgID: "m-due", Peer: "c", Kind: envelope.KindText, Deadline: now.Add(2 * time.Hour), Envelope: []byte(`{"kind":"msg.text","msg_id":"m-due","from":"a","to":"c","deadline":"2026-12-18T18:00:00Z","payload":{"ct":"eA"}}`)}
 	due.SetState(envelope.WaitingPath, "test")
 	if err := st.PutOut(due); err != nil {
 		t.Fatal(err)
@@ -310,7 +310,7 @@ func TestReceiptDuplicateDoesNotAckUntilDurable(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw := json.RawMessage(`{"msg_id":"m-rcpt-1","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
+	raw := json.RawMessage(`{"kind":"receipt","msg_id":"m-rcpt-1","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
 	outbox := filepath.Join(dir, "state", "outbox")
 	restore := fsutil.InjectDirSyncFailure(outbox, errors.New("sync failed"))
 	first := n.queueReceiptDurable("a", "orig", raw)
@@ -337,8 +337,8 @@ func TestReceiptDuplicateRejectsMismatchedOrMissingBytes(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw := json.RawMessage(`{"msg_id":"m-rcpt-1","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
-	other := json.RawMessage(`{"msg_id":"m-rcpt-1","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"bb"}}`)
+	raw := json.RawMessage(`{"kind":"receipt","msg_id":"m-rcpt-1","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
+	other := json.RawMessage(`{"kind":"receipt","msg_id":"m-rcpt-1","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"bb"}}`)
 	if !n.queueReceiptDurable("a", "orig", raw) {
 		t.Fatal("the first receipt was not stored")
 	}
@@ -378,7 +378,7 @@ func TestReceiptDuplicateSyncFailureAfterReadBack(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw := json.RawMessage(`{"msg_id":"m-rcpt-2","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
+	raw := json.RawMessage(`{"kind":"receipt","msg_id":"m-rcpt-2","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
 	if !n.queueReceiptDurable("a", "orig", raw) {
 		t.Fatal("the first receipt was not stored")
 	}
@@ -409,7 +409,7 @@ func TestReceiptDuplicateRejectsMetadataCorruption(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw := json.RawMessage(`{"msg_id":"m-rcpt-3","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
+	raw := json.RawMessage(`{"kind":"receipt","msg_id":"m-rcpt-3","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
 	if !n.queueReceiptDurable("a", "orig", raw) {
 		t.Fatal("the first receipt was not stored")
 	}
@@ -440,7 +440,7 @@ func TestReceiptDuplicateConfirmsAfterReload(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw := json.RawMessage(`{"msg_id":"m-rcpt-4","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
+	raw := json.RawMessage(`{"kind":"receipt","msg_id":"m-rcpt-4","from":"b","to":"a","deadline":"2026-12-19T00:00:00.000Z","payload":{"content_type":"application/json","ct":"aa"}}`)
 	if !n.queueReceiptDurable("a", "orig", raw) {
 		t.Fatal("the first receipt was not stored")
 	}

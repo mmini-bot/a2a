@@ -27,6 +27,7 @@ func journalRow(id, key string, deadline time.Time) *InRecord {
 	r := &InRecord{From: "a", MsgID: id, Kind: envelope.KindText, IdempotencyKey: key,
 		CreatedAt: "2026-11-29T00:00:00.000Z", Deadline: deadline, FirstSeen: "2026-11-29T00:00:00.000Z",
 		LastSeen: "2026-11-29T00:00:00.000Z", Path: "push", Answer: Answer{MsgID: id, Status: AnswerAccepted}}
+	r.Envelope, _ = json.Marshal(envelope.Envelope{MsgID: id, From: "a", To: "b", Kind: r.Kind})
 	r.SetState(envelope.RxAvailable, "test")
 	if key != "" {
 		r.Claim = &Claim{Key: key, At: time.Now(), Deadline: deadline}

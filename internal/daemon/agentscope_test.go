@@ -101,7 +101,7 @@ func TestBearerTokenIsScopedToOneAgent(t *testing.T) {
 
 	// A message addressed to claude is not the operator's to acknowledge.
 	if err := b.st.WithInbox(func(tx *store.InboxTx) error {
-		r := &store.InRecord{From: "a", MsgID: "msg-for-claude", Kind: envelope.KindTask, ToAgent: "claude",
+		r := &store.InRecord{From: "a", MsgID: "msg-for-claude", Kind: envelope.KindTask, Envelope: fixtureEnvelope("a", "b", "msg-for-claude", envelope.KindTask), ToAgent: "claude",
 			State: envelope.RxAvailable, Deadline: time.Now().Add(time.Hour)}
 		return tx.Put(r)
 	}); err != nil {
@@ -159,7 +159,7 @@ func TestInboxAckCompleteScope(t *testing.T) {
 		t.Run(tc.id, func(t *testing.T) {
 			before := make(map[string]*store.InRecord)
 			for from, agent := range tc.to {
-				row := &store.InRecord{MsgID: tc.id, From: from, ToAgent: agent, Kind: envelope.KindText,
+				row := &store.InRecord{MsgID: tc.id, From: from, Envelope: fixtureEnvelope(from, "b", tc.id, envelope.KindText), ToAgent: agent, Kind: envelope.KindText,
 					Plaintext: []byte("private-" + from), State: envelope.RxAvailable, Deadline: time.Now().Add(time.Hour)}
 				before[from] = row
 				if err := b.st.WithInbox(func(tx *store.InboxTx) error { return tx.Put(row) }); err != nil {
@@ -239,7 +239,7 @@ func TestInboxMutationRechecksSelection(t *testing.T) {
 			}
 			// Commit the other delivery after the handler's snapshot and
 			// before the mutation, without depending on goroutine timing.
-			other := &store.InRecord{From: "c", MsgID: id, Kind: envelope.KindText, ToAgent: caller,
+			other := &store.InRecord{From: "c", MsgID: id, Kind: envelope.KindText, Envelope: fixtureEnvelope("c", "b", id, envelope.KindText), ToAgent: caller,
 				State: envelope.RxAvailable, Deadline: time.Now().Add(time.Hour)}
 			if err := b.st.WithInbox(func(tx *store.InboxTx) error {
 				if op == "sender-changed" {

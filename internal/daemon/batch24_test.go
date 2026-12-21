@@ -58,7 +58,7 @@ func TestTheDaemonRecordsTheDirectoryItRunsIn(t *testing.T) {
 func putRow(t *testing.T, n *Node, id, from string, firstSeen time.Time, state envelope.ReceiverState) {
 	t.Helper()
 	stamp := firstSeen.UTC().Format("2006-01-02T15:04:05.000Z")
-	r := &store.InRecord{From: from, MsgID: id, Kind: envelope.KindText, CreatedAt: stamp,
+	r := &store.InRecord{From: from, MsgID: id, Kind: envelope.KindText, Envelope: fixtureEnvelope(from, "b", id, envelope.KindText), CreatedAt: stamp,
 		Deadline: firstSeen.Add(24 * time.Hour), FirstSeen: stamp, LastSeen: stamp, Path: "push",
 		Answer: store.Answer{MsgID: id, Status: store.AnswerAccepted}}
 	r.SetState(state, "test")

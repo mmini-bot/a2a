@@ -32,14 +32,8 @@ const (
 	pathPull         = peerview.PathPull
 )
 
-// Stored wire bytes can predate the current admission rules. Check the kind
-// before forwarding even when the enclosing row labels them as a receipt.
-func storedProtected(raw json.RawMessage) bool {
-	var header struct {
-		Kind envelope.Kind `json:"kind"`
-	}
-	return len(raw) != 0 && json.Unmarshal(raw, &header) == nil && envelope.IsProtectedKind(header.Kind)
-}
+func ordinaryIn(r *store.InRecord) bool   { return envelope.OrdinaryStored(r.Envelope, r.Kind) }
+func ordinaryOut(o *store.OutRecord) bool { return envelope.OrdinaryStored(o.Envelope, o.Kind) }
 
 // pendingFor returns envelopes to hand to peer in one exchange, within the
 // batch limits (64 envelopes / 1 MiB on the first exchange after a restart).
@@ -50,8 +44,7 @@ func (n *Node) pendingFor(peerID string, first bool) []*store.OutRecord {
 	}
 	now := time.Now()
 	all := n.st.ListOutPrefix(func(o *store.OutRecord) bool {
-		return o.Peer == peerID && o.State.Undelivered() && now.Before(o.Deadline) && !now.Before(o.NextAttempt) &&
-			!envelope.IsProtectedKind(o.Kind)
+		return ordinaryOut(o) && o.Peer == peerID && o.State.Undelivered() && now.Before(o.Deadline) && !now.Before(o.NextAttempt)
 	}, maxN)
 	var res []*store.OutRecord
 	size := 0
@@ -71,7 +64,7 @@ func wrapForSend(recs []*store.OutRecord) []envelope.Wrapper {
 	now := ids.Now()
 	wraps := make([]envelope.Wrapper, 0, len(recs))
 	for _, o := range recs {
-		if envelope.IsProtectedKind(o.Kind) || storedProtected(o.Envelope) {
+		if !ordinaryOut(o) {
 			continue
 		}
 		wraps = append(wraps, envelope.Wrapper{Attempt: o.Attempts + 1, SentAt: now, Envelope: o.Envelope})
@@ -94,7 +87,7 @@ func (n *Node) markAttempt(recs []*store.OutRecord, path string) []envelope.Wrap
 		var w envelope.Wrapper
 		werr := n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
 			// A responder hands out the current row, not the pendingFor snapshot.
-			if envelope.IsProtectedKind(r.Kind) || storedProtected(r.Envelope) {
+			if !ordinaryOut(r) {
 				return envelope.ErrProtectedNotEnabled
 			}
 			now := ids.Now()
@@ -138,7 +131,7 @@ func (n *Node) outboxWritten(msgID, what string, err error) bool {
 func (n *Node) requeue(recs []*store.OutRecord, why string) {
 	for _, o := range recs {
 		n.outboxWritten(o.MsgID, "requeue", n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
-			if r.State == envelope.InFlight {
+			if ordinaryOut(r) && r.State == envelope.InFlight {
 				r.SetState(n.initialState(r.Peer), why)
 			}
 			return nil
@@ -673,7 +666,7 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 		if !ok {
 			return nil
 		}
-		if envelope.IsProtectedKind(r.Kind) || storedProtected(r.Answer.Receipt) {
+		if !ordinaryIn(r) || len(r.Answer.Receipt) != 0 && !envelope.OrdinaryStored(r.Answer.Receipt, envelope.KindReceipt) {
 			return envelope.ErrProtectedNotEnabled
 		}
 		if e.Kind == envelope.KindReceipt && (r.Kind != e.Kind || r.PayloadHash != e.PayloadHash || r.Rejected) {
@@ -825,7 +818,10 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 			// A claim whose row never landed (older two-file form) is an
 			// orphan and claims nothing.
 			if ir, ok := tx.Idem(peerID, e.IdempotencyKey); ok && ir.MsgID != e.MsgID && !tx.IdemOrphan(ir, now) {
-				dupOf = ir
+				// A retained claim can outlive its row after purge.
+				if owner, present := tx.Get(peerID, ir.MsgID); !present || ordinaryIn(owner) {
+					dupOf = ir
+				}
 			}
 		}
 		fillAccepted(rec, e, plain, dupOf, blobsMissing, rc)
@@ -1003,12 +999,8 @@ func (n *Node) invalidReceipt(peerID, msgID, why string) store.Answer {
 // disk after a retry. The exchange must surface that storage failure.
 func (n *Node) applyAnswer(peerID string, a store.Answer) error {
 	o, ok := n.st.GetOut(a.MsgID)
-	if !ok || o.Peer != peerID {
-		n.invalidReceipt(peerID, a.MsgID, "answer for unknown message or wrong peer")
-		return nil
-	}
-	if envelope.IsProtectedKind(o.Kind) {
-		n.invalidReceipt(peerID, a.MsgID, envelope.ErrProtectedNotEnabled.Error())
+	if !ok || !ordinaryOut(o) || o.Peer != peerID {
+		n.invalidReceipt(peerID, a.MsgID, "answer for unknown or withheld message or wrong peer")
 		return nil
 	}
 	// Ordinary mail needs the signed stage corresponding to the answer.
@@ -1039,6 +1031,9 @@ func (n *Node) applyAnswer(peerID string, a store.Answer) error {
 	}
 
 	n.outboxWritten(a.MsgID, "answer", n.st.UpdateOut(a.MsgID, func(r *store.OutRecord) error {
+		if !ordinaryOut(r) {
+			return errOutMoved
+		}
 		if r.MsgID != a.MsgID || r.Peer != peerID || r.IsReceipt != o.IsReceipt {
 			return errReceiptNotApplicable
 		}
@@ -1130,7 +1125,7 @@ func hasReceipt(r *store.OutRecord, raw []byte) bool {
 // and mismatched peers must not receive an acknowledgement either.
 func (n *Node) applyReceipt(peerID string, rc *envelope.Receipt, raw []byte) error {
 	err := n.st.UpdateOut(rc.For, func(r *store.OutRecord) error {
-		if r.MsgID != rc.For || r.Peer != peerID || r.IsReceipt || envelope.IsProtectedKind(r.Kind) {
+		if !ordinaryOut(r) || r.MsgID != rc.For || r.Peer != peerID || r.IsReceipt {
 			return errReceiptNotApplicable
 		}
 		if hasReceipt(r, raw) {
@@ -1278,7 +1273,7 @@ func (n *Node) queueReceiptDurable(peerID, forID string, raw json.RawMessage) bo
 		n.log.Error("receipt is not an envelope", "for", forID, "err", err)
 		return false
 	}
-	if envelope.IsProtectedKind(e.Kind) {
+	if e.Kind != envelope.KindReceipt {
 		n.log.Warn("receipt withheld", "for", forID, "reason", envelope.ErrProtectedNotEnabled)
 		return false
 	}
@@ -1318,7 +1313,7 @@ func (n *Node) commitReceipt(peerID, forID, stage, outcome, detail string, check
 			}
 		}
 		return tx.Update(peerID, forID, func(r *store.InRecord) error {
-			if envelope.IsProtectedKind(r.Kind) {
+			if !ordinaryIn(r) {
 				return envelope.ErrProtectedNotEnabled
 			}
 			if err := fn(r); err != nil {
@@ -1353,7 +1348,7 @@ func (n *Node) commitReceipt(peerID, forID, stage, outcome, detail string, check
 // them costs at most a repeated promotion that finds its row already there.
 func (n *Node) flushReceipts() {
 	for _, r := range n.st.ListIn(func(r *store.InRecord) bool {
-		return len(r.PendingReceipt) > 0 || len(r.PendingOutcome) > 0
+		return ordinaryIn(r) && (len(r.PendingReceipt) > 0 || len(r.PendingOutcome) > 0)
 	}) {
 		n.flushOwed(r)
 	}
@@ -1362,7 +1357,7 @@ func (n *Node) flushReceipts() {
 // flushOwed reports whether all stages on this snapshot are durably queued.
 // Each stage can succeed independently. Clear only the bytes we confirmed.
 func (n *Node) flushOwed(r *store.InRecord) bool {
-	if envelope.IsProtectedKind(r.Kind) {
+	if !ordinaryIn(r) {
 		return false
 	}
 	receipt := len(r.PendingReceipt) > 0 && n.queueReceipt(r.From, r.MsgID, r.PendingReceipt)
@@ -1372,6 +1367,9 @@ func (n *Node) flushOwed(r *store.InRecord) bool {
 		return allQueued
 	}
 	_ = n.st.UpdateIn(r.From, r.MsgID, func(x *store.InRecord) error {
+		if !ordinaryIn(x) {
+			return envelope.ErrProtectedNotEnabled
+		}
 		if receipt && bytes.Equal(x.PendingReceipt, r.PendingReceipt) {
 			x.PendingReceipt = nil
 		}

@@ -517,7 +517,7 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	}
 	// Crash recovery: an attempt that was in flight when we stopped is retried.
 	for _, o := range st.ListOut(func(o *store.OutRecord) bool {
-		return o.State == envelope.InFlight && !envelope.IsProtectedKind(o.Kind)
+		return ordinaryOut(o) && o.State == envelope.InFlight
 	}) {
 		err := st.UpdateOut(o.MsgID, func(o *store.OutRecord) error { o.SetState(envelope.Queued, "daemon restart"); return nil })
 		if errors.Is(err, store.ErrNotDurable) {
@@ -674,7 +674,7 @@ func (n *Node) ensurePeers() {
 	n.mu.Unlock()
 	var rows []*store.InRecord
 	if missing {
-		rows = n.st.ListIn(nil)
+		rows = n.st.ListIn(ordinaryIn)
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -957,7 +957,7 @@ func (n *Node) syncSucceeded(p *peer, peerSeq uint64) {
 func (n *Node) pendingCount(id string, includeInFlight bool) int {
 	now := time.Now()
 	return len(n.st.ListOut(func(o *store.OutRecord) bool {
-		if o.Peer != id || !now.Before(o.Deadline) || envelope.IsProtectedKind(o.Kind) {
+		if !ordinaryOut(o) || o.Peer != id || !now.Before(o.Deadline) {
 			return false
 		}
 		return o.State == envelope.Queued || o.State == envelope.WaitingPath || includeInFlight && o.State == envelope.InFlight
@@ -970,7 +970,7 @@ func (n *Node) pendingCount(id string, includeInFlight bool) int {
 // loop every second for nothing.
 func (n *Node) dueCount(id string, now time.Time) int {
 	return len(n.st.ListOut(func(o *store.OutRecord) bool {
-		return o.Peer == id && now.Before(o.Deadline) && !now.Before(o.NextAttempt) && !envelope.IsProtectedKind(o.Kind) &&
+		return ordinaryOut(o) && o.Peer == id && now.Before(o.Deadline) && !now.Before(o.NextAttempt) &&
 			(o.State == envelope.Queued || o.State == envelope.WaitingPath)
 	}))
 }
@@ -1172,9 +1172,9 @@ func (n *Node) sweeper(ctx context.Context) {
 			default:
 			}
 		}
-		for _, id := range n.st.OutIDs(func(o *store.OutRecord) bool { return !o.State.Final() }) {
+		for _, id := range n.st.OutIDs(func(o *store.OutRecord) bool { return ordinaryOut(o) && !o.State.Final() }) {
 			o, ok := n.st.GetOut(id)
-			if !ok || o.State.Final() || envelope.IsProtectedKind(o.Kind) {
+			if !ok || !ordinaryOut(o) || o.State.Final() {
 				continue
 			}
 			expired := now.After(wallClock(o.Deadline))
@@ -1219,8 +1219,8 @@ func (n *Node) sweeper(ctx context.Context) {
 			}
 		}
 		for _, ref := range n.st.InRefs(func(r *store.InRecord) bool {
-			return (r.State == envelope.RxAccepted || r.State == envelope.RxAvailable || r.State == envelope.RxBlobWaiting) &&
-				now.After(r.Deadline) && !envelope.IsProtectedKind(r.Kind)
+			return ordinaryIn(r) && (r.State == envelope.RxAccepted || r.State == envelope.RxAvailable || r.State == envelope.RxBlobWaiting) &&
+				now.After(r.Deadline)
 		}) {
 			r, ok := n.st.GetIn(ref.From, ref.MsgID)
 			if !ok {
@@ -1258,7 +1258,7 @@ func (n *Node) sweeper(ctx context.Context) {
 }
 
 func (n *Node) setOut(id string, s envelope.SenderState, why string) {
-	n.outboxWritten(id, "state "+string(s), n.st.UpdateOut(id, func(o *store.OutRecord) error { o.SetState(s, why); return nil }))
+	n.updateOutIf(id, "state "+string(s), func(o *store.OutRecord) error { o.SetState(s, why); return nil })
 }
 
 // errNotExpirable stops a state change that the row's current state or

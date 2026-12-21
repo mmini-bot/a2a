@@ -224,6 +224,9 @@ func (n *Node) finishBlob(from, msgID string, part *blob.Partial, how string) er
 func (n *Node) markAvailable(from, msgID string) {
 	bad := ""
 	err := n.st.UpdateIn(from, msgID, func(r *store.InRecord) error {
+		if !ordinaryIn(r) {
+			return envelope.ErrProtectedNotEnabled
+		}
 		if r.State != envelope.RxAccepted && r.State != envelope.RxBlobWaiting {
 			return fmt.Errorf("state is %s", r.State)
 		}
@@ -248,7 +251,13 @@ func (n *Node) markAvailable(from, msgID string) {
 	if bad != "" {
 		// The row stays where it is; the reason is written on it in its own
 		// commit, so the operator and the next transfer attempt both see it.
-		if uerr := n.st.UpdateIn(from, msgID, func(r *store.InRecord) error { r.BlobError = bad; return nil }); uerr != nil {
+		if uerr := n.st.UpdateIn(from, msgID, func(r *store.InRecord) error {
+			if !ordinaryIn(r) {
+				return envelope.ErrProtectedNotEnabled
+			}
+			r.BlobError = bad
+			return nil
+		}); uerr != nil {
 			n.log.Warn("could not record why the message is not available", "msg_id", msgID, "peer", from, "err", uerr.Error())
 		}
 		n.log.Warn("message not available: a referenced blob is not usable", "msg_id", msgID, "peer", from, "why", bad)
@@ -287,7 +296,7 @@ func (n *Node) mayServe(peerID, msgID, hash string) bool {
 	}
 	now := time.Now()
 	return len(n.st.ListOut(func(o *store.OutRecord) bool {
-		if o.MsgID != msgID || o.Peer != peerID || !now.Before(o.Deadline) {
+		if !ordinaryOut(o) || o.MsgID != msgID || o.Peer != peerID || !now.Before(o.Deadline) {
 			return false
 		}
 		for _, h := range o.BlobHashes {
@@ -505,7 +514,7 @@ func (n *Node) blobLoop(ctx context.Context) {
 func (n *Node) blobScan(ctx context.Context) {
 	now := time.Now()
 	for _, rec := range n.st.ListIn(func(r *store.InRecord) bool {
-		return (r.State == envelope.RxAccepted || r.State == envelope.RxBlobWaiting) && len(r.BlobRefs) > 0 && now.Before(r.Deadline)
+		return ordinaryIn(r) && (r.State == envelope.RxAccepted || r.State == envelope.RxBlobWaiting) && len(r.BlobRefs) > 0 && now.Before(r.Deadline)
 	}) {
 		n.receiverStall(rec, now)
 		// The side that can dial moves the blob: pull if this node can dial
@@ -550,6 +559,10 @@ func (n *Node) blobFailed(rec *store.InRecord, err error, backoff bool) {
 		n.blobs.mu.Unlock()
 	}
 	_ = n.st.UpdateIn(rec.From, rec.MsgID, func(r *store.InRecord) error {
+		if !ordinaryIn(r) {
+			return envelope.ErrProtectedNotEnabled
+		}
+
 		r.BlobError = err.Error()
 		return nil
 	})

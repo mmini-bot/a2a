@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/fsutil"
 )
 
@@ -162,6 +163,9 @@ func (s *Store) replayJournalRecord(rec *journalRecord, file string) {
 		return
 	}
 	r := rec.Row
+	if !envelope.OrdinaryStored(r.Envelope, r.Kind) {
+		return
+	}
 	// An inbox row past its retention is one Purge has removed (or will
 	// remove); replaying it would resurrect a row the store let go. Its
 	// idempotency claim still outlives it, as Purge's retained record does,
@@ -179,6 +183,9 @@ func (s *Store) replayJournalRecord(rec *journalRecord, file string) {
 	cur, ok := s.in[key]
 	if !ok {
 		s.in[key] = cloneIn(r)
+		return
+	}
+	if !envelope.OrdinaryStored(cur.Envelope, cur.Kind) {
 		return
 	}
 	if cur.Claim == nil && r.Claim != nil {
