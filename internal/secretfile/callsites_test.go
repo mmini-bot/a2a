@@ -35,6 +35,7 @@ var privateModeWriters = []allowance{
 	{"internal/daemon/", "the log files, the start record and partial-blob staging: a log is not a credential"},
 	{"internal/delegation/", "signed documents, the journal and its head: document text, no private material"},
 	{"internal/delegationpolicy/", "signed delegation policy documents and the fork marker: no private key and no bearer"},
+	{"internal/delegationissuance/", "issuance challenge records, consumption markers and issuance history: document metadata, no private key and no bearer"},
 	{"internal/enckeys/enckeys.go", "the record beside a retained key holds its id and retirement time, not the key itself"},
 	{"internal/identity/agentkeys.go", "the record beside an agent key holds the public key, not the private one"},
 	{"internal/roster/roster.go", "the audit log: what happened, not what it happened with"},
