@@ -345,6 +345,8 @@ func TestAuditSelectsMessagesByEnvelope(t *testing.T) {
 	b.publish(k)
 	id := b.sent(k)
 	hidden := b.sent(k)
+	legacy := b.sent(k)
+	mismatch := b.sent(k)
 	st, err := store.Open(b.dir)
 	if err != nil {
 		t.Fatal(err)
@@ -358,8 +360,33 @@ func TestAuditSelectsMessagesByEnvelope(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := st.UpdateOut(legacy, func(o *store.OutRecord) error {
+		o.Kind = envelope.KindReceipt
+		o.IsReceipt = true
+		o.Envelope = json.RawMessage(`{"msg_id":"` + legacy + `","from":"a","to":"b","kind":"receipt"}`)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateOut(mismatch, func(o *store.OutRecord) error {
+		o.Kind = envelope.KindReceipt
+		o.Envelope = json.RawMessage(`{"msg_id":"` + mismatch + `","from":"a","to":"b","kind":"msg.text"}`)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	rep, _ := b.verify(id)
-	if len(rep.Rows) != 1 {
+	if len(rep.Rows) != 2 {
 		t.Fatalf("unexpected audit rows: %+v", rep.Rows)
+	}
+	rep, _ = b.verify(id)
+	found := false
+	for _, row := range rep.Rows {
+		if row.MsgID == mismatch && len(row.Problems) > 0 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("mismatched row not reported: %+v", rep.Rows)
 	}
 }
