@@ -124,16 +124,22 @@ func Verify(dataDir string) (*Report, error) {
 		}
 		e := envelope.ParseOrdinaryStored(o.Envelope, o.Kind)
 		if e == nil {
+			pe, perr := envelope.Parse(o.Envelope)
 			// A legacy receipt (kind matches its label but carries no modern
 			// binding) is a real receipt row, not a disagreement.
-			if pe, err := envelope.Parse(o.Envelope); err == nil && pe.Kind == o.Kind && pe.Kind == envelope.KindReceipt {
+			if perr == nil && pe.Kind == o.Kind && pe.Kind == envelope.KindReceipt {
 				continue
 			}
-			// A row whose bytes disagree with its label is still reported:
-			// dropping it would hide a planted or damaged outbox row.
+			// A row whose envelope cannot be read or disagrees with its label
+			// is still reported: dropping it would hide a planted or damaged
+			// outbox row.
+			problem := "stored envelope does not match the stored kind"
+			if perr != nil {
+				problem = "stored envelope is missing or cannot be read"
+			}
 			rep.Failures++
 			rep.Rows = append(rep.Rows, Row{MsgID: o.MsgID, Peer: o.Peer, State: string(o.State), Attempts: o.Attempts, Receipts: len(o.Receipts), Stages: []string{},
-				Problems: []string{"stored envelope does not match the stored kind"}})
+				Problems: []string{problem}})
 			continue
 		}
 		if e.Kind == envelope.KindReceipt {
