@@ -174,6 +174,8 @@ func TestIssueUnknown(t *testing.T) {
 	}
 }
 
+// Both the explicit CheckQueryBindings call and req.Digest validate the
+// bindings, so this test cannot distinguish which check rejected the query.
 func TestIssueQueryMismatch(t *testing.T) {
 	s, ch, req := issueFixture(t)
 	req.Query = []byte(strings.Replace(string(req.Query), ch.ClientNonce, strings.Repeat("ab", 32), 1))
@@ -183,5 +185,27 @@ func TestIssueQueryMismatch(t *testing.T) {
 	}
 	if err := s.ConsumeChallenge(ch.Challenge, ch.RequestID, now); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestClassifyExisting(t *testing.T) {
+	rec := &IssuanceRecord{RequestDigest: "signed"}
+	for _, tc := range []struct {
+		name     string
+		existing *IssuanceRecord
+		digest   string
+		want     *IssuanceRecord
+		wantErr  error
+	}{
+		{"matching", rec, "signed", rec, nil},
+		{"conflicting", rec, "different", nil, ErrConflict},
+		{"nil", nil, "signed", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, created, err := classifyExisting(tc.existing, tc.digest)
+			if got != tc.want || created || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got (%v, %t, %v), want (%v, false, %v)", got, created, err, tc.want, tc.wantErr)
+			}
+		})
 	}
 }

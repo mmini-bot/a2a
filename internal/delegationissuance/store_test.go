@@ -243,3 +243,16 @@ func TestConsumeNoncanonicalTimestamp(t *testing.T) {
 		})
 	}
 }
+
+func TestExistingMarkerErrorDirectory(t *testing.T) {
+	s, ch, _ := issueFixture(t)
+	path := s.consumedPath(ch.Challenge)
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the post-create check directly because ConsumeChallenge
+	// rejects a preexisting directory before attempting exclusive creation.
+	if err := existingMarkerError(path); !errors.Is(err, ErrInvalid) || errors.Is(err, ErrConsumed) {
+		t.Fatalf("directory after exclusive create: %v", err)
+	}
+}

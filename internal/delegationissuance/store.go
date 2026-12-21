@@ -221,7 +221,7 @@ func (s *Store) ConsumeChallenge(challenge, requestID string, now time.Time) err
 	}
 	if _, err := fsutil.CreateFileExclusive(path, body, 0o600); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return ErrConsumed
+			return existingMarkerError(path)
 		}
 		return err
 	}
@@ -383,4 +383,16 @@ func (s *Store) consumedPath(challenge string) string {
 
 func (s *Store) issuancePath(requestID string) string {
 	return filepath.Join(s.dir, "issuances", requestID+".json")
+}
+
+// Recheck the marker after exclusive creation loses a race.
+func existingMarkerError(path string) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("%w: cannot inspect existing marker: %w", ErrInvalid, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s is not a regular file", ErrInvalid, path)
+	}
+	return ErrConsumed
 }

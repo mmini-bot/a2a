@@ -53,10 +53,7 @@ func Issue(s *Store, req *delegationexchange.IssueRequest, now time.Time) (*Issu
 		return nil, false, err
 	}
 	if existing != nil {
-		if existing.RequestDigest != requestDigest {
-			return nil, false, ErrConflict
-		}
-		return existing, false, nil
+		return classifyExisting(existing, requestDigest)
 	}
 	if err := s.ConsumeChallenge(ch.Challenge, requestID, now); err != nil {
 		if errors.Is(err, ErrConsumed) {
@@ -65,11 +62,18 @@ func Issue(s *Store, req *delegationexchange.IssueRequest, now time.Time) (*Issu
 			if lookupErr != nil {
 				return nil, false, lookupErr
 			}
-			if rec != nil && rec.RequestDigest == requestDigest {
-				return rec, false, nil
+			if rec != nil {
+				return classifyExisting(rec, requestDigest)
 			}
 		}
 		return nil, false, err
 	}
 	return s.RecordIssuance(requestID, requestDigest, ch.Challenge, ch.ActionDigest, now)
+}
+
+func classifyExisting(rec *IssuanceRecord, requestDigest string) (*IssuanceRecord, bool, error) {
+	if rec != nil && rec.RequestDigest != requestDigest {
+		return nil, false, ErrConflict
+	}
+	return rec, false, nil
 }
