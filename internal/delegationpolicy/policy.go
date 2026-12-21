@@ -12,7 +12,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -121,7 +120,7 @@ func Sign(p *Policy, priv ed25519.PrivateKey) ([]byte, error) {
 		return nil, invalidf("%v", err)
 	}
 	p.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, body))
-	return json.Marshal(p)
+	return jcs.Marshal(p)
 }
 
 // Parse checks the document, its structure and its rules, and requires a

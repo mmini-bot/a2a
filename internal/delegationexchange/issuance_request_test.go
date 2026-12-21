@@ -81,6 +81,7 @@ func newKFixture(t *testing.T) kfixture {
 	issuerPub, issuerPriv := newKey(t)
 	callerPub, callerPriv := newKey(t)
 	act := newTextAction(t)
+	act.RepresentedAgent = "agent-d"
 	q := IssueQuery{
 		V:            Version,
 		Type:         IssueQueryType,
@@ -279,6 +280,63 @@ func TestIssueRequestBindings(t *testing.T) {
 	}
 }
 
+func TestIssueResponseBindings(t *testing.T) {
+	f := newKFixture(t)
+	for _, tc := range []struct {
+		member string
+		mutate func(*IssueResponse)
+	}{
+		{"domain", func(r *IssueResponse) { r.Domain = "other.test" }},
+		{"issuer", func(r *IssueResponse) { r.Issuer = "other" }},
+		{"issuer_kid", func(r *IssueResponse) { r.IssuerKID = f.req.CallerKID }},
+	} {
+		t.Run("response "+tc.member, func(t *testing.T) {
+			r := f.resp
+			tc.mutate(&r)
+			if err := r.CheckBindings(&f.req); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "response "+tc.member+" ") {
+				t.Fatalf("binding error: %v", err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		member string
+		mutate func(*credential.CredentialV2)
+	}{
+		{"domain", func(c *credential.CredentialV2) { c.Domain = "other.test" }},
+		{"issuer", func(c *credential.CredentialV2) { c.Issuer = "other" }},
+		{"issuer_kid", func(c *credential.CredentialV2) { c.IssuerKID = f.req.CallerKID }},
+		{"rule_id", func(c *credential.CredentialV2) { c.RuleID = "rule-other" }},
+		{"caller_kid", func(c *credential.CredentialV2) { c.CallerKID = f.ch.IssuerKID }},
+		{"request_id", func(c *credential.CredentialV2) { c.RequestID = ids.UUIDv7() }},
+		{"action_digest", func(c *credential.CredentialV2) { c.ActionDigest = hexDigest("99") }},
+		{"roster_seq", func(c *credential.CredentialV2) { c.RosterSeq++ }},
+		{"roster_digest", func(c *credential.CredentialV2) { c.RosterDigest = hexDigest("99") }},
+		{"policy_seq", func(c *credential.CredentialV2) { c.PolicySeq++ }},
+		{"policy_digest", func(c *credential.CredentialV2) { c.PolicyDigest = hexDigest("99") }},
+		{"subject_node", func(c *credential.CredentialV2) { c.SubjectNode = "node-c" }},
+		{"subject_agent", func(c *credential.CredentialV2) { c.SubjectAgent = "agent-c" }},
+		{"represented_agent", func(c *credential.CredentialV2) { c.RepresentedAgent = "agent-c" }},
+		{"audience_node", func(c *credential.CredentialV2) { c.AudienceNode, c.DestinationNode = "node-c", "node-c" }},
+		{"destination_agent", func(c *credential.CredentialV2) { c.DestinationAgent = "agent-c" }},
+		{"operation", func(c *credential.CredentialV2) {
+			c.Operation, c.MessageKind, c.Scope = "send.task", "msg.task", []string{"send.task"}
+		}},
+	} {
+		t.Run("credential "+tc.member, func(t *testing.T) {
+			c, err := credential.ParseV2(f.credRaw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(c)
+			r := f.resp
+			r.Credential = mustJSON(t, c)
+			if err := r.CheckBindings(&f.req); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "credential "+tc.member+" ") {
+				t.Fatalf("binding error: %v", err)
+			}
+		})
+	}
+}
+
 func TestIssueRequestStrictShape(t *testing.T) {
 	f := newKFixture(t)
 	var doc map[string]any
@@ -392,16 +450,14 @@ func sha256Hex(t *testing.T, raw []byte) string {
 
 func expectReqRefused(t *testing.T, name string, raw []byte) {
 	t.Helper()
-	if _, err := VerifyIssueRequest(raw, nil, nil); err == nil {
-		t.Fatalf("%s: accepted", name)
-	} else if !errors.Is(err, ErrInvalid) {
+	if _, err := ParseIssueRequest(raw); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("%s: wrong error: %v", name, err)
 	}
 }
 
 func expectRespRefused2(t *testing.T, name string, raw []byte) {
 	t.Helper()
-	if _, err := VerifyIssueResponse(raw, nil); !errors.Is(err, ErrInvalid) {
+	if _, err := ParseIssueResponse(raw); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("%s: accepted or wrong error: %v", name, err)
 	}
 }

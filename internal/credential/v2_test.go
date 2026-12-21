@@ -5,12 +5,14 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"maps"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/jcs"
 )
 
 // Hand-written JCS signing input, independent of the codec and its field tags.
@@ -47,6 +49,23 @@ func signedFixtureV2(t *testing.T) (*CredentialV2, []byte) {
 	return c, raw
 }
 
+func TestV2IdentityLengths(t *testing.T) {
+	c, priv := fixtureV2(t)
+	limit := strings.Repeat("\u00e9", 64)
+	c.Domain, c.RuleID = limit, limit
+	if _, err := SignV2(c, priv); err != nil {
+		t.Fatal(err)
+	}
+	c.Domain += "x"
+	if _, err := SignV2(c, priv); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("129-byte domain: %v", err)
+	}
+	c.Domain, c.RuleID = limit, limit+"x"
+	if _, err := SignV2(c, priv); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("129-byte rule_id: %v", err)
+	}
+}
+
 func TestV2SigningInput(t *testing.T) {
 	c, priv := fixtureV2(t)
 	pub := priv.Public().(ed25519.PublicKey)
@@ -57,6 +76,13 @@ func TestV2SigningInput(t *testing.T) {
 	raw, err := SignV2(c, priv)
 	if err != nil {
 		t.Fatal(err)
+	}
+	canonical, err := jcs.Transform(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(raw, canonical) {
+		t.Fatal("signed document is not canonical JCS")
 	}
 	want := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(unsignedV2)))
 	if c.Sig != want {

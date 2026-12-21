@@ -1,6 +1,7 @@
 package delegationpolicy
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
@@ -119,6 +120,13 @@ func expectRefused(t *testing.T, name string, raw []byte, pub ed25519.PublicKey)
 func TestSignParseVerify(t *testing.T) {
 	f := newFixture(t)
 	raw := f.signed(t)
+	canonical, err := jcs.Transform(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(raw, canonical) {
+		t.Fatal("signed document is not canonical JCS")
+	}
 	if p, err := Parse(raw); err != nil || p.Seq != 1 || len(p.Rules) != 1 {
 		t.Fatalf("parse: %v", err)
 	}
