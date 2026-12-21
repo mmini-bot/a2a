@@ -301,9 +301,10 @@ func TestDepositRejectsACorruptedSignatureOnly(t *testing.T) {
 	}
 }
 
-func signedStoredReceipt(t *testing.T) (json.RawMessage, *envelope.Envelope) {
+func signedStoredReceipt(t *testing.T, n *Node) (json.RawMessage, *envelope.Envelope) {
 	t.Helper()
 	_, b, _, _ := receiptNodes(t)
+	n.rs = b.rs
 	raw, err := b.makeReceipt("a", ids.UUIDv7(), envelope.StageAccepted, "", "")
 	if err != nil {
 		t.Fatal(err)
@@ -325,7 +326,7 @@ func TestReceiptDuplicateDoesNotAckUntilDurable(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw, e := signedStoredReceipt(t)
+	raw, e := signedStoredReceipt(t, n)
 	outbox := filepath.Join(dir, "state", "outbox")
 	restore := fsutil.InjectDirSyncFailure(outbox, errors.New("sync failed"))
 	first := n.queueReceiptDurable("a", e.InReplyTo, raw)
@@ -352,7 +353,7 @@ func TestReceiptDuplicateRejectsMismatchedOrMissingBytes(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw, e := signedStoredReceipt(t)
+	raw, e := signedStoredReceipt(t, n)
 	e.Payload.CT = base64.StdEncoding.EncodeToString(make([]byte, 60))
 	other, err := json.Marshal(e)
 	if err != nil {
@@ -397,7 +398,7 @@ func TestReceiptDuplicateSyncFailureAfterReadBack(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw, e := signedStoredReceipt(t)
+	raw, e := signedStoredReceipt(t, n)
 	if !n.queueReceiptDurable("a", e.InReplyTo, raw) {
 		t.Fatal("the first receipt was not stored")
 	}
@@ -428,7 +429,7 @@ func TestReceiptDuplicateRejectsMetadataCorruption(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw, e := signedStoredReceipt(t)
+	raw, e := signedStoredReceipt(t, n)
 	if !n.queueReceiptDurable("a", e.InReplyTo, raw) {
 		t.Fatal("the first receipt was not stored")
 	}
@@ -459,7 +460,7 @@ func TestReceiptDuplicateConfirmsAfterReload(t *testing.T) {
 		dataDir: dir, st: st, cfg: &config.Config{NodeID: "b"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	raw, e := signedStoredReceipt(t)
+	raw, e := signedStoredReceipt(t, n)
 	if !n.queueReceiptDurable("a", e.InReplyTo, raw) {
 		t.Fatal("the first receipt was not stored")
 	}

@@ -36,8 +36,14 @@ func ordinaryIn(r *store.InRecord) bool   { return envelope.OrdinaryStored(r.Env
 func ordinaryOut(o *store.OutRecord) bool { return o.Ordinary() }
 
 func (n *Node) canSendStored(o *store.OutRecord) bool {
-	e := o.OrdinaryEnvelope()
-	return e != nil && (!o.IsReceipt || e.From == n.cfg.NodeID)
+	if !o.IsReceipt {
+		return ordinaryOut(o)
+	}
+	if o.Kind != envelope.KindReceipt {
+		return false
+	}
+	e := n.storedReceipt(o.Peer, o.ReceiptFor, o.Envelope)
+	return e != nil && e.MsgID == o.MsgID
 }
 
 // pendingFor returns envelopes to hand to peer in one exchange, within the
@@ -520,6 +526,10 @@ func (n *Node) checkEnvelopeSignature(e *envelope.Envelope, raw []byte) (reason 
 		}
 		return "", true
 	}
+	return n.checkAgentSignature(e, raw)
+}
+
+func (n *Node) checkAgentSignature(e *envelope.Envelope, raw []byte) (string, bool) {
 	// The only other key that may sign for an agent is the one the signed
 	// roster pins for it.
 	if isHostIdentity(e.FromAgent) {
@@ -673,8 +683,7 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 		}
 		if len(r.Answer.Receipt) != 0 {
 			// The cached answer travels back to the original sender.
-			rc := envelope.ParseOrdinaryStored(r.Answer.Receipt, envelope.KindReceipt)
-			if rc == nil || rc.From != n.cfg.NodeID || rc.To != peerID || rc.InReplyTo != e.MsgID {
+			if n.storedReceipt(peerID, e.MsgID, r.Answer.Receipt) == nil {
 				return envelope.ErrProtectedNotEnabled
 			}
 		}
@@ -1279,10 +1288,27 @@ func (n *Node) queueReceipt(peerID, forID string, raw json.RawMessage) bool {
 	return n.queueReceiptDurable(peerID, forID, raw)
 }
 
+func (n *Node) storedReceipt(peerID, forID string, raw json.RawMessage) *envelope.Envelope {
+	if e := envelope.ParseOrdinaryStored(raw, envelope.KindReceipt); e != nil {
+		reason, ok := n.checkEnvelopeSignature(e, raw)
+		// Local forwarding also supports a pinned agent signature. Inbound
+		// delivery evidence still requires the receiving node's own key.
+		if reason == "receipt_requires_node_key" {
+			if _, human := n.rosterHuman(e.FromAgent); !human {
+				_, ok = n.checkAgentSignature(e, raw)
+			}
+		}
+		if ok && e.From == n.cfg.NodeID && e.To == peerID && e.InReplyTo == forID {
+			return e
+		}
+	}
+	n.log.Warn("receipt withheld", "for", forID, "reason", "invalid stored receipt")
+	return nil
+}
+
 func (n *Node) queueReceiptDurable(peerID, forID string, raw json.RawMessage) bool {
-	e := envelope.ParseOrdinaryStored(raw, envelope.KindReceipt)
-	if e == nil || e.From != n.cfg.NodeID || e.To != peerID || e.InReplyTo != forID {
-		n.log.Warn("receipt withheld", "for", forID, "reason", "invalid stored receipt")
+	e := n.storedReceipt(peerID, forID, raw)
+	if e == nil {
 		return false
 	}
 	dl, _ := ids.Parse(e.Deadline)
@@ -1355,6 +1381,7 @@ func (n *Node) commitReceipt(peerID, forID, stage, outcome, detail string, check
 // outbox, then clears the record. Both steps are idempotent, so a crash between
 // them costs at most a repeated promotion that finds its row already there.
 func (n *Node) flushReceipts() {
+	n.repairLegacyReceipts()
 	for _, r := range n.st.ListIn(func(r *store.InRecord) bool {
 		return ordinaryIn(r) && (len(r.PendingReceipt) > 0 || len(r.PendingOutcome) > 0)
 	}) {
@@ -1368,8 +1395,10 @@ func (n *Node) flushOwed(r *store.InRecord) bool {
 	if !ordinaryIn(r) {
 		return false
 	}
-	receipt := len(r.PendingReceipt) > 0 && n.queueReceipt(r.From, r.MsgID, r.PendingReceipt)
-	outcome := len(r.PendingOutcome) > 0 && n.queueReceipt(r.From, r.MsgID, r.PendingOutcome)
+	snapshot := *r
+	r = &snapshot
+	receipt := n.promotePending(r, false)
+	outcome := n.promotePending(r, true)
 	allQueued := (receipt || len(r.PendingReceipt) == 0) && (outcome || len(r.PendingOutcome) == 0)
 	if !receipt && !outcome {
 		return allQueued
