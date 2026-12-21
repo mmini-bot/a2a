@@ -131,13 +131,13 @@ func (q *IssueQuery) validate() error {
 		return invalidf("expected delegation.issue.query version 1")
 	}
 	if !validIdentityText(q.Domain) {
-		return invalidf("domain must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
+		return invalidf("domain must be nonempty UTF-8 within %d bytes without whitespace or control characters", MaxIdentityBytes)
 	}
 	if !identity.ValidNodeID(q.Issuer) {
 		return invalidf("invalid issuer node ID")
 	}
 	if !validIdentityText(q.RuleID) {
-		return invalidf("rule_id must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
+		return invalidf("rule_id must be nonempty UTF-8 within %d bytes without whitespace or control characters", MaxIdentityBytes)
 	}
 	if !keyIDRe.MatchString(q.CallerKID) {
 		return invalidf("invalid caller_kid")
@@ -292,7 +292,7 @@ func (c *IssueChallenge) validate() error {
 		return invalidf("expected delegation.issue.challenge version 1")
 	}
 	if !validIdentityText(c.Domain) {
-		return invalidf("domain must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
+		return invalidf("domain must be nonempty UTF-8 within %d bytes without whitespace or control characters", MaxIdentityBytes)
 	}
 	for _, node := range []string{c.Issuer, c.SubjectNode} {
 		if !identity.ValidNodeID(node) {
@@ -306,7 +306,7 @@ func (c *IssueChallenge) validate() error {
 		return invalidf("invalid issuer_kid or caller_kid")
 	}
 	if !validIdentityText(c.RuleID) {
-		return invalidf("rule_id must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
+		return invalidf("rule_id must be nonempty UTF-8 within %d bytes without whitespace or control characters", MaxIdentityBytes)
 	}
 	if !digestRe.MatchString(c.RequestDigest) || !digestRe.MatchString(c.ActionDigest) {
 		return invalidf("request_digest and action_digest must be sha256 digests")

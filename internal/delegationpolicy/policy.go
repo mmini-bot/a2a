@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/mmini-bot/a2a/internal/identity"
@@ -267,8 +268,8 @@ func (p *Policy) validateBody() error {
 	if p.V != Version || p.Type != DocType {
 		return invalidf("expected delegation.policy version 1")
 	}
-	if p.Domain == "" || !utf8.ValidString(p.Domain) {
-		return invalidf("domain must be nonempty UTF-8")
+	if !validIdentityText(p.Domain) {
+		return invalidf("domain must be nonempty UTF-8 within 128 bytes without whitespace or control characters")
 	}
 	if p.Seq <= 0 {
 		return invalidf("seq must be positive")
@@ -303,6 +304,12 @@ func (p *Policy) validateBody() error {
 	return p.validateRules()
 }
 
+func validIdentityText(s string) bool {
+	return s != "" && len(s) <= 128 && utf8.ValidString(s) && strings.IndexFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) < 0
+}
+
 func (p *Policy) validateRules() error {
 	if len(p.Rules) == 0 {
 		return invalidf("a policy must contain at least one rule")
@@ -312,8 +319,8 @@ func (p *Policy) validateRules() error {
 	owners := map[string]string{} // "ed25519:<hex>" -> purpose that registered it
 	for i := range p.Rules {
 		r := &p.Rules[i]
-		if r.RuleID == "" || !utf8.ValidString(r.RuleID) {
-			return invalidf("rule %d: rule_id must be nonempty UTF-8", i)
+		if !validIdentityText(r.RuleID) {
+			return invalidf("rule %d: rule_id must be nonempty UTF-8 within 128 bytes without whitespace or control characters", i)
 		}
 		if seenRule[r.RuleID] {
 			return invalidf("duplicate rule_id %q", r.RuleID)

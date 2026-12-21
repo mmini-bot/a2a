@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/mmini-bot/a2a/internal/identity"
@@ -146,6 +147,12 @@ func (c *CredentialV2) checkIssuerKey(pub ed25519.PublicKey) error {
 	return nil
 }
 
+func validIdentityText(s string) bool {
+	return s != "" && len(s) <= 128 && utf8.ValidString(s) && strings.IndexFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) < 0
+}
+
 func (c *CredentialV2) validateBody() error {
 	if c.V != 2 || c.Type != "delegation.credential" {
 		return fmt.Errorf("%w: expected delegation.credential version 2", ErrInvalid)
@@ -167,8 +174,8 @@ func (c *CredentialV2) validateBody() error {
 	}
 	// Check before marshaling too, since encoding/json replaces invalid UTF-8.
 	for _, s := range []string{c.Domain, c.RuleID} {
-		if s == "" || len(s) > 128 || !utf8.ValidString(s) {
-			return fmt.Errorf("%w: domain and rule_id must be nonempty UTF-8 within 128 bytes", ErrInvalid)
+		if !validIdentityText(s) {
+			return fmt.Errorf("%w: domain and rule_id must be nonempty UTF-8 within 128 bytes without whitespace or control characters", ErrInvalid)
 		}
 	}
 	if c.Issuer == c.SubjectNode || c.AudienceNode != c.DestinationNode {

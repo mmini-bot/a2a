@@ -1,6 +1,10 @@
 package delegationexchange
 
-import "unicode/utf8"
+import (
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
 
 // Section 6.9 default resource limits for the exchange documents.
 const (
@@ -59,8 +63,9 @@ func depthOf(x any) int {
 	}
 }
 
-// validIdentityText reports whether s is a nonempty UTF-8 identity-like text
-// within the section 6.9 length limit.
+// validIdentityText checks the byte limit and rejects whitespace and control characters.
 func validIdentityText(s string) bool {
-	return s != "" && utf8.ValidString(s) && len(s) <= MaxIdentityBytes
+	return s != "" && len(s) <= MaxIdentityBytes && utf8.ValidString(s) && strings.IndexFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) < 0
 }

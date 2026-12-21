@@ -502,3 +502,26 @@ func TestCheckSuccessor(t *testing.T) {
 		t.Fatalf("nil successor accepted: %v", err)
 	}
 }
+
+func TestIdentityText(t *testing.T) {
+	v := newFixture(t).policy
+	v.Domain, v.Rules[0].RuleID = "example.test", "rule-1"
+	if err := v.validateBody(); err != nil {
+		t.Fatal(err)
+	}
+	limit := strings.Repeat("\u00e9", 64) // 128 bytes
+	for field, target := range map[string]*string{"domain": &v.Domain, "rule_id": &v.Rules[0].RuleID} {
+		original := *target
+		for _, value := range []string{"", "\xff", "a b", "a\tb", "a\x00b", "a\u2003b", "a\u00a0b", "a\u3000b", "a\u009fb", limit + "a"} {
+			*target = value
+			if err := v.validateBody(); err == nil {
+				t.Errorf("accepted %s %q", field, value)
+			}
+		}
+		*target = limit
+		if err := v.validateBody(); err != nil {
+			t.Errorf("128-byte %s: %v", field, err)
+		}
+		*target = original
+	}
+}

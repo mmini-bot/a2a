@@ -37,13 +37,13 @@ func (r *IssueRequest) validate() error {
 		return invalidf("expected delegation.issue.request version 1")
 	}
 	if !validIdentityText(r.Domain) {
-		return invalidf("domain must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
+		return invalidf("domain must be nonempty UTF-8 within %d bytes without whitespace or control characters", MaxIdentityBytes)
 	}
 	if !identity.ValidNodeID(r.Issuer) {
 		return invalidf("invalid issuer node ID")
 	}
 	if !validIdentityText(r.RuleID) {
-		return invalidf("rule_id must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
+		return invalidf("rule_id must be nonempty UTF-8 within %d bytes without whitespace or control characters", MaxIdentityBytes)
 	}
 	if !keyIDRe.MatchString(r.CallerKID) {
 		return invalidf("invalid caller_kid")
