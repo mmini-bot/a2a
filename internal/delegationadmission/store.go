@@ -18,6 +18,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
 )
@@ -76,7 +77,7 @@ func (r Record) validate() error {
 	case r.Domain == "" || len(r.Domain) > 128 || !utf8.ValidString(r.Domain):
 		return fmt.Errorf("%w: domain", ErrInvalid)
 	case !identity.ValidNodeID(r.OriginNode) || !identity.ValidNodeID(r.ReceiverNode) ||
-		!identity.ValidNodeID(r.SubjectNode) || !identity.ValidAgentName(r.Agent):
+		!identity.ValidNodeID(r.SubjectNode) || !identity.ValidNodeID(r.From) || !identity.ValidAgentName(r.Agent):
 		return fmt.Errorf("%w: node or agent", ErrInvalid)
 	case ids.ValidateUUIDv7(r.RequestID) != nil || ids.ValidateUUIDv7(r.MsgID) != nil || ids.ValidateUUIDv7(r.IdempotencyKey) != nil:
 		return fmt.Errorf("%w: request or transport id", ErrInvalid)
@@ -176,7 +177,14 @@ func Open(dir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = s.replay(); err != nil {
+	// Sync even on reopen in case a previous creation failed to sync.
+	if _, err = fsutil.SyncDir(dir); err == nil {
+		err = s.replay()
+	}
+	if err == nil {
+		err = s.normalizeTail()
+	}
+	if err != nil {
 		s.file.Close()
 		return nil, err
 	}
@@ -204,6 +212,27 @@ func (s *Store) replay() error {
 			return nil
 		}
 	}
+}
+
+// Repair under the Open lock so a later append always changes the size
+// observed by every open handle, even if it exactly replaces a torn tail.
+func (s *Store) normalizeTail() error {
+	switch {
+	case s.size != s.end:
+		if err := s.file.Truncate(s.end); err != nil {
+			return err
+		}
+	case s.needsNewline:
+		if _, err := s.file.WriteAt([]byte{'\n'}, s.end); err != nil {
+			return err
+		}
+		s.end++
+		s.needsNewline = false
+	default:
+		return nil
+	}
+	s.size = s.end
+	return s.file.Sync()
 }
 
 // Close releases the journal handle.
@@ -264,10 +293,7 @@ func (s *Store) Admit(rec Record, now time.Time) (*Record, bool, error) {
 	if err := rec.validate(); err != nil {
 		return nil, false, err
 	}
-	if old := s.requests[rec.key()]; old != nil {
-		if !old.matches(rec) {
-			return nil, false, ErrRequestConflict
-		}
+	if old := s.requests[rec.key()]; old != nil && old.matches(rec) {
 		return old.clone(), false, nil
 	}
 	rec.Seq = uint64(len(s.requests)) + 1
@@ -280,19 +306,10 @@ func (s *Store) Admit(rec Record, now time.Time) (*Record, bool, error) {
 
 func (s *Store) appendRecord(r Record) error {
 	var buf bytes.Buffer
-	if s.needsNewline {
-		buf.WriteByte('\n')
-	}
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(r); err != nil {
 		return err
-	}
-	if s.size != s.end {
-		if err := s.file.Truncate(s.end); err != nil {
-			return err
-		}
-		s.size = s.end
 	}
 	_, err := s.file.WriteAt(buf.Bytes(), s.end)
 	if err == nil {
@@ -303,6 +320,5 @@ func (s *Store) appendRecord(r Record) error {
 	}
 	s.end += int64(buf.Len())
 	s.size = s.end
-	s.needsNewline = false
 	return nil
 }

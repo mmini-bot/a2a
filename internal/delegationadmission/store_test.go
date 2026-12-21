@@ -20,7 +20,7 @@ func sampleRecord() Record {
 		Agent: "agent-a", Destination: "agent-b", RequestID: ids.UUIDv7(),
 		CredentialID: ids.UUIDv7(), CredentialIssuer: "hub", CredentialDigest: d,
 		CredentialNotAfter: "2026-12-20T10:01:00Z", ProofID: ids.UUIDv7(), CallerKey: d[:39],
-		MsgID: ids.UUIDv7(), From: "agent-a@node-a", IdempotencyKey: ids.UUIDv7(),
+		MsgID: ids.UUIDv7(), From: "node-a", IdempotencyKey: ids.UUIDv7(),
 		ActionDigest: d, EnvelopeDigest: d, Heads: Heads{7, d, 3, d},
 		Receipt: json.RawMessage(`{"signed":true}`), AdmittedAt: "2026-12-20T10:00:00Z",
 	}
@@ -81,7 +81,7 @@ func TestAdmission(t *testing.T) {
 	retry.Receipt[0] = '!'
 	checkLookup(t, s, *want)
 	r.EnvelopeDigest = "sha256:" + strings.Repeat("c", 64)
-	if _, _, err := s.Admit(r, time.Time{}); !errors.Is(err, ErrRequestConflict) {
+	if _, _, err := s.Admit(r, time.Time{}); !errors.Is(err, ErrReplay) {
 		t.Fatal(err)
 	}
 }
@@ -95,6 +95,23 @@ func TestConflicts(t *testing.T) {
 		change func(*Record)
 		want   error
 	}{
+		{"same request and consumed credential and proof", func(r *Record) {
+			*r = old
+			r.MsgID = ids.UUIDv7()
+			r.EnvelopeDigest = "sha256:" + strings.Repeat("c", 64)
+		}, ErrReplay},
+		{"same request and consumed credential with fresh proof", func(r *Record) {
+			r.RequestID, r.CredentialID = old.RequestID, old.CredentialID
+			r.EnvelopeDigest = "sha256:" + strings.Repeat("c", 64)
+		}, ErrReplay},
+		{"same request with fresh credential and proof", func(r *Record) {
+			r.RequestID = old.RequestID
+			r.SubjectNode = "node-d"
+		}, ErrRequestConflict},
+		{"same message with different envelope", func(r *Record) {
+			r.MsgID = old.MsgID
+			r.EnvelopeDigest = "sha256:" + strings.Repeat("c", 64)
+		}, ErrRequestConflict},
 		{"credential", func(r *Record) { r.CredentialID = old.CredentialID }, ErrReplay},
 		{"proof", func(r *Record) { r.ProofID = old.ProofID }, ErrReplay},
 		{"subject", func(r *Record) { r.OriginNode = "node-d"; r.RequestID = old.RequestID }, ErrRequestConflict},
@@ -121,6 +138,7 @@ func TestValidation(t *testing.T) {
 		"domain":            func(r *Record) { r.Domain = "" },
 		"utf8":              func(r *Record) { r.Domain = "\xff" },
 		"length":            func(r *Record) { r.Domain = strings.Repeat("a", 129) },
+		"from":              func(r *Record) { r.From = "agent-a@node-a" },
 		"origin":            func(r *Record) { r.OriginNode = "" },
 		"receiver":          func(r *Record) { r.ReceiverNode = "" },
 		"subject":           func(r *Record) { r.SubjectNode = "" },
@@ -170,6 +188,7 @@ func TestReopen(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			want := string(data)
 			switch tail {
 			case "torn":
 				data = append(data, `{"seq":2`...)
@@ -180,6 +199,10 @@ func TestReopen(t *testing.T) {
 				t.Fatal(err)
 			}
 			s = openTestStore(t, dir)
+			repaired, err := os.ReadFile(path)
+			if err != nil || string(repaired) != want || s.size != int64(len(want)) || s.end != s.size {
+				t.Fatalf("after Open: bytes=%d size=%d end=%d want=%d err=%v", len(repaired), s.size, s.end, len(want), err)
+			}
 			checkLookup(t, s, *first)
 			conflict := sampleRecord()
 			conflict.ProofID = first.ProofID
@@ -277,4 +300,36 @@ func TestStaleWriter(t *testing.T) {
 		t.Fatal("stale writer accepted a claim")
 	}
 	checkLookup(t, openTestStore(t, dir), *first)
+}
+
+func TestStaleWriterAfterTornTail(t *testing.T) {
+	dir := t.TempDir()
+	first, second := sampleRecord(), sampleRecord()
+	first.Seq, second.Seq = 1, 2
+	line, err := json.Marshal(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := json.Marshal(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Match the full encoded append, including its newline.
+	torn := append(next[:len(next)-1], ' ', ' ')
+	data := append(append(line, '\n'), torn...)
+	path := filepath.Join(dir, "admission.journal")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, b := openTestStore(t, dir), openTestStore(t, dir)
+	admitNew(t, b, second, 2)
+	if b.size != int64(len(data)) {
+		t.Fatalf("size after append = %d, want original size %d", b.size, len(data))
+	}
+	if _, created, err := a.Admit(sampleRecord(), time.Time{}); created || err == nil || !strings.Contains(err.Error(), "reopen store") {
+		t.Fatalf("stale Admit: created=%v err=%v", created, err)
+	}
+	reopened := openTestStore(t, dir)
+	checkLookup(t, reopened, first)
+	checkLookup(t, reopened, second)
 }
