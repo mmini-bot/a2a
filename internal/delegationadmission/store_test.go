@@ -154,7 +154,7 @@ func TestValidation(t *testing.T) {
 		"receiver":          func(r *Record) { r.ReceiverNode = "" },
 		"subject":           func(r *Record) { r.SubjectNode = "" },
 		"agent":             func(r *Record) { r.Agent = "" },
-		"request":           func(r *Record) { r.RequestID = "bad" },
+		"request":           func(r *Record) { r.RequestID, r.IdempotencyKey = "bad", "bad" },
 		"message":           func(r *Record) { r.MsgID = "bad" },
 		"idempotency":       func(r *Record) { r.IdempotencyKey = "bad" },
 		"credential digest": func(r *Record) { r.CredentialDigest = r.CallerKey },
