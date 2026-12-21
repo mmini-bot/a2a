@@ -1,0 +1,240 @@
+package delegationpolicy
+
+import (
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/mmini-bot/a2a/internal/fsutil"
+)
+
+// Store errors. Every one wraps ErrInvalid.
+var (
+	ErrConflict = fmt.Errorf("%w: conflicting policy digest at the same sequence", ErrInvalid)
+	ErrRollback = fmt.Errorf("%w: policy is superseded", ErrInvalid)
+	ErrGap      = fmt.Errorf("%w: policy sequence is not contiguous", ErrInvalid)
+	ErrForked   = fmt.Errorf("%w: a policy fork is unresolved", ErrInvalid)
+)
+
+const forkFileName = "fork.json"
+
+// Store is the receiver's durable delegation policy chain: one accepted policy
+// per sequence number, the highest accepted sequence and digest being the head.
+// The directory is trusted local storage (host trust boundary); the policy
+// files themselves carry the signature and are verified on install.
+//
+// Install verifies the signature against the pinned policy signing key, checks
+// the chain (section 2.6): the first policy is seq 1, a successor must pass
+// CheckSuccessor against the head, a superseded sequence is refused, a gap is
+// refused, and a different digest at an installed sequence is a fork: it is
+// refused and a fork marker is written, after which Install refuses everything
+// until an operator resolves the fork.
+//
+// History refuses any unexpected entry in the directory (other than fork.json
+// and dot-files) so a policy file cannot hide under a wrong name.
+type Store struct {
+	dir string
+}
+
+// OpenStore creates the policy directory.
+func OpenStore(dir string) (*Store, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	return &Store{dir: dir}, nil
+}
+
+// Install verifies raw against the pinned policy signing key and installs it
+// when it continues the chain. Installing the policy that is already the head
+// again is a success and returns the installed policy.
+func (s *Store) Install(raw []byte, policyKey ed25519.PublicKey) (*Policy, error) {
+	p, err := Verify(raw, policyKey)
+	if err != nil {
+		return nil, err
+	}
+	forked, err := s.Forked()
+	if err != nil {
+		return nil, err
+	}
+	if forked {
+		return nil, ErrForked
+	}
+	head, err := s.Head()
+	if err != nil {
+		return nil, err
+	}
+	if head == nil {
+		if p.Seq != 1 {
+			return nil, fmt.Errorf("%w: the first installed policy must have seq 1", ErrGap)
+		}
+		return s.claim(p, raw)
+	}
+	headDigest, err := head.Digest()
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case p.Seq < head.Seq:
+		return nil, fmt.Errorf("%w: seq %d is superseded by seq %d", ErrRollback, p.Seq, head.Seq)
+	case p.Seq > head.Seq+1:
+		return nil, fmt.Errorf("%w: seq %d is ahead of installed seq %d", ErrGap, p.Seq, head.Seq)
+	case p.Seq == head.Seq:
+		digest, err := p.Digest()
+		if err != nil {
+			return nil, err
+		}
+		if digest == headDigest {
+			return head, nil
+		}
+		return nil, s.markFork(p.Seq, headDigest, digest)
+	}
+	if err := CheckSuccessor(head, p); err != nil {
+		return nil, err
+	}
+	return s.claim(p, raw)
+}
+
+// Head returns the highest accepted policy, or nil when none is installed.
+func (s *Store) Head() (*Policy, error) {
+	seqs, err := s.History()
+	if err != nil {
+		return nil, err
+	}
+	if len(seqs) == 0 {
+		return nil, nil
+	}
+	return s.readPolicy(seqs[len(seqs)-1])
+}
+
+// History returns the installed sequence numbers in ascending order. The
+// sequence is checked to be contiguous from 1.
+func (s *Store) History() ([]int64, error) {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil, err
+	}
+	var seqs []int64
+	for _, e := range entries {
+		name := e.Name()
+		if name == forkFileName || strings.HasPrefix(name, ".") {
+			continue
+		}
+		digits, ok := strings.CutSuffix(name, ".json")
+		seq, perr := strconv.ParseInt(digits, 10, 64)
+		if !ok || len(digits) != 20 || perr != nil || seq <= 0 || fmt.Sprintf("%020d.json", seq) != name {
+			return nil, fmt.Errorf("%w: unexpected file %q in the policy store", ErrInvalid, name)
+		}
+		seqs = append(seqs, seq)
+	}
+	sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
+	for i, seq := range seqs {
+		if seq != int64(i)+1 {
+			return nil, fmt.Errorf("%w: the policy store is not contiguous at seq %d", ErrInvalid, seq)
+		}
+	}
+	return seqs, nil
+}
+
+// Forked reports whether a conflicting policy was seen at an installed
+// sequence and the fork has not been resolved.
+func (s *Store) Forked() (bool, error) {
+	_, err := os.Lstat(s.forkPath())
+	if err == nil {
+		return true, nil
+	}
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return false, err
+}
+
+// ResolveFork removes the fork marker. It is an operator decision made after
+// inspecting the conflicting documents; the installed chain is left as it was.
+func (s *Store) ResolveFork() error {
+	if err := os.Remove(s.forkPath()); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// claim writes the policy file exclusively. Losing the race to another writer
+// means the sequence is already occupied: the same digest is a success, a
+// different digest is a conflict and marks the fork.
+func (s *Store) claim(p *Policy, raw []byte) (*Policy, error) {
+	_, err := fsutil.CreateFileExclusive(s.policyPath(p.Seq), raw, 0o600)
+	if err == nil {
+		return p, nil
+	}
+	if !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	existing, err := s.readPolicy(p.Seq)
+	if err != nil {
+		return nil, err
+	}
+	if existing == nil {
+		return nil, fmt.Errorf("%w: policy file for seq %d disappeared during install", ErrInvalid, p.Seq)
+	}
+	digest, err := p.Digest()
+	if err != nil {
+		return nil, err
+	}
+	have, err := existing.Digest()
+	if err != nil {
+		return nil, err
+	}
+	if have == digest {
+		return existing, nil
+	}
+	return nil, s.markFork(p.Seq, have, digest)
+}
+
+func (s *Store) markFork(seq int64, installed, received string) error {
+	body, err := json.Marshal(map[string]any{"seq": seq, "installed": installed, "received": received})
+	if err != nil {
+		return err
+	}
+	if _, werr := fsutil.WriteFileAtomic(s.forkPath(), body, 0o600); werr != nil {
+		return fmt.Errorf("%w: seq %d installed %s received %s (fork marker not written: %v)",
+			ErrConflict, seq, installed, received, werr)
+	}
+	return fmt.Errorf("%w: seq %d installed %s received %s", ErrConflict, seq, installed, received)
+}
+
+func (s *Store) readPolicy(seq int64) (*Policy, error) {
+	path := s.policyPath(seq)
+	fi, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: stored policy %s is not a regular file", ErrInvalid, path)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	p, err := Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if p.Seq != seq {
+		return nil, fmt.Errorf("%w: stored policy seq %d does not match its file name", ErrInvalid, p.Seq)
+	}
+	return p, nil
+}
+
+func (s *Store) policyPath(seq int64) string {
+	return filepath.Join(s.dir, fmt.Sprintf("%020d.json", seq))
+}
+
+func (s *Store) forkPath() string { return filepath.Join(s.dir, forkFileName) }

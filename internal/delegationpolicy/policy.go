@@ -204,6 +204,9 @@ func CheckSuccessor(prev, next *Policy) error {
 	if next.RosterSeq < prev.RosterSeq {
 		return invalidf("successor roster_seq must not move backwards")
 	}
+	if next.RosterSeq == prev.RosterSeq && next.RosterDigest != prev.RosterDigest {
+		return invalidf("successor must not change the digest of the same roster sequence")
+	}
 	return nil
 }
 
