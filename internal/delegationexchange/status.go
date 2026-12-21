@@ -12,13 +12,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
@@ -116,6 +114,9 @@ type StatusResponse struct {
 // ParseStatusQuery checks the query document strictly without transport
 // authentication (that is the peer listener's job).
 func ParseStatusQuery(raw []byte) (*StatusQuery, error) {
+	if err := checkSize(raw, MaxQueryBytes); err != nil {
+		return nil, err
+	}
 	var q StatusQuery
 	if err := q.decode(raw); err != nil {
 		return nil, err
@@ -167,7 +168,11 @@ func SignStatusResponse(r *StatusResponse, priv ed25519.PrivateKey) ([]byte, err
 		return nil, invalidf("%v", err)
 	}
 	r.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, body))
-	return json.Marshal(r)
+	out, err := jcs.Marshal(r)
+	if err != nil {
+		return nil, invalidf("%v", err)
+	}
+	return out, nil
 }
 
 // ParseStatusResponse checks the document strictly and requires a well-formed
@@ -245,6 +250,9 @@ func (r *StatusResponse) CheckBindings(q *StatusQuery) error {
 }
 
 func (r *StatusResponse) decode(raw []byte) (map[string]any, []byte, error) {
+	if err := checkSize(raw, MaxResponseBytes); err != nil {
+		return nil, nil, err
+	}
 	doc, err := strictObject(raw, statusRMembers)
 	if err != nil {
 		return nil, nil, err
@@ -331,11 +339,11 @@ func (r *StatusResponse) validate() error {
 // checkCommon validates the members both status documents share.
 func checkCommon(domain, ruleID, id, requestID, challenge, credentialDigest,
 	actionDigest string, rosterSeq int64, rosterDigest string, policySeq int64, policyDigest string) error {
-	if domain == "" || !utf8.ValidString(domain) {
-		return invalidf("domain must be nonempty UTF-8")
+	if !validIdentityText(domain) {
+		return invalidf("domain must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
 	}
-	if ruleID == "" || !utf8.ValidString(ruleID) {
-		return invalidf("rule_id must be nonempty UTF-8")
+	if !validIdentityText(ruleID) {
+		return invalidf("rule_id must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
 	}
 	for _, u := range []string{id, requestID} {
 		if ids.ValidateUUIDv7(u) != nil || u != strings.ToLower(u) {
@@ -367,6 +375,9 @@ func strictObject(raw []byte, members []string) (map[string]any, error) {
 	doc, ok := x.(map[string]any)
 	if !ok {
 		return nil, invalidf("expected a JSON object")
+	}
+	if err := checkDepth(x); err != nil {
+		return nil, err
 	}
 	for _, name := range members {
 		v, present := doc[name]

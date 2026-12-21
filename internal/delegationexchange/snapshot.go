@@ -3,11 +3,9 @@ package delegationexchange
 import (
 	"crypto/ed25519"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
@@ -97,6 +95,9 @@ type SnapshotResponse struct {
 
 // ParseSnapshotQuery checks the query strictly.
 func ParseSnapshotQuery(raw []byte) (*SnapshotQuery, error) {
+	if err := checkSize(raw, MaxQueryBytes); err != nil {
+		return nil, err
+	}
 	if _, err := strictObject(raw, snapshotQMembers); err != nil {
 		return nil, err
 	}
@@ -129,16 +130,16 @@ func (q *SnapshotQuery) validate() error {
 	if q.V != Version || q.Type != SnapshotQueryType {
 		return invalidf("expected delegation.snapshot.query version 1")
 	}
-	if q.Domain == "" || !utf8.ValidString(q.Domain) {
-		return invalidf("domain must be nonempty UTF-8")
+	if !validIdentityText(q.Domain) {
+		return invalidf("domain must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
 	}
 	for _, node := range []string{q.ReceiverNode, q.StatusNode, q.Issuer} {
 		if !identity.ValidNodeID(node) {
 			return invalidf("invalid node ID")
 		}
 	}
-	if q.RuleID == "" || !utf8.ValidString(q.RuleID) {
-		return invalidf("rule_id must be nonempty UTF-8")
+	if !validIdentityText(q.RuleID) {
+		return invalidf("rule_id must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
 	}
 	if q.RosterSeq <= 0 || q.PolicySeq <= 0 {
 		return invalidf("roster_seq and policy_seq must be positive")
@@ -162,6 +163,20 @@ func SignSnapshotResponse(s *SnapshotResponse, priv ed25519.PrivateKey) ([]byte,
 	if s == nil || len(priv) != ed25519.PrivateKeySize {
 		return nil, invalidf("expected a snapshot and an Ed25519 private key")
 	}
+	// All arrays are mandatory in the document; a nil slice is normalized to
+	// an empty array so a signed snapshot always parses.
+	if s.ActiveCredentials == nil {
+		s.ActiveCredentials = []ActiveCredential{}
+	}
+	if s.RevokedIDs == nil {
+		s.RevokedIDs = []string{}
+	}
+	if s.RevokedKIDs == nil {
+		s.RevokedKIDs = []string{}
+	}
+	if s.DisabledAgents == nil {
+		s.DisabledAgents = []string{}
+	}
 	if err := s.validate(); err != nil {
 		return nil, err
 	}
@@ -175,7 +190,11 @@ func SignSnapshotResponse(s *SnapshotResponse, priv ed25519.PrivateKey) ([]byte,
 		return nil, invalidf("%v", err)
 	}
 	s.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, body))
-	return json.Marshal(s)
+	out, err := jcs.Marshal(s)
+	if err != nil {
+		return nil, invalidf("%v", err)
+	}
+	return out, nil
 }
 
 // ParseSnapshotResponse checks the snapshot strictly and requires a well-formed
@@ -244,6 +263,9 @@ func (s *SnapshotResponse) CheckBindings(q *SnapshotQuery) error {
 }
 
 func (s *SnapshotResponse) decode(raw []byte) (map[string]any, []byte, error) {
+	if err := checkSize(raw, MaxSnapshotBytes); err != nil {
+		return nil, nil, err
+	}
 	doc, err := strictObject(raw, snapshotRMembers)
 	if err != nil {
 		return nil, nil, err
@@ -312,8 +334,8 @@ func (s *SnapshotResponse) validate() error {
 	if s.V != Version || s.Type != SnapshotType {
 		return invalidf("expected delegation.snapshot version 1")
 	}
-	if s.Domain == "" || !utf8.ValidString(s.Domain) {
-		return invalidf("domain must be nonempty UTF-8")
+	if !validIdentityText(s.Domain) {
+		return invalidf("domain must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
 	}
 	for _, node := range []string{s.StatusNode, s.ReceiverNode, s.Issuer} {
 		if !identity.ValidNodeID(node) {
@@ -323,8 +345,8 @@ func (s *SnapshotResponse) validate() error {
 	if !keyIDRe.MatchString(s.StatusKID) {
 		return invalidf("invalid status_kid")
 	}
-	if s.RuleID == "" || !utf8.ValidString(s.RuleID) {
-		return invalidf("rule_id must be nonempty UTF-8")
+	if !validIdentityText(s.RuleID) {
+		return invalidf("rule_id must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
 	}
 	if !digestRe.MatchString(s.RequestDigest) {
 		return invalidf("request_digest must be a sha256 digest")

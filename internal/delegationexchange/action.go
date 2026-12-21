@@ -124,8 +124,8 @@ func (a *Action) validate() error {
 	if a.V != Version || a.Type != ActionType {
 		return invalidf("expected delegation.action version 1")
 	}
-	if a.Domain == "" || !utf8.ValidString(a.Domain) {
-		return invalidf("domain must be nonempty UTF-8")
+	if !validIdentityText(a.Domain) {
+		return invalidf("domain must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
 	}
 	if ids.ValidateUUIDv7(a.RequestID) != nil || a.RequestID != strings.ToLower(a.RequestID) {
 		return invalidf("request_id must be a lowercase UUIDv7")

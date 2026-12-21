@@ -3,10 +3,8 @@ package delegationexchange
 import (
 	"crypto/ed25519"
 	"encoding/base64"
-	"encoding/json"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
@@ -83,6 +81,9 @@ type IssueChallenge struct {
 // action through ParseAction (including the per-schema parameter members), and
 // the field rules.
 func ParseIssueQuery(raw []byte) (*IssueQuery, error) {
+	if err := checkSize(raw, MaxIssuanceBytes); err != nil {
+		return nil, err
+	}
 	doc, err := strictObject(raw, issueQMembers)
 	if err != nil {
 		return nil, err
@@ -129,14 +130,14 @@ func (q *IssueQuery) validate() error {
 	if q.V != Version || q.Type != IssueQueryType {
 		return invalidf("expected delegation.issue.query version 1")
 	}
-	if q.Domain == "" || !utf8.ValidString(q.Domain) {
-		return invalidf("domain must be nonempty UTF-8")
+	if !validIdentityText(q.Domain) {
+		return invalidf("domain must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
 	}
 	if !identity.ValidNodeID(q.Issuer) {
 		return invalidf("invalid issuer node ID")
 	}
-	if q.RuleID == "" || !utf8.ValidString(q.RuleID) {
-		return invalidf("rule_id must be nonempty UTF-8")
+	if !validIdentityText(q.RuleID) {
+		return invalidf("rule_id must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
 	}
 	if !keyIDRe.MatchString(q.CallerKID) {
 		return invalidf("invalid caller_kid")
@@ -182,7 +183,11 @@ func SignIssueChallenge(c *IssueChallenge, priv ed25519.PrivateKey) ([]byte, err
 		return nil, invalidf("%v", err)
 	}
 	c.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, body))
-	return json.Marshal(c)
+	out, err := jcs.Marshal(c)
+	if err != nil {
+		return nil, invalidf("%v", err)
+	}
+	return out, nil
 }
 
 // ParseIssueChallenge checks the challenge strictly and requires a well-formed
@@ -259,6 +264,9 @@ func (c *IssueChallenge) CheckQueryBindings(q *IssueQuery) error {
 }
 
 func (c *IssueChallenge) decode(raw []byte) (map[string]any, []byte, error) {
+	if err := checkSize(raw, MaxIssuanceBytes); err != nil {
+		return nil, nil, err
+	}
 	doc, err := strictObject(raw, issueCMembers)
 	if err != nil {
 		return nil, nil, err
@@ -283,8 +291,8 @@ func (c *IssueChallenge) validate() error {
 	if c.V != Version || c.Type != IssueChallengeType {
 		return invalidf("expected delegation.issue.challenge version 1")
 	}
-	if c.Domain == "" || !utf8.ValidString(c.Domain) {
-		return invalidf("domain must be nonempty UTF-8")
+	if !validIdentityText(c.Domain) {
+		return invalidf("domain must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
 	}
 	for _, node := range []string{c.Issuer, c.SubjectNode} {
 		if !identity.ValidNodeID(node) {
@@ -297,8 +305,8 @@ func (c *IssueChallenge) validate() error {
 	if !keyIDRe.MatchString(c.IssuerKID) || !keyIDRe.MatchString(c.CallerKID) {
 		return invalidf("invalid issuer_kid or caller_kid")
 	}
-	if c.RuleID == "" || !utf8.ValidString(c.RuleID) {
-		return invalidf("rule_id must be nonempty UTF-8")
+	if !validIdentityText(c.RuleID) {
+		return invalidf("rule_id must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
 	}
 	if !digestRe.MatchString(c.RequestDigest) || !digestRe.MatchString(c.ActionDigest) {
 		return invalidf("request_digest and action_digest must be sha256 digests")

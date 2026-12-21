@@ -3,9 +3,7 @@ package delegationexchange
 import (
 	"crypto/ed25519"
 	"encoding/base64"
-	"encoding/json"
 	"time"
-	"unicode/utf8"
 
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/jcs"
@@ -104,6 +102,9 @@ type Capability struct {
 // ParseCapabilityQuery checks the query document strictly without transport
 // authentication.
 func ParseCapabilityQuery(raw []byte) (*CapabilityQuery, error) {
+	if err := checkSize(raw, MaxQueryBytes); err != nil {
+		return nil, err
+	}
 	var q CapabilityQuery
 	if _, err := strictObject(raw, capQMembers); err != nil {
 		return nil, err
@@ -170,7 +171,11 @@ func SignCapability(c *Capability, priv ed25519.PrivateKey) ([]byte, error) {
 		return nil, invalidf("%v", err)
 	}
 	c.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, body))
-	return json.Marshal(c)
+	out, err := jcs.Marshal(c)
+	if err != nil {
+		return nil, invalidf("%v", err)
+	}
+	return out, nil
 }
 
 // ParseCapability checks the statement strictly and requires a well-formed
@@ -242,6 +247,9 @@ func (c *Capability) CheckBindings(q *CapabilityQuery) error {
 }
 
 func (c *Capability) decode(raw []byte) (map[string]any, []byte, error) {
+	if err := checkSize(raw, MaxResponseBytes); err != nil {
+		return nil, nil, err
+	}
 	doc, err := strictObject(raw, capRMembers)
 	if err != nil {
 		return nil, nil, err
@@ -330,8 +338,8 @@ func (c *Capability) validate() error {
 // capability documents share.
 func checkAction(domain, subjectAgent, representedAgent, operation, messageKind,
 	destinationAgent, challenge string) error {
-	if domain == "" || !utf8.ValidString(domain) {
-		return invalidf("domain must be nonempty UTF-8")
+	if !validIdentityText(domain) {
+		return invalidf("domain must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
 	}
 	for _, agent := range []string{subjectAgent, representedAgent, destinationAgent} {
 		if !identity.ValidAgentName(agent) {
