@@ -12,6 +12,12 @@ import (
 // The caller must already have verified the request signature and the issuer
 // authorization (rule, caller key, heads, revocation); Issue enforces only the
 // single-use state machine.
+//
+// If a crash leaves a consumption marker without an issuance record, Issue
+// returns ErrConsumed during the validity interval. Recover by calling
+// RecordIssuance directly with the verified request and the existing marker.
+// A concurrent identical retry can also receive ErrConsumed before the first
+// attempt commits. Call LookupIssuance to check whether it committed.
 func Issue(s *Store, req *delegationexchange.IssueRequest, now time.Time) (*IssuanceRecord, bool, error) {
 	if s == nil || req == nil {
 		return nil, false, ErrInvalid
@@ -24,11 +30,20 @@ func Issue(s *Store, req *delegationexchange.IssueRequest, now time.Time) (*Issu
 	if err != nil {
 		return nil, false, err
 	}
-	requestDigest, err := req.Digest()
+	if err := ch.CheckQueryBindings(q); err != nil {
+		return nil, false, err
+	}
+	bound, err := s.readChallenge(ch.Challenge)
 	if err != nil {
 		return nil, false, err
 	}
-	actionDigest, err := q.Action.Digest()
+	if bound == nil {
+		return nil, false, ErrUnknown
+	}
+	if *bound != challengeRecord(ch) {
+		return nil, false, ErrMismatch
+	}
+	requestDigest, err := req.Digest()
 	if err != nil {
 		return nil, false, err
 	}
@@ -38,19 +53,27 @@ func Issue(s *Store, req *delegationexchange.IssueRequest, now time.Time) (*Issu
 		return nil, false, err
 	}
 	if existing != nil {
-		if existing.RequestDigest != requestDigest {
-			return nil, false, ErrConflict
-		}
-		return existing, false, nil
+		return classifyExisting(existing, requestDigest)
 	}
 	if err := s.ConsumeChallenge(ch.Challenge, requestID, now); err != nil {
 		if errors.Is(err, ErrConsumed) {
 			// A concurrent retry may have committed since the first lookup.
-			if rec, lookupErr := s.LookupIssuance(requestID); lookupErr == nil && rec != nil && rec.RequestDigest == requestDigest {
-				return rec, false, nil
+			rec, lookupErr := s.LookupIssuance(requestID)
+			if lookupErr != nil {
+				return nil, false, lookupErr
+			}
+			if rec != nil {
+				return classifyExisting(rec, requestDigest)
 			}
 		}
 		return nil, false, err
 	}
-	return s.RecordIssuance(requestID, requestDigest, ch.Challenge, actionDigest, now)
+	return s.RecordIssuance(requestID, requestDigest, ch.Challenge, ch.ActionDigest, now)
+}
+
+func classifyExisting(rec *IssuanceRecord, requestDigest string) (*IssuanceRecord, bool, error) {
+	if rec != nil && rec.RequestDigest != requestDigest {
+		return nil, false, ErrConflict
+	}
+	return rec, false, nil
 }

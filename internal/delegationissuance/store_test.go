@@ -125,6 +125,11 @@ func TestIssuanceHistory(t *testing.T) {
 	if rec, ok, err := s.RecordIssuance(rid, signedDigest, ch.Challenge, ch.ActionDigest, now); err != nil || !ok || rec == nil {
 		t.Fatalf("record issuance: %v %v %v", rec, ok, err)
 	}
+	for _, bad := range []string{"", signedDigest[1:], signedDigest + "0", strings.ToUpper(signedDigest), "sha256:" + strings.Repeat("A", 64)} {
+		if _, _, err := s.RecordIssuance(rid, bad, ch.Challenge, ch.ActionDigest, now); !errors.Is(err, ErrInvalid) || errors.Is(err, ErrConflict) {
+			t.Fatalf("bad request digest %q: %v", bad, err)
+		}
+	}
 	// Same request id and digest: idempotent, created false.
 	rec, created, err := s.RecordIssuance(rid, signedDigest, ch.Challenge, ch.ActionDigest, now)
 	if err != nil || created || rec == nil || rec.RequestID != rid {
@@ -170,27 +175,37 @@ func TestStoreRefusesNonRegularFiles(t *testing.T) {
 	if err := s.RecordChallenge(ch); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ConsumeChallenge(ch.Challenge, rid, at(t, "2026-12-20T10:00:05.000Z")); !errors.Is(err, ErrInvalid) {
+	if err := s.ConsumeChallenge(ch.Challenge, rid, at(t, "2026-12-20T10:00:05.000Z")); !errors.Is(err, ErrInvalid) || errors.Is(err, ErrConsumed) {
 		t.Fatalf("non-regular consumed path: %v", err)
 	}
 }
 
 func TestRecordChallengeValidation(t *testing.T) {
 	for name, mutate := range map[string]func(*delegationexchange.IssueChallenge){
-		"IssuedAt":       func(c *delegationexchange.IssueChallenge) { c.IssuedAt = "bad" },
-		"NotAfter":       func(c *delegationexchange.IssueChallenge) { c.NotAfter = "bad" },
-		"RequestDigest":  func(c *delegationexchange.IssueChallenge) { c.RequestDigest = "bad" },
-		"ActionDigest":   func(c *delegationexchange.IssueChallenge) { c.ActionDigest = "bad" },
-		"ClientNonce":    func(c *delegationexchange.IssueChallenge) { c.ClientNonce = strings.Repeat("F", 64) },
-		"Domain":         func(c *delegationexchange.IssueChallenge) { c.Domain = strings.Repeat("x", 129) },
-		"Issuer":         func(c *delegationexchange.IssueChallenge) { c.Issuer = "bad/node" },
-		"SubjectNode":    func(c *delegationexchange.IssueChallenge) { c.SubjectNode = "bad/node" },
-		"SubjectAgent":   func(c *delegationexchange.IssueChallenge) { c.SubjectAgent = "bad/agent" },
-		"IssuerKID":      func(c *delegationexchange.IssueChallenge) { c.IssuerKID = "bad" },
-		"CallerKID":      func(c *delegationexchange.IssueChallenge) { c.CallerKID = "bad" },
-		"empty domain":   func(c *delegationexchange.IssueChallenge) { c.Domain = "" },
-		"empty interval": func(c *delegationexchange.IssueChallenge) { c.NotAfter = c.IssuedAt },
-		"too long":       func(c *delegationexchange.IssueChallenge) { c.NotAfter = "2026-12-20T10:00:30.001Z" },
+		"empty rule":      func(c *delegationexchange.IssueChallenge) { c.RuleID = "" },
+		"long rule":       func(c *delegationexchange.IssueChallenge) { c.RuleID = strings.Repeat("x", 129) },
+		"invalid rule":    func(c *delegationexchange.IssueChallenge) { c.RuleID = "\xff" },
+		"invalid domain":  func(c *delegationexchange.IssueChallenge) { c.Domain = "\xff" },
+		"roster sequence": func(c *delegationexchange.IssueChallenge) { c.RosterSeq = 0 },
+		"policy sequence": func(c *delegationexchange.IssueChallenge) { c.PolicySeq = -1 },
+		"roster digest":   func(c *delegationexchange.IssueChallenge) { c.RosterDigest = "bad" },
+		"policy digest":   func(c *delegationexchange.IssueChallenge) { c.PolicyDigest = "bad" },
+		"offset":          func(c *delegationexchange.IssueChallenge) { c.IssuedAt = "2026-12-20T10:00:00.000+00:00" },
+		"comma":           func(c *delegationexchange.IssueChallenge) { c.NotAfter = "2026-12-20T10:00:30,000Z" },
+		"IssuedAt":        func(c *delegationexchange.IssueChallenge) { c.IssuedAt = "bad" },
+		"NotAfter":        func(c *delegationexchange.IssueChallenge) { c.NotAfter = "bad" },
+		"RequestDigest":   func(c *delegationexchange.IssueChallenge) { c.RequestDigest = "bad" },
+		"ActionDigest":    func(c *delegationexchange.IssueChallenge) { c.ActionDigest = "bad" },
+		"ClientNonce":     func(c *delegationexchange.IssueChallenge) { c.ClientNonce = strings.Repeat("F", 64) },
+		"Domain":          func(c *delegationexchange.IssueChallenge) { c.Domain = strings.Repeat("x", 129) },
+		"Issuer":          func(c *delegationexchange.IssueChallenge) { c.Issuer = "bad/node" },
+		"SubjectNode":     func(c *delegationexchange.IssueChallenge) { c.SubjectNode = "bad/node" },
+		"SubjectAgent":    func(c *delegationexchange.IssueChallenge) { c.SubjectAgent = "bad/agent" },
+		"IssuerKID":       func(c *delegationexchange.IssueChallenge) { c.IssuerKID = "bad" },
+		"CallerKID":       func(c *delegationexchange.IssueChallenge) { c.CallerKID = "bad" },
+		"empty domain":    func(c *delegationexchange.IssueChallenge) { c.Domain = "" },
+		"empty interval":  func(c *delegationexchange.IssueChallenge) { c.NotAfter = c.IssuedAt },
+		"too long":        func(c *delegationexchange.IssueChallenge) { c.NotAfter = "2026-12-20T10:00:30.001Z" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, err := OpenStore(t.TempDir())
@@ -203,5 +218,41 @@ func TestRecordChallengeValidation(t *testing.T) {
 				t.Fatalf("expected invalid challenge, got %v", err)
 			}
 		})
+	}
+}
+
+func TestConsumeNoncanonicalTimestamp(t *testing.T) {
+	for _, field := range []string{"issued_at", "not_after"} {
+		t.Run(field, func(t *testing.T) {
+			s, ch, _ := issueFixture(t)
+			path := s.challengePath(ch.Challenge)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stamp, bad := ch.IssuedAt, "2026-12-20T10:00:00,000Z"
+			if field == "not_after" {
+				stamp, bad = ch.NotAfter, "2026-12-20T10:00:30.000+00:00"
+			}
+			if err := os.WriteFile(path, []byte(strings.Replace(string(raw), stamp, bad, 1)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ConsumeChallenge(ch.Challenge, ch.RequestID, at(t, ch.IssuedAt)); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("consume: %v", err)
+			}
+		})
+	}
+}
+
+func TestExistingMarkerErrorDirectory(t *testing.T) {
+	s, ch, _ := issueFixture(t)
+	path := s.consumedPath(ch.Challenge)
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the post-create check directly because ConsumeChallenge
+	// rejects a preexisting directory before attempting exclusive creation.
+	if err := existingMarkerError(path); !errors.Is(err, ErrInvalid) || errors.Is(err, ErrConsumed) {
+		t.Fatalf("directory after exclusive create: %v", err)
 	}
 }

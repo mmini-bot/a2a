@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -83,7 +84,7 @@ func TestIssue(t *testing.T) {
 	}
 }
 
-func TestIssueAlreadyConsumed(t *testing.T) {
+func TestIssueCrashRecovery(t *testing.T) {
 	s, ch, req := issueFixture(t)
 	now := at(t, ch.IssuedAt)
 	if err := s.ConsumeChallenge(ch.Challenge, ch.RequestID, now); err != nil {
@@ -91,5 +92,120 @@ func TestIssueAlreadyConsumed(t *testing.T) {
 	}
 	if _, _, err := Issue(s, req, now); !errors.Is(err, ErrConsumed) {
 		t.Fatalf("consumed: %v", err)
+	}
+
+	digest, err := req.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered, created, err := s.RecordIssuance(ch.RequestID, digest, ch.Challenge, ch.ActionDigest, now)
+	if err != nil || !created || recovered == nil {
+		t.Fatalf("recover: %v %v %v", recovered, created, err)
+	}
+	retry, created, err := Issue(s, req, now)
+	if err != nil || created || retry == nil || *retry != *recovered {
+		t.Fatalf("retry: %v %v %v", retry, created, err)
+	}
+}
+
+func TestIssueConcurrentRetry(t *testing.T) {
+	s, ch, req := issueFixture(t)
+	now := at(t, ch.IssuedAt)
+	digest, err := req.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pause the first attempt between consumption and commit.
+	if err := s.ConsumeChallenge(ch.Challenge, ch.RequestID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Issue(s, req, now); !errors.Is(err, ErrConsumed) {
+		t.Fatalf("retry: %v", err)
+	}
+	if rec, err := s.LookupIssuance(ch.RequestID); err != nil || rec != nil {
+		t.Fatalf("before commit: %v %v", rec, err)
+	}
+	if _, created, err := s.RecordIssuance(ch.RequestID, digest, ch.Challenge, ch.ActionDigest, now); err != nil || !created {
+		t.Fatalf("commit: %v %v", created, err)
+	}
+	if rec, err := s.LookupIssuance(ch.RequestID); err != nil || rec == nil || rec.RequestDigest != digest {
+		t.Fatalf("after commit: %v %v", rec, err)
+	}
+}
+
+func TestIssueStoredBindings(t *testing.T) {
+	for _, field := range strings.Fields("issuer rule_id caller_kid subject_node subject_agent request_id request_digest action_digest client_nonce issued_at not_after domain issuer_kid roster_seq roster_digest policy_seq policy_digest") {
+		t.Run(field, func(t *testing.T) {
+			s, ch, req := issueFixture(t)
+			path := s.challengePath(ch.Challenge)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := fields[field]; !ok {
+				t.Fatalf("missing %s", field)
+			}
+			delete(fields, field)
+			raw, err = json.Marshal(fields)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := Issue(s, req, at(t, ch.IssuedAt)); !errors.Is(err, ErrMismatch) {
+				t.Fatalf("missing binding: %v", err)
+			}
+		})
+	}
+}
+
+func TestIssueUnknown(t *testing.T) {
+	s, ch, req := issueFixture(t)
+	if err := os.Remove(s.challengePath(ch.Challenge)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Issue(s, req, at(t, ch.IssuedAt)); !errors.Is(err, ErrUnknown) {
+		t.Fatalf("unknown challenge: %v", err)
+	}
+}
+
+// Both the explicit CheckQueryBindings call and req.Digest validate the
+// bindings, so this test cannot distinguish which check rejected the query.
+func TestIssueQueryMismatch(t *testing.T) {
+	s, ch, req := issueFixture(t)
+	req.Query = []byte(strings.Replace(string(req.Query), ch.ClientNonce, strings.Repeat("ab", 32), 1))
+	now := at(t, ch.IssuedAt)
+	if _, _, err := Issue(s, req, now); err == nil {
+		t.Fatal("accepted different query")
+	}
+	if err := s.ConsumeChallenge(ch.Challenge, ch.RequestID, now); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClassifyExisting(t *testing.T) {
+	rec := &IssuanceRecord{RequestDigest: "signed"}
+	for _, tc := range []struct {
+		name     string
+		existing *IssuanceRecord
+		digest   string
+		want     *IssuanceRecord
+		wantErr  error
+	}{
+		{"matching", rec, "signed", rec, nil},
+		{"conflicting", rec, "different", nil, ErrConflict},
+		{"nil", nil, "signed", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, created, err := classifyExisting(tc.existing, tc.digest)
+			if got != tc.want || created || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got (%v, %t, %v), want (%v, false, %v)", got, created, err, tc.want, tc.wantErr)
+			}
+		})
 	}
 }
