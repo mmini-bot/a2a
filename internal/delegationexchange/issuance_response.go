@@ -4,7 +4,6 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
-	"unicode/utf8"
 
 	"github.com/mmini-bot/a2a/internal/credential"
 	"github.com/mmini-bot/a2a/internal/identity"
@@ -37,8 +36,8 @@ func (r *IssueResponse) validate() error {
 	if r.V != Version || r.Type != IssueResponseType {
 		return invalidf("expected delegation.issue.response version 1")
 	}
-	if r.Domain == "" || !utf8.ValidString(r.Domain) {
-		return invalidf("domain must be nonempty UTF-8")
+	if !validIdentityText(r.Domain) {
+		return invalidf("domain must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
 	}
 	if !identity.ValidNodeID(r.Issuer) {
 		return invalidf("invalid issuer node ID")
@@ -84,7 +83,11 @@ func SignIssueResponse(r *IssueResponse, priv ed25519.PrivateKey) ([]byte, error
 		return nil, invalidf("%v", err)
 	}
 	r.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, body))
-	return json.Marshal(r)
+	out, err := jcs.Marshal(r)
+	if err != nil {
+		return nil, invalidf("%v", err)
+	}
+	return out, nil
 }
 
 // ParseIssueResponse checks the response and the embedded credential strictly
@@ -148,6 +151,9 @@ func (r *IssueResponse) CheckBindings(req *IssueRequest) error {
 }
 
 func (r *IssueResponse) decode(raw []byte) (map[string]any, []byte, error) {
+	if err := checkSize(raw, MaxIssuanceBytes); err != nil {
+		return nil, nil, err
+	}
 	doc, err := strictObject(raw, issueRespMembers)
 	if err != nil {
 		return nil, nil, err

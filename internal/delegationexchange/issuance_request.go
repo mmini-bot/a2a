@@ -4,7 +4,6 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
-	"unicode/utf8"
 
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/jcs"
@@ -37,14 +36,14 @@ func (r *IssueRequest) validate() error {
 	if r.V != Version || r.Type != IssueRequestType {
 		return invalidf("expected delegation.issue.request version 1")
 	}
-	if r.Domain == "" || !utf8.ValidString(r.Domain) {
-		return invalidf("domain must be nonempty UTF-8")
+	if !validIdentityText(r.Domain) {
+		return invalidf("domain must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
 	}
 	if !identity.ValidNodeID(r.Issuer) {
 		return invalidf("invalid issuer node ID")
 	}
-	if r.RuleID == "" || !utf8.ValidString(r.RuleID) {
-		return invalidf("rule_id must be nonempty UTF-8")
+	if !validIdentityText(r.RuleID) {
+		return invalidf("rule_id must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
 	}
 	if !keyIDRe.MatchString(r.CallerKID) {
 		return invalidf("invalid caller_kid")
@@ -85,7 +84,11 @@ func SignIssueRequest(r *IssueRequest, priv ed25519.PrivateKey) ([]byte, error) 
 		return nil, invalidf("%v", err)
 	}
 	r.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, body))
-	return json.Marshal(r)
+	out, err := jcs.Marshal(r)
+	if err != nil {
+		return nil, invalidf("%v", err)
+	}
+	return out, nil
 }
 
 // ParseIssueRequest checks the request, its embedded query and challenge, and
@@ -142,6 +145,9 @@ func (r *IssueRequest) Digest() (string, error) {
 }
 
 func (r *IssueRequest) decode(raw []byte) (map[string]any, []byte, error) {
+	if err := checkSize(raw, MaxIssuanceBytes); err != nil {
+		return nil, nil, err
+	}
 	doc, err := strictObject(raw, issueReqMembers)
 	if err != nil {
 		return nil, nil, err
