@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/fsutil"
@@ -42,6 +43,12 @@ var (
 
 // ChallengeRecord is what the issuer bound when it signed a challenge.
 type ChallengeRecord struct {
+	Domain        string `json:"domain"`
+	IssuerKID     string `json:"issuer_kid"`
+	RosterSeq     int64  `json:"roster_seq"`
+	RosterDigest  string `json:"roster_digest"`
+	PolicySeq     int64  `json:"policy_seq"`
+	PolicyDigest  string `json:"policy_digest"`
 	Challenge     string `json:"challenge"`
 	Issuer        string `json:"issuer"`
 	RuleID        string `json:"rule_id"`
@@ -89,33 +96,26 @@ func OpenStore(dir string) (*Store, error) {
 	return &Store{dir: dir}, nil
 }
 
-// RecordChallenge stores the fields the issuer bound into a signed challenge.
-// A challenge already recorded is refused.
-func (s *Store) RecordChallenge(ch *delegationexchange.IssueChallenge) error {
-	if ch == nil {
-		return fmt.Errorf("%w: nil challenge", ErrInvalid)
+func validIdentityText(s string) bool {
+	return len(s) > 0 && len(s) <= 128 && utf8.ValidString(s)
+}
+
+func parseTimestamp(s string) (time.Time, error) {
+	t, err := ids.Parse(s)
+	if err != nil || ids.Format(t) != s {
+		return time.Time{}, ErrInvalid
 	}
-	if !challengeRe.MatchString(ch.Challenge) || !requestIDRe.MatchString(ch.RequestID) {
-		return fmt.Errorf("%w: challenge or request id format", ErrInvalid)
-	}
-	issued, err := ids.Parse(ch.IssuedAt)
-	if err != nil {
-		return fmt.Errorf("%w: invalid issued_at", ErrInvalid)
-	}
-	deadline, err := ids.Parse(ch.NotAfter)
-	if err != nil || !issued.Before(deadline) || deadline.Sub(issued) > delegationexchange.MaxChallengeLifetime {
-		return fmt.Errorf("%w: invalid challenge deadline", ErrInvalid)
-	}
-	if !digestRe.MatchString(ch.RequestDigest) || !digestRe.MatchString(ch.ActionDigest) || !challengeRe.MatchString(ch.ClientNonce) {
-		return fmt.Errorf("%w: invalid digest or nonce", ErrInvalid)
-	}
-	if len(ch.Domain) == 0 || len(ch.Domain) > 128 || !identity.ValidNodeID(ch.Issuer) || !identity.ValidNodeID(ch.SubjectNode) || !identity.ValidAgentName(ch.SubjectAgent) {
-		return fmt.Errorf("%w: invalid domain, issuer or subject", ErrInvalid)
-	}
-	if !keyIDRe.MatchString(ch.IssuerKID) || !keyIDRe.MatchString(ch.CallerKID) {
-		return fmt.Errorf("%w: invalid key id", ErrInvalid)
-	}
-	rec := ChallengeRecord{
+	return t, nil
+}
+
+func challengeRecord(ch *delegationexchange.IssueChallenge) ChallengeRecord {
+	return ChallengeRecord{
+		Domain:        ch.Domain,
+		IssuerKID:     ch.IssuerKID,
+		RosterSeq:     ch.RosterSeq,
+		RosterDigest:  ch.RosterDigest,
+		PolicySeq:     ch.PolicySeq,
+		PolicyDigest:  ch.PolicyDigest,
 		Challenge:     ch.Challenge,
 		Issuer:        ch.Issuer,
 		RuleID:        ch.RuleID,
@@ -129,10 +129,44 @@ func (s *Store) RecordChallenge(ch *delegationexchange.IssueChallenge) error {
 		IssuedAt:      ch.IssuedAt,
 		NotAfter:      ch.NotAfter,
 	}
+}
+
+// RecordChallenge stores the fields the issuer bound into a signed challenge.
+// A challenge already recorded is refused.
+func (s *Store) RecordChallenge(ch *delegationexchange.IssueChallenge) error {
+	if ch == nil {
+		return fmt.Errorf("%w: nil challenge", ErrInvalid)
+	}
+	if !challengeRe.MatchString(ch.Challenge) || !requestIDRe.MatchString(ch.RequestID) {
+		return fmt.Errorf("%w: challenge or request id format", ErrInvalid)
+	}
+	issued, err := parseTimestamp(ch.IssuedAt)
+	if err != nil {
+		return fmt.Errorf("%w: invalid issued_at", ErrInvalid)
+	}
+	deadline, err := parseTimestamp(ch.NotAfter)
+	if err != nil || !issued.Before(deadline) || deadline.Sub(issued) > delegationexchange.MaxChallengeLifetime {
+		return fmt.Errorf("%w: invalid challenge deadline", ErrInvalid)
+	}
+	if !digestRe.MatchString(ch.RequestDigest) || !digestRe.MatchString(ch.ActionDigest) || !challengeRe.MatchString(ch.ClientNonce) {
+		return fmt.Errorf("%w: invalid digest or nonce", ErrInvalid)
+	}
+	if !validIdentityText(ch.Domain) || !validIdentityText(ch.RuleID) || !identity.ValidNodeID(ch.Issuer) || !identity.ValidNodeID(ch.SubjectNode) || !identity.ValidAgentName(ch.SubjectAgent) {
+		return fmt.Errorf("%w: invalid domain, rule, issuer or subject", ErrInvalid)
+	}
+	if !keyIDRe.MatchString(ch.IssuerKID) || !keyIDRe.MatchString(ch.CallerKID) {
+		return fmt.Errorf("%w: invalid key id", ErrInvalid)
+	}
+	if ch.RosterSeq <= 0 || ch.PolicySeq <= 0 || !digestRe.MatchString(ch.RosterDigest) || !digestRe.MatchString(ch.PolicyDigest) {
+		return fmt.Errorf("%w: invalid roster or policy binding", ErrInvalid)
+	}
+	rec := challengeRecord(ch)
 	body, err := json.Marshal(rec)
 	if err != nil {
 		return err
 	}
+	// Like other stores, ignore the durability result. Without directory sync,
+	// only the journal-level guarantee holds.
 	if _, err := fsutil.CreateFileExclusive(s.challengePath(ch.Challenge), body, 0o600); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return ErrDuplicate
@@ -154,14 +188,14 @@ func (s *Store) ConsumeChallenge(challenge, requestID string, now time.Time) err
 	if requestID != rec.RequestID {
 		return ErrMismatch
 	}
-	issued, err := ids.Parse(rec.IssuedAt)
+	issued, err := parseTimestamp(rec.IssuedAt)
 	if err != nil {
 		return fmt.Errorf("%w: stored challenge has a bad issued_at", ErrInvalid)
 	}
 	if now.Before(issued) {
 		return ErrNotYetValid
 	}
-	notAfter, err := ids.Parse(rec.NotAfter)
+	notAfter, err := parseTimestamp(rec.NotAfter)
 	if err != nil {
 		return fmt.Errorf("%w: stored challenge has a bad deadline", ErrInvalid)
 	}
@@ -177,7 +211,15 @@ func (s *Store) ConsumeChallenge(challenge, requestID string, now time.Time) err
 	if err != nil {
 		return err
 	}
-	if _, err := fsutil.CreateFileExclusive(s.consumedPath(challenge), body, 0o600); err != nil {
+	path := s.consumedPath(challenge)
+	if fi, err := os.Lstat(path); err == nil {
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s is not a regular file", ErrInvalid, path)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if _, err := fsutil.CreateFileExclusive(path, body, 0o600); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return ErrConsumed
 		}
@@ -191,6 +233,9 @@ func (s *Store) ConsumeChallenge(challenge, requestID string, now time.Time) err
 func (s *Store) RecordIssuance(requestID, requestDigest, challenge, actionDigest string, now time.Time) (record *IssuanceRecord, created bool, err error) {
 	if !requestIDRe.MatchString(requestID) || !challengeRe.MatchString(challenge) {
 		return nil, false, fmt.Errorf("%w: request id or challenge format", ErrInvalid)
+	}
+	if !digestRe.MatchString(requestDigest) {
+		return nil, false, fmt.Errorf("%w: request digest format", ErrInvalid)
 	}
 	// The logical request id is the identity: an identical retry returns the
 	// committed record, a different digest is a conflict.
@@ -230,6 +275,8 @@ func (s *Store) RecordIssuance(requestID, requestDigest, challenge, actionDigest
 	if err != nil {
 		return nil, false, err
 	}
+	// Like other stores, ignore the durability result. Without directory sync,
+	// only the journal-level guarantee holds.
 	if _, err := fsutil.CreateFileExclusive(s.issuancePath(requestID), body, 0o600); err != nil {
 		if !errors.Is(err, os.ErrExist) {
 			return nil, false, err
