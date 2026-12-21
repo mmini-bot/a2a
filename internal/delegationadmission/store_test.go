@@ -14,15 +14,16 @@ import (
 )
 
 func sampleRecord() Record {
+	requestID := ids.UUIDv7()
 	d := "sha256:" + strings.Repeat("ab", 32)
 	return Record{
 		Domain: "example.test", OriginNode: "node-a", ReceiverNode: "node-b", SubjectNode: "node-c",
-		Agent: "agent-a", Destination: "agent-b", RequestID: ids.UUIDv7(),
+		Agent: "agent-a", Destination: "agent-b", RequestID: requestID,
 		CredentialID: ids.UUIDv7(), CredentialIssuer: "hub", CredentialDigest: d,
-		CredentialNotAfter: "2026-12-20T10:01:00Z", ProofID: ids.UUIDv7(), CallerKey: d[:39],
-		MsgID: ids.UUIDv7(), From: "node-a", IdempotencyKey: ids.UUIDv7(),
+		CredentialNotAfter: "2026-12-20T10:01:00.000Z", ProofID: ids.UUIDv7(), CallerKey: d[:39],
+		MsgID: ids.UUIDv7(), From: "node-a", IdempotencyKey: requestID,
 		ActionDigest: d, EnvelopeDigest: d, Heads: Heads{7, d, 3, d},
-		Receipt: json.RawMessage(`{"signed":true}`), AdmittedAt: "2026-12-20T10:00:00Z",
+		Receipt: json.RawMessage(`{"signed":true}`), AdmittedAt: "2026-12-20T10:00:00.000Z",
 	}
 }
 
@@ -114,13 +115,14 @@ func TestConflicts(t *testing.T) {
 		}, ErrRequestConflict},
 		{"credential", func(r *Record) { r.CredentialID = old.CredentialID }, ErrReplay},
 		{"proof", func(r *Record) { r.ProofID = old.ProofID }, ErrReplay},
-		{"subject", func(r *Record) { r.OriginNode = "node-d"; r.RequestID = old.RequestID }, ErrRequestConflict},
+		{"subject", func(r *Record) { r.OriginNode = "node-d"; r.From = "node-d"; r.RequestID = old.RequestID }, ErrRequestConflict},
 		{"message", func(r *Record) { r.MsgID = old.MsgID }, ErrRequestConflict},
-		{"idempotency", func(r *Record) { r.IdempotencyKey = old.IdempotencyKey }, ErrRequestConflict},
+		{"idempotency", func(r *Record) { r.Domain = "other.test"; r.RequestID = old.RequestID }, ErrRequestConflict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := sampleRecord()
 			tc.change(&r)
+			r.IdempotencyKey = r.RequestID
 			if got, created, err := s.Admit(r, time.Time{}); got != nil || created || !errors.Is(err, tc.want) {
 				t.Fatalf("%v %v %v", got, created, err)
 			}
@@ -135,6 +137,15 @@ func TestConflicts(t *testing.T) {
 func TestValidation(t *testing.T) {
 	s := openTestStore(t, t.TempDir())
 	for name, change := range map[string]func(*Record){
+		"domain space":      func(r *Record) { r.Domain = "example test" },
+		"offset":            func(r *Record) { r.CredentialNotAfter = "2026-12-20T10:01:00.000+00:00" },
+		"comma":             func(r *Record) { r.AdmittedAt = "2026-12-20T10:00:00,000Z" },
+		"same IDs":          func(r *Record) { r.MsgID = r.RequestID },
+		"key mismatch":      func(r *Record) { r.IdempotencyKey = r.MsgID },
+		"credential token":  func(r *Record) { r.CredentialID = "cred" },
+		"proof token":       func(r *Record) { r.ProofID = "proof" },
+		"credential case":   func(r *Record) { r.CredentialID = "AAAAAAAA-aaaa-7aaa-8aaa-aaaaaaaaaaaa" },
+		"proof case":        func(r *Record) { r.ProofID = "AAAAAAAA-aaaa-7aaa-8aaa-aaaaaaaaaaaa" },
 		"domain":            func(r *Record) { r.Domain = "" },
 		"utf8":              func(r *Record) { r.Domain = "\xff" },
 		"length":            func(r *Record) { r.Domain = strings.Repeat("a", 129) },
@@ -143,7 +154,7 @@ func TestValidation(t *testing.T) {
 		"receiver":          func(r *Record) { r.ReceiverNode = "" },
 		"subject":           func(r *Record) { r.SubjectNode = "" },
 		"agent":             func(r *Record) { r.Agent = "" },
-		"request":           func(r *Record) { r.RequestID = "bad" },
+		"request":           func(r *Record) { r.RequestID, r.IdempotencyKey = "bad", "bad" },
 		"message":           func(r *Record) { r.MsgID = "bad" },
 		"idempotency":       func(r *Record) { r.IdempotencyKey = "bad" },
 		"credential digest": func(r *Record) { r.CredentialDigest = r.CallerKey },
@@ -220,6 +231,20 @@ func TestReopen(t *testing.T) {
 	}
 }
 
+func TestAppendRollbackFailure(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "journal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s := &Store{file: f}
+	if err := s.appendRecord(sampleRecord()); !errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), "needs reopen") {
+		t.Fatalf("failed rollback: %v", err)
+	}
+}
+
 func TestCorrupt(t *testing.T) {
 	a, b := sampleRecord(), sampleRecord()
 	a.Seq, b.Seq = 1, 2
@@ -234,6 +259,7 @@ func TestCorrupt(t *testing.T) {
 	dup.ProofID = a.ProofID
 	gap.Seq = 3
 	for name, body := range map[string]string{
+		"tail":      line(a) + "{}",
 		"middle":    line(a) + "bad\n" + line(b),
 		"duplicate": line(a) + line(dup),
 		"gap":       line(a) + line(gap),

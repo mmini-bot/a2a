@@ -72,27 +72,31 @@ func validToken(v string) bool {
 	}) < 0
 }
 
+func validUUIDv7(s string) bool {
+	return ids.ValidateUUIDv7(s) == nil && strings.ToLower(s) == s
+}
+
 func (r Record) validate() error {
 	switch {
-	case r.Domain == "" || len(r.Domain) > 128 || !utf8.ValidString(r.Domain):
+	case !validToken(r.Domain):
 		return fmt.Errorf("%w: domain", ErrInvalid)
 	case !identity.ValidNodeID(r.OriginNode) || !identity.ValidNodeID(r.ReceiverNode) ||
 		!identity.ValidNodeID(r.SubjectNode) || !identity.ValidNodeID(r.From) || !identity.ValidAgentName(r.Agent):
 		return fmt.Errorf("%w: node or agent", ErrInvalid)
-	case ids.ValidateUUIDv7(r.RequestID) != nil || ids.ValidateUUIDv7(r.MsgID) != nil || ids.ValidateUUIDv7(r.IdempotencyKey) != nil:
+	case !validUUIDv7(r.RequestID) || !validUUIDv7(r.MsgID) || r.RequestID == r.MsgID || r.IdempotencyKey != r.RequestID:
 		return fmt.Errorf("%w: request or transport id", ErrInvalid)
 	case !digestRe.MatchString(r.CredentialDigest) || !digestRe.MatchString(r.ActionDigest) ||
 		!digestRe.MatchString(r.EnvelopeDigest) || !digestRe.MatchString(r.Heads.RosterDigest) ||
 		!digestRe.MatchString(r.Heads.PolicyDigest) || !keyIDRe.MatchString(r.CallerKey):
 		return fmt.Errorf("%w: digest or caller key", ErrInvalid)
-	case !validToken(r.CredentialID) || !validToken(r.ProofID) ||
+	case !validUUIDv7(r.CredentialID) || !validUUIDv7(r.ProofID) ||
 		!validToken(r.Destination) || !validToken(r.CredentialIssuer):
 		return fmt.Errorf("%w: credential, proof, destination or issuer", ErrInvalid)
 	}
-	if _, err := ids.Parse(r.CredentialNotAfter); err != nil {
+	if t, err := ids.Parse(r.CredentialNotAfter); err != nil || ids.Format(t) != r.CredentialNotAfter {
 		return fmt.Errorf("%w: credential_not_after", ErrInvalid)
 	}
-	if _, err := ids.Parse(r.AdmittedAt); err != nil {
+	if t, err := ids.Parse(r.AdmittedAt); err != nil || ids.Format(t) != r.AdmittedAt {
 		return fmt.Errorf("%w: admitted_at", ErrInvalid)
 	}
 	if len(r.Receipt) > 64<<10 || !json.Valid(r.Receipt) || bytes.TrimSpace(r.Receipt)[0] != '{' {
@@ -199,6 +203,8 @@ func (s *Store) replay() error {
 			return err
 		}
 		s.size += int64(len(line))
+		// A trailing fragment that is valid JSON but an invalid record
+		// fails closed with ErrCorrupt below.
 		if err == io.EOF && !json.Valid(line) {
 			return nil
 		}
@@ -316,7 +322,10 @@ func (s *Store) appendRecord(r Record) error {
 		err = s.file.Sync()
 	}
 	if err != nil {
-		return errors.Join(err, s.file.Truncate(s.end))
+		if rollbackErr := s.file.Truncate(s.end); rollbackErr != nil {
+			return fmt.Errorf("admission journal needs reopen: %w", errors.Join(err, rollbackErr))
+		}
+		return err
 	}
 	s.end += int64(buf.Len())
 	s.size = s.end

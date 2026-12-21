@@ -182,6 +182,9 @@ func (a *Action) validateParameters() error {
 		if p.CorrelationID == nil || !utf8.ValidString(*p.CorrelationID) {
 			return invalidf("parameters.correlation_id must be a UTF-8 string")
 		}
+		if len(*p.CorrelationID) > MaxIdentityBytes {
+			return invalidf("parameters.correlation_id exceeds %d bytes", MaxIdentityBytes)
+		}
 	default:
 		if p.InReplyTo != "" || p.CorrelationID != nil {
 			return invalidf("text and task parameters carry no reply members")

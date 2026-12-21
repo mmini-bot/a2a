@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func signedPolicy(t *testing.T, f fixture, mutate func(p *Policy)) []byte {
@@ -94,6 +95,40 @@ func TestStoreInstallChain(t *testing.T) {
 	seqs, err := s.History()
 	if err != nil || len(seqs) != 3 || seqs[0] != 1 || seqs[2] != 3 {
 		t.Fatalf("history: %v %v", seqs, err)
+	}
+}
+
+func TestOpenStoreValidatesHistory(t *testing.T) {
+	f := newFixture(t)
+	dir := t.TempDir()
+	s, err := OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range chain(t, f, 3) {
+		if _, err := s.Install(raw, f.policyPub); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := OpenStore(dir); err != nil {
+		t.Fatal(err)
+	}
+	path := s.policyPath(1)
+	replacement := signedPolicy(t, f, func(p *Policy) { p.Rules[0].DestinationAgent = "agent-c" })
+	if err := os.WriteFile(path, replacement, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenStore(dir); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("broken link: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenStore(dir); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("policy directory: %v", err)
 	}
 }
 
@@ -372,5 +407,49 @@ func TestStoreRefusesCorruptOrForeignFiles(t *testing.T) {
 	}
 	if _, err := s.Head(); err == nil {
 		t.Fatal("directory at policy path accepted")
+	}
+}
+
+func TestResolveForkWaitsForStoreLock(t *testing.T) {
+	s, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.forkPath(), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := lockStore(s.lockPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		close(started)
+		done <- s.ResolveFork()
+	}()
+	<-started
+	select {
+	case err := <-done:
+		unlock()
+		t.Fatalf("ResolveFork returned while store was locked: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	forked, err := s.Forked()
+	unlock()
+	if err != nil || !forked {
+		t.Fatalf("fork marker while locked: %v %v", forked, err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ResolveFork did not finish after unlocking")
+	}
+	if forked, err := s.Forked(); err != nil || forked {
+		t.Fatalf("fork marker after resolution: %v %v", forked, err)
 	}
 }
