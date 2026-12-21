@@ -484,6 +484,9 @@ func TestCheckSuccessor(t *testing.T) {
 	if err := CheckSuccessor(verified1, next(func(p *Policy) { p.RosterSeq = 3 })); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("roster_seq rollback accepted: %v", err)
 	}
+	if err := CheckSuccessor(verified1, next(func(p *Policy) { p.RosterDigest = "sha256:" + strings.Repeat("cd", 32) })); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("same roster_seq with a new digest accepted: %v", err)
+	}
 	if err := CheckSuccessor(verified1, next(func(p *Policy) { p.RosterSeq = 9 })); err != nil {
 		t.Fatalf("roster_seq advance refused: %v", err)
 	}
