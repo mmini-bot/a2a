@@ -895,3 +895,33 @@ func TestStoredReceiptSwappedStages(t *testing.T) {
 		t.Fatal("wrong stage counted or selected")
 	}
 }
+
+func TestUnrecoverableLegacyAnswerNotAcknowledged(t *testing.T) {
+	a, b, _, _ := receiptNodes(t)
+	id := mintOutbound(t, a, "b", "original", "")
+	w := wrapFor(t, a, id)
+	if ans := b.acceptInbound("a", w, pathPull); ans.Status != store.AnswerAccepted {
+		t.Fatal(ans)
+	}
+	plain, err := json.Marshal(envelope.Receipt{For: id, Stage: envelope.StageAccepted, At: ids.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, legacy, err := b.makeEnvelope("a", envelope.KindReceipt, plain, "application/json", envOpts{Deadline: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.st.UpdateIn("a", id, func(r *store.InRecord) error {
+		r.Answer.Status = "odd"
+		r.Answer.Receipt = legacy
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ans := b.acceptInbound("a", w, pathPull); ans.Status != store.AnswerRejected || ans.Reason != errLegacyAnswer.Error() || len(ans.Receipt) != 0 {
+		t.Fatalf("unrecoverable answer changed: %+v", ans)
+	}
+	if ack := b.acceptHubPage([]json.RawMessage{w.Envelope}); len(ack) != 0 {
+		t.Fatalf("hub pickup acknowledged without evidence: %+v", ack)
+	}
+}

@@ -376,13 +376,15 @@ func TestAuditSelectsMessagesByEnvelope(t *testing.T) {
 		t.Fatal(err)
 	}
 	rep, _ := b.verify(id)
-	if len(rep.Rows) != 2 {
-		t.Fatalf("unexpected audit rows: %+v", rep.Rows)
+	if rep.Failures != 1 || len(rep.Rows) != 2 {
+		t.Fatalf("unexpected audit report: failures=%d rows=%+v", rep.Failures, rep.Rows)
 	}
-	rep, _ = b.verify(id)
 	found := false
 	for _, row := range rep.Rows {
-		if row.MsgID == mismatch && len(row.Problems) > 0 {
+		if row.MsgID == legacy {
+			t.Fatalf("legacy receipt row reported as a message: %+v", row)
+		}
+		if row.MsgID == mismatch && len(row.Problems) > 0 && strings.Contains(row.Problems[0], "does not match") {
 			found = true
 		}
 	}
