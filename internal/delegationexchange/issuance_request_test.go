@@ -81,6 +81,7 @@ func newKFixture(t *testing.T) kfixture {
 	issuerPub, issuerPriv := newKey(t)
 	callerPub, callerPriv := newKey(t)
 	act := newTextAction(t)
+	act.RepresentedAgent = "agent-d"
 	q := IssueQuery{
 		V:            Version,
 		Type:         IssueQueryType,
