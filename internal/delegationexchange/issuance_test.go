@@ -367,3 +367,30 @@ func expectIssueChallengeRefused(t *testing.T, name string, raw []byte) {
 		t.Fatalf("%s: accepted or wrong error: %v", name, err)
 	}
 }
+
+func TestIdentityText(t *testing.T) {
+	v := newIssueFixture(t).qs
+	v.Domain, v.RuleID = "example.test", "rule-1"
+	v.Action.Domain = v.Domain
+	if err := v.validate(); err != nil {
+		t.Fatal(err)
+	}
+	limit := strings.Repeat("\u00e9", 64) // 128 bytes
+	for field, target := range map[string]*string{"domain": &v.Domain, "rule_id": &v.RuleID} {
+		original := *target
+		for _, value := range []string{"", "\xff", "a b", "a\tb", "a\x00b", "a\u2003b", "a\u009fb", limit + "a"} {
+			*target = value
+			v.Action.Domain = v.Domain
+			if err := v.validate(); err == nil {
+				t.Errorf("accepted %s %q", field, value)
+			}
+		}
+		*target = limit
+		v.Action.Domain = v.Domain
+		if err := v.validate(); err != nil {
+			t.Errorf("128-byte %s: %v", field, err)
+		}
+		*target = original
+		v.Action.Domain = v.Domain
+	}
+}

@@ -388,3 +388,26 @@ func TestV2SignatureEncoding(t *testing.T) {
 		t.Fatal("parsed duplicate signature")
 	}
 }
+
+func TestIdentityText(t *testing.T) {
+	v, _ := fixtureV2(t)
+	v.Domain, v.RuleID = "example.test", "rule-1"
+	if err := v.validateBody(); err != nil {
+		t.Fatal(err)
+	}
+	limit := strings.Repeat("\u00e9", 64) // 128 bytes
+	for field, target := range map[string]*string{"domain": &v.Domain, "rule_id": &v.RuleID} {
+		original := *target
+		for _, value := range []string{"", "\xff", "a b", "a\tb", "a\x00b", "a\u2003b", "a\u009fb", limit + "a"} {
+			*target = value
+			if err := v.validateBody(); err == nil {
+				t.Errorf("accepted %s %q", field, value)
+			}
+		}
+		*target = limit
+		if err := v.validateBody(); err != nil {
+			t.Errorf("128-byte %s: %v", field, err)
+		}
+		*target = original
+	}
+}
