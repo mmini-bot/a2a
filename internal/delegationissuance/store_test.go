@@ -61,24 +61,24 @@ func TestChallengeLifecycle(t *testing.T) {
 		t.Fatalf("duplicate challenge: %v", err)
 	}
 	now := at(t, "2026-12-20T10:00:05.000Z")
-	// A different request id or digest is a mismatch, and it does not consume.
-	if err := s.ConsumeChallenge(ch.Challenge, ids.UUIDv7(), ch.RequestDigest, now); !errors.Is(err, ErrMismatch) {
+	// A different request id is a mismatch, and it does not consume.
+	if err := s.ConsumeChallenge(ch.Challenge, ids.UUIDv7(), now); !errors.Is(err, ErrMismatch) {
 		t.Fatalf("mismatched id: %v", err)
 	}
-	if err := s.ConsumeChallenge(ch.Challenge, rid, "sha256:"+strings.Repeat("ff", 32), now); !errors.Is(err, ErrMismatch) {
-		t.Fatalf("mismatched digest: %v", err)
+	if err := s.ConsumeChallenge(ch.Challenge, rid, at(t, ch.IssuedAt).Add(-time.Nanosecond)); !errors.Is(err, ErrNotYetValid) {
+		t.Fatalf("early consumption: %v", err)
 	}
 	// Success, then single use.
-	if err := s.ConsumeChallenge(ch.Challenge, rid, ch.RequestDigest, now); err != nil {
+	if err := s.ConsumeChallenge(ch.Challenge, rid, now); err != nil {
 		t.Fatalf("consume: %v", err)
 	}
-	if err := s.ConsumeChallenge(ch.Challenge, rid, ch.RequestDigest, now); !errors.Is(err, ErrConsumed) {
+	if err := s.ConsumeChallenge(ch.Challenge, rid, now); !errors.Is(err, ErrConsumed) {
 		t.Fatalf("second consume: %v", err)
 	}
 	// Unknown challenge.
 	other := newChallenge(t, ids.UUIDv7())
 	other.Challenge = strings.Repeat("78", 32)
-	if err := s.ConsumeChallenge(other.Challenge, other.RequestID, other.RequestDigest, now); !errors.Is(err, ErrUnknown) {
+	if err := s.ConsumeChallenge(other.Challenge, other.RequestID, now); !errors.Is(err, ErrUnknown) {
 		t.Fatalf("unknown challenge: %v", err)
 	}
 	// Expired: now equals not_after is already expired.
@@ -88,11 +88,11 @@ func TestChallengeLifecycle(t *testing.T) {
 	if err := s.RecordChallenge(ch2); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ConsumeChallenge(ch2.Challenge, rid2, ch2.RequestDigest, at(t, "2026-12-20T10:00:30.000Z")); !errors.Is(err, ErrExpired) {
+	if err := s.ConsumeChallenge(ch2.Challenge, rid2, at(t, "2026-12-20T10:00:30.000Z")); !errors.Is(err, ErrExpired) {
 		t.Fatalf("expired challenge: %v", err)
 	}
 	// Bad input formats.
-	if err := s.ConsumeChallenge("not-hex", rid, ch.RequestDigest, now); !errors.Is(err, ErrInvalid) {
+	if err := s.ConsumeChallenge("not-hex", rid, now); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("bad challenge format: %v", err)
 	}
 	if err := s.RecordChallenge(nil); !errors.Is(err, ErrInvalid) {
@@ -111,18 +111,22 @@ func TestIssuanceHistory(t *testing.T) {
 	if err := s.RecordChallenge(ch); err != nil {
 		t.Fatal(err)
 	}
+	signedDigest := "sha256:" + strings.Repeat("ee", 32)
 	// Issuance before consumption is refused.
-	if _, _, err := s.RecordIssuance(rid, ch.RequestDigest, ch.Challenge, ch.ActionDigest, now); !errors.Is(err, ErrInvalid) {
+	if _, _, err := s.RecordIssuance(rid, signedDigest, ch.Challenge, ch.ActionDigest, now); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("issuance before consumption: %v", err)
 	}
-	if err := s.ConsumeChallenge(ch.Challenge, rid, ch.RequestDigest, now); err != nil {
+	if err := s.ConsumeChallenge(ch.Challenge, rid, now); err != nil {
 		t.Fatal(err)
 	}
-	if rec, ok, err := s.RecordIssuance(rid, ch.RequestDigest, ch.Challenge, ch.ActionDigest, now); err != nil || !ok || rec == nil {
+	if _, _, err := s.RecordIssuance(rid, signedDigest, ch.Challenge, "sha256:"+strings.Repeat("00", 32), now); !errors.Is(err, ErrMismatch) {
+		t.Fatalf("mismatched action digest: %v", err)
+	}
+	if rec, ok, err := s.RecordIssuance(rid, signedDigest, ch.Challenge, ch.ActionDigest, now); err != nil || !ok || rec == nil {
 		t.Fatalf("record issuance: %v %v %v", rec, ok, err)
 	}
 	// Same request id and digest: idempotent, created false.
-	rec, created, err := s.RecordIssuance(rid, ch.RequestDigest, ch.Challenge, ch.ActionDigest, now)
+	rec, created, err := s.RecordIssuance(rid, signedDigest, ch.Challenge, ch.ActionDigest, now)
 	if err != nil || created || rec == nil || rec.RequestID != rid {
 		t.Fatalf("repeat issuance: %v %v %v", rec, created, err)
 	}
@@ -132,29 +136,18 @@ func TestIssuanceHistory(t *testing.T) {
 	}
 	// Lookup.
 	got, err := s.LookupIssuance(rid)
-	if err != nil || got == nil || got.RequestDigest != ch.RequestDigest || got.Challenge != ch.Challenge {
+	if err != nil || got == nil || got.RequestDigest != signedDigest || got.Challenge != ch.Challenge {
 		t.Fatalf("lookup: %v %v", got, err)
 	}
 	missing, err := s.LookupIssuance(ids.UUIDv7())
 	if err != nil || missing != nil {
 		t.Fatalf("missing lookup: %v %v", missing, err)
 	}
-	// A second request id whose challenge was consumed for another digest
-	// cannot record.
-	rid2 := ids.UUIDv7()
-	ch2 := newChallenge(t, rid2)
-	ch2.Challenge = strings.Repeat("56", 32)
-	if err := s.RecordChallenge(ch2); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.ConsumeChallenge(ch2.Challenge, rid2, ch2.RequestDigest, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := s.RecordIssuance(rid2, "sha256:"+strings.Repeat("ee", 32), ch2.Challenge, ch2.ActionDigest, now); !errors.Is(err, ErrMismatch) {
-		t.Fatalf("issuance with mismatched consumed marker: %v", err)
+	if _, _, err := s.RecordIssuance(ids.UUIDv7(), signedDigest, ch.Challenge, ch.ActionDigest, now); !errors.Is(err, ErrMismatch) {
+		t.Fatalf("mismatched marker request id: %v", err)
 	}
 	// Bad formats.
-	if _, _, err := s.RecordIssuance("not-a-uuid", ch.RequestDigest, ch.Challenge, ch.ActionDigest, now); !errors.Is(err, ErrInvalid) {
+	if _, _, err := s.RecordIssuance("not-a-uuid", signedDigest, ch.Challenge, ch.ActionDigest, now); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("bad request id: %v", err)
 	}
 	if _, err := s.LookupIssuance("../../etc/passwd"); !errors.Is(err, ErrInvalid) {
@@ -177,7 +170,38 @@ func TestStoreRefusesNonRegularFiles(t *testing.T) {
 	if err := s.RecordChallenge(ch); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ConsumeChallenge(ch.Challenge, rid, ch.RequestDigest, at(t, "2026-12-20T10:00:05.000Z")); !errors.Is(err, ErrInvalid) {
+	if err := s.ConsumeChallenge(ch.Challenge, rid, at(t, "2026-12-20T10:00:05.000Z")); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("non-regular consumed path: %v", err)
+	}
+}
+
+func TestRecordChallengeValidation(t *testing.T) {
+	for name, mutate := range map[string]func(*delegationexchange.IssueChallenge){
+		"IssuedAt":       func(c *delegationexchange.IssueChallenge) { c.IssuedAt = "bad" },
+		"NotAfter":       func(c *delegationexchange.IssueChallenge) { c.NotAfter = "bad" },
+		"RequestDigest":  func(c *delegationexchange.IssueChallenge) { c.RequestDigest = "bad" },
+		"ActionDigest":   func(c *delegationexchange.IssueChallenge) { c.ActionDigest = "bad" },
+		"ClientNonce":    func(c *delegationexchange.IssueChallenge) { c.ClientNonce = strings.Repeat("F", 64) },
+		"Domain":         func(c *delegationexchange.IssueChallenge) { c.Domain = strings.Repeat("x", 129) },
+		"Issuer":         func(c *delegationexchange.IssueChallenge) { c.Issuer = "bad/node" },
+		"SubjectNode":    func(c *delegationexchange.IssueChallenge) { c.SubjectNode = "bad/node" },
+		"SubjectAgent":   func(c *delegationexchange.IssueChallenge) { c.SubjectAgent = "bad/agent" },
+		"IssuerKID":      func(c *delegationexchange.IssueChallenge) { c.IssuerKID = "bad" },
+		"CallerKID":      func(c *delegationexchange.IssueChallenge) { c.CallerKID = "bad" },
+		"empty domain":   func(c *delegationexchange.IssueChallenge) { c.Domain = "" },
+		"empty interval": func(c *delegationexchange.IssueChallenge) { c.NotAfter = c.IssuedAt },
+		"too long":       func(c *delegationexchange.IssueChallenge) { c.NotAfter = "2026-12-20T10:00:30.001Z" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, err := OpenStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ch := newChallenge(t, ids.UUIDv7())
+			mutate(ch)
+			if err := s.RecordChallenge(ch); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("expected invalid challenge, got %v", err)
+			}
+		})
 	}
 }

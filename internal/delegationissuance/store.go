@@ -17,21 +17,25 @@ import (
 
 	"github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
 )
 
 // Errors of the issuance store.
 var (
-	ErrInvalid   = errors.New("invalid issuance state")
-	ErrUnknown   = fmt.Errorf("%w: challenge is not recorded", ErrInvalid)
-	ErrExpired   = fmt.Errorf("%w: challenge has expired", ErrInvalid)
-	ErrConsumed  = fmt.Errorf("%w: challenge was already consumed", ErrInvalid)
-	ErrMismatch  = fmt.Errorf("%w: request does not match the recorded challenge", ErrInvalid)
-	ErrConflict  = fmt.Errorf("%w: request id was issued for another request", ErrInvalid)
-	ErrDuplicate = fmt.Errorf("%w: challenge is already recorded", ErrInvalid)
+	ErrInvalid     = errors.New("invalid issuance state")
+	ErrUnknown     = fmt.Errorf("%w: challenge is not recorded", ErrInvalid)
+	ErrNotYetValid = fmt.Errorf("%w: challenge is not yet valid", ErrInvalid)
+	ErrExpired     = fmt.Errorf("%w: challenge has expired", ErrInvalid)
+	ErrConsumed    = fmt.Errorf("%w: challenge was already consumed", ErrInvalid)
+	ErrMismatch    = fmt.Errorf("%w: request does not match the recorded challenge", ErrInvalid)
+	ErrConflict    = fmt.Errorf("%w: request id was issued for another request", ErrInvalid)
+	ErrDuplicate   = fmt.Errorf("%w: challenge is already recorded", ErrInvalid)
 )
 
 var (
+	digestRe    = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	keyIDRe     = regexp.MustCompile(`^sha256:[0-9a-f]{32}$`)
 	challengeRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	requestIDRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 )
@@ -45,7 +49,7 @@ type ChallengeRecord struct {
 	SubjectNode   string `json:"subject_node"`
 	SubjectAgent  string `json:"subject_agent"`
 	RequestID     string `json:"request_id"`
-	RequestDigest string `json:"request_digest"`
+	RequestDigest string `json:"request_digest"` // Digest of the issue query.
 	ActionDigest  string `json:"action_digest"`
 	ClientNonce   string `json:"client_nonce"`
 	IssuedAt      string `json:"issued_at"`
@@ -55,17 +59,17 @@ type ChallengeRecord struct {
 // IssuanceRecord is one committed issuance for a logical request id.
 type IssuanceRecord struct {
 	RequestID     string `json:"request_id"`
-	RequestDigest string `json:"request_digest"`
+	RequestDigest string `json:"request_digest"` // Digest of the complete signed issue request.
 	Challenge     string `json:"challenge"`
 	ActionDigest  string `json:"action_digest"`
 	RecordedAt    string `json:"recorded_at"`
 }
 
 type consumedMarker struct {
-	Challenge     string `json:"challenge"`
-	RequestID     string `json:"request_id"`
-	RequestDigest string `json:"request_digest"`
-	ConsumedAt    string `json:"consumed_at"`
+	Challenge string `json:"challenge"`
+	RequestID string `json:"request_id"`
+
+	ConsumedAt string `json:"consumed_at"`
 }
 
 // Store is the issuer's issuance state directory: challenges/ holds one
@@ -94,6 +98,23 @@ func (s *Store) RecordChallenge(ch *delegationexchange.IssueChallenge) error {
 	if !challengeRe.MatchString(ch.Challenge) || !requestIDRe.MatchString(ch.RequestID) {
 		return fmt.Errorf("%w: challenge or request id format", ErrInvalid)
 	}
+	issued, err := ids.Parse(ch.IssuedAt)
+	if err != nil {
+		return fmt.Errorf("%w: invalid issued_at", ErrInvalid)
+	}
+	deadline, err := ids.Parse(ch.NotAfter)
+	if err != nil || !issued.Before(deadline) || deadline.Sub(issued) > delegationexchange.MaxChallengeLifetime {
+		return fmt.Errorf("%w: invalid challenge deadline", ErrInvalid)
+	}
+	if !digestRe.MatchString(ch.RequestDigest) || !digestRe.MatchString(ch.ActionDigest) || !challengeRe.MatchString(ch.ClientNonce) {
+		return fmt.Errorf("%w: invalid digest or nonce", ErrInvalid)
+	}
+	if len(ch.Domain) == 0 || len(ch.Domain) > 128 || !identity.ValidNodeID(ch.Issuer) || !identity.ValidNodeID(ch.SubjectNode) || !identity.ValidAgentName(ch.SubjectAgent) {
+		return fmt.Errorf("%w: invalid domain, issuer or subject", ErrInvalid)
+	}
+	if !keyIDRe.MatchString(ch.IssuerKID) || !keyIDRe.MatchString(ch.CallerKID) {
+		return fmt.Errorf("%w: invalid key id", ErrInvalid)
+	}
 	rec := ChallengeRecord{
 		Challenge:     ch.Challenge,
 		Issuer:        ch.Issuer,
@@ -121,10 +142,8 @@ func (s *Store) RecordChallenge(ch *delegationexchange.IssueChallenge) error {
 	return nil
 }
 
-// ConsumeChallenge marks a recorded challenge as used by the request whose id
-// and digest match the record. The first successful call wins; every later
-// call is ErrConsumed.
-func (s *Store) ConsumeChallenge(challenge, requestID, requestDigest string, now time.Time) error {
+// ConsumeChallenge marks a challenge as used once within its validity interval.
+func (s *Store) ConsumeChallenge(challenge, requestID string, now time.Time) error {
 	rec, err := s.readChallenge(challenge)
 	if err != nil {
 		return err
@@ -132,8 +151,15 @@ func (s *Store) ConsumeChallenge(challenge, requestID, requestDigest string, now
 	if rec == nil {
 		return ErrUnknown
 	}
-	if requestID != rec.RequestID || requestDigest != rec.RequestDigest {
+	if requestID != rec.RequestID {
 		return ErrMismatch
+	}
+	issued, err := ids.Parse(rec.IssuedAt)
+	if err != nil {
+		return fmt.Errorf("%w: stored challenge has a bad issued_at", ErrInvalid)
+	}
+	if now.Before(issued) {
+		return ErrNotYetValid
 	}
 	notAfter, err := ids.Parse(rec.NotAfter)
 	if err != nil {
@@ -145,7 +171,7 @@ func (s *Store) ConsumeChallenge(challenge, requestID, requestDigest string, now
 	var m consumedMarker
 	m.Challenge = challenge
 	m.RequestID = requestID
-	m.RequestDigest = requestDigest
+
 	m.ConsumedAt = ids.Format(now)
 	body, err := json.Marshal(m)
 	if err != nil {
@@ -160,11 +186,8 @@ func (s *Store) ConsumeChallenge(challenge, requestID, requestDigest string, now
 	return nil
 }
 
-// RecordIssuance records a committed issuance for requestID. The challenge must
-// have been consumed by this exact request digest. Recording the same request
-// id and digest again returns the existing record with created false, so a
-// repeated identical request never mints a second credential; a different
-// digest for the same request id is ErrConflict.
+// RecordIssuance commits the signed request digest after challenge consumption.
+// Identical retries return the original record. A different digest conflicts.
 func (s *Store) RecordIssuance(requestID, requestDigest, challenge, actionDigest string, now time.Time) (record *IssuanceRecord, created bool, err error) {
 	if !requestIDRe.MatchString(requestID) || !challengeRe.MatchString(challenge) {
 		return nil, false, fmt.Errorf("%w: request id or challenge format", ErrInvalid)
@@ -186,7 +209,14 @@ func (s *Store) RecordIssuance(requestID, requestDigest, challenge, actionDigest
 	if m == nil {
 		return nil, false, fmt.Errorf("%w: challenge has not been consumed", ErrInvalid)
 	}
-	if m.RequestID != requestID || m.RequestDigest != requestDigest {
+	if m.RequestID != requestID {
+		return nil, false, ErrMismatch
+	}
+	bound, err := s.readChallenge(challenge)
+	if err != nil {
+		return nil, false, err
+	}
+	if bound == nil || bound.ActionDigest != actionDigest {
 		return nil, false, ErrMismatch
 	}
 	rec := &IssuanceRecord{
