@@ -302,7 +302,7 @@ func TestReceiptPromotionRequiresDurableMatchingBytes(t *testing.T) {
 		t.Fatal("undurable processed receipt was forgotten")
 	}
 	other := resignReceipt(t, row.PendingReceipt, b.keys.Sign, func(e *envelope.Envelope) { e.CreatedAt = "different" })
-	if b.queueReceipt("a", id, other) {
+	if b.queueReceiptDurable("a", id, envelope.StageProcessed, other) {
 		t.Fatal("ordinary promotion confirmed conflicting receipt bytes")
 	}
 	b.flushReceipts()

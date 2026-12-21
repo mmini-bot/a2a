@@ -138,6 +138,7 @@ type Node struct {
 	outSem    chan struct{}
 	inSem     chan struct{}
 	acceptMu  sync.Mutex
+	repairMu  sync.Mutex
 	faultDrop atomic.Int64
 	fatal     chan error
 	conns     *connTracker
@@ -957,7 +958,7 @@ func (n *Node) syncSucceeded(p *peer, peerSeq uint64) {
 func (n *Node) pendingCount(id string, includeInFlight bool) int {
 	now := time.Now()
 	return len(n.st.ListOut(func(o *store.OutRecord) bool {
-		if !ordinaryOut(o) || o.Peer != id || !now.Before(o.Deadline) {
+		if !n.canSendStored(o) || o.Peer != id || !now.Before(o.Deadline) {
 			return false
 		}
 		return o.State == envelope.Queued || o.State == envelope.WaitingPath || includeInFlight && o.State == envelope.InFlight
@@ -970,7 +971,7 @@ func (n *Node) pendingCount(id string, includeInFlight bool) int {
 // loop every second for nothing.
 func (n *Node) dueCount(id string, now time.Time) int {
 	return len(n.st.ListOut(func(o *store.OutRecord) bool {
-		return ordinaryOut(o) && o.Peer == id && now.Before(o.Deadline) && !now.Before(o.NextAttempt) &&
+		return n.canSendStored(o) && o.Peer == id && now.Before(o.Deadline) && !now.Before(o.NextAttempt) &&
 			(o.State == envelope.Queued || o.State == envelope.WaitingPath)
 	}))
 }

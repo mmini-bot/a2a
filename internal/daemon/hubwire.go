@@ -613,7 +613,12 @@ func (n *Node) acceptHubPage(raws []json.RawMessage) []hub.Ref {
 			continue
 		}
 		// Only a receipt itself can be acknowledged without a signed answer.
-		if e.Kind != envelope.KindReceipt && (len(ans.Receipt) == 0 || !n.queueReceiptDurable(e.From, e.MsgID, ans.Receipt)) {
+		if ans.Status == store.AnswerRejected && ans.Reason == errLegacyAnswer.Error() && len(ans.Receipt) == 0 {
+			n.log.Error("retiring unrecoverable legacy answer", "msg_id", e.MsgID, "peer", e.From)
+			acked = append(acked, hub.Ref{From: e.From, MsgID: e.MsgID})
+			continue
+		}
+		if e.Kind != envelope.KindReceipt && (len(ans.Receipt) == 0 || !n.queueReceiptDurable(e.From, e.MsgID, answerStage(ans.Status), ans.Receipt)) {
 			n.log.Warn("hub pickup receipt was not queued; the envelope stays at the hub",
 				"msg_id", e.MsgID, "from", e.From)
 			continue

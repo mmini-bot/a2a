@@ -179,7 +179,7 @@ func TestProtectedRelayAndStoredMail(t *testing.T) {
 	if refs := b.acceptHubPage([]json.RawMessage{w.Envelope}); len(refs) != 0 || len(b.st.ListIn(nil))+len(b.st.ListOut(nil)) != 0 {
 		t.Fatal("hub pickup acknowledged or committed a protected envelope")
 	}
-	if a.queueReceiptDurable("b", e.MsgID, w.Envelope) || len(a.st.ListOut(nil)) != 0 {
+	if a.queueReceiptDurable("b", e.MsgID, envelope.StageAccepted, w.Envelope) || len(a.st.ListOut(nil)) != 0 {
 		t.Fatal("protected envelope queued as a receipt")
 	}
 	o := &store.OutRecord{MsgID: e.MsgID, Kind: e.Kind, Peer: "b", Deadline: time.Now().Add(time.Hour),
@@ -482,7 +482,7 @@ func TestStoredReceiptEvidence(t *testing.T) {
 		if ans := b.acceptInbound("a", w, pathPull); ans.Status != store.AnswerAccepted || !bytes.Equal(ans.Receipt, signed) {
 			t.Fatal("receipt withheld on redelivery")
 		}
-		if !b.queueReceiptDurable("a", id, signed) {
+		if !b.queueReceiptDurable("a", id, envelope.StageAccepted, signed) {
 			t.Fatal("receipt not queued")
 		}
 		e, err := envelope.Parse(signed)
@@ -497,9 +497,17 @@ func TestStoredReceiptEvidence(t *testing.T) {
 			t.Fatal("receipt not transmitted")
 		}
 	}
-	checkPositive(signed)
+	if envelope.ParseOrdinaryStored(signed, envelope.KindReceipt) == nil || b.queueReceiptDurable("a", id, envelope.StageAccepted, signed) {
+		t.Fatal("agent receipt trust boundary")
+	}
+	if err := b.st.UpdateIn("a", id, func(r *store.InRecord) error { r.Answer.Receipt = signed; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if ans := b.acceptInbound("a", w, pathPull); len(ans.Receipt) != 0 {
+		t.Fatal("returned agent receipt")
+	}
 	for contentType, plain := range map[string][]byte{"text/plain": []byte("ok"), "application/octet-stream": nil} {
-		_, valid, err := b.makeEnvelope("a", envelope.KindReceipt, plain, contentType, envOpts{InReplyTo: id, Deadline: time.Now().Add(time.Hour)})
+		_, valid, err := b.makeEnvelope("a", envelope.KindReceipt, plain, contentType, envOpts{InReplyTo: id, CorrelationID: envelope.StageAccepted, Deadline: time.Now().Add(time.Hour)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -611,10 +619,10 @@ func TestStoredReceiptRouting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b.queueReceiptDurable("c", id, raw) || a.queueReceiptDurable("a", id, raw) || len(b.st.ListOut(nil))+len(a.st.ListOut(nil)) != 0 {
+	if b.queueReceiptDurable("c", id, envelope.StageAccepted, raw) || a.queueReceiptDurable("a", id, envelope.StageAccepted, raw) || len(b.st.ListOut(nil))+len(a.st.ListOut(nil)) != 0 {
 		t.Fatal("queued receipt with wrong route")
 	}
-	if !b.queueReceiptDurable("a", id, raw) {
+	if !b.queueReceiptDurable("a", id, envelope.StageAccepted, raw) {
 		t.Fatal("valid route withheld")
 	}
 	e, err := envelope.Parse(raw)
@@ -706,10 +714,10 @@ func TestStoredReceiptEditedBinding(t *testing.T) {
 	if ans := b.acceptInbound("a", w, pathPull); ans.Status != store.AnswerRejected || len(ans.Receipt) != 0 {
 		t.Fatal(ans)
 	}
-	if b.queueReceiptDurable("a", id, bad) || len(b.st.ListOut(nil)) != 0 {
+	if b.queueReceiptDurable("a", id, envelope.StageAccepted, bad) || len(b.st.ListOut(nil)) != 0 {
 		t.Fatal("queued edited receipt")
 	}
-	if !b.queueReceiptDurable("a", other, raw) {
+	if !b.queueReceiptDurable("a", other, envelope.StageAccepted, raw) {
 		t.Fatal("original receipt withheld")
 	}
 	if err := b.st.UpdateOut(e.MsgID, func(o *store.OutRecord) error { o.ReceiptFor = id; o.Envelope = bad; return nil }); err != nil {
@@ -723,11 +731,30 @@ func TestStoredReceiptEditedBinding(t *testing.T) {
 }
 
 func TestLegacyReceiptRecovery(t *testing.T) {
-	for _, mode := range []string{"pending outcome", "pending receipt", "promoted", "missing inbox"} {
+	for _, mode := range []string{"pending outcome", "processed", "expired", "promoted", "missing inbox", "both", "multiple", "cached", "changed owner", "missing claim", "accepted", "rejected"} {
 		t.Run(mode, func(t *testing.T) {
 			a, b, _, _ := receiptNodes(t)
 			id := mintOutbound(t, a, "b", "original", "")
-			plain, err := json.Marshal(envelope.Receipt{For: id, Stage: envelope.StageOutcome, Outcome: "done", Detail: "finished", At: ids.Now()})
+			stage := envelope.StageOutcome
+			switch mode {
+			case "processed":
+				stage = envelope.StageProcessed
+			case "expired":
+				stage = envelope.StageExpired
+			case "cached", "accepted":
+				stage = envelope.StageAccepted
+			case "rejected":
+				stage = envelope.StageRejected
+			}
+			owner := ids.UUIDv7()
+			if mode == "changed owner" {
+				if err := b.st.WithInbox(func(tx *store.InboxTx) error {
+					return tx.PutIdem(&store.IdemRecord{From: "a", Key: "same", MsgID: owner, Outcome: "done", Detail: "later", At: time.Now()})
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			plain, err := json.Marshal(envelope.Receipt{For: id, Stage: stage, Outcome: "done", Detail: "finished", At: ids.Now()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -743,9 +770,21 @@ func TestLegacyReceiptRecovery(t *testing.T) {
 				if err := b.st.UpdateIn("a", id, func(r *store.InRecord) error {
 					r.State, r.Outcome, r.OutcomeDetail = envelope.RxCompleted, "done", "finished"
 					switch mode {
-					case "pending outcome":
+					case "cached":
+						r.Answer.Receipt = legacy
+					case "changed owner", "missing claim":
+						r.DuplicateOf, r.IdempotencyKey, r.Outcome, r.OutcomeDetail = owner, "same", "", ""
 						r.PendingOutcome = legacy
-					case "pending receipt":
+					case "pending outcome", "both":
+						r.PendingOutcome = legacy
+					case "expired":
+						r.State, r.PendingReceipt = envelope.RxExpired, legacy
+					case "accepted":
+						r.State, r.PendingReceipt = envelope.RxAvailable, legacy
+					case "rejected":
+						r.State, r.PendingReceipt, r.Answer.Status = "", legacy, store.AnswerRejected
+					case "processed":
+						r.State = envelope.RxTaken
 						r.PendingReceipt = legacy
 					}
 					return nil
@@ -753,7 +792,27 @@ func TestLegacyReceiptRecovery(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if mode == "promoted" || mode == "missing inbox" {
+			if mode == "cached" {
+				w := wrapFor(t, a, id)
+				ans := b.acceptInbound("a", w, pathPull)
+				r, _ := b.st.GetIn("a", id)
+				if ans.Status != store.AnswerAccepted || !bytes.Equal(ans.Receipt, r.Answer.Receipt) || bytes.Equal(ans.Receipt, legacy) {
+					t.Fatal("legacy answer not replaced")
+				}
+				if ack := b.acceptHubPage([]json.RawMessage{w.Envelope}); len(ack) != 1 || ack[0].MsgID != id {
+					t.Fatal("hub did not acknowledge replacement")
+				}
+			}
+			if mode == "promoted" || mode == "missing inbox" || mode == "both" || mode == "multiple" {
+				if mode == "multiple" {
+					second, raw, err := b.makeEnvelope("a", envelope.KindReceipt, plain, "application/json", envOpts{InReplyTo: id, Deadline: deadline})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := b.st.PutOut(&store.OutRecord{MsgID: second.MsgID, Peer: "a", Kind: envelope.KindReceipt, IsReceipt: true, ReceiptFor: id, State: envelope.Queued, Deadline: deadline, Envelope: raw}); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if err := b.st.PutOut(&store.OutRecord{MsgID: e.MsgID, Peer: "a", Kind: envelope.KindReceipt, IsReceipt: true, ReceiptFor: id, State: envelope.Queued, Deadline: deadline, Envelope: legacy}); err != nil {
 					t.Fatal(err)
 				}
@@ -772,6 +831,16 @@ func TestLegacyReceiptRecovery(t *testing.T) {
 			if len(r.PendingOutcome)+len(r.PendingReceipt) != 0 || len(rows) != 1 {
 				t.Fatalf("promotion failed, pending rows %d", len(rows))
 			}
+			bound, rc, err := envelope.VerifyReceipt(rows[0].Envelope, b.keys.Sign.Public().(ed25519.PublicKey), "b", "a", a.keys.Enc)
+			if err != nil || rc.Stage != stage || bound.CorrelationID != stage || bound.InReplyTo != id || rc.For != id {
+				t.Fatalf("wrong replacement %+v %v", rc, err)
+			}
+			if mode == "changed owner" || mode == "missing claim" {
+				if rc.Outcome != "in_progress" || !strings.Contains(rc.Detail, "see msg_id "+owner) {
+					t.Fatal(rc)
+				}
+				return
+			}
 			sent := b.markAttempt(rows, pathPull)
 			if len(sent) != 1 {
 				t.Fatal("replacement withheld")
@@ -780,9 +849,45 @@ func TestLegacyReceiptRecovery(t *testing.T) {
 				t.Fatal(ans)
 			}
 			o, _ := a.st.GetOut(id)
-			if o.Outcome != "done" || o.OutcomeDetail != "finished" {
+			if stage == envelope.StageOutcome && (o.Outcome != "done" || o.OutcomeDetail != "finished") {
 				t.Fatal("sender did not apply outcome")
 			}
 		})
+	}
+}
+
+func TestStoredReceiptSwappedStages(t *testing.T) {
+	a, b, _, _ := receiptNodes(t)
+	id := mintOutbound(t, a, "b", "original", "")
+	w := wrapFor(t, a, id)
+	accepted := b.acceptInbound("a", w, pathPull).Receipt
+	outcome := receiptBytes(t, b, id, envelope.StageOutcome, "done", "finished")
+	if err := b.st.UpdateIn("a", id, func(r *store.InRecord) error {
+		r.State, r.Outcome = envelope.RxCompleted, "done"
+		r.PendingReceipt, r.PendingOutcome, r.Answer.Receipt = outcome, accepted, outcome
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.flushReceipts()
+	r, _ := b.st.GetIn("a", id)
+	if !bytes.Equal(r.PendingOutcome, accepted) || !bytes.Equal(r.PendingReceipt, outcome) || len(b.st.ListOut(nil)) != 0 {
+		t.Fatal("swapped obligations were promoted or lost")
+	}
+	if ans := b.acceptInbound("a", w, pathPull); len(ans.Receipt) != 0 {
+		t.Fatal("outcome returned as acceptance")
+	}
+	if b.queueReceiptDurable("a", id, envelope.StageOutcome, accepted) || b.queueReceiptDurable("a", id, envelope.StageAccepted, outcome) {
+		t.Fatal("queued wrong stage")
+	}
+	if !b.queueReceiptDurable("a", id, envelope.StageOutcome, outcome) {
+		t.Fatal("valid outcome withheld")
+	}
+	e, _ := envelope.Parse(outcome)
+	if err := b.st.UpdateOut(e.MsgID, func(o *store.OutRecord) error { o.CorrelationID = envelope.StageAccepted; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if b.pendingCount("a", true)+b.dueCount("a", time.Now())+len(b.pendingFor("a", false)) != 0 {
+		t.Fatal("wrong stage counted or selected")
 	}
 }

@@ -329,8 +329,8 @@ func TestReceiptDuplicateDoesNotAckUntilDurable(t *testing.T) {
 	raw, e := signedStoredReceipt(t, n)
 	outbox := filepath.Join(dir, "state", "outbox")
 	restore := fsutil.InjectDirSyncFailure(outbox, errors.New("sync failed"))
-	first := n.queueReceiptDurable("a", e.InReplyTo, raw)
-	second := n.queueReceiptDurable("a", e.InReplyTo, raw)
+	first := n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw)
+	second := n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw)
 	restore()
 	if first || second {
 		if first && second && fsutil.PlatformDurability() != fsutil.DurabilityFull {
@@ -338,7 +338,7 @@ func TestReceiptDuplicateDoesNotAckUntilDurable(t *testing.T) {
 		}
 		t.Fatalf("undurable receipt was treated as durable: first=%v second=%v", first, second)
 	}
-	if !n.queueReceiptDurable("a", e.InReplyTo, raw) {
+	if !n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("the receipt was not acknowledged after the directory sync succeeded")
 	}
 }
@@ -359,10 +359,10 @@ func TestReceiptDuplicateRejectsMismatchedOrMissingBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !n.queueReceiptDurable("a", e.InReplyTo, raw) {
+	if !n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("the first receipt was not stored")
 	}
-	if n.queueReceiptDurable("a", e.InReplyTo, other) {
+	if n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, other) {
 		t.Fatal("a duplicate with different bytes was acknowledged")
 	}
 	path := filepath.Join(dir, "state", "outbox", e.MsgID+".json")
@@ -377,13 +377,13 @@ func TestReceiptDuplicateRejectsMismatchedOrMissingBytes(t *testing.T) {
 	if err := os.WriteFile(path, rewritten, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if n.queueReceiptDurable("a", e.InReplyTo, raw) {
+	if n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("a duplicate whose file bytes differ was acknowledged")
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if n.queueReceiptDurable("a", e.InReplyTo, raw) {
+	if n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("a duplicate whose file is gone was acknowledged")
 	}
 }
@@ -399,12 +399,12 @@ func TestReceiptDuplicateSyncFailureAfterReadBack(t *testing.T) {
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	raw, e := signedStoredReceipt(t, n)
-	if !n.queueReceiptDurable("a", e.InReplyTo, raw) {
+	if !n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("the first receipt was not stored")
 	}
 	outbox := filepath.Join(dir, "state", "outbox")
 	restore := fsutil.InjectDirSyncFailure(outbox, errors.New("sync failed"))
-	acked := n.queueReceiptDurable("a", e.InReplyTo, raw)
+	acked := n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw)
 	restore()
 	if fsutil.PlatformDurability() != fsutil.DurabilityFull {
 		if acked {
@@ -414,7 +414,7 @@ func TestReceiptDuplicateSyncFailureAfterReadBack(t *testing.T) {
 	if acked {
 		t.Fatal("a duplicate was acknowledged although the directory sync failed after the read-back")
 	}
-	if !n.queueReceiptDurable("a", e.InReplyTo, raw) {
+	if !n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("the receipt was not acknowledged after the directory sync succeeded")
 	}
 }
@@ -430,7 +430,7 @@ func TestReceiptDuplicateRejectsMetadataCorruption(t *testing.T) {
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	raw, e := signedStoredReceipt(t, n)
-	if !n.queueReceiptDurable("a", e.InReplyTo, raw) {
+	if !n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("the first receipt was not stored")
 	}
 	path := filepath.Join(dir, "state", "outbox", e.MsgID+".json")
@@ -445,7 +445,7 @@ func TestReceiptDuplicateRejectsMetadataCorruption(t *testing.T) {
 	if err := os.WriteFile(path, rewritten, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if n.queueReceiptDurable("a", e.InReplyTo, raw) {
+	if n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("metadata-only corruption was acknowledged")
 	}
 }
@@ -461,7 +461,7 @@ func TestReceiptDuplicateConfirmsAfterReload(t *testing.T) {
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	raw, e := signedStoredReceipt(t, n)
-	if !n.queueReceiptDurable("a", e.InReplyTo, raw) {
+	if !n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("the first receipt was not stored")
 	}
 	reloaded, err := store.Open(dir)
@@ -469,7 +469,7 @@ func TestReceiptDuplicateConfirmsAfterReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.st = reloaded
-	if !n.queueReceiptDurable("a", e.InReplyTo, raw) {
+	if !n.queueReceiptDurable("a", e.InReplyTo, envelope.StageAccepted, raw) {
 		t.Fatal("a reloaded duplicate was not confirmed")
 	}
 }
@@ -558,7 +558,7 @@ func TestHubWithholdsCachedReceiptForAnotherMessage(t *testing.T) {
 	if ans := b.acceptInbound("a", w, pathPull); ans.Status != store.AnswerRejected || len(ans.Receipt) != 0 {
 		t.Fatal("returned another message's receipt")
 	}
-	if b.queueReceiptDurable("a", x, other) {
+	if b.queueReceiptDurable("a", x, envelope.StageAccepted, other) {
 		t.Fatal("queued another message's receipt")
 	}
 	mb, err := hub.Open(filepath.Join(b.dataDir, "state", "hub"))

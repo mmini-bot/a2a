@@ -577,7 +577,7 @@ func (s *Store) PutOutDurable(r *OutRecord) error {
 	defer s.mu.Unlock()
 	if existing, ok := s.out[r.MsgID]; ok {
 		if existing.Kind != r.Kind || existing.IsReceipt != r.IsReceipt ||
-			existing.Peer != r.Peer || existing.ReceiptFor != r.ReceiptFor {
+			existing.Peer != r.Peer || existing.ReceiptFor != r.ReceiptFor || (r.IsReceipt && existing.CorrelationID != r.CorrelationID) {
 			return ErrDuplicate
 		}
 		if err := s.confirmOutboxDurableLocked(r.MsgID, r.Envelope); err != nil {
@@ -714,7 +714,7 @@ func (r *OutRecord) Ordinary() bool {
 func (r *OutRecord) OrdinaryEnvelope() *envelope.Envelope {
 	e := envelope.ParseOrdinaryStored(r.Envelope, r.Kind)
 	if e == nil || r.IsReceipt != (e.Kind == envelope.KindReceipt) ||
-		(r.IsReceipt && (e.To != r.Peer || e.MsgID != r.MsgID || e.InReplyTo != r.ReceiptFor)) {
+		(r.IsReceipt && (e.To != r.Peer || e.MsgID != r.MsgID || e.InReplyTo != r.ReceiptFor || e.CorrelationID != r.CorrelationID)) {
 		return nil
 	}
 	return e

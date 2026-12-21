@@ -333,6 +333,9 @@ func VerifyReceipt(raw []byte, signer ed25519.PublicKey, from, to string, encPri
 	if err := jcs.Unmarshal(plain, &rc); err != nil {
 		return nil, nil, err
 	}
+	if e.CorrelationID != "" && e.CorrelationID != rc.Stage {
+		return nil, nil, errors.New("receipt stage mismatch")
+	}
 	return e, &rc, nil
 }
 
@@ -446,6 +449,11 @@ func ParseOrdinaryStored(raw []byte, label Kind) *Envelope {
 	}
 	if e.Kind == KindReceipt {
 		// Withhold legacy receipts without a binding to the original message.
+		switch e.CorrelationID {
+		case StageAccepted, StageProcessed, StageOutcome, StageRejected, StageExpired, StageUndeliverable:
+		default:
+			return nil
+		}
 		if ids.ValidateUUIDv7(e.InReplyTo) != nil {
 			return nil
 		}

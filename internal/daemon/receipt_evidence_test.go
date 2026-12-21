@@ -240,7 +240,7 @@ func TestReceiptEvidenceStandalone(t *testing.T) {
 		t.Fatalf("acknowledged an uncommitted receipt: %+v", failed)
 	}
 	// The genuine receipt with the same envelope id must still work.
-	if !b.queueReceipt("a", id, good) {
+	if !b.queueReceiptDurable("a", id, envelope.StageAccepted, good) {
 		t.Fatal("queue receipt")
 	}
 	ans := a.acceptInbound("b", envelope.Wrapper{Envelope: good}, pathPull)
