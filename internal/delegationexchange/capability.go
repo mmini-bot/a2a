@@ -339,7 +339,7 @@ func (c *Capability) validate() error {
 func checkAction(domain, subjectAgent, representedAgent, operation, messageKind,
 	destinationAgent, challenge string) error {
 	if !validIdentityText(domain) {
-		return invalidf("domain must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
+		return invalidf("domain must be nonempty UTF-8 within %d bytes without whitespace or control characters", MaxIdentityBytes)
 	}
 	for _, agent := range []string{subjectAgent, representedAgent, destinationAgent} {
 		if !identity.ValidAgentName(agent) {

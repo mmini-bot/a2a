@@ -131,7 +131,7 @@ func (q *SnapshotQuery) validate() error {
 		return invalidf("expected delegation.snapshot.query version 1")
 	}
 	if !validIdentityText(q.Domain) {
-		return invalidf("domain must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
+		return invalidf("domain must be nonempty UTF-8 within %d bytes without whitespace or control characters", MaxIdentityBytes)
 	}
 	for _, node := range []string{q.ReceiverNode, q.StatusNode, q.Issuer} {
 		if !identity.ValidNodeID(node) {
@@ -139,7 +139,7 @@ func (q *SnapshotQuery) validate() error {
 		}
 	}
 	if !validIdentityText(q.RuleID) {
-		return invalidf("rule_id must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
+		return invalidf("rule_id must be nonempty UTF-8 within %d bytes without whitespace or control characters", MaxIdentityBytes)
 	}
 	if q.RosterSeq <= 0 || q.PolicySeq <= 0 {
 		return invalidf("roster_seq and policy_seq must be positive")
@@ -335,7 +335,7 @@ func (s *SnapshotResponse) validate() error {
 		return invalidf("expected delegation.snapshot version 1")
 	}
 	if !validIdentityText(s.Domain) {
-		return invalidf("domain must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
+		return invalidf("domain must be nonempty UTF-8 within %d bytes without whitespace or control characters", MaxIdentityBytes)
 	}
 	for _, node := range []string{s.StatusNode, s.ReceiverNode, s.Issuer} {
 		if !identity.ValidNodeID(node) {
@@ -346,7 +346,7 @@ func (s *SnapshotResponse) validate() error {
 		return invalidf("invalid status_kid")
 	}
 	if !validIdentityText(s.RuleID) {
-		return invalidf("rule_id must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
+		return invalidf("rule_id must be nonempty UTF-8 within %d bytes without whitespace or control characters", MaxIdentityBytes)
 	}
 	if !digestRe.MatchString(s.RequestDigest) {
 		return invalidf("request_digest must be a sha256 digest")

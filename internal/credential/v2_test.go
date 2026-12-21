@@ -398,7 +398,7 @@ func TestIdentityText(t *testing.T) {
 	limit := strings.Repeat("\u00e9", 64) // 128 bytes
 	for field, target := range map[string]*string{"domain": &v.Domain, "rule_id": &v.RuleID} {
 		original := *target
-		for _, value := range []string{"", "\xff", "a b", "a\tb", "a\x00b", "a\u2003b", "a\u009fb", limit + "a"} {
+		for _, value := range []string{"", "\xff", "a b", "a\tb", "a\x00b", "a\u2003b", "a\u00a0b", "a\u3000b", "a\u009fb", limit + "a"} {
 			*target = value
 			if err := v.validateBody(); err == nil {
 				t.Errorf("accepted %s %q", field, value)

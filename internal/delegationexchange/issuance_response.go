@@ -37,7 +37,7 @@ func (r *IssueResponse) validate() error {
 		return invalidf("expected delegation.issue.response version 1")
 	}
 	if !validIdentityText(r.Domain) {
-		return invalidf("domain must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
+		return invalidf("domain must be nonempty UTF-8 within %d bytes without whitespace or control characters", MaxIdentityBytes)
 	}
 	if !identity.ValidNodeID(r.Issuer) {
 		return invalidf("invalid issuer node ID")

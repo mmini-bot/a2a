@@ -340,10 +340,10 @@ func (r *StatusResponse) validate() error {
 func checkCommon(domain, ruleID, id, requestID, challenge, credentialDigest,
 	actionDigest string, rosterSeq int64, rosterDigest string, policySeq int64, policyDigest string) error {
 	if !validIdentityText(domain) {
-		return invalidf("domain must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
+		return invalidf("domain must be nonempty UTF-8 within %d bytes without whitespace or control characters", MaxIdentityBytes)
 	}
 	if !validIdentityText(ruleID) {
-		return invalidf("rule_id must be nonempty UTF-8 within %d bytes", MaxIdentityBytes)
+		return invalidf("rule_id must be nonempty UTF-8 within %d bytes without whitespace or control characters", MaxIdentityBytes)
 	}
 	for _, u := range []string{id, requestID} {
 		if ids.ValidateUUIDv7(u) != nil || u != strings.ToLower(u) {
