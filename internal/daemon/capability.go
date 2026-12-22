@@ -36,7 +36,7 @@ func loadDelegationPolicy(dataDir string, cfg *config.Config, keys *identity.Key
 	if err != nil {
 		return nil, err
 	}
-	p, err := s.Head()
+	p, err := s.VerifiedHead()
 	if err != nil || p == nil {
 		return nil, errors.New("missing delegation policy head")
 	}

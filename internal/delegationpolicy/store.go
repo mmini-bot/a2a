@@ -177,6 +177,36 @@ func (s *Store) install(p *Policy, raw []byte, head *Policy) (*Policy, error) {
 	return s.claimPending(p, raw)
 }
 
+// VerifiedHead returns the checkpointed policy head after verifying the
+// complete signed chain under the store lock. It refuses rollback and an
+// uncommitted successor, so callers can take an authenticated snapshot at a
+// single point in time.
+func (s *Store) VerifiedHead() (*Policy, error) {
+	unlock, err := lockStore(s.lockPath())
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	cp, err := s.readCheckpoint()
+	if err != nil {
+		return nil, err
+	}
+	head, err := s.verifyChain(cp)
+	if err != nil {
+		return nil, err
+	}
+	if cp.Seq == 0 {
+		if head != nil {
+			return nil, ErrStorageRollback
+		}
+		return nil, nil
+	}
+	if head == nil || head.Seq != cp.Seq {
+		return nil, ErrStorageRollback
+	}
+	return head, nil
+}
+
 // Head returns the highest accepted policy, or nil when none is installed.
 func (s *Store) Head() (*Policy, error) {
 	seqs, err := s.History()
