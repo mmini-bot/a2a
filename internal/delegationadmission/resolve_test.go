@@ -25,6 +25,7 @@ func TestResolveQuery(t *testing.T) {
 	s := createTestStore(t, dir)
 	r := sampleRecord()
 	r.ActionDigest = "sha256:" + strings.Repeat("11", 32)
+	r.Audit = buildAudit(r)
 	r.EnvelopeDigest = "sha256:" + strings.Repeat("22", 32)
 	q := queryFor(r)
 	if d, receipt, err := s.ResolveQuery(&q); err != nil || d != delegationexchange.DecisionUnseen || receipt != nil {

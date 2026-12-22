@@ -11,21 +11,59 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mmini-bot/a2a/internal/delegationaudit"
 	"github.com/mmini-bot/a2a/internal/ids"
 )
 
 func sampleRecord() Record {
 	requestID := ids.UUIDv7()
 	d := "sha256:" + strings.Repeat("ab", 32)
-	return Record{
+	r := Record{
 		Domain: "example.test", OriginNode: "node-a", ReceiverNode: "node-b", SubjectNode: "node-c",
 		Agent: "agent-a", Destination: "agent-b", RequestID: requestID,
 		CredentialID: ids.UUIDv7(), CredentialIssuer: "hub", CredentialDigest: d,
 		CredentialNotAfter: "2026-12-20T10:01:00.000Z", ProofID: ids.UUIDv7(), CallerKey: d[:39],
 		MsgID: ids.UUIDv7(), From: "node-a", IdempotencyKey: requestID,
-		ActionDigest: d, EnvelopeDigest: d, Heads: Heads{7, d, 3, d},
+		ActionDigest: d, EnvelopeDigest: d, Heads: Heads{7, "sha256:" + strings.Repeat("3", 64), 3, "sha256:" + strings.Repeat("4", 64)},
 		Receipt: json.RawMessage(`{"signed":true}`), AdmittedAt: "2026-12-20T10:00:00.000Z",
 	}
+	r.Audit = buildAudit(r)
+	return r
+}
+
+func buildAudit(r Record) *delegationaudit.Event {
+	ref, err := delegationaudit.CredentialReference(r.Domain, r.CredentialIssuer, r.CredentialID)
+	if err != nil {
+		panic(err)
+	}
+	return &delegationaudit.Event{
+		EventTime: r.AdmittedAt, EventID: ids.UUIDv7(), ReceiverNode: r.ReceiverNode, AuthenticatedNode: r.OriginNode,
+		AuthenticatedCaller: "agent-c", CallerKID: r.CallerKey, Issuer: r.CredentialIssuer, IssuerKID: "sha256:" + strings.Repeat("c", 32),
+		RepresentedAgent: r.Agent, DestinationAgent: r.Destination, Operation: "send.task", MessageKind: "msg.task",
+		RequestID: r.RequestID, MsgID: r.MsgID, ActionDigest: r.ActionDigest, CredentialReference: ref,
+		RuleID: "rule-a", RosterSeq: r.Heads.RosterSeq, RosterDigest: r.Heads.RosterDigest,
+		PolicySeq: r.Heads.PolicySeq, PolicyDigest: r.Heads.PolicyDigest, RevocationSequence: 2, FreshnessClass: "fresh",
+		Decision: "admission", Reason: "allowed", VerificationStage: "commit",
+	}
+}
+
+func testAudit(t *testing.T, dir string) *delegationaudit.Stream {
+	t.Helper()
+	key := ed25519.NewKeyFromSeed([]byte(strings.Repeat("a", ed25519.SeedSize)))
+	path := filepath.Join(dir+"-audit-checkpoint", "head")
+	stream, err := delegationaudit.Open(dir+"-audit", path, key)
+	if errors.Is(err, delegationaudit.ErrMissing) {
+		stream, err = delegationaudit.Create(dir+"-audit", path, key)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := stream.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return stream
 }
 
 var testKey = ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
@@ -39,13 +77,13 @@ func privateTempDir(t *testing.T) string {
 
 func createTestStore(t *testing.T, dir string) *Store {
 	t.Helper()
-	s, err := Create(dir, checkpointFile(dir), testKey)
+	s, err := Create(dir, checkpointFile(dir), testKey, testAudit(t, dir))
 	return trackStore(t, s, err)
 }
 
 func openTestStore(t *testing.T, dir string) *Store {
 	t.Helper()
-	s, err := Open(dir, checkpointFile(dir), testKey)
+	s, err := Open(dir, checkpointFile(dir), testKey, testAudit(t, dir))
 	return trackStore(t, s, err)
 }
 
@@ -78,6 +116,7 @@ func checkLookup(t *testing.T, s *Store, r Record) {
 	if err != nil || !ok || !reflect.DeepEqual(got, &r) {
 		t.Fatalf("Lookup = %+v, %v, %v", got, ok, err)
 	}
+	got.Audit.RuleID = "changed"
 	got.Receipt[0] = '!'
 }
 
@@ -90,11 +129,13 @@ func TestAdmission(t *testing.T) {
 	}
 	got := admitNew(t, s, r, 1)
 	want := got.clone()
+	got.Audit.RuleID = "changed"
 	got.Receipt[0] = '!'
 	r.Receipt[0] = '!'
 	checkLookup(t, s, *want)
 	r.Receipt = json.RawMessage(`{"other":true}`)
 	r.Heads.PolicySeq++
+	r.Audit = buildAudit(r)
 	r.AdmittedAt = r.CredentialNotAfter
 	retry, created, err := s.Admit(r, time.Now())
 	if err != nil || created || !reflect.DeepEqual(retry, want) {
@@ -144,6 +185,7 @@ func TestConflicts(t *testing.T) {
 			r := sampleRecord()
 			tc.change(&r)
 			r.IdempotencyKey = r.RequestID
+			r.Audit = buildAudit(r)
 			if got, created, err := s.Admit(r, time.Time{}); got != nil || created || !errors.Is(err, tc.want) {
 				t.Fatalf("%v %v %v", got, created, err)
 			}
@@ -152,6 +194,7 @@ func TestConflicts(t *testing.T) {
 	other := old
 	other.Domain = "other.test"
 	other.From = "other"
+	other.Audit = buildAudit(other)
 	admitNew(t, s, other, 2)
 }
 
@@ -293,7 +336,7 @@ func TestCorrupt(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "admission.journal"), []byte(body), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := Open(dir, checkpointFile(dir), testKey); !errors.Is(err, ErrCorrupt) {
+			if _, err := Open(dir, checkpointFile(dir), testKey, testAudit(t, dir)); !errors.Is(err, ErrCorrupt) {
 				t.Fatal(err)
 			}
 		})
@@ -385,4 +428,58 @@ func TestStaleWriterAfterTornTail(t *testing.T) {
 	reopened := openTestStore(t, dir)
 	checkLookup(t, reopened, first)
 	checkLookup(t, reopened, second)
+}
+
+func TestAuditBinding(t *testing.T) {
+	other := "sha256:" + strings.Repeat("f", 64)
+	for name, change := range map[string]func(*delegationaudit.Event){
+		"receiver":      func(e *delegationaudit.Event) { e.ReceiverNode = "node-d" },
+		"origin":        func(e *delegationaudit.Event) { e.AuthenticatedNode = "node-d" },
+		"caller":        func(e *delegationaudit.Event) { e.CallerKID = e.IssuerKID },
+		"issuer":        func(e *delegationaudit.Event) { e.Issuer = "other" },
+		"agent":         func(e *delegationaudit.Event) { e.RepresentedAgent = e.AuthenticatedCaller },
+		"destination":   func(e *delegationaudit.Event) { e.DestinationAgent = e.RepresentedAgent },
+		"request":       func(e *delegationaudit.Event) { e.RequestID = ids.UUIDv7() },
+		"message":       func(e *delegationaudit.Event) { e.MsgID = ids.UUIDv7() },
+		"action":        func(e *delegationaudit.Event) { e.ActionDigest = other },
+		"reference":     func(e *delegationaudit.Event) { e.CredentialReference = other },
+		"roster seq":    func(e *delegationaudit.Event) { e.RosterSeq++ },
+		"roster digest": func(e *delegationaudit.Event) { e.RosterDigest = other },
+		"policy seq":    func(e *delegationaudit.Event) { e.PolicySeq++ },
+		"policy digest": func(e *delegationaudit.Event) { e.PolicyDigest = other },
+		"decision":      func(e *delegationaudit.Event) { e.Decision = "denial" },
+		"stage":         func(e *delegationaudit.Event) { e.VerificationStage = "proof" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := privateTempDir(t)
+			s := createTestStore(t, dir)
+			r := sampleRecord()
+			change(r.Audit)
+			if err := r.Audit.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			if _, created, err := s.Admit(r, time.Time{}); created || !errors.Is(err, ErrInvalid) {
+				t.Fatal(created, err)
+			}
+			checkCheckpoint(t, dir, 0)
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			r.Seq = 1
+			raw, err := json.Marshal(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw = append(raw, '\n')
+			cp := readBytes(t, checkpointFile(dir))
+			overwrite(t, s.file.Name(), raw)
+			expectOpenError(t, dir, ErrCorrupt)
+			if string(readBytes(t, s.file.Name())) != string(raw) || string(cp) != string(readBytes(t, checkpointFile(dir))) {
+				t.Fatal("evidence changed")
+			}
+			if _, ok, err := s.audit.Head(); err != nil || ok {
+				t.Fatal(ok, err)
+			}
+		})
+	}
 }

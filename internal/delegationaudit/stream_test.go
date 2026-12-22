@@ -510,3 +510,31 @@ func TestDirSyncFailureAndPlatformPromise(t *testing.T) {
 	restore()
 	verifyHead(t, g.stream(t, false), r)
 }
+
+func TestLookupDigest(t *testing.T) {
+	f := setup(t)
+	s := f.stream(t, true)
+	stale := f.stream(t, false)
+	e := sample(1)
+	if d, ok, err := s.LookupDigest(e.EventID); err != nil || ok || d != "" {
+		t.Fatal(d, ok, err)
+	}
+	appendEvent(t, s, 1)
+	appendEvent(t, s, 2)
+	want, err := e.Digest()
+	check(t, err)
+	for _, stream := range []*Stream{s, f.stream(t, false)} {
+		for range 2 {
+			if d, ok, err := stream.LookupDigest(e.EventID); err != nil || !ok || d != want {
+				t.Fatal(d, ok, err)
+			}
+		}
+	}
+	if _, ok, err := stale.LookupDigest(e.EventID); err == nil || ok || !strings.Contains(err.Error(), "reopen") {
+		t.Fatal(ok, err)
+	}
+	check(t, s.Close())
+	if _, ok, err := s.LookupDigest(e.EventID); !errors.Is(err, os.ErrClosed) || ok {
+		t.Fatal(ok, err)
+	}
+}

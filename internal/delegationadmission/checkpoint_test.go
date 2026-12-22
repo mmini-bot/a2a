@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mmini-bot/a2a/internal/delegationaudit"
 	"github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/identity"
@@ -58,7 +59,7 @@ func checkCheckpoint(t *testing.T, dir string, seq uint64) {
 
 func expectOpenError(t *testing.T, dir string, want error) {
 	t.Helper()
-	s, err := Open(dir, checkpointFile(dir), testKey)
+	s, err := Open(dir, checkpointFile(dir), testKey, testAudit(t, dir))
 	if s != nil || !errors.Is(err, want) || !errors.Is(err, ErrInvalid) {
 		t.Fatalf("Open error %v, want %v", err, want)
 	}
@@ -69,8 +70,8 @@ func TestStorageLifecycle(t *testing.T) {
 	cp := checkpointFile(dir)
 	journal := filepath.Join(dir, "admission.journal")
 	for _, key := range []ed25519.PrivateKey{testKey[:32], make([]byte, 64)} {
-		for _, fn := range []func(string, string, ed25519.PrivateKey) (*Store, error){Create, Open} {
-			if _, err := fn(dir, cp, key); !errors.Is(err, ErrInvalid) {
+		for _, fn := range []func(string, string, ed25519.PrivateKey, *delegationaudit.Stream) (*Store, error){Create, Open} {
+			if _, err := fn(dir, cp, key, testAudit(t, dir)); !errors.Is(err, ErrInvalid) {
 				t.Fatal(err)
 			}
 		}
@@ -80,7 +81,7 @@ func TestStorageLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, path := range []string{filepath.Join(dir, "cp"), dir + "/sub/../cp"} {
-		if _, err := Create(dir, path, testKey); !errors.Is(err, ErrInvalid) {
+		if _, err := Create(dir, path, testKey, testAudit(t, dir)); !errors.Is(err, ErrInvalid) {
 			t.Fatal(err)
 		}
 	}
@@ -91,7 +92,7 @@ func TestStorageLifecycle(t *testing.T) {
 	}
 	alias := filepath.Join(t.TempDir(), "alias")
 	if os.Symlink(dir, alias) == nil {
-		if _, err := Create(dir, filepath.Join(alias, "cp"), testKey); !errors.Is(err, ErrInvalid) {
+		if _, err := Create(dir, filepath.Join(alias, "cp"), testKey, testAudit(t, dir)); !errors.Is(err, ErrInvalid) {
 			t.Fatal(err)
 		}
 	}
@@ -109,7 +110,7 @@ func TestStorageLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		expectOpenError(t, dir, ErrMissing)
-		if _, err := Create(dir, cp, testKey); !errors.Is(err, os.ErrExist) {
+		if _, err := Create(dir, cp, testKey, testAudit(t, dir)); !errors.Is(err, os.ErrExist) {
 			t.Fatal(err)
 		}
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
@@ -136,7 +137,7 @@ func TestJournalEvidence(t *testing.T) {
 	}{
 		"rollback": {first, ErrRollback},
 		"torn":     {full[:len(full)-12], ErrRollback},
-		"tamper":   {bytes.Replace(full, []byte("example"), []byte("Example"), 1), ErrCorrupt},
+		"tamper":   {bytes.Replace(full, []byte("signed"), []byte("Signed"), 1), ErrCorrupt},
 		"reorder":  {bytes.Join([][]byte{full[len(first):], first}, nil), ErrCorrupt},
 		"delete":   {full[len(first):], ErrCorrupt},
 	} {
@@ -161,7 +162,7 @@ func TestCheckpointIntegrity(t *testing.T) {
 	}
 	badSig := base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
 	other := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, 32))
-	if _, err := Open(dir, path, other); !errors.Is(err, ErrCheckpoint) {
+	if _, err := Open(dir, path, other, testAudit(t, dir)); !errors.Is(err, ErrCheckpoint) {
 		t.Fatal(err)
 	}
 	for name, raw := range map[string]string{
@@ -237,7 +238,7 @@ func TestRecoverSuffix(t *testing.T) {
 			for _, target := range []string{dir, filepath.Dir(path)} {
 				failure := errors.New("sync failed")
 				restore := fsutil.InjectFileSyncFailure(target, failure)
-				_, err := Open(dir, path, testKey)
+				_, err := Open(dir, path, testKey, testAudit(t, dir))
 				restore()
 				if !errors.Is(err, failure) || !bytes.Equal(old, readBytes(t, path)) {
 					t.Fatalf("failed recovery: %v", err)
@@ -278,7 +279,7 @@ func TestCheckpointFailure(t *testing.T) {
 					t.Fatal(err)
 				}
 				keep := inject(parent, failure)
-				_, err := Open(dir, checkpointFile(dir), testKey)
+				_, err := Open(dir, checkpointFile(dir), testKey, testAudit(t, dir))
 				keep()
 				if !errors.Is(err, failure) {
 					t.Fatalf("reopen accepted an unsettled checkpoint: %v", err)
@@ -316,7 +317,7 @@ func TestGenesisFailure(t *testing.T) {
 	path := checkpointFile(dir)
 	failure := errors.New("genesis sync")
 	restore := fsutil.InjectFileSyncFailure(filepath.Dir(path), failure)
-	_, err := Create(dir, path, testKey)
+	_, err := Create(dir, path, testKey, testAudit(t, dir))
 	restore()
 	if !errors.Is(err, failure) {
 		t.Fatal(err)
@@ -447,7 +448,21 @@ func TestStrictJournalRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	good := string(readBytes(t, filepath.Join(goodDir, "admission.journal")))
+	base, audit, ok := strings.Cut(good, `,"audit":`)
+	if !ok || audit == "" {
+		t.Fatal("missing audit object")
+	}
 	mutations := map[string]string{
+		"missing audit":       base + "}\n",
+		"null audit":          base + `,"audit":null}`,
+		"duplicate audit":     base + `,"audit":{},"audit":` + audit,
+		"wrong case audit":    base + `,"Audit":` + audit,
+		"unknown audit":       base + `,"extra":` + audit,
+		"nested unknown":      strings.Replace(good, `"audit":{`, `"audit":{"extra":1,`, 1),
+		"nested duplicate":    strings.Replace(good, `"audit":{`, `"audit":{"revocation_sequence":2,`, 1),
+		"nested wrong case":   strings.Replace(good, "revocation_sequence", "Revocation_sequence", 1),
+		"nested missing":      strings.Replace(good, `"revocation_sequence":2,`, "", 1),
+		"nested null":         strings.Replace(good, `"revocation_sequence":2`, `"revocation_sequence":null`, 1),
 		"duplicate seq":       strings.Replace(good, `"seq":1`, `"seq":99,"seq":1`, 1),
 		"unknown member":      strings.Replace(good, `{`, `{"x":1,`, 1),
 		"wrong case member":   strings.Replace(good, `"seq":`, `"Seq":`, 1),
@@ -490,7 +505,7 @@ func TestStoragePermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	cp := filepath.Join(root, "protected", "checkpoint")
-	if _, err := Create(loose, cp, testKey); !errors.Is(err, ErrInvalid) {
+	if _, err := Create(loose, cp, testKey, testAudit(t, loose)); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("loose journal directory accepted: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(loose, ".lock")); !errors.Is(err, os.ErrNotExist) {
@@ -536,7 +551,7 @@ func TestModifiedPrefixWithValidSuffix(t *testing.T) {
 	}
 	full := readBytes(t, filepath.Join(dir, "admission.journal"))
 	overwrite(t, checkpointFile(dir), cp1)
-	modified := bytes.Replace(journal1, []byte("example"), []byte("Example"), 1)
+	modified := bytes.Replace(journal1, []byte("signed"), []byte("Signed"), 1)
 	if bytes.Equal(modified, journal1) {
 		t.Fatal("no field to mutate")
 	}
@@ -596,7 +611,7 @@ func TestLooseLockRejectedBeforePublish(t *testing.T) {
 	if err := os.Chmod(filepath.Join(dir, ".lock"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Create(dir, checkpointFile(dir), testKey); !errors.Is(err, ErrInvalid) {
+	if _, err := Create(dir, checkpointFile(dir), testKey, testAudit(t, dir)); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("loose lock accepted: %v", err)
 	}
 	for _, path := range []string{filepath.Join(dir, "admission.journal"), checkpointFile(dir)} {
@@ -604,4 +619,207 @@ func TestLooseLockRejectedBeforePublish(t *testing.T) {
 			t.Fatalf("rejected create published %s: %v", path, err)
 		}
 	}
+}
+
+func TestAuditCommit(t *testing.T) {
+	dir := privateTempDir(t)
+	for _, fn := range []func(string, string, ed25519.PrivateKey, *delegationaudit.Stream) (*Store, error){Create, Open} {
+		if _, err := fn(dir, checkpointFile(dir), testKey, nil); !errors.Is(err, ErrInvalid) {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	s := createTestStore(t, dir)
+	r := sampleRecord()
+	r.Audit.VerificationStage = "receipt"
+	original := admitNew(t, s, r, 1)
+	line := readBytes(t, s.file.Name())
+	decoded, err := decodeRecord(line)
+	if err != nil || bytes.Count(line, []byte{'\n'}) != 1 || bytes.Count(line, []byte(`"audit":{`)) != 1 || !reflect.DeepEqual(&decoded, original) {
+		t.Fatal("invalid journal line", err)
+	}
+	r.Audit = nil
+	if _, created, err := s.Admit(r, time.Time{}); created || !errors.Is(err, ErrInvalid) {
+		t.Fatal(created, err)
+	}
+	if !bytes.Equal(line, readBytes(t, s.file.Name())) {
+		t.Fatal("rejection wrote journal")
+	}
+	h, ok, err := s.audit.Head()
+	if err != nil || !ok || h.Seq != 1 || h.Event != *original.Audit {
+		t.Fatal(h, err)
+	}
+}
+
+func TestPendingAudit(t *testing.T) {
+	dir := privateTempDir(t)
+	s := createTestStore(t, dir)
+	cp := readBytes(t, checkpointFile(dir))
+	first, next := sampleRecord(), sampleRecord()
+	failure := errors.New("audit sync failure")
+	restore := fsutil.InjectFileSyncFailure(dir+"-audit", failure)
+	got, created, err := s.Admit(first, time.Time{})
+	restore()
+	if got != nil || created || !errors.Is(err, failure) {
+		t.Fatal(got, created, err)
+	}
+	first.Seq = 1
+	checkLookup(t, s, first)
+	line := readBytes(t, s.file.Name())
+	decoded, err := decodeRecord(line)
+	if err != nil || !reflect.DeepEqual(decoded, first) {
+		t.Fatal(decoded, err)
+	}
+	// The injected failure also prevents rollback sync, closing the stream.
+	for _, r := range []Record{next, first} {
+		if got, created, err := s.Admit(r, time.Time{}); got != nil || created || !errors.Is(err, os.ErrClosed) {
+			t.Fatal(got, created, err)
+		}
+	}
+	// Replace the caller-owned handle in this fixture to exercise live repair.
+	s.audit = testAudit(t, dir)
+	if !bytes.Equal(line, readBytes(t, s.file.Name())) || !bytes.Equal(cp, readBytes(t, checkpointFile(dir))) {
+		t.Fatal("advanced past pending audit")
+	}
+	if _, ok, err := s.audit.Head(); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	retry := first
+	retry.Audit = buildAudit(retry)
+	if got, created, err := s.Admit(retry, time.Time{}); err != nil || created || !reflect.DeepEqual(got, &first) {
+		t.Fatal(got, created, err)
+	}
+	checkCheckpoint(t, dir, 1)
+	h, ok, err := s.audit.Head()
+	if err != nil || !ok || h.Seq != 1 || h.Event != *first.Audit {
+		t.Fatal(h, err)
+	}
+	admitNew(t, s, next, 2)
+	last, ok, err := s.audit.Head()
+	if err != nil || !ok || last.Seq != 2 || last.Prev != h.Link || last.Event != *next.Audit {
+		t.Fatal(last, err)
+	}
+}
+
+func TestAuditConflict(t *testing.T) {
+	dir := privateTempDir(t)
+	s := createTestStore(t, dir)
+	r := sampleRecord()
+	other := *r.Audit
+	other.RuleID = "different"
+	if _, err := s.audit.Append(other); err != nil {
+		t.Fatal(err)
+	}
+	cp := readBytes(t, checkpointFile(dir))
+	for _, attempt := range []Record{r, r, sampleRecord()} {
+		if got, created, err := s.Admit(attempt, time.Time{}); got != nil || created || !errors.Is(err, delegationaudit.ErrConflict) {
+			t.Fatal(got, created, err)
+		}
+	}
+	r.Seq = 1
+	checkLookup(t, s, r)
+	line := readBytes(t, s.file.Name())
+	if bytes.Count(line, []byte("\n")) != 1 {
+		t.Fatal("unexpected journal length")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Open(dir, checkpointFile(dir), testKey, s.audit); got != nil || !errors.Is(err, delegationaudit.ErrConflict) {
+		t.Fatal(got, err)
+	}
+	if !bytes.Equal(line, readBytes(t, s.file.Name())) || !bytes.Equal(cp, readBytes(t, checkpointFile(dir))) {
+		t.Fatal("conflict changed admission evidence")
+	}
+}
+
+func TestAuditRecovery(t *testing.T) {
+	dir := privateTempDir(t)
+	s := createTestStore(t, dir)
+	cp := readBytes(t, checkpointFile(dir))
+	first, second := sampleRecord(), sampleRecord()
+	if _, err := s.audit.Append(*first.Audit); err != nil {
+		t.Fatal(err)
+	}
+	admitNew(t, s, first, 1)
+	admitNew(t, s, second, 2)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Recover against an empty stream with a signed genesis checkpoint.
+	empty := privateTempDir(t)
+	stream := testAudit(t, empty)
+	overwrite(t, checkpointFile(dir), cp)
+	journal := s.file.Name()
+	full := readBytes(t, journal)
+	torn := append(bytes.Clone(full), `{"seq":3`...)
+	overwrite(t, journal, torn)
+	failure := errors.New("audit recovery unavailable")
+	restore := fsutil.InjectFileSyncFailure(empty+"-audit", failure)
+	got, err := Open(dir, checkpointFile(dir), testKey, stream)
+	restore()
+	if got != nil || !errors.Is(err, failure) {
+		t.Fatal(got, err)
+	}
+	if !bytes.Equal(torn, readBytes(t, journal)) || !bytes.Equal(cp, readBytes(t, checkpointFile(dir))) {
+		t.Fatal("failed recovery changed evidence")
+	}
+	stream = testAudit(t, empty)
+	for range 2 {
+		reopened, err := Open(dir, checkpointFile(dir), testKey, stream)
+		trackStore(t, reopened, err)
+		checkCheckpoint(t, dir, 2)
+		if !bytes.Equal(full, readBytes(t, journal)) {
+			t.Fatal("journal not repaired")
+		}
+		h, ok, err := stream.Head()
+		if err != nil || !ok || h.Seq != 2 || h.Event != *second.Audit {
+			t.Fatal(h, err)
+		}
+		want, err := first.Audit.Digest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d, ok, err := stream.LookupDigest(first.Audit.EventID); err != nil || !ok || d != want {
+			t.Fatal(d, ok, err)
+		}
+	}
+}
+
+// An audit checkpoint failure can leave a durable event behind. Once the
+// stream is available again, retry must recognize it without a second append.
+func TestAuditCheckpointRetry(t *testing.T) {
+	dir := privateTempDir(t)
+	s := createTestStore(t, dir)
+	r := sampleRecord()
+	cp := readBytes(t, checkpointFile(dir))
+	failure := errors.New("audit checkpoint failed")
+	restore := fsutil.InjectFileSyncFailure(dir+"-audit-checkpoint", failure)
+	_, created, err := s.Admit(r, time.Time{})
+	restore()
+	if created || !errors.Is(err, failure) {
+		t.Fatal(created, err)
+	}
+	line := readBytes(t, s.file.Name())
+	path := filepath.Join(dir+"-audit-checkpoint", "head")
+	saved := readBytes(t, path)
+	overwrite(t, path, nil)
+	if _, created, err := s.Admit(sampleRecord(), time.Time{}); created || err == nil {
+		t.Fatal(created, err)
+	}
+	if !bytes.Equal(line, readBytes(t, s.file.Name())) || !bytes.Equal(cp, readBytes(t, checkpointFile(dir))) {
+		t.Fatal("advanced while audit unavailable")
+	}
+	overwrite(t, path, saved)
+	r.Seq = 1
+	if got, created, err := s.Admit(r, time.Time{}); err != nil || created || !reflect.DeepEqual(got, &r) {
+		t.Fatal(got, created, err)
+	}
+	checkCheckpoint(t, dir, 1)
+	if h, ok, err := s.audit.Head(); err != nil || !ok || h.Seq != 1 || h.Event != *r.Audit {
+		t.Fatal(h, err)
+	}
+	admitNew(t, s, sampleRecord(), 2)
 }
