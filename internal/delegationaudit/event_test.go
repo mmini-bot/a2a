@@ -15,15 +15,16 @@ import (
 const eventID = "018f1234-abcd-7000-8000-000000000001"
 
 func admission() Event {
-	kid := "sha256:" + strings.Repeat("a", 32)
-	d := "sha256:" + strings.Repeat("b", 64)
 	return Event{
 		EventTime: "2026-01-02T03:04:05.006Z", EventID: eventID,
 		ReceiverNode: "node-b", AuthenticatedNode: "node-a", AuthenticatedCaller: "agent-a",
-		CallerKID: kid, Issuer: "issuer&co", IssuerKID: kid, RepresentedAgent: "agent-c", DestinationAgent: "agent-b",
+		CallerKID: "sha256:" + strings.Repeat("a", 32), Issuer: "issuer&co", IssuerKID: "sha256:" + strings.Repeat("c", 32),
+		RepresentedAgent: "agent-c", DestinationAgent: "agent-b",
 		Operation: "send.text", MessageKind: "msg.text",
 		RequestID: "018f1234-abcd-7000-8000-000000000002", MsgID: "018f1234-abcd-7000-8000-000000000003",
-		ActionDigest: d, CredentialReference: d, RuleID: "rule-a", RosterSeq: 1, RosterDigest: d, PolicySeq: 2, PolicyDigest: d,
+		ActionDigest: "sha256:" + strings.Repeat("1", 64), CredentialReference: "sha256:" + strings.Repeat("2", 64),
+		RuleID: "rule-a", RosterSeq: 1, RosterDigest: "sha256:" + strings.Repeat("3", 64),
+		PolicySeq: 2, PolicyDigest: "sha256:" + strings.Repeat("4", 64),
 		RevocationSequence: 3, FreshnessClass: "fresh", Decision: "admission", Reason: "allowed", VerificationStage: "commit",
 	}
 }
@@ -48,9 +49,12 @@ func TestRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expected, err := jcs.Transform(raw)
-	if err != nil || !bytes.Equal(canonical, expected) || !bytes.Contains(canonical, []byte("issuer&co")) {
-		t.Fatalf("canonical: %s, %v", canonical, err)
+	expected := `{"action_digest":"sha256:` + strings.Repeat("1", 64) + `","authenticated_caller":"agent-a","authenticated_node":"node-a","caller_kid":"sha256:` + strings.Repeat("a", 32) + `","credential_reference":"sha256:` + strings.Repeat("2", 64) + `","decision":"admission","destination_agent":"agent-b","event_id":"` + eventID + `","event_time":"2026-01-02T03:04:05.006Z","freshness_class":"fresh","issuer":"issuer&co","issuer_kid":"sha256:` + strings.Repeat("c", 32) + `","message_kind":"msg.text","msg_id":"018f1234-abcd-7000-8000-000000000003","operation":"send.text","policy_digest":"sha256:` + strings.Repeat("4", 64) + `","policy_seq":2,"reason":"allowed","receiver_node":"node-b","represented_agent":"agent-c","request_id":"018f1234-abcd-7000-8000-000000000002","revocation_sequence":3,"roster_digest":"sha256:` + strings.Repeat("3", 64) + `","roster_seq":1,"rule_id":"rule-a","verification_stage":"commit"}`
+	if string(canonical) != expected {
+		t.Fatalf("canonical: %s", canonical)
+	}
+	if jcsOut, err := jcs.Transform(raw); err != nil || !bytes.Equal(canonical, jcsOut) {
+		t.Fatalf("jcs transform: %s, %v", jcsOut, err)
 	}
 	again, err := Parse(canonical)
 	if err != nil || *again != want {
@@ -123,6 +127,30 @@ func TestInvalid(t *testing.T) {
 			reject(key, encode(t, obj))
 		}
 		obj[key] = old
+	}
+	for _, key := range []string{"receiver_node", "authenticated_node", "authenticated_caller", "caller_kid",
+		"issuer", "issuer_kid", "represented_agent", "destination_agent", "freshness_class", "operation",
+		"message_kind", "request_id", "msg_id", "action_digest", "credential_reference", "rule_id",
+		"roster_digest", "policy_digest"} {
+		old := obj[key]
+		obj[key] = ""
+		reject("admission missing "+key, encode(t, obj))
+		obj[key] = old
+	}
+	for _, key := range []string{"roster_seq", "policy_seq"} {
+		old := obj[key]
+		obj[key] = 0
+		reject("admission missing "+key, encode(t, obj))
+		obj[key] = old
+	}
+	boundary := admission()
+	boundary.RosterSeq, boundary.PolicySeq, boundary.RevocationSequence = 1<<53-1, 1<<53-1, 1<<53-1
+	if parsed, err := Parse(encode(t, boundary)); err != nil || parsed.RosterSeq != 1<<53-1 {
+		t.Fatalf("max sequence: %v, %v", parsed, err)
+	}
+	padded := append(bytes.Repeat([]byte(" "), MaxEventBytes-len(raw)), raw...)
+	if _, err := Parse(padded); err != nil {
+		t.Fatalf("exact size limit: %v", err)
 	}
 	obj["caller_kid"] = nil
 	reject("null", encode(t, obj))

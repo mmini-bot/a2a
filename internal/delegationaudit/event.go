@@ -169,7 +169,8 @@ func (e *Event) Validate() error {
 	switch e.Decision {
 	case "admission":
 		if e.ReceiverNode == "" || e.AuthenticatedNode == "" || e.AuthenticatedCaller == "" ||
-			e.Issuer == "" || e.RepresentedAgent == "" || e.DestinationAgent == "" ||
+			e.CallerKID == "" || e.Issuer == "" || e.IssuerKID == "" ||
+			e.RepresentedAgent == "" || e.DestinationAgent == "" || e.FreshnessClass == "" ||
 			e.Operation == "" || e.MessageKind == "" || e.RequestID == "" || e.MsgID == "" ||
 			e.ActionDigest == "" || e.CredentialReference == "" || e.RuleID == "" ||
 			e.RosterSeq == 0 || e.RosterDigest == "" || e.PolicySeq == 0 || e.PolicyDigest == "" {
