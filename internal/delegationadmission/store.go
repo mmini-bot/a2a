@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/jcs"
 )
 
 var (
@@ -206,6 +208,13 @@ func openStore(dir, path string, priv ed25519.PrivateKey, create bool) (*Store, 
 			}
 		}
 	}
+	if create {
+		if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
+			if err := checkMode(dir, 0o700); err != nil {
+				return nil, err
+			}
+		}
+	}
 	s := &Store{
 		priv:           bytes.Clone(priv),
 		checkpointPath: path,
@@ -233,12 +242,20 @@ func openStore(dir, path string, priv ed25519.PrivateKey, create bool) (*Store, 
 	if err != nil {
 		return nil, err
 	}
+	if err := checkMode(dir, 0o700); err != nil {
+		return nil, err
+	}
 	other, err := os.Stat(parent)
 	if err == nil && os.SameFile(info, other) {
 		return nil, fmt.Errorf("%w: checkpoint directory", ErrInvalid)
 	}
 	if err != nil && (!create || !errors.Is(err, os.ErrNotExist)) {
 		return nil, err
+	}
+	if err == nil {
+		if err := checkMode(parent, 0o700); err != nil {
+			return nil, err
+		}
 	}
 
 	if create {
@@ -261,6 +278,14 @@ func openStore(dir, path string, priv ed25519.PrivateKey, create bool) (*Store, 
 			return nil, err
 		}
 	}
+	for _, item := range []struct {
+		path string
+		mode os.FileMode
+	}{{s.lockPath, 0o600}, {journal, 0o600}, {path, 0o600}} {
+		if err := checkMode(item.path, item.mode); err != nil {
+			return nil, err
+		}
+	}
 	s.file, err = os.OpenFile(journal, os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
@@ -277,6 +302,56 @@ func openStore(dir, path string, priv ed25519.PrivateKey, create bool) (*Store, 
 	return s, nil
 }
 
+var recordKeys = []string{"seq", "domain", "origin_node", "receiver_node", "request_id",
+	"subject_node", "agent", "destination", "credential_id", "credential_issuer",
+	"credential_digest", "credential_not_after", "proof_id", "caller_key", "msg_id", "from",
+	"idempotency_key", "action_digest", "envelope_digest", "heads", "receipt", "admitted_at"}
+var headKeys = []string{"roster_seq", "roster_digest", "policy_seq", "policy_digest"}
+
+func exactObject(m any, keys []string) bool {
+	obj, ok := m.(map[string]any)
+	if !ok || len(obj) != len(keys) {
+		return false
+	}
+	for _, key := range keys {
+		if obj[key] == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// decodeRecord requires one exact record object with exact heads members so
+// duplicate, unknown or wrong-case names cannot reach the indexes.
+func decodeRecord(line []byte) (Record, error) {
+	var r Record
+	v, err := jcs.Decode(line)
+	if err != nil || !exactObject(v, recordKeys) {
+		return r, fmt.Errorf("%w: record members", ErrCorrupt)
+	}
+	if obj, ok := v.(map[string]any); !ok || !exactObject(obj["heads"], headKeys) {
+		return r, fmt.Errorf("%w: heads members", ErrCorrupt)
+	}
+	if json.Unmarshal(line, &r) != nil {
+		return r, fmt.Errorf("%w: record type", ErrCorrupt)
+	}
+	return r, nil
+}
+
+func checkMode(path string, want os.FileMode) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode().Perm() != want {
+		return fmt.Errorf("%w: unsafe mode %v on %s", ErrInvalid, info.Mode().Perm(), path)
+	}
+	return nil
+}
+
 func (s *Store) replay() error {
 	reader := bufio.NewReader(s.file)
 	for {
@@ -290,8 +365,8 @@ func (s *Store) replay() error {
 		if err == io.EOF && !json.Valid(line) {
 			break
 		}
-		var r Record
-		if json.Unmarshal(line, &r) != nil || r.Seq != uint64(len(s.requests))+1 || r.validate() != nil || s.claim(&r, false) != nil {
+		r, derr := decodeRecord(line)
+		if derr != nil || r.Seq != uint64(len(s.requests))+1 || r.validate() != nil || s.claim(&r, false) != nil {
 			return fmt.Errorf("%w at byte %d", ErrCorrupt, s.end)
 		}
 		s.end = s.size
@@ -321,6 +396,10 @@ func (s *Store) replay() error {
 			return err
 		}
 		return s.writeCheckpoint(false)
+	}
+	// Settle the checkpoint entry itself before trusting an equal checkpoint.
+	if _, err := fsutil.SyncDir(filepath.Dir(s.checkpointPath)); err != nil {
+		return err
 	}
 	return nil
 }

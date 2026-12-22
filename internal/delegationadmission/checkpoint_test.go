@@ -120,7 +120,7 @@ func TestStorageLifecycle(t *testing.T) {
 }
 
 func TestJournalEvidence(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateTempDir(t)
 	s := createTestStore(t, dir)
 	journal := s.file.Name()
 	admitNew(t, s, sampleRecord(), 1)
@@ -151,7 +151,7 @@ func TestJournalEvidence(t *testing.T) {
 }
 
 func TestCheckpointIntegrity(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateTempDir(t)
 	s := createTestStore(t, dir)
 	path := checkpointFile(dir)
 	genesis := string(readBytes(t, path))
@@ -219,7 +219,7 @@ func TestCheckpointIntegrity(t *testing.T) {
 func TestRecoverSuffix(t *testing.T) {
 	for _, seq := range []int{0, 1} {
 		t.Run(fmt.Sprint(seq), func(t *testing.T) {
-			dir := t.TempDir()
+			dir := privateTempDir(t)
 			s := createTestStore(t, dir)
 			path := checkpointFile(dir)
 			if seq == 1 {
@@ -258,7 +258,7 @@ func TestCheckpointFailure(t *testing.T) {
 			if mode == "directory" && runtime.GOOS == "windows" {
 				t.Skip("no directory sync")
 			}
-			dir := t.TempDir()
+			dir := privateTempDir(t)
 			s := createTestStore(t, dir)
 			parent := filepath.Dir(checkpointFile(dir))
 			failure := errors.New("checkpoint sync failure")
@@ -276,6 +276,12 @@ func TestCheckpointFailure(t *testing.T) {
 			if mode == "directory" {
 				if _, _, err := s.Head(); err == nil || !strings.Contains(err.Error(), "checkpoint changed: reopen store") {
 					t.Fatal(err)
+				}
+				keep := inject(parent, failure)
+				_, err := Open(dir, checkpointFile(dir), testKey)
+				keep()
+				if !errors.Is(err, failure) {
+					t.Fatalf("reopen accepted an unsettled checkpoint: %v", err)
 				}
 				s = openTestStore(t, dir)
 			}
@@ -306,7 +312,7 @@ func TestCheckpointFailure(t *testing.T) {
 }
 
 func TestGenesisFailure(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateTempDir(t)
 	path := checkpointFile(dir)
 	failure := errors.New("genesis sync")
 	restore := fsutil.InjectFileSyncFailure(filepath.Dir(path), failure)
@@ -319,7 +325,7 @@ func TestGenesisFailure(t *testing.T) {
 }
 
 func TestStaleCheckpoint(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateTempDir(t)
 	createTestStore(t, dir)
 	a, b := openTestStore(t, dir), openTestStore(t, dir)
 	r := sampleRecord()
@@ -355,7 +361,7 @@ func TestStaleCheckpoint(t *testing.T) {
 }
 
 func TestConcurrentUniqueAdmissions(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateTempDir(t)
 	s := createTestStore(t, dir)
 	const n = 16
 	results := make(chan *Record, n)
@@ -403,7 +409,7 @@ func TestConcurrentUniqueAdmissions(t *testing.T) {
 }
 
 func TestReplacedJournal(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateTempDir(t)
 	s := createTestStore(t, dir)
 	path := s.file.Name()
 	if err := os.Rename(path, path+".old"); err != nil {
@@ -417,7 +423,7 @@ func TestReplacedJournal(t *testing.T) {
 }
 
 func TestFailedAppendKeepsPrefix(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateTempDir(t)
 	s := createTestStore(t, dir)
 	admitNew(t, s, sampleRecord(), 1)
 	failure := errors.New("journal sync failure")
@@ -431,4 +437,113 @@ func TestFailedAppendKeepsPrefix(t *testing.T) {
 	checkCheckpoint(t, dir, 1)
 	admitNew(t, s, r, 2)
 	checkCheckpoint(t, dir, 2)
+}
+
+func TestStrictJournalRecords(t *testing.T) {
+	goodDir := privateTempDir(t)
+	s := createTestStore(t, goodDir)
+	admitNew(t, s, sampleRecord(), 1)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	good := string(readBytes(t, filepath.Join(goodDir, "admission.journal")))
+	mutations := map[string]string{
+		"duplicate seq":       strings.Replace(good, `"seq":1`, `"seq":99,"seq":1`, 1),
+		"unknown member":      strings.Replace(good, `{`, `{"x":1,`, 1),
+		"wrong case member":   strings.Replace(good, `"seq":`, `"Seq":`, 1),
+		"duplicate roster":    strings.Replace(good, `"roster_seq":7`, `"roster_seq":99,"roster_seq":7`, 1),
+		"unknown head member": strings.Replace(good, `"heads":{`, `"heads":{"x":1,`, 1),
+		"wrong case head":     strings.Replace(good, `"roster_seq"`, `"Roster_Seq"`, 1),
+	}
+	for name, line := range mutations {
+		t.Run(name, func(t *testing.T) {
+			if line == good {
+				t.Fatal("mutation did not change the record")
+			}
+			dir := privateTempDir(t)
+			s := createTestStore(t, dir)
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			journal := filepath.Join(dir, "admission.journal")
+			cpPath := checkpointFile(dir)
+			cp := readBytes(t, cpPath)
+			overwrite(t, journal, []byte(line))
+			expectOpenError(t, dir, ErrCorrupt)
+			if string(readBytes(t, journal)) != line || !bytes.Equal(readBytes(t, cpPath), cp) {
+				t.Fatal("evidence changed")
+			}
+		})
+	}
+}
+
+func TestStoragePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no Unix permission bits")
+	}
+	root := t.TempDir()
+	loose := filepath.Join(root, "loose")
+	if err := os.MkdirAll(loose, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(loose, 0755); err != nil {
+		t.Fatal(err)
+	}
+	cp := filepath.Join(root, "protected", "checkpoint")
+	if _, err := Create(loose, cp, testKey); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("loose journal directory accepted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(loose, ".lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected create left a lock file: %v", err)
+	}
+	dir := privateTempDir(t)
+	s := createTestStore(t, dir)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cp = checkpointFile(dir)
+	for _, tc := range []struct {
+		path string
+		mode os.FileMode
+	}{
+		{dir, 0755}, {filepath.Dir(cp), 0755}, {filepath.Join(dir, "admission.journal"), 0644},
+		{checkpointFile(dir), 0644}, {filepath.Join(dir, ".lock"), 0644},
+	} {
+		info, err := os.Stat(tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := info.Mode().Perm()
+		if err := os.Chmod(tc.path, tc.mode); err != nil {
+			t.Fatal(err)
+		}
+		expectOpenError(t, dir, ErrInvalid)
+		if err := os.Chmod(tc.path, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestModifiedPrefixWithValidSuffix(t *testing.T) {
+	dir := privateTempDir(t)
+	s := createTestStore(t, dir)
+	admitNew(t, s, sampleRecord(), 1)
+	cp1 := readBytes(t, checkpointFile(dir))
+	journal1 := readBytes(t, filepath.Join(dir, "admission.journal"))
+	admitNew(t, s, sampleRecord(), 2)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	full := readBytes(t, filepath.Join(dir, "admission.journal"))
+	overwrite(t, checkpointFile(dir), cp1)
+	modified := bytes.Replace(journal1, []byte("example"), []byte("Example"), 1)
+	if bytes.Equal(modified, journal1) {
+		t.Fatal("no field to mutate")
+	}
+	data := append(modified, full[len(journal1):]...)
+	overwrite(t, filepath.Join(dir, "admission.journal"), data)
+	expectOpenError(t, dir, ErrCorrupt)
+	if !bytes.Equal(readBytes(t, filepath.Join(dir, "admission.journal")), data) || !bytes.Equal(readBytes(t, checkpointFile(dir)), cp1) {
+		t.Fatal("evidence changed")
+	}
 }
