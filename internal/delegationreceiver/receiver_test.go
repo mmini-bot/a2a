@@ -92,6 +92,11 @@ var pk = signer.Public().(ed25519.PublicKey)
 
 func fixture(t *testing.T, schema string, state p.State, edit func(*policy.Policy, *credential.CredentialV2)) Request {
 	t.Helper()
+	return fixtureWithSubject(t, schema, state, "caller", edit)
+}
+
+func fixtureWithSubject(t *testing.T, schema string, state p.State, subject string, edit func(*policy.Policy, *credential.CredentialV2)) Request {
+	t.Helper()
 	data := []byte("a")
 	op, kind := "send."+schema, "msg."+schema
 	params := object{"v": 1, "schema": schema, "content_type": "text/plain; charset=utf-8"}
@@ -113,7 +118,7 @@ func fixture(t *testing.T, schema string, state p.State, edit func(*policy.Polic
 	a := object{
 		"v": 1, "type": "delegation.action",
 		"domain": "lab&test", "subject_node": "origin",
-		"subject_agent": "caller", "represented_agent": "sender",
+		"subject_agent": subject, "represented_agent": "sender",
 		"audience_node": "receiver", "destination_node": "receiver",
 		"destination_agent": "inbox", "request_id": request,
 		"idempotency_key": request, "operation": op,
@@ -128,7 +133,7 @@ func fixture(t *testing.T, schema string, state p.State, edit func(*policy.Polic
 		RuleID: "one", RosterSeq: 3,
 		RosterDigest: hash(nil), PolicySeq: 1,
 		SubjectNode:  "origin",
-		SubjectAgent: "caller", RepresentedAgent: "sender",
+		SubjectAgent: subject, RepresentedAgent: "sender",
 		AudienceNode: "receiver", DestinationNode: "receiver",
 		DestinationAgent: "inbox", CallerKID: identity.Fingerprint(cp),
 		Operation: op, MessageKind: kind,
