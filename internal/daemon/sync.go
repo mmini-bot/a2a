@@ -13,6 +13,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/access"
 	"github.com/mmini-bot/a2a/internal/auth"
 	"github.com/mmini-bot/a2a/internal/blob"
+	"github.com/mmini-bot/a2a/internal/delegationpath"
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/exchange"
 	"github.com/mmini-bot/a2a/internal/identity"
@@ -23,6 +24,8 @@ import (
 	"github.com/mmini-bot/a2a/internal/roster"
 	"github.com/mmini-bot/a2a/internal/store"
 )
+
+var errConflictingEnvelope = errors.New("conflicting_envelope")
 
 const (
 	pathHub          = "hub"
@@ -348,12 +351,22 @@ type inboundVerdict struct {
 	// document does not get to learn the receiver's internal wording.
 	detail        string
 	undeliverable bool
+	noStore       bool // Policy refusals must not reserve a message ID.
 }
 
 // validateInbound returns a verdict on one inbound envelope.
 func (n *Node) validateInbound(peerID string, e *envelope.Envelope, raw []byte) inboundVerdict {
+	return n.validateInboundPath(peerID, e, raw, delegationpath.SyncRequest)
+}
+
+func (n *Node) validateInboundPath(peerID string, e *envelope.Envelope, raw []byte, p delegationpath.Path) inboundVerdict {
+	// B1 cannot select policy from the encrypted operation and message kind.
+	// Refuse protected traffic until B2/B3 wire endpoints and admission.
 	if envelope.IsProtectedKind(e.Kind) {
-		return inboundVerdict{reason: envelope.ErrProtectedNotEnabled.Error(), kind: string(e.Kind)}
+		return inboundVerdict{reason: envelope.ErrProtectedNotEnabled.Error(), kind: string(e.Kind), noStore: true}
+	}
+	if reason := n.protectionReason(e, p); reason != "" {
+		return inboundVerdict{reason: reason, kind: string(e.Kind), noStore: true}
 	}
 	if e.From != peerID {
 		return inboundVerdict{reason: "from_does_not_match_authenticated_peer"}
@@ -655,11 +668,12 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 	}
 	n.acceptMu.Lock()
 	defer n.acceptMu.Unlock()
+	p := inboundPath(path)
 	// Verify receipts before dedupe. An unverified copy must neither inherit
 	// a cached acceptance nor reserve the id of a later genuine receipt.
 	var receipt envelope.Receipt
 	if e.Kind == envelope.KindReceipt {
-		v := n.validateInbound(peerID, e, w.Envelope)
+		v := n.validateInboundPath(peerID, e, w.Envelope, p)
 		if v.reason != "" {
 			return n.invalidReceipt(peerID, e.MsgID, v.reason)
 		}
@@ -683,6 +697,26 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 		}
 		r, ok := tx.Get(peerID, e.MsgID)
 		if !ok {
+			return nil
+		}
+		// A message identifier identifies one immutable signed envelope.
+		// Compare canonical signed bytes so store reloads that pretty-print the
+		// stored JSON still recognise the same redelivery.
+		storedCanonical, storedErr := envelope.CanonicalRaw(r.Envelope)
+		incomingCanonical, incomingErr := envelope.CanonicalRaw(w.Envelope)
+		if storedErr != nil || incomingErr != nil || !bytes.Equal(storedCanonical, incomingCanonical) ||
+			r.Kind != e.Kind || r.FromAgent != e.FromAgent || r.ToAgent != e.ToAgent ||
+			r.PayloadHash != e.PayloadHash || r.CorrelationID != e.CorrelationID ||
+			r.InReplyTo != e.InReplyTo || r.IdempotencyKey != e.IdempotencyKey {
+			return errConflictingEnvelope
+		}
+		// Evaluate the stored operation, not the caller's current claims,
+		// against current policy before reusing any cached or retry row.
+		stored, parseErr := envelope.Parse(r.Envelope)
+		if parseErr != nil {
+			return errConflictingEnvelope
+		}
+		if n.protectionReason(stored, p) != "" {
 			return nil
 		}
 		if !ordinaryIn(r) {
@@ -726,6 +760,9 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 	if errors.Is(err, envelope.ErrProtectedNotEnabled) {
 		return store.Answer{MsgID: e.MsgID, Status: store.AnswerRejected, Reason: err.Error()}
 	}
+	if errors.Is(err, errConflictingEnvelope) {
+		return store.Answer{MsgID: e.MsgID, Status: store.AnswerRejected, Reason: err.Error()}
+	}
 	if err != nil && e.Kind == envelope.KindReceipt {
 		return n.retryAnswer(e.MsgID, peerID, err.Error())
 	}
@@ -767,7 +804,7 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 		*fresh = rowReception(rec)
 		return rec.Answer
 	}
-	v := n.validateInbound(peerID, e, w.Envelope)
+	v := n.validateInboundPath(peerID, e, w.Envelope, p)
 	if v.reason != "" {
 		rec.Rejected = true
 		status, stage, event := store.AnswerRejected, envelope.StageRejected, "rejected"
@@ -786,7 +823,7 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 			}
 		}
 		// Do not reserve an ID or replace an ordinary row with protected bytes.
-		if !envelope.IsProtectedKind(e.Kind) {
+		if !v.noStore {
 			n.commitIn(rec)
 		}
 		ev := map[string]any{"side": "receiver", "event": event, "msg_id": e.MsgID, "peer": peerID, "reason": v.reason}
