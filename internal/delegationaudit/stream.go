@@ -1,6 +1,9 @@
 // Every successful append checkpoints the head. Between journal sync and
 // checkpoint publication, the new suffix lacks independent rollback evidence.
 // Callers must protect the checkpoint directory and signing key independently.
+// On a platform without directory sync (DurabilityJournalOnly), checkpoint
+// publication relies on that platform's journal promise: a crash may undo the
+// rename, so the previous signed checkpoint remains authoritative.
 package delegationaudit
 
 import (
@@ -315,6 +318,9 @@ func (s *Stream) lockCurrent() (func(), error) {
 
 // Append commits the journal before publishing the head. A checkpoint error
 // leaves the event committed, so retrying its ID will report ErrConflict.
+// A checkpoint write error may happen after its rename (for example a failed
+// directory sync); the on-disk checkpoint can then be ahead of the tracked
+// state and the stream must be closed and reopened before further calls.
 func (s *Stream) Append(e Event) (Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

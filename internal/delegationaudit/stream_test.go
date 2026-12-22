@@ -411,8 +411,18 @@ func TestInvalidPrivateKeyAndCheckpointEvidence(t *testing.T) {
 	f := setup(t)
 	badKey := bytes.Clone(f.key)
 	badKey[0] ^= 1
-	if _, err := Create(filepath.Join(t.TempDir(), "a"), filepath.Join(t.TempDir(), "b"), badKey); !errors.Is(err, ErrInvalid) {
+	fresh := setup(t)
+	if _, err := Create(fresh.dir, fresh.cp, badKey); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("inconsistent private key: %v", err)
+	}
+	if _, err := os.Stat(fresh.journal); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("storage created before key check: %v", err)
+	}
+	if _, err := Create(fresh.dir, fresh.cp, fresh.key); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := Open(fresh.dir, fresh.cp, badKey); !errors.Is(err, ErrInvalid) || s != nil {
+		t.Fatalf("inconsistent key on open: %v", err)
 	}
 	s := f.stream(t, true)
 	first := appendEvent(t, s, 1)
@@ -471,4 +481,32 @@ func TestRecoverySyncsJournalBeforeCheckpoint(t *testing.T) {
 	s = f.stream(t, false)
 	verifyHead(t, s, r)
 	f.verifyCheckpoint(t, 2, r.Link)
+}
+
+func TestDirSyncFailureAndPlatformPromise(t *testing.T) {
+	f := setup(t)
+	s := f.stream(t, true)
+	fail := errors.New("dir sync failed")
+	restore := fsutil.InjectDirSyncFailure(filepath.Dir(f.cp), fail)
+	_, err := s.Append(sample(1))
+	restore()
+	if !errors.Is(err, fail) {
+		t.Fatalf("checkpoint dir sync: %v", err)
+	}
+	if _, err := s.Append(sample(2)); err == nil || !strings.Contains(err.Error(), "reopen") {
+		t.Fatalf("stream after failed checkpoint publication: %v", err)
+	}
+	check(t, s.Close())
+	s = f.stream(t, false)
+	verifyHead(t, s, appendEvent(t, s, 2))
+	check(t, s.Close())
+
+	g := setup(t)
+	restore = fsutil.InjectNoDirSync()
+	gs := g.stream(t, true)
+	r := appendEvent(t, gs, 1)
+	g.verifyCheckpoint(t, 1, r.Link)
+	check(t, gs.Close())
+	restore()
+	verifyHead(t, g.stream(t, false), r)
 }
