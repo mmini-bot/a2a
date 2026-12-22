@@ -497,6 +497,12 @@ func TestDirSyncFailureAndPlatformPromise(t *testing.T) {
 		t.Fatalf("stream after failed checkpoint publication: %v", err)
 	}
 	check(t, s.Close())
+	keep := fsutil.InjectDirSyncFailure(filepath.Dir(f.cp), fail)
+	_, err = Open(f.dir, f.cp, f.key)
+	keep()
+	if !errors.Is(err, fail) {
+		t.Fatalf("reopen accepted an unsettled checkpoint: %v", err)
+	}
 	s = f.stream(t, false)
 	verifyHead(t, s, appendEvent(t, s, 2))
 	check(t, s.Close())

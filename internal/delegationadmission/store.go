@@ -434,6 +434,14 @@ func (s *Store) replay() error {
 	if seq < s.cpSeq {
 		return ErrRollback
 	}
+	if seq > s.cpSeq {
+		// A suffix visible in the page cache may never have reached disk.
+		// Make the admission records durable before publishing their audit
+		// events, so a lost admission cannot leave permanent audit evidence.
+		if err := fsutil.SyncFile(s.file); err != nil {
+			return err
+		}
+	}
 	// Only publish audit evidence after verifying the entire journal and anchor.
 	if seq == 0 {
 		if _, _, err := s.audit.Head(); err != nil {
@@ -447,10 +455,6 @@ func (s *Store) replay() error {
 		return err
 	}
 	if seq > s.cpSeq {
-		// A suffix visible in the page cache may never have reached disk.
-		if err := fsutil.SyncFile(s.file); err != nil {
-			return err
-		}
 		return s.writeCheckpoint(false)
 	}
 	// Settle the checkpoint entry itself before trusting an equal checkpoint.

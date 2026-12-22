@@ -871,3 +871,33 @@ func checkAuditCheckpoint(t *testing.T, dir string, seq uint64, e delegationaudi
 		t.Fatal("bad audit checkpoint signature")
 	}
 }
+
+func TestOpenSyncsAdmissionJournalBeforeAudit(t *testing.T) {
+	dir := privateTempDir(t)
+	s := createTestStore(t, dir)
+	admitNew(t, s, sampleRecord(), 1)
+	cp1 := readBytes(t, checkpointFile(dir))
+	admitNew(t, s, sampleRecord(), 2)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	overwrite(t, checkpointFile(dir), cp1)
+	fresh := filepath.Join(t.TempDir(), "probe")
+	stream := testAudit(t, fresh)
+	fail := errors.New("admission journal sync failed")
+	restore := fsutil.InjectFileSyncFailure(dir, fail)
+	opened, err := Open(dir, checkpointFile(dir), testKey, stream)
+	restore()
+	if opened != nil || !errors.Is(err, fail) {
+		t.Fatalf("Open = %v, %v", opened, err)
+	}
+	if len(readBytes(t, fresh+"-audit/audit.journal")) != 0 {
+		t.Fatal("audit published before admission journal sync")
+	}
+	if h, ok, err := stream.Head(); err != nil || ok || h != nil {
+		t.Fatalf("audit head %v %v %v", h, ok, err)
+	}
+	if !bytes.Equal(cp1, readBytes(t, checkpointFile(dir))) {
+		t.Fatal("checkpoint advanced on failed journal sync")
+	}
+}
