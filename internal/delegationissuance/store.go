@@ -126,8 +126,8 @@ func (s *Store) RecordChallenge(ch *delegationexchange.IssueChallenge) error {
 	defer unlock()
 	op := mutation{"challenge", rec.Challenge}
 	if existing, ok := s.challenges[rec.Challenge]; ok {
-		if existing == rec && s.pending == op {
-			return s.repair()
+		if existing == rec && s.needsAck(op) {
+			return s.acknowledge(op)
 		}
 		return ErrDuplicate
 	}
@@ -155,7 +155,8 @@ func validateChallenge(ch ChallengeRecord) error {
 	if !keyIDRe.MatchString(ch.IssuerKID) || !keyIDRe.MatchString(ch.CallerKID) {
 		return fmt.Errorf("%w: invalid key id", ErrInvalid)
 	}
-	if ch.RosterSeq <= 0 || ch.PolicySeq <= 0 || !digestRe.MatchString(ch.RosterDigest) || !digestRe.MatchString(ch.PolicyDigest) {
+	if ch.RosterSeq <= 0 || ch.PolicySeq <= 0 || ch.RosterSeq >= 1<<53 || ch.PolicySeq >= 1<<53 ||
+		!digestRe.MatchString(ch.RosterDigest) || !digestRe.MatchString(ch.PolicyDigest) {
 		return fmt.Errorf("%w: invalid roster or policy binding", ErrInvalid)
 	}
 	return nil
@@ -179,8 +180,8 @@ func (s *Store) ConsumeChallenge(challenge, requestID string, now time.Time) err
 		return ErrMismatch
 	}
 	op := mutation{"consumed", challenge}
-	if s.pending == op {
-		return s.repair()
+	if s.consumed[challenge] && s.needsAck(op) {
+		return s.acknowledge(op)
 	}
 	if err := validTime(*rec, now); err != nil {
 		return err
@@ -231,8 +232,8 @@ func (s *Store) RecordIssuance(requestID, requestDigest, challenge, actionDigest
 		if existing.RequestDigest != requestDigest {
 			return nil, false, ErrConflict
 		}
-		if s.pending == op {
-			if err := s.repair(); err != nil {
+		if s.needsAck(op) {
+			if err := s.acknowledge(op); err != nil {
 				return nil, false, err
 			}
 		}

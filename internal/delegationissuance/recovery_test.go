@@ -284,6 +284,12 @@ func TestCommitFailures(t *testing.T) {
 			if read(t, s.file.Name()) != before || s.seq != uint64(i) || len(s.challenges)+len(s.consumed)+len(s.issuances) != i {
 				t.Fatal("failed append committed")
 			}
+			// The injected failure also prevents syncing the truncation.
+			if err := op(); !errors.Is(err, failure) {
+				t.Fatalf("used store after failed cleanup: %v", err)
+			}
+			must(t, s.Close())
+			s = reopen(t, s, nil)
 			func() {
 				defer inject(filepath.Dir(s.checkpointPath), failure)()
 				if err := op(); !errors.Is(err, failure) {
@@ -392,4 +398,121 @@ func TestCreateRetry(t *testing.T) {
 		must(t, err)
 		must(t, next.Close())
 	}
+}
+
+func TestChallengeSequenceBounds(t *testing.T) {
+	for _, field := range []string{"roster", "policy"} {
+		t.Run(field, func(t *testing.T) {
+			s := createTestIssuance(t)
+			ch := newChallenge(t, ids.UUIDv7())
+			seq := &ch.RosterSeq
+			if field == "policy" {
+				seq = &ch.PolicySeq
+			}
+			journal, cp := read(t, s.file.Name()), read(t, s.checkpointPath)
+			*seq = 1 << 53
+			if err := s.RecordChallenge(ch); !errors.Is(err, ErrInvalid) {
+				t.Fatal(err)
+			}
+			if journal != read(t, s.file.Name()) || cp != read(t, s.checkpointPath) {
+				t.Fatal("invalid sequence changed storage")
+			}
+			*seq = (1 << 53) - 1
+			must(t, s.RecordChallenge(ch))
+			must(t, s.Close())
+			if reopen(t, s, nil).challenges[ch.Challenge] != challengeRecord(ch) {
+				t.Fatal("sequence did not round trip")
+			}
+		})
+	}
+}
+
+func TestRetryAfterUnrelatedCommit(t *testing.T) {
+	for _, kind := range []string{"challenge", "consumed", "issuance"} {
+		t.Run(kind, func(t *testing.T) {
+			s := createTestIssuance(t)
+			ch := newChallenge(t, ids.UUIDv7())
+			now := at(t, ch.IssuedAt)
+			op := func() error { return s.RecordChallenge(ch) }
+			want := ErrDuplicate
+			if kind != "challenge" {
+				must(t, op())
+				op = func() error { return s.ConsumeChallenge(ch.Challenge, ch.RequestID, now) }
+				want = ErrConsumed
+			}
+			if kind == "issuance" {
+				must(t, op())
+				want = nil
+				op = func() error {
+					rec, created, err := s.RecordIssuance(ch.RequestID, ch.RequestDigest, ch.Challenge, ch.ActionDigest, now)
+					if err == nil && (created || rec == nil || *rec != s.issuances[ch.RequestID]) {
+						t.Fatal("incorrect issuance retry")
+					}
+					return err
+				}
+			}
+			failure := errors.New("checkpoint sync")
+			func() {
+				defer fsutil.InjectFileSyncFailure(filepath.Dir(s.checkpointPath), failure)()
+				for range 2 {
+					if err := op(); !errors.Is(err, failure) {
+						t.Fatalf("checkpoint failure: %v", err)
+					}
+				}
+			}()
+			other := newChallenge(t, ids.UUIDv7())
+			other.Challenge = strings.Repeat("34", 32)
+			must(t, s.RecordChallenge(other))
+			journal, cp := read(t, s.file.Name()), read(t, s.checkpointPath)
+			must(t, op())
+			if len(s.retries) != 0 {
+				t.Fatal("retry still outstanding")
+			}
+			if err := op(); !errors.Is(err, want) {
+				t.Fatalf("second retry: got %v, want %v", err, want)
+			}
+			if journal != read(t, s.file.Name()) || cp != read(t, s.checkpointPath) {
+				t.Fatal("retry changed storage")
+			}
+			must(t, s.Close())
+			if reopen(t, s, nil).seq != s.seq {
+				t.Fatal("unexpected replay length")
+			}
+		})
+	}
+}
+
+func TestRollbackPartialAppend(t *testing.T) {
+	s := createTestIssuance(t)
+	ch := newChallenge(t, ids.UUIDv7())
+	must(t, s.RecordChallenge(ch))
+	journal := s.file.Name()
+	before := read(t, journal)
+	// WriteAt has no injection hook. Reproduce the partial tail it can leave.
+	_, err := s.file.WriteAt([]byte(`{"seq":`), s.size)
+	must(t, err)
+	must(t, s.rollbackAppend())
+	if read(t, journal) != before {
+		t.Fatal("partial append survived cleanup")
+	}
+	must(t, s.ConsumeChallenge(ch.Challenge, ch.RequestID, at(t, ch.IssuedAt)))
+	must(t, s.Close())
+	reopen(t, s, nil)
+}
+
+func TestFailedTruncationRequiresReopen(t *testing.T) {
+	s := createTestIssuance(t)
+	journal := s.file.Name()
+	must(t, s.file.Close())
+	file, err := os.Open(journal)
+	must(t, err)
+	s.file = file
+	if err := s.RecordChallenge(newChallenge(t, ids.UUIDv7())); err == nil || s.cleanupErr == nil || !errors.Is(err, s.cleanupErr) {
+		t.Fatalf("missing truncation error: %v", err)
+	}
+	if _, err := s.LookupIssuance(ids.UUIDv7()); !errors.Is(err, s.cleanupErr) {
+		t.Fatalf("lookup after failed truncation: %v", err)
+	}
+	must(t, s.Close())
+	reopen(t, s, nil)
 }

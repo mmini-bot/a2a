@@ -53,6 +53,8 @@ type Store struct {
 	seq                           uint64
 	accepted                      unsignedCheckpoint
 	pending                       mutation
+	retries                       map[mutation]struct{} // Failed acknowledgments survive unrelated checkpoint repairs.
+	cleanupErr                    error
 	challenges                    map[string]ChallengeRecord
 	consumed                      map[string]bool
 	issuances                     map[string]IssuanceRecord
@@ -113,6 +115,7 @@ func openStore(dir, path string, priv ed25519.PrivateKey, create bool) (*Store, 
 		lockPath:       filepath.Join(dir, ".lock"),
 		priv:           bytes.Clone(priv),
 		prefix:         sha256.New(),
+		retries:        make(map[mutation]struct{}),
 		challenges:     make(map[string]ChallengeRecord),
 		consumed:       make(map[string]bool),
 		issuances:      make(map[string]IssuanceRecord),
@@ -218,6 +221,7 @@ func (s *Store) Close() error {
 	}
 	err := s.file.Close()
 	s.file = nil
+	s.retries = nil
 	return err
 }
 
@@ -245,6 +249,9 @@ func (s *Store) lock() (func(), error) {
 }
 
 func (s *Store) checkCurrent() error {
+	if s.cleanupErr != nil {
+		return s.cleanupErr
+	}
 	if err := checkDirectory(s.dir, false); err != nil {
 		return err
 	}
@@ -354,12 +361,37 @@ func (s *Store) commit(op mutation, entry any, publish func()) error {
 		err = fsutil.SyncFile(s.file)
 	}
 	if err != nil {
-		return errors.Join(err, s.file.Truncate(s.size))
+		return errors.Join(err, s.rollbackAppend())
 	}
 	s.advance(line)
 	publish()
 	s.pending = op
-	return s.repair()
+	if err := s.repair(); err != nil {
+		s.retries[op] = struct{}{}
+		return err
+	}
+	return nil
+}
+
+func (s *Store) needsAck(op mutation) bool {
+	_, retry := s.retries[op]
+	return retry || s.pending == op
+}
+
+func (s *Store) acknowledge(op mutation) error {
+	if err := s.repair(); err != nil {
+		return err
+	}
+	delete(s.retries, op)
+	return nil
+}
+
+func (s *Store) rollbackAppend() error {
+	s.cleanupErr = s.file.Truncate(s.size)
+	if s.cleanupErr == nil {
+		s.cleanupErr = fsutil.SyncFile(s.file)
+	}
+	return s.cleanupErr
 }
 
 func exactObject(m any, keys []string) bool {
