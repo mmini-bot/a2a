@@ -158,6 +158,7 @@ type Store struct {
 	head                  *Record
 	audit                 *delegationaudit.Stream
 	pending               []*delegationaudit.Event
+	auditIDs              map[string]bool
 	requests              map[requestKey]*Record
 	credentials, proofs   map[[3]string]bool
 	subjects              map[[5]string]bool
@@ -194,7 +195,7 @@ func (s *Store) claim(r *Record, persist bool) error {
 	if s.credentials[cred] || s.proofs[proof] {
 		return ErrReplay
 	}
-	if s.requests[r.key()] != nil || s.subjects[subject] || s.messages[msg] || s.idempotency[idem] ||
+	if s.auditIDs[r.Audit.EventID] || s.requests[r.key()] != nil || s.subjects[subject] || s.messages[msg] || s.idempotency[idem] ||
 		s.rejections.messages[[2]string{r.OriginNode, r.MsgID}] {
 		return ErrRequestConflict
 	}
@@ -203,6 +204,7 @@ func (s *Store) claim(r *Record, persist bool) error {
 			return err
 		}
 	}
+	s.auditIDs[r.Audit.EventID] = true
 	s.pending = append(s.pending, r.Audit)
 	s.head = r
 	s.requests[r.key()] = r
@@ -265,6 +267,7 @@ func openStore(dir, path string, priv ed25519.PrivateKey, audit *delegationaudit
 	priv = bytes.Clone(priv)
 	s := &Store{
 		audit:        audit,
+		auditIDs:     make(map[string]bool),
 		journalState: newJournal("admission", path, priv),
 		rejections: rejectionStore{
 			journalState: newJournal("rejection", path+".rejections", priv),
@@ -279,6 +282,7 @@ func openStore(dir, path string, priv ed25519.PrivateKey, audit *delegationaudit
 		messages:    make(map[[2]string]bool),
 		idempotency: make(map[[2]string]bool),
 	}
+	s.rejections.owner = s
 	if create {
 		// Let fsutil durably create any missing journal directory ancestors.
 		if _, err = fsutil.CreateFileExclusive(s.lockPath, nil, 0600); err != nil && !errors.Is(err, os.ErrExist) {
@@ -468,10 +472,8 @@ func (s *Store) replay() error {
 			}
 		}
 	}
-	if s.seq == 0 {
-		if _, _, err := s.audit.Head(); err != nil {
-			return err
-		}
+	if _, _, err := s.audit.Head(); err != nil {
+		return err
 	}
 	if err := s.syncPending(); err != nil {
 		return err
@@ -700,7 +702,7 @@ func (s *Store) syncPending() error {
 				return err
 			}
 			if got != want {
-				return fmt.Errorf("%w: admission audit digest mismatch", delegationaudit.ErrConflict)
+				return fmt.Errorf("%w: audit digest mismatch", delegationaudit.ErrConflict)
 			}
 			if err := s.audit.SyncCheckpoint(); err != nil {
 				return err
