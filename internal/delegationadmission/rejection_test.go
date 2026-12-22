@@ -610,3 +610,57 @@ func TestDuplicateAuditIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenPreflightBeforeAuditPublish(t *testing.T) {
+	dir := privateTempDir(t)
+	auditDir := filepath.Join(privateTempDir(t), "a")
+	auditCP := filepath.Join(privateTempDir(t), "c", "head")
+	stream, err := delegationaudit.Create(auditDir, auditCP, auditTestKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := Create(dir, checkpointFile(dir), testKey, stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admitNew(t, s, sampleRecord(), 1)
+	r := rejectionFor(sampleRecord())
+	other := *r.Audit
+	other.Reason = "other"
+	if _, err := stream.Append(other); err != nil {
+		t.Fatal(err)
+	}
+	if got, created, err := s.Reject(r, time.Time{}); got != nil || created || !errors.Is(err, delegationaudit.ErrConflict) {
+		t.Fatal(got, created, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	admJournal, rejJournal := readBytes(t, s.file.Name()), readBytes(t, s.rejections.file.Name())
+	admCP, rejCP := readBytes(t, s.checkpointPath), readBytes(t, s.rejections.checkpointPath)
+
+	auditDir2 := filepath.Join(privateTempDir(t), "a")
+	auditCP2 := filepath.Join(privateTempDir(t), "c", "head")
+	stream2, err := delegationaudit.Create(auditDir2, auditCP2, auditTestKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stream2.Close() })
+	if _, err := stream2.Append(other); err != nil {
+		t.Fatal(err)
+	}
+	streamJournal := readBytes(t, filepath.Join(auditDir2, "audit.journal"))
+	streamCP := readBytes(t, auditCP2)
+	opened, err := Open(dir, s.checkpointPath, testKey, stream2)
+	if opened != nil || !errors.Is(err, delegationaudit.ErrConflict) {
+		t.Fatalf("Open = %v, %v", opened, err)
+	}
+	if !bytes.Equal(streamJournal, readBytes(t, filepath.Join(auditDir2, "audit.journal"))) ||
+		!bytes.Equal(streamCP, readBytes(t, auditCP2)) {
+		t.Fatal("conflicting open changed the audit stream")
+	}
+	if !bytes.Equal(admJournal, readBytes(t, s.file.Name())) || !bytes.Equal(rejJournal, readBytes(t, s.rejections.file.Name())) ||
+		!bytes.Equal(admCP, readBytes(t, s.checkpointPath)) || !bytes.Equal(rejCP, readBytes(t, s.rejections.checkpointPath)) {
+		t.Fatal("conflicting open changed journal checkpoints")
+	}
+}

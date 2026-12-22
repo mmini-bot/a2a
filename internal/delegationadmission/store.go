@@ -690,6 +690,24 @@ func (s *Store) Admit(rec Record, now time.Time) (*Record, bool, error) {
 // Leave the first failed event queued. Append can fail after committing the
 // event, so always check its digest before attempting another append.
 func (s *Store) syncPending() error {
+	// Verify every queued event before publishing any of them. A conflict
+	// later in the queue must not leave earlier events or the audit
+	// checkpoint changed after Open fails.
+	for _, e := range s.pending {
+		got, found, err := s.audit.LookupDigest(e.EventID)
+		if err != nil {
+			return err
+		}
+		if found {
+			want, err := e.Digest()
+			if err != nil {
+				return err
+			}
+			if got != want {
+				return fmt.Errorf("%w: audit digest mismatch", delegationaudit.ErrConflict)
+			}
+		}
+	}
 	for len(s.pending) > 0 {
 		e := s.pending[0]
 		got, found, err := s.audit.LookupDigest(e.EventID)
