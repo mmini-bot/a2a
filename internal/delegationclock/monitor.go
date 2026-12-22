@@ -37,7 +37,7 @@ type Monitor struct {
 	raw, checkpoint  []byte
 	baseline, anchor Sample
 	low, high        time.Duration
-	pendingJump      *Sample
+	pending          bool // Durable. While pending, anchor holds the recovery origin if known.
 	current          TrustedTime
 	closed           bool
 }
@@ -99,7 +99,7 @@ func (m *Monitor) observe(s Sample) (TrustedTime, error) {
 	if s.Wall.Before(m.seen) {
 		return zero, ErrClockRollback
 	}
-	if m.pendingJump != nil && s.Monotonic <= m.pendingJump.Monotonic {
+	if m.pending && m.anchor.Synchronized && s.Monotonic <= m.anchor.Monotonic {
 		return zero, ErrClockJump
 	}
 	if m.baseline.Synchronized && s.Monotonic < m.baseline.Monotonic {
@@ -107,22 +107,28 @@ func (m *Monitor) observe(s Sample) (TrustedTime, error) {
 	}
 
 	// Keep the common offset interval across every sample since the anchor.
-	// Compare against the small bounds first to avoid overflowing rel +/- U.
+	// After reopening pending, the first sample establishes a new origin only.
 	low, high := -s.Uncertainty, s.Uncertainty
-	jump := false
+	jump := m.pending && !m.anchor.Synchronized
 	if m.anchor.Synchronized {
-		rel := s.Wall.Sub(m.anchor.Wall) - (s.Monotonic - m.anchor.Monotonic)
-		if rel < m.low-s.Uncertainty {
+		// Both monotonic readings are nonnegative and ordered.
+		expected := m.anchor.Wall.Add(s.Monotonic - m.anchor.Monotonic)
+		if expected.Before(m.anchor.Wall) || expected.Year() > 9999 {
+			return zero, ErrInvalid
+		}
+		if s.Wall.Add(s.Uncertainty).Before(expected.Add(m.low)) {
 			return zero, ErrClockRollback
 		}
-		jump = rel > m.high+s.Uncertainty
+		jump = s.Wall.Add(-s.Uncertainty).After(expected.Add(m.high))
 		if !jump {
+			// Overlap bounds this difference by twice MaxUncertainty.
+			rel := s.Wall.Sub(expected)
 			low = max(m.low, rel-s.Uncertainty)
 			high = min(m.high, rel+s.Uncertainty)
 		}
 	}
-	if floor := s.Wall.Truncate(time.Millisecond); floor.After(m.floor) {
-		if err := m.advance(floor); err != nil {
+	if floor := s.Wall.Truncate(time.Millisecond); floor.After(m.floor) || jump != m.pending {
+		if err := m.advance(floor, jump); err != nil {
 			return zero, err
 		}
 	}
@@ -132,10 +138,9 @@ func (m *Monitor) observe(s Sample) (TrustedTime, error) {
 		m.anchor = s
 	}
 	if jump {
-		m.pendingJump = &s
 		return zero, ErrClockJump
 	}
-	m.pendingJump = nil
+
 	m.baseline = s
 	m.current = reading
 	return reading, nil

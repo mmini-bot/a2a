@@ -21,9 +21,10 @@ import (
 )
 
 type floorRecord struct {
-	V     int    `json:"v"`
-	Seq   uint64 `json:"seq"`
-	Floor string `json:"floor"`
+	V       int    `json:"v"`
+	Seq     uint64 `json:"seq"`
+	Floor   string `json:"floor"`
+	Pending bool   `json:"pending"`
 }
 type unsignedCheckpoint struct {
 	V      int    `json:"v"`
@@ -53,17 +54,17 @@ func strict(raw []byte, dst any, names ...string) bool {
 	}
 	return json.Unmarshal(raw, dst) == nil
 }
-func parseFloor(raw []byte) (uint64, time.Time, error) {
+func parseFloor(raw []byte) (uint64, time.Time, bool, error) {
 	var f floorRecord
-	if !strict(raw, &f, "v", "seq", "floor") || f.V != 1 {
-		return 0, time.Time{}, ErrCorrupt
+	if !strict(raw, &f, "v", "seq", "floor", "pending") || f.V != 1 || (f.Seq == 0 && f.Pending) {
+		return 0, time.Time{}, false, ErrCorrupt
 	}
 	t, err := ids.Parse(f.Floor)
 	epoch := time.Unix(0, 0)
-	if err != nil || ids.Format(t) != f.Floor || t.Before(epoch) || (f.Seq == 0) != t.Equal(epoch) {
-		return 0, time.Time{}, ErrCorrupt
+	if err != nil || ids.Format(t) != f.Floor || t.Before(epoch) || (f.Seq == 0 && !t.Equal(epoch)) {
+		return 0, time.Time{}, false, ErrCorrupt
 	}
-	return f.Seq, t, nil
+	return f.Seq, t, f.Pending, nil
 }
 
 func (m *Monitor) verify(raw []byte) (checkpoint, error) {
@@ -179,7 +180,7 @@ func (m *Monitor) init() error {
 	}
 	m.floor = time.Unix(0, 0).UTC()
 	var err error
-	m.raw, err = json.Marshal(floorRecord{1, 0, ids.Format(m.floor)})
+	m.raw, err = json.Marshal(floorRecord{1, 0, ids.Format(m.floor), false})
 	if err != nil {
 		return err
 	}
@@ -220,7 +221,7 @@ func (m *Monitor) load() error {
 	if err != nil {
 		return err
 	}
-	m.seq, m.floor, err = parseFloor(m.raw)
+	m.seq, m.floor, m.pending, err = parseFloor(m.raw)
 	if err != nil {
 		return err
 	}
@@ -238,23 +239,44 @@ func (m *Monitor) load() error {
 		return err
 	}
 	// Only one write can be outstanding. The signed digest authenticates the
-	// previous bytes, so recovery can prove a strict increase even after restart.
+	// previous bytes. Allow a flag transition at an unchanged floor.
 	if m.seq != cp.Seq+1 {
 		return ErrCorrupt
 	}
 	var prev []byte
 	if cp.Seq == 0 {
 		// Genesis has fixed bytes and needs no recovery copy.
-		prev, err = json.Marshal(floorRecord{1, 0, ids.Format(time.Unix(0, 0))})
+		prev, err = json.Marshal(floorRecord{1, 0, ids.Format(time.Unix(0, 0)), false})
 	} else {
 		prev, err = read(m.path+".previous", ErrCorrupt)
 	}
 	if err != nil {
 		return err
 	}
-	seq, old, err := parseFloor(prev)
-	if err != nil || seq != cp.Seq || digest(prev) != cp.Digest || !m.floor.After(old) {
+	seq, old, oldPending, err := parseFloor(prev)
+	if err != nil || seq != cp.Seq || digest(prev) != cp.Digest || m.floor.Before(old) || (m.floor.Equal(old) && oldPending == m.pending) {
 		return ErrCorrupt
+	}
+	// An unsigned successor cannot prove recovery. Require fresh evidence
+	// if publication stopped before the clearing checkpoint was written.
+	if oldPending && !m.pending {
+		if m.floor.Equal(old) {
+			// Restore the authenticated record when only the flag changed.
+			m.seq, m.pending, m.raw = seq, true, prev
+			if _, err = fsutil.WriteFileAtomic(m.path, prev, 0600); err != nil {
+				return err
+			}
+			_, err = fsutil.SyncDir(filepath.Dir(m.cpPath))
+			return err
+		}
+		m.pending = true
+		m.raw, err = json.Marshal(floorRecord{1, m.seq, ids.Format(m.floor), true})
+		if err != nil {
+			return err
+		}
+		if _, err = fsutil.WriteFileAtomic(m.path, m.raw, 0600); err != nil {
+			return err
+		}
 	}
 	m.checkpoint, err = m.sign(m.seq, m.raw)
 	if err != nil {
@@ -285,9 +307,9 @@ func (m *Monitor) checkedLock() (func(), error) {
 	return unlock, nil
 }
 
-func (m *Monitor) advance(t time.Time) error {
+func (m *Monitor) advance(t time.Time, pending bool) error {
 	seq := m.seq + 1
-	raw, err := json.Marshal(floorRecord{1, seq, ids.Format(t)})
+	raw, err := json.Marshal(floorRecord{1, seq, ids.Format(t), pending})
 	if err != nil {
 		return err
 	}
@@ -306,6 +328,7 @@ func (m *Monitor) advance(t time.Time) error {
 	if _, err = fsutil.WriteFileAtomic(m.cpPath, cp, 0600); err != nil {
 		return err
 	}
+	m.pending = pending
 	m.seq, m.floor, m.raw, m.checkpoint = seq, t, raw, cp
 	return nil
 }

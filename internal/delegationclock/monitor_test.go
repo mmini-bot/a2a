@@ -188,7 +188,7 @@ func put(t *testing.T, p, b string) {
 func TestPersistence(t *testing.T) {
 	m := fresh(t)
 	genesis := get(t, m.path)
-	if genesis != `{"v":1,"seq":0,"floor":"1970-01-01T00:00:00.000Z"}` {
+	if genesis != `{"v":1,"seq":0,"floor":"1970-01-01T00:00:00.000Z","pending":false}` {
 		t.Fatal(genesis)
 	}
 	stale := reopen(t, m)
@@ -545,4 +545,145 @@ func TestPendingJumpRecovery(t *testing.T) {
 	observe(t, m, at(91, 4), nil)
 	observe(t, m, at(91, 5), ErrClockRollback)
 	observe(t, m, at(92, 5), nil)
+}
+
+func exact(wall, mono time.Duration) Sample {
+	return Sample{time.Unix(0, 0).Add(wall), mono, 0, true}
+}
+
+func TestRestartPending(t *testing.T) {
+	const sec = time.Second
+	for _, call := range []func(*Monitor, Sample) (TrustedTime, error){(*Monitor).Observe, (*Monitor).Recheck} {
+		m := fresh(t)
+		run := func(wall, mono time.Duration, want error) {
+			t.Helper()
+			v, err := call(m, exact(wall, mono))
+			check(t, err, want)
+			if want != nil && v != (TrustedTime{}) || want == nil && !v.Now.Equal(exact(wall, mono).Wall) {
+				t.Fatal(v)
+			}
+		}
+		run(0, 0, nil)
+		run(60*sec, sec, ErrClockJump)
+		for i := range 2 {
+			m.Close()
+			m = reopen(t, m)
+			if !m.pending {
+				t.Fatal("lost pending")
+			}
+			run((120+time.Duration(i))*sec, sec, ErrClockJump)
+			run((120+time.Duration(i))*sec, sec, ErrClockJump)
+			run((121+time.Duration(i))*sec, sec, ErrClockJump)
+			run((120+time.Duration(i))*sec, 2*sec, ErrClockRollback)
+			_, err := m.Current()
+			check(t, err, ErrNoReading)
+		}
+		run(180*sec, 2*sec, ErrClockJump)
+		run(181*sec, 3*sec, nil)
+		run(181*sec, 3*sec, nil)
+		m.Close()
+		m = reopen(t, m)
+		if m.pending {
+			t.Fatal("still pending")
+		}
+		run(182*sec, 0, nil)
+	}
+}
+
+func TestPendingPublication(t *testing.T) {
+	for _, checkpoint := range []bool{false, true} {
+		for _, clearPending := range []bool{false, true} {
+			m := fresh(t)
+			observe(t, m, exact(0, 0), nil)
+			s := exact(100, 1)
+			if clearPending {
+				observe(t, m, s, ErrClockJump)
+				s = exact(101, 2)
+			}
+			path := m.path
+			if checkpoint {
+				path = m.cpPath
+			}
+			failure := errors.New("publication failed")
+			restore := fsutil.InjectFileSyncFailure(filepath.Dir(path), failure)
+			v, err := m.Observe(s)
+			restore()
+			if !errors.Is(err, failure) || v != (TrustedTime{}) || m.pending != clearPending || !m.current.Now.Equal(time.Unix(0, 0)) {
+				t.Fatal(v, err)
+			}
+			n := reopen(t, m)
+			if n.pending != (checkpoint || clearPending) {
+				t.Fatal("unexpected recovery state")
+			}
+		}
+	}
+	m := fresh(t)
+	observe(t, m, exact(0, 0), nil)
+	observe(t, m, exact(100, 1), ErrClockJump)
+	observe(t, m, exact(101, 2), nil)
+	if n := reopen(t, m); n.seq != 2 || n.pending {
+		t.Fatal(n.seq, n.pending)
+	}
+}
+
+func TestExtremeWallWindow(t *testing.T) {
+	const limit = time.Duration(1<<63 - 1)
+	year := func(y int, d time.Duration) Sample {
+		return Sample{time.Date(y, 1, 1, 0, 0, 0, 0, time.UTC), d, 0, true}
+	}
+	m := fresh(t)
+	observe(t, m, year(2000, 0), nil)
+	observe(t, m, year(3000, limit), ErrClockJump)
+	observe(t, m, year(2000, limit), ErrClockRollback)
+	m = reopen(t, m)
+	observe(t, m, year(4000, 0), ErrClockJump)
+	observe(t, m, year(5000, limit), ErrClockJump)
+	m = fresh(t)
+	observe(t, m, year(9800, 0), nil)
+	observe(t, m, year(9999, limit), ErrInvalid)
+	m = fresh(t)
+	observe(t, m, year(2000, 0), nil)
+	observe(t, m, year(3000, 0), ErrClockJump)
+	observe(t, m, year(4000, limit), ErrClockJump)
+}
+
+func TestStrictPending(t *testing.T) {
+	raw := get(t, fresh(t).path)
+	for _, field := range []string{"", `,"pending":null`, `,"pending":0`, `,"pending":true`, `,"pending":false,"pending":false`} {
+		if _, _, _, err := parseFloor([]byte(strings.Replace(raw, `,"pending":false`, field, 1))); err == nil {
+			t.Fatal(field)
+		}
+	}
+}
+
+func TestReopenedRecoveryBounds(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		m := fresh(t)
+		observe(t, m, exact(0, 0), nil)
+		observe(t, m, exact(time.Minute, time.Second), ErrClockJump)
+		m.Close()
+		m = reopen(t, m)
+		origin := exact(2*time.Minute, 0)
+		origin.Uncertainty = time.Second
+		observe(t, m, origin, ErrClockJump)
+		next := exact(123*time.Second, time.Second)
+		next.Uncertainty = time.Second
+		if fail {
+			failure := errors.New("checkpoint failed")
+			restore := fsutil.InjectFileSyncFailure(filepath.Dir(m.cpPath), failure)
+			v, err := m.Recheck(next)
+			restore()
+			if !errors.Is(err, failure) || v != (TrustedTime{}) {
+				t.Fatal(v, err)
+			}
+			m = reopen(t, m)
+			observe(t, m, exact(124*time.Second, 0), ErrClockJump)
+			continue
+		}
+		observe(t, m, next, nil)
+		if m.pending || m.low != time.Second || m.high != time.Second {
+			t.Fatal(m.pending, m.low, m.high)
+		}
+		observe(t, m, exact(124*time.Second, 3*time.Second), nil)
+	}
 }
