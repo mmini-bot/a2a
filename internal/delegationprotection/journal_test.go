@@ -233,7 +233,7 @@ func TestRetryCheckpoint(t *testing.T) {
 		before := read(t, s.file.Name())
 		n, err := s.Apply(raw)
 		must(t, err)
-		if n.Applied || !n.Current || n.Downgrade != nil || s.pending || !bytes.Equal(before, read(t, s.file.Name())) {
+		if n.Applied || !n.Current || n.Downgrade == nil || s.pending || !bytes.Equal(before, read(t, s.file.Name())) {
 			t.Fatal(n)
 		}
 		checkState(t, reopen(t, s, nil), Observe)
@@ -340,4 +340,26 @@ func TestIndependentHandles(t *testing.T) {
 	must(t, first)
 	want(t, second, ErrCorrupt)
 	checkState(t, reopen(t, a, nil), Observe)
+}
+
+func TestRetryDowngradeSurvivesReopen(t *testing.T) {
+	s := fresh(t)
+	raw := signed(t, next(t, genesis()))
+	func() {
+		defer fsutil.InjectFileSyncFailure(filepath.Dir(s.checkpointPath), failure)()
+		n, err := s.Apply(raw)
+		want(t, err, failure)
+		if n == nil || !n.Applied || n.Downgrade == nil {
+			t.Fatal(n)
+		}
+	}()
+	must(t, s.Close())
+	r := reopen(t, s, nil)
+	before := read(t, r.file.Name())
+	n, err := r.Apply(raw)
+	must(t, err)
+	if n.Applied || !n.Current || n.Downgrade == nil || len(n.Downgrade.Changes) == 0 || !bytes.Equal(before, read(t, r.file.Name())) {
+		t.Fatal(n)
+	}
+	checkState(t, r, Observe)
 }

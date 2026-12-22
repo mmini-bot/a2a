@@ -261,3 +261,42 @@ func TestSignedBodies(t *testing.T) {
 		}
 	}
 }
+
+func TestDowngradeUnavailableOutcomes(t *testing.T) {
+	clone := func(c *Change) *Change { n := *c; n.Rules = append([]Rule{}, c.Rules...); return &n }
+	bounded := clone(genesis())
+	bounded.DefaultState = RequiredBounded
+	task := Rule{"send.task", "msg.task", "alice", "bob", RequiredFresh}
+	withRule, without := clone(bounded), clone(bounded)
+	withRule.Revision, without.Revision = 2, 2
+	withRule.Rules = []Rule{task}
+	without.Rules = []Rule{}
+	if d := Downgrade(without, withRule); d != nil {
+		t.Fatalf("adding fresh task rule reported downgrade: %+v", d)
+	}
+	if d := Downgrade(withRule, without); d != nil {
+		t.Fatalf("removing fresh task rule reported bogus bounded weakening: %+v", d)
+	}
+	// An unavailable task becoming ordinary is a real downgrade.
+	disabledRule := Rule{"send.task", "msg.task", "alice", "bob", Disabled}
+	enabled := clone(bounded)
+	enabled.Revision = 2
+	enabled.Rules = []Rule{disabledRule}
+	d := Downgrade(bounded, enabled)
+	if d == nil || len(d.Changes) != 1 || !d.Changes[0].FromUnavailable || d.Changes[0].To != Disabled {
+		t.Fatalf("unavailable -> disabled not reported: %+v", d)
+	}
+	// Removing the fresh rule under a disabled default falls back to ordinary.
+	disabledDefault := clone(genesis())
+	disabledDefault.DefaultState = Disabled
+	freshTask := clone(disabledDefault)
+	freshTask.Revision = 2
+	freshTask.Rules = []Rule{task}
+	removed := clone(freshTask)
+	removed.Revision = 3
+	removed.Rules = []Rule{}
+	d = Downgrade(freshTask, removed)
+	if d == nil || len(d.Changes) != 1 || d.Changes[0].Default || d.Changes[0].From != RequiredFresh || d.Changes[0].To != Disabled {
+		t.Fatalf("fresh task removal under disabled default: %+v", d)
+	}
+}

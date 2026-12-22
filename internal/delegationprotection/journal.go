@@ -33,6 +33,7 @@ type Store struct {
 	prefix                        hash.Hash
 	head                          *Change
 	digest                        string
+	previous                      *Change
 	accepted                      unsignedCheckpoint
 	pending                       bool
 	cleanupErr                    error
@@ -325,6 +326,7 @@ func (s *Store) replay() error {
 	}
 	s.accepted = cp.unsignedCheckpoint
 	s.head = nil
+	s.previous = nil
 	reader := bufio.NewReaderSize(s.file, MaxChangeBytes+1)
 	for {
 		line, err := reader.ReadSlice('\n')
@@ -363,6 +365,7 @@ func (s *Store) replay() error {
 }
 
 func (s *Store) advance(line []byte, c *Change, digest string) {
+	s.previous = s.head
 	s.head = c
 	s.digest = digest
 	s.size += int64(len(line))
@@ -424,7 +427,9 @@ type ApplyNotice struct {
 
 // Apply commits at journal sync. Callers must durably audit explicit changes
 // and downgrades, including a non-nil applied notice returned with a checkpoint
-// error. Exact retries repair publication and omit the original downgrade.
+// error. Exact retries repair publication and return the head transition's
+// downgrade again so a crash before audit does not hide it; deduplicate audit
+// evidence by revision and digest.
 func (s *Store) Apply(raw []byte) (*ApplyNotice, error) {
 	unlock, err := s.lock()
 	if err != nil {
@@ -446,6 +451,9 @@ func (s *Store) Apply(raw []byte) (*ApplyNotice, error) {
 	if c.Revision == s.head.Revision {
 		if digest != s.digest {
 			return nil, ErrConflict
+		}
+		if s.previous != nil {
+			notice.Downgrade = Downgrade(s.previous, s.head)
 		}
 		return notice, s.repair()
 	}

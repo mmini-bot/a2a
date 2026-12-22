@@ -85,9 +85,10 @@ func Resolve(c *Change, op, kind, represented, destination string) (State, error
 }
 
 type Weakening struct {
-	Default  bool
-	Tuple    Tuple
-	From, To State
+	Default                        bool
+	Tuple                          Tuple
+	From, To                       State
+	FromUnavailable, ToUnavailable bool
 }
 
 type DowngradeNotice struct {
@@ -95,8 +96,34 @@ type DowngradeNotice struct {
 	Changes  []Weakening
 }
 
-// Downgrade compares verified snapshots in stable order, including tuples
-// that enter or leave the explicit rule set.
+// outcome mirrors Resolve: a bounded default has no valid outcome for
+// operations that cannot use bounded freshness.
+func (s *Selector) outcome(t Tuple) (State, bool) {
+	if v, ok := s.rules[t]; ok {
+		return v, false
+	}
+	if s.fallback == RequiredBounded && t.Operation != "send.text" {
+		return "", true
+	}
+	return s.fallback, false
+}
+
+func weakened(from State, fromUnavailable bool, to State, toUnavailable bool) bool {
+	if toUnavailable {
+		// Denying an operation is fail-closed, never a downgrade.
+		return false
+	}
+	if fromUnavailable {
+		// Leaving an unavailable outcome is a downgrade only when the
+		// operation becomes ordinary or merely observed again.
+		return to == Disabled || to == Observe
+	}
+	return strength[from] > strength[to]
+}
+
+// Downgrade compares verified snapshots in stable order using the same
+// operation-aware fallback as Resolve, including rules that enter or leave the
+// explicit set.
 func Downgrade(prev, next *Change) *DowngradeNotice {
 	a, err := newSelector(prev)
 	if err != nil {
@@ -107,19 +134,33 @@ func Downgrade(prev, next *Change) *DowngradeNotice {
 		return nil
 	}
 	d := &DowngradeNotice{Revision: next.Revision}
-	compare := func(t Tuple) {
-		from, to := a.effective(t), b.effective(t)
+	compareDefault := func() {
+		from, to := a.effective(Tuple{}), b.effective(Tuple{})
 		if strength[from] > strength[to] {
-			d.Changes = append(d.Changes, Weakening{t == Tuple{}, t, from, to})
+			d.Changes = append(d.Changes, Weakening{true, Tuple{}, from, to, false, false})
 		}
 	}
-	compare(Tuple{})
+	compareTuple := func(t Tuple) {
+		from, fromUnavailable := a.outcome(t)
+		to, toUnavailable := b.outcome(t)
+		if weakened(from, fromUnavailable, to, toUnavailable) {
+			d.Changes = append(d.Changes, Weakening{false, t, from, to, fromUnavailable, toUnavailable})
+		}
+	}
+	compareDefault()
+	done := map[Tuple]bool{}
 	for _, r := range prev.Rules {
-		compare(r.tuple())
+		t := r.tuple()
+		if !done[t] {
+			done[t] = true
+			compareTuple(t)
+		}
 	}
 	for _, r := range next.Rules {
-		if _, ok := a.rules[r.tuple()]; !ok {
-			compare(r.tuple())
+		t := r.tuple()
+		if !done[t] {
+			done[t] = true
+			compareTuple(t)
 		}
 	}
 	if len(d.Changes) == 0 {
