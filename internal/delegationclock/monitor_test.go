@@ -479,3 +479,70 @@ func TestDisjointStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestIntermediateDrift(t *testing.T) {
+	for _, direction := range []time.Duration{1, -1} {
+		for _, u := range []time.Duration{time.Second, 500 * time.Millisecond} {
+			m := fresh(t)
+			observe(t, m, sample(0), nil)
+			b := sample(2)
+			b.Uncertainty = u
+			b.Wall = b.Wall.Add(direction * (time.Second + u))
+			observe(t, m, b, nil)
+			observe(t, m, sample(4), nil)
+			// B pinned the common offset to one endpoint. C cannot widen it.
+			d := sample(6)
+			d.Wall = d.Wall.Add(-direction * 2 * time.Second)
+			want := ErrClockRollback
+			if direction < 0 {
+				want = ErrClockJump
+			}
+			v, err := m.Recheck(d)
+			check(t, err, want)
+			if v != (TrustedTime{}) {
+				t.Fatal(v)
+			}
+			if direction > 0 {
+				if m.low != time.Second || m.high != time.Second {
+					t.Fatal("rollback changed bounds", m.low, m.high)
+				}
+				observe(t, m, sample(5), nil)
+			}
+		}
+	}
+}
+
+func TestPendingJumpRecovery(t *testing.T) {
+	m := fresh(t)
+	at := func(wall, mono int64) Sample {
+		s := sample(wall)
+		s.Monotonic = time.Duration(mono) * time.Second
+		s.Uncertainty = 0
+		return s
+	}
+	observe(t, m, at(0, 0), nil)
+	jump := at(60, 1)
+	observe(t, m, jump, ErrClockJump)
+	observe(t, m, jump, ErrClockJump)
+	v, err := m.Recheck(jump)
+	check(t, err, ErrClockJump)
+	if v != (TrustedTime{}) {
+		t.Fatal(v)
+	}
+	observe(t, m, at(61, 1), ErrClockJump)
+	observe(t, m, at(60, 2), ErrClockRollback)
+	observe(t, m, at(0, 0), ErrClockRollback)
+	observe(t, m, at(90, 3), ErrClockJump)
+	observe(t, m, at(90, 3), ErrClockJump)
+	v, err = m.Current()
+	if err != nil || !v.Now.Equal(sample(0).Wall) {
+		t.Fatal(v, err)
+	}
+	v, err = m.Recheck(at(91, 4))
+	if err != nil || !v.Now.Equal(sample(91).Wall) {
+		t.Fatal(v, err)
+	}
+	observe(t, m, at(91, 4), nil)
+	observe(t, m, at(91, 5), ErrClockRollback)
+	observe(t, m, at(92, 5), nil)
+}

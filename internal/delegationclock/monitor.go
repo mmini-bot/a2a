@@ -36,6 +36,8 @@ type Monitor struct {
 	seq              uint64
 	raw, checkpoint  []byte
 	baseline, anchor Sample
+	low, high        time.Duration
+	pendingJump      *Sample
 	current          TrustedTime
 	closed           bool
 }
@@ -97,19 +99,26 @@ func (m *Monitor) observe(s Sample) (TrustedTime, error) {
 	if s.Wall.Before(m.seen) {
 		return zero, ErrClockRollback
 	}
+	if m.pendingJump != nil && s.Monotonic <= m.pendingJump.Monotonic {
+		return zero, ErrClockJump
+	}
+	if m.baseline.Synchronized && s.Monotonic < m.baseline.Monotonic {
+		return zero, ErrMonotonicRollback
+	}
+
+	// Keep the common offset interval across every sample since the anchor.
+	// Compare against the small bounds first to avoid overflowing rel +/- U.
+	low, high := -s.Uncertainty, s.Uncertainty
 	jump := false
-	if m.baseline.Synchronized {
-		if s.Monotonic < m.baseline.Monotonic {
-			return zero, ErrMonotonicRollback
+	if m.anchor.Synchronized {
+		rel := s.Wall.Sub(m.anchor.Wall) - (s.Monotonic - m.anchor.Monotonic)
+		if rel < m.low-s.Uncertainty {
+			return zero, ErrClockRollback
 		}
-		// Check both intervals before changing state. Rollback takes precedence.
-		for _, start := range [...]Sample{m.baseline, m.anchor} {
-			tolerance := start.Uncertainty + s.Uncertainty
-			delta := s.Wall.Sub(start.Wall) - (s.Monotonic - start.Monotonic)
-			if delta < -tolerance {
-				return zero, ErrClockRollback
-			}
-			jump = jump || delta > tolerance
+		jump = rel > m.high+s.Uncertainty
+		if !jump {
+			low = max(m.low, rel-s.Uncertainty)
+			high = min(m.high, rel+s.Uncertainty)
 		}
 	}
 	if floor := s.Wall.Truncate(time.Millisecond); floor.After(m.floor) {
@@ -118,13 +127,16 @@ func (m *Monitor) observe(s Sample) (TrustedTime, error) {
 		}
 	}
 	m.seen = s.Wall
+	m.low, m.high = low, high
 	if !m.anchor.Synchronized || jump {
 		m.anchor = s
 	}
-	m.baseline = s
 	if jump {
+		m.pendingJump = &s
 		return zero, ErrClockJump
 	}
+	m.pendingJump = nil
+	m.baseline = s
 	m.current = reading
 	return reading, nil
 }
