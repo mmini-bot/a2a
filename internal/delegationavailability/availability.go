@@ -27,7 +27,7 @@ var (
 	ErrExchangeExpired      = invalid("exchange outside monotonic window")
 	ErrAuthorityUnavailable = invalid("authority unavailable")
 	ErrRuleDisabled         = invalid("rule disabled")
-	ErrNotEligible          = invalid("operation ineligible for bounded status")
+	ErrNotEligible          = invalid("operation ineligible for protected status")
 	ErrInvalidDecision      = invalid("invalid status decision")
 	ErrConflict             = invalid("authorization heads conflict")
 )

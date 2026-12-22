@@ -284,3 +284,24 @@ func TestZeroTimestampReplayRejected(t *testing.T) {
 		t.Fatal("rejected replay changed checkpoint")
 	}
 }
+
+func TestAdvanceSubMillisecondZeroRejected(t *testing.T) {
+	s := freshStore(t)
+	journal, cp := s.file.Name(), s.checkpointPath
+	beforeJournal, beforeCP := read(t, journal), read(t, cp)
+	if err := s.Advance("domain", "issuer", 1, time.Time{}.Add(time.Nanosecond)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Advance = %v", err)
+	}
+	if read(t, journal) != beforeJournal || read(t, cp) != beforeCP {
+		t.Fatal("rejected Advance changed storage")
+	}
+	mark(t, s, 0)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	other, err := OpenStore(s.dir, s.checkpointPath, ed25519.NewKeyFromSeed(make([]byte, 32)))
+	must(t, err)
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

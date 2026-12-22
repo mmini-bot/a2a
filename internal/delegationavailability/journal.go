@@ -355,7 +355,8 @@ func (s *Store) Advance(domain, issuer string, sequence uint64, at time.Time) er
 		return ErrInvalid
 	}
 	stamp := ids.Format(at)
-	if _, err := ids.Parse(stamp); err != nil {
+	parsed, err := ids.Parse(stamp)
+	if err != nil || parsed.IsZero() || ids.Format(parsed) != stamp {
 		return ErrInvalid
 	}
 	unlock, err := s.lock()
