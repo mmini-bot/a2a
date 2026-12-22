@@ -96,7 +96,7 @@ type Node struct {
 	cfg              *config.Config
 	keys             *identity.Keys
 	protection       *delegationprotection.Selector
-	delegationPolicy *delegationpolicy.Store
+	delegationPolicy *delegationpolicy.Policy
 	rs               *roster.Store
 	st               *store.Store
 	log              *slog.Logger

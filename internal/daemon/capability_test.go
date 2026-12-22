@@ -282,3 +282,22 @@ func TestCapabilityClientRejectsSignedTransport(t *testing.T) {
 		})
 	}
 }
+
+func TestCapabilityPolicySnapshotImmutable(t *testing.T) {
+	var p *delegationpolicy.Policy
+	a, b := capabilityPair(t, func(b *reachNode, _ *http.Server) {
+		installProtection(t, b, dp.RequiredFresh)
+		p = installCapabilityPolicy(t, b, nil)
+	})
+	if p == nil {
+		t.Fatal("missing policy")
+	}
+	// Runtime storage damage cannot silently switch the advertised policy.
+	if err := os.RemoveAll(filepath.Join(b.dataDir, "state", "delegation-policy")); err != nil {
+		t.Fatal(err)
+	}
+	raw, c, err := a.fetchDelegationCapability(t.Context(), "b", capabilityQuery())
+	if err != nil || len(raw) == 0 || c.PolicySeq != p.Seq {
+		t.Fatalf("snapshot capability: %v %+v", err, c)
+	}
+}

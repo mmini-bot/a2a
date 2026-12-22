@@ -21,7 +21,10 @@ import (
 
 const capabilityPath = "/v1/delegation/capabilities"
 
-func loadDelegationPolicy(dataDir string, cfg *config.Config, keys *identity.Keys) (*delegationpolicy.Store, error) {
+// loadDelegationPolicy authenticates the checkpointed policy chain at startup
+// and returns one immutable snapshot. Runtime policy updates require a restart;
+// never trust a later on-disk head without checkpoint validation.
+func loadDelegationPolicy(dataDir string, cfg *config.Config, keys *identity.Keys) (*delegationpolicy.Policy, error) {
 	if !cfg.DelegationPolicyEnabled {
 		return nil, nil
 	}
@@ -29,7 +32,15 @@ func loadDelegationPolicy(dataDir string, cfg *config.Config, keys *identity.Key
 	if err != nil {
 		return nil, err
 	}
-	return delegationpolicy.OpenStore(filepath.Join(dataDir, "state", "delegation-policy"), filepath.Join(dataDir, "protected", "delegation-policy.head"), keys.Sign, pub)
+	s, err := delegationpolicy.OpenStore(filepath.Join(dataDir, "state", "delegation-policy"), filepath.Join(dataDir, "protected", "delegation-policy.head"), keys.Sign, pub)
+	if err != nil {
+		return nil, err
+	}
+	p, err := s.Head()
+	if err != nil || p == nil {
+		return nil, errors.New("missing delegation policy head")
+	}
+	return p, nil
 }
 
 func (n *Node) handleDelegationCapabilities(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
@@ -45,8 +56,8 @@ func (n *Node) handleDelegationCapabilities(w http.ResponseWriter, r *http.Reque
 		badQuery()
 		return
 	}
-	policy, err := n.delegationPolicy.Head()
-	if err != nil || policy == nil || policy.Seq <= 0 || policy.Seq > maxSeq || policy.RosterSeq <= 0 || policy.RosterSeq > maxSeq {
+	policy := n.delegationPolicy
+	if policy.Seq <= 0 || policy.Seq > maxSeq || policy.RosterSeq <= 0 || policy.RosterSeq > maxSeq {
 		unavailable()
 		return
 	}
@@ -83,7 +94,7 @@ func (n *Node) handleDelegationCapabilities(w http.ResponseWriter, r *http.Reque
 	}
 	expiry, err := ids.Parse(policy.NotAfter)
 	now := time.Now().UTC()
-	if err != nil || ids.Format(expiry) != policy.NotAfter || !now.Before(expiry) {
+	if err != nil || ids.Format(expiry) != policy.NotAfter || !now.Before(expiry) || issued.After(now.Add(2*time.Second)) {
 		unavailable()
 		return
 	}
