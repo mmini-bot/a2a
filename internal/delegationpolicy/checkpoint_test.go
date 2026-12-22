@@ -247,6 +247,21 @@ func TestGenesisCleanupAndModes(t *testing.T) {
 	s, err := CreateStore(dir, path, testStoreKey(), f.policyPub)
 	requireError(t, err, nil)
 
+	// Reproduce a crash after linking genesis but before cleanup.
+	genesis := readBytes(t, path)
+	requireError(t, os.Remove(path), nil)
+	t.Run("visible genesis requires parent sync", func(t *testing.T) {
+		restore := fsutil.InjectDirSyncFailure(realParent, failure)
+		defer restore()
+		_, err := fsutil.CreateFileExclusive(s.checkpointPath, genesis, 0600)
+		requireError(t, err, failure)
+		_, err = OpenStore(dir, path, testStoreKey(), f.policyPub)
+		requireError(t, err, failure)
+	})
+	s, err = OpenStore(dir, path, testStoreKey(), f.policyPub)
+	requireError(t, err, nil)
+	checkPoint(t, s, 0, genesisDigest)
+
 	_, err = s.Install(f.signed(t), f.policyPub)
 	requireError(t, err, nil)
 	for name, mode := range map[string]os.FileMode{dir: 0700, parent: 0700, path: 0600, s.policyPath(1): 0600} {
@@ -440,4 +455,46 @@ func TestCreateStoreRetriesDirectorySync(t *testing.T) {
 			checkPoint(t, s, 0, genesisDigest)
 		})
 	}
+}
+
+func TestCheckpointCaseAlias(t *testing.T) {
+	root := privateTestDir(t)
+	probe := filepath.Join(root, "Probe")
+	requireError(t, os.Mkdir(probe, 0700), nil)
+	mixed, err := os.Stat(probe)
+	requireError(t, err, nil)
+	lower, err := os.Stat(filepath.Join(root, "probe"))
+	dir := filepath.Join(root, "Store")
+	path := filepath.Join(root, "store", ".protected", "cp")
+	pub, _ := newKey(t)
+	if os.IsNotExist(err) || (err == nil && !os.SameFile(mixed, lower)) {
+		t.Run("distinct siblings", func(t *testing.T) {
+			_, err := CreateStore(dir, path, testStoreKey(), pub)
+			requireError(t, err, nil)
+			_, err = OpenStore(dir, path, testStoreKey(), pub)
+			requireError(t, err, nil)
+		})
+		t.Skip("case-sensitive filesystem accepts distinct siblings")
+	}
+	requireError(t, err, nil)
+	_, err = CreateStore(dir, path, testStoreKey(), pub)
+	requireError(t, err, ErrInvalid)
+	_, err = os.Stat(path)
+	requireError(t, err, os.ErrNotExist)
+	// Supply a valid genesis so opening would otherwise succeed.
+	s := createTestStore(t, dir, pub)
+	requireError(t, os.MkdirAll(filepath.Dir(path), 0700), nil)
+	putBytes(t, path, readBytes(t, s.checkpointPath))
+	_, err = OpenStore(dir, path, testStoreKey(), pub)
+	requireError(t, err, ErrInvalid)
+}
+
+func TestGenesisPreLinkFailurePreservesExistingCheckpoint(t *testing.T) {
+	pub, _ := newKey(t)
+	s := createTestStore(t, privateTestDir(t), pub)
+	failure := errors.New("stage sync failed")
+	restore := fsutil.InjectFileSyncFailure(filepath.Dir(s.checkpointPath), failure)
+	defer restore()
+	requireError(t, s.publish(s.accepted, true), failure)
+	checkPoint(t, s, 0, genesisDigest)
 }

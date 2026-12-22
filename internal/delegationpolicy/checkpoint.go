@@ -3,6 +3,7 @@ package delegationpolicy
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -131,6 +132,36 @@ func inside(dir, path string) bool {
 	return err != nil || (!filepath.IsAbs(rel) && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
+// EvalSymlinks can preserve different spellings of the same directory.
+// Walking from the leaf also checks every existing ancestor of a missing path.
+func checkCheckpointLocation(dir, path string, allowMissing bool) error {
+	if inside(dir, filepath.Dir(path)) || inside(dir, path) {
+		return ErrInvalid
+	}
+	policy, err := os.Stat(dir)
+	if allowMissing && os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for {
+		candidate, err := os.Stat(path)
+		if err == nil {
+			if os.SameFile(policy, candidate) {
+				return ErrInvalid
+			}
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return nil
+		}
+		path = parent
+	}
+}
+
 func checkDirectory(path string, allowMissing bool) error {
 	fi, err := os.Lstat(path)
 	if os.IsNotExist(err) {
@@ -169,8 +200,8 @@ func newStore(dir, path string, priv ed25519.PrivateKey, policyKey ed25519.Publi
 		return nil, err
 	}
 	path = filepath.Join(parent, filepath.Base(path))
-	if inside(dir, parent) || inside(dir, path) {
-		return nil, ErrInvalid
+	if err := checkCheckpointLocation(dir, path, true); err != nil {
+		return nil, err
 	}
 	fi, err := os.Lstat(path)
 	if err == nil && fi.Mode()&os.ModeSymlink != 0 {
@@ -326,19 +357,12 @@ func (s *Store) publish(u unsignedCheckpoint, create bool) error {
 	if err != nil {
 		return err
 	}
-	// Both helpers sync the parent after publication. An error can leave
-	// the new name visible. Only genesis is removed on failure.
+	// Genesis reaches here after the policy directory has been created and synced.
+	if err := checkCheckpointLocation(s.dir, s.checkpointPath, false); err != nil {
+		return err
+	}
 	if create {
-		_, err = fsutil.CreateFileExclusive(s.checkpointPath, raw, 0600)
-		if err == nil {
-			err = checkDirectory(filepath.Dir(s.checkpointPath), false)
-		}
-		if err != nil && !errors.Is(err, os.ErrExist) {
-			current, readErr := os.ReadFile(s.checkpointPath)
-			if readErr == nil && bytes.Equal(current, raw) && os.Remove(s.checkpointPath) == nil {
-				_, _ = fsutil.SyncDir(filepath.Dir(s.checkpointPath))
-			}
-		}
+		err = createGenesis(s.checkpointPath, raw)
 	} else {
 		_, err = fsutil.WriteFileAtomic(s.checkpointPath, raw, 0600)
 		if err != nil {
@@ -357,4 +381,38 @@ func (s *Store) publish(u unsignedCheckpoint, create bool) error {
 	s.accepted = u
 	s.pending = unsignedCheckpoint{}
 	return nil
+}
+
+// Stage under a unique name so only a successful link authorizes cleanup
+// of the public name. Different stores can sign identical genesis bytes.
+func createGenesis(path string, raw []byte) error {
+	parent := filepath.Dir(path)
+	tmp := filepath.Join(parent, ".genesis-"+rand.Text())
+	_, err := fsutil.CreateFileExclusive(tmp, raw, 0600)
+	if errors.Is(err, os.ErrExist) {
+		return err
+	}
+	defer os.Remove(tmp)
+	if err != nil {
+		return err
+	}
+	if err := checkDirectory(parent, false); err != nil {
+		return err
+	}
+	staged, err := os.Stat(tmp)
+	if err != nil {
+		return err
+	}
+	if err := os.Link(tmp, path); err != nil {
+		return err
+	}
+	if err = os.Remove(tmp); err == nil {
+		_, err = fsutil.SyncDir(parent)
+	}
+	if err != nil {
+		if current, statErr := os.Lstat(path); statErr == nil && os.SameFile(staged, current) && os.Remove(path) == nil {
+			_, _ = fsutil.SyncDir(parent)
+		}
+	}
+	return err
 }
