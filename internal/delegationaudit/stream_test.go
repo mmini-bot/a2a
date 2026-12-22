@@ -397,3 +397,78 @@ func TestGenesisWriteFailure(t *testing.T) {
 	f.reject(t, ErrMissing)
 	f.stream(t, true)
 }
+
+func signedCheckpoint(t *testing.T, key ed25519.PrivateKey, u unsignedCheckpoint) string {
+	t.Helper()
+	msg, err := jcs.Marshal(u)
+	check(t, err)
+	raw, err := json.Marshal(checkpoint{u, base64.StdEncoding.EncodeToString(ed25519.Sign(key, msg))})
+	check(t, err)
+	return string(raw)
+}
+
+func TestInvalidPrivateKeyAndCheckpointEvidence(t *testing.T) {
+	f := setup(t)
+	badKey := bytes.Clone(f.key)
+	badKey[0] ^= 1
+	if _, err := Create(filepath.Join(t.TempDir(), "a"), filepath.Join(t.TempDir(), "b"), badKey); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("inconsistent private key: %v", err)
+	}
+	s := f.stream(t, true)
+	first := appendEvent(t, s, 1)
+	check(t, s.Close())
+	pub := f.key.Public().(ed25519.PublicKey)
+	good := unsignedCheckpoint{1, 1, first.Link, identity.Fingerprint(pub)}
+	for name, u := range map[string]unsignedCheckpoint{
+		"wrong key_id":   {1, 1, first.Link, "sha256:" + strings.Repeat("0", 32)},
+		"version":        {2, 1, first.Link, identity.Fingerprint(pub)},
+		"genesis link":   {1, 0, "sha256:" + strings.Repeat("1", 64), identity.Fingerprint(pub)},
+		"wrong seq link": {1, 1, GenesisLink, identity.Fingerprint(pub)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			write(t, f.cp, signedCheckpoint(t, f.key, u))
+			f.reject(t, ErrCorrupt)
+		})
+	}
+	write(t, f.cp, signedCheckpoint(t, f.key, good))
+	s = f.stream(t, false)
+	verifyHead(t, s, first)
+}
+
+func TestStaleHandleCannotReplaceJournal(t *testing.T) {
+	f := setup(t)
+	a := f.stream(t, true)
+	b := f.stream(t, false)
+	appendEvent(t, a, 1)
+	check(t, a.Close())
+	cp := read(t, f.cp)
+	write(t, f.journal, "")
+	if _, err := b.Append(sample(2)); err == nil || !strings.Contains(err.Error(), "reopen") {
+		t.Fatalf("stale append: %v", err)
+	}
+	if read(t, f.cp) != cp {
+		t.Fatal("checkpoint overwritten")
+	}
+	check(t, b.Close())
+}
+
+func TestRecoverySyncsJournalBeforeCheckpoint(t *testing.T) {
+	f := setup(t)
+	s := f.stream(t, true)
+	cp0 := read(t, f.cp)
+	appendEvent(t, s, 1)
+	r := appendEvent(t, s, 2)
+	check(t, s.Close())
+	write(t, f.cp, cp0)
+	fail := errors.New("journal sync failed")
+	restore := fsutil.InjectFileSyncFailure(f.dir, fail)
+	_, err := Open(f.dir, f.cp, f.key)
+	restore()
+	if !errors.Is(err, fail) {
+		t.Fatalf("recovery sync: %v", err)
+	}
+	f.verifyCheckpoint(t, 0, GenesisLink)
+	s = f.stream(t, false)
+	verifyHead(t, s, r)
+	f.verifyCheckpoint(t, 2, r.Link)
+}

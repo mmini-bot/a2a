@@ -125,8 +125,11 @@ func (s *Stream) writeCheckpoint(create bool) error {
 	if create {
 		write = fsutil.CreateFileExclusive
 	}
-	_, err = write(s.path, raw, 0600)
-	return err
+	if _, err = write(s.path, raw, 0600); err != nil {
+		return err
+	}
+	s.cpSeq, s.cpLink = s.head.Seq, s.head.Link
+	return nil
 }
 
 // Stream serializes operations on one open journal.
@@ -138,6 +141,8 @@ type Stream struct {
 	size           int64
 	head           Record
 	ids            map[string]bool
+	cpSeq          uint64
+	cpLink         string
 }
 
 // Create initializes a new journal and signed genesis checkpoint.
@@ -155,7 +160,7 @@ func Open(dir, checkpointPath string, priv ed25519.PrivateKey) (*Stream, error) 
 }
 
 func openStream(dir, path string, priv ed25519.PrivateKey, create bool) (*Stream, error) {
-	if len(priv) != ed25519.PrivateKeySize {
+	if len(priv) != ed25519.PrivateKeySize || !bytes.Equal(priv, ed25519.NewKeyFromSeed(priv.Seed())) {
 		return nil, invalid("private key")
 	}
 	dir, err := filepath.Abs(dir)
@@ -176,6 +181,7 @@ func openStream(dir, path string, priv ed25519.PrivateKey, create bool) (*Stream
 		priv:     bytes.Clone(priv),
 		ids:      make(map[string]bool),
 		head:     Record{Link: GenesisLink},
+		cpLink:   GenesisLink,
 	}
 	if create {
 		// Let fsutil durably create any missing journal directory ancestors.
@@ -226,6 +232,7 @@ func openStream(dir, path string, priv ed25519.PrivateKey, create bool) (*Stream
 	}
 	cp, err := s.readCheckpoint()
 	if err == nil {
+		s.cpSeq, s.cpLink = cp.Seq, cp.Link
 		err = s.replay(cp)
 	}
 	if err != nil {
@@ -269,6 +276,9 @@ func (s *Stream) replay(cp checkpoint) error {
 		return ErrRollback
 	}
 	if s.head.Seq > cp.Seq {
+		if err := fsutil.SyncFile(s.file); err != nil {
+			return err
+		}
 		return s.writeCheckpoint(false)
 	}
 	return nil
@@ -294,6 +304,11 @@ func (s *Stream) lockCurrent() (func(), error) {
 	if err != nil {
 		unlock()
 		return nil, err
+	}
+	cp, err := s.readCheckpoint()
+	if err != nil || cp.Seq != s.cpSeq || cp.Link != s.cpLink {
+		unlock()
+		return nil, errors.New("audit checkpoint changed: reopen stream")
 	}
 	return unlock, nil
 }
