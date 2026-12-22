@@ -25,6 +25,8 @@ import (
 	"github.com/mmini-bot/a2a/internal/store"
 )
 
+var errConflictingEnvelope = errors.New("conflicting_envelope")
+
 const (
 	pathHub          = "hub"
 	pathPush         = "push"
@@ -697,9 +699,21 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 		if !ok {
 			return nil
 		}
-		// A cached success may predate the current policy. On denial fall
-		// through to the normal refusal without changing the original row.
-		if r.Answer.Status != store.AnswerRetry && n.protectionReason(e, p) != "" {
+		// A message identifier identifies one immutable signed envelope.
+		// Conflicting bytes must not inherit its cached answer or receipt.
+		if !bytes.Equal(r.Envelope, w.Envelope) || r.Kind != e.Kind ||
+			r.FromAgent != e.FromAgent || r.ToAgent != e.ToAgent ||
+			r.PayloadHash != e.PayloadHash || r.CorrelationID != e.CorrelationID ||
+			r.InReplyTo != e.InReplyTo || r.IdempotencyKey != e.IdempotencyKey {
+			return errConflictingEnvelope
+		}
+		// Evaluate the stored operation, not the caller's current claims,
+		// against current policy before reusing any cached or retry row.
+		stored, parseErr := envelope.Parse(r.Envelope)
+		if parseErr != nil {
+			return errConflictingEnvelope
+		}
+		if n.protectionReason(stored, p) != "" {
 			return nil
 		}
 		if !ordinaryIn(r) {
@@ -741,6 +755,9 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 		return n.retryAnswer(e.MsgID, peerID, err.Error())
 	}
 	if errors.Is(err, envelope.ErrProtectedNotEnabled) {
+		return store.Answer{MsgID: e.MsgID, Status: store.AnswerRejected, Reason: err.Error()}
+	}
+	if errors.Is(err, errConflictingEnvelope) {
 		return store.Answer{MsgID: e.MsgID, Status: store.AnswerRejected, Reason: err.Error()}
 	}
 	if err != nil && e.Kind == envelope.KindReceipt {

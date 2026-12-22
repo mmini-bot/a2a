@@ -162,3 +162,26 @@ func TestProtectionBeforeDedupe(t *testing.T) {
 		t.Fatal(v)
 	}
 }
+
+func TestProtectionConflictingCachedEnvelope(t *testing.T) {
+	a, b, _, _ := receiptNodes(t)
+	e, w := signedProtectionText(t, a)
+	if ans := b.acceptInbound("a", w, pathPull); ans.Status != store.AnswerAccepted {
+		t.Fatal(ans)
+	}
+	installProtection(t, b, dp.RequiredFresh)
+	conflict := *e
+	conflict.ToAgent = "another"
+	raw, err := envelope.Sign(&conflict, a.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cw := envelope.Wrapper{Attempt: 2, SentAt: ids.Now(), Envelope: raw}
+	if ans := b.acceptInbound("a", cw, pathPushedByPeer); ans.Status != store.AnswerRejected || ans.Reason != errConflictingEnvelope.Error() || len(ans.Receipt) != 0 {
+		t.Fatalf("conflicting cached offer: %+v", ans)
+	}
+	r, ok := b.st.GetIn("a", e.MsgID)
+	if !ok || r.AttemptsSeen != 1 || r.Answer.Status != store.AnswerAccepted || !bytes.Equal(r.Envelope, w.Envelope) {
+		t.Fatalf("conflict changed cached row: %+v", r)
+	}
+}
