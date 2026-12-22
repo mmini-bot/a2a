@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/mmini-bot/a2a/internal/fsutil"
 )
@@ -39,36 +40,12 @@ const forkFileName = "fork.json"
 // History refuses any unexpected entry in the directory (other than fork.json
 // and dot-files) so a policy file cannot hide under a wrong name.
 type Store struct {
-	dir string
-}
-
-// OpenStore creates the policy directory and checks the entire stored chain.
-func OpenStore(dir string) (*Store, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
-	}
-	s := &Store{dir: dir}
-	seqs, err := s.History()
-	if err != nil {
-		return nil, err
-	}
-	var prev *Policy
-	for _, seq := range seqs {
-		cur, err := s.readPolicy(seq)
-		if err != nil {
-			return nil, err
-		}
-		if cur == nil {
-			return nil, fmt.Errorf("%w: missing policy at seq %d", ErrInvalid, seq)
-		}
-		if prev != nil {
-			if err := CheckSuccessor(prev, cur); err != nil {
-				return nil, err
-			}
-		}
-		prev = cur
-	}
-	return s, nil
+	dir, checkpointPath string
+	priv                ed25519.PrivateKey
+	mu                  sync.Mutex // Protect the handle's recovery state across Install calls.
+	accepted            unsignedCheckpoint
+	pending             unsignedCheckpoint
+	unsettled           bool
 }
 
 // Install verifies raw against the pinned policy signing key and installs it
@@ -80,15 +57,65 @@ func OpenStore(dir string) (*Store, error) {
 // successor is installed before the fork is recorded, or it is refused with
 // ErrForked.
 func (s *Store) Install(raw []byte, policyKey ed25519.PublicKey) (*Policy, error) {
-	p, err := Verify(raw, policyKey)
-	if err != nil {
-		return nil, err
-	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	unlock, err := lockStore(s.lockPath())
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
+	cp, err := s.readCheckpoint()
+	if err != nil {
+		return nil, err
+	}
+	if cp.Seq < s.accepted.Seq {
+		return nil, ErrStorageRollback
+	}
+	if cp != s.accepted {
+		return nil, ErrCheckpoint
+	}
+	head, err := s.verifyChain(cp)
+	if err != nil {
+		return nil, err
+	}
+	p, err := Verify(raw, policyKey)
+	if err != nil {
+		return nil, err
+	}
+	if head != nil && head.Seq > cp.Seq {
+		// Only the same verified document may complete an interrupted install.
+		d, err := p.Digest()
+		if err != nil {
+			return nil, err
+		}
+		if p.Seq != head.Seq || s.pending.Seq != p.Seq || s.pending.Digest != d {
+			return nil, ErrCheckpoint
+		}
+		hd, err := head.Digest()
+		if err != nil || hd != d {
+			return nil, ErrCorrupt
+		}
+	}
+	if s.unsettled {
+		// A previous rename succeeded but its directory sync failed.
+		if _, err := fsutil.SyncDir(filepath.Dir(s.checkpointPath)); err != nil {
+			return nil, err
+		}
+		s.unsettled = false
+	}
+	installed, err := s.install(p, raw, head)
+	if err != nil {
+		return nil, err
+	}
+	if installed.Seq > cp.Seq {
+		if err := s.advance(installed); err != nil {
+			return nil, err
+		}
+	}
+	return installed, nil
+}
+
+func (s *Store) install(p *Policy, raw []byte, head *Policy) (*Policy, error) {
 	forked, err := s.Forked()
 	if err != nil {
 		return nil, err
@@ -96,15 +123,11 @@ func (s *Store) Install(raw []byte, policyKey ed25519.PublicKey) (*Policy, error
 	if forked {
 		return nil, ErrForked
 	}
-	head, err := s.Head()
-	if err != nil {
-		return nil, err
-	}
 	if head == nil {
 		if p.Seq != 1 {
 			return nil, fmt.Errorf("%w: the first installed policy must have seq 1", ErrGap)
 		}
-		return s.claim(p, raw)
+		return s.claimPending(p, raw)
 	}
 	headDigest, err := head.Digest()
 	if err != nil {
@@ -142,7 +165,7 @@ func (s *Store) Install(raw []byte, policyKey ed25519.PublicKey) (*Policy, error
 	if err := CheckSuccessor(head, p); err != nil {
 		return nil, err
 	}
-	return s.claim(p, raw)
+	return s.claimPending(p, raw)
 }
 
 // Head returns the highest accepted policy, or nil when none is installed.
@@ -213,6 +236,17 @@ func (s *Store) ResolveFork() error {
 	return nil
 }
 
+// Claim can fail after linking the file. Remember the intended head so
+// this handle can recognize a retry without accepting a foreign suffix.
+func (s *Store) claimPending(p *Policy, raw []byte) (*Policy, error) {
+	cp, err := s.policyCheckpoint(p)
+	if err != nil {
+		return nil, err
+	}
+	s.pending = cp
+	return s.claim(p, raw)
+}
+
 // claim writes the policy file exclusively. Losing the race to another writer
 // means the sequence is already occupied: the same digest is a success, a
 // different digest is a conflict and marks the fork.
@@ -268,6 +302,9 @@ func (s *Store) readPolicy(seq int64) (*Policy, error) {
 	}
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: stored policy %s is not a regular file", ErrInvalid, path)
+	}
+	if !privateMode(fi, 0600) {
+		return nil, ErrCorrupt
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
