@@ -104,6 +104,9 @@ func (r Record) validate() error {
 	if t, err := ids.Parse(r.AdmittedAt); err != nil || ids.Format(t) != r.AdmittedAt {
 		return fmt.Errorf("%w: admitted_at", ErrInvalid)
 	}
+	if r.Heads.RosterSeq >= 1<<53 || r.Heads.PolicySeq >= 1<<53 {
+		return fmt.Errorf("%w: heads sequence outside JCS range", ErrInvalid)
+	}
 	if len(r.Receipt) > 64<<10 || !json.Valid(r.Receipt) || bytes.TrimSpace(r.Receipt)[0] != '{' {
 		return fmt.Errorf("%w: receipt", ErrInvalid)
 	}
@@ -254,6 +257,11 @@ func openStore(dir, path string, priv ed25519.PrivateKey, create bool) (*Store, 
 	}
 	if err == nil {
 		if err := checkMode(parent, 0o700); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := os.Lstat(s.lockPath); err == nil {
+		if err := checkMode(s.lockPath, 0o600); err != nil {
 			return nil, err
 		}
 	}
@@ -532,6 +540,9 @@ func (s *Store) appendRecord(r Record) error {
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(r); err != nil {
 		return err
+	}
+	if _, err := decodeRecord(bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})); err != nil {
+		return fmt.Errorf("%w: record is not replayable", ErrInvalid)
 	}
 	_, err := s.file.WriteAt(buf.Bytes(), s.end)
 	if err == nil {

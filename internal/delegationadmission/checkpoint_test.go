@@ -547,3 +547,61 @@ func TestModifiedPrefixWithValidSuffix(t *testing.T) {
 		t.Fatal("evidence changed")
 	}
 }
+
+func TestUnreplayableRecordsRefused(t *testing.T) {
+	dir := privateTempDir(t)
+	s := createTestStore(t, dir)
+	for name, change := range map[string]func(*Record){
+		"fractional receipt": func(r *Record) { r.Receipt = json.RawMessage(`{"score":0.5}`) },
+		"large roster seq":   func(r *Record) { r.Heads.RosterSeq = 1 << 53 },
+		"large policy seq":   func(r *Record) { r.Heads.PolicySeq = 1 << 53 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := sampleRecord()
+			change(&r)
+			if _, created, err := s.Admit(r, time.Time{}); created || !errors.Is(err, ErrInvalid) {
+				t.Fatalf("Admit = %v, %v", created, err)
+			}
+		})
+	}
+	before := readBytes(t, filepath.Join(dir, "admission.journal"))
+	if len(before) != 0 {
+		t.Fatalf("rejected records were written: %d bytes", len(before))
+	}
+	admitNew(t, s, sampleRecord(), 1)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	verifyHead := openTestStore(t, dir)
+	if h, ok, err := verifyHead.Head(); err != nil || !ok || h.Seq != 1 {
+		t.Fatalf("reopen: %v %v %v", h, ok, err)
+	}
+}
+
+func TestLooseLockRejectedBeforePublish(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no Unix permission bits")
+	}
+	dir := privateTempDir(t)
+	parent := filepath.Dir(checkpointFile(dir))
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(parent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".lock"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(dir, ".lock"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Create(dir, checkpointFile(dir), testKey); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("loose lock accepted: %v", err)
+	}
+	for _, path := range []string{filepath.Join(dir, "admission.journal"), checkpointFile(dir)} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("rejected create published %s: %v", path, err)
+		}
+	}
+}
