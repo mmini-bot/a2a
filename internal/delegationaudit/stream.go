@@ -143,7 +143,7 @@ type Stream struct {
 	priv           ed25519.PrivateKey
 	size           int64
 	head           Record
-	ids            map[string]bool
+	digests        map[string]string
 	cpSeq          uint64
 	cpLink         string
 }
@@ -182,7 +182,7 @@ func openStream(dir, path string, priv ed25519.PrivateKey, create bool) (*Stream
 		lockPath: filepath.Join(dir, "audit.lock"),
 		path:     path,
 		priv:     bytes.Clone(priv),
-		ids:      make(map[string]bool),
+		digests:  make(map[string]string),
 		head:     Record{Link: GenesisLink},
 		cpLink:   GenesisLink,
 	}
@@ -264,15 +264,16 @@ func (s *Stream) replay(cp checkpoint) error {
 			return ErrCorrupt
 		}
 		e, err := Parse(w.Event)
-		if err != nil || s.ids[e.EventID] {
+		if err != nil || s.digests[e.EventID] != "" {
 			return ErrCorrupt
 		}
 		raw, err := e.Canonical()
-		if err != nil || !bytes.Equal(raw, w.Event) || w.Link != chainLink(w.Prev, w.Seq, digest(raw)) {
+		eventDigest := digest(raw)
+		if err != nil || !bytes.Equal(raw, w.Event) || w.Link != chainLink(w.Prev, w.Seq, eventDigest) {
 			return ErrCorrupt
 		}
 		s.head = Record{w.Seq, w.Prev, *e, w.Link}
-		s.ids[e.EventID] = true
+		s.digests[e.EventID] = eventDigest
 		s.size += int64(len(line))
 	}
 	if s.head.Seq < cp.Seq {
@@ -283,6 +284,9 @@ func (s *Stream) replay(cp checkpoint) error {
 			return err
 		}
 		return s.writeCheckpoint(false)
+	}
+	if _, err := fsutil.SyncDir(filepath.Dir(s.path)); err != nil {
+		return err
 	}
 	return nil
 }
@@ -336,11 +340,12 @@ func (s *Stream) Append(e Event) (Record, error) {
 	if len(raw) > MaxEventBytes {
 		return Record{}, invalid("size limit")
 	}
-	if s.ids[e.EventID] {
+	if s.digests[e.EventID] != "" {
 		return Record{}, ErrConflict
 	}
 	seq, prev := s.head.Seq+1, s.head.Link
-	link := chainLink(prev, seq, digest(raw))
+	eventDigest := digest(raw)
+	link := chainLink(prev, seq, eventDigest)
 	var line bytes.Buffer
 	enc := json.NewEncoder(&line)
 	enc.SetEscapeHTML(false)
@@ -367,11 +372,44 @@ func (s *Stream) Append(e Event) (Record, error) {
 	}
 	s.head = Record{seq, prev, e, link}
 	s.size += int64(line.Len())
-	s.ids[e.EventID] = true
+	s.digests[e.EventID] = eventDigest
 	if err = s.writeCheckpoint(false); err != nil {
 		return Record{}, err
 	}
 	return s.head, nil
+}
+
+// SyncCheckpoint publishes a signed checkpoint for the journal head when an
+// earlier append committed the event but its checkpoint write failed. The
+// journal is synced before the checkpoint advances.
+func (s *Stream) SyncCheckpoint() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlock, err := s.lockCurrent()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if s.cpSeq == s.head.Seq {
+		return nil
+	}
+	if err := fsutil.SyncFile(s.file); err != nil {
+		return err
+	}
+	return s.writeCheckpoint(false)
+}
+
+// LookupDigest returns the canonical event digest for an exact event ID.
+func (s *Stream) LookupDigest(eventID string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlock, err := s.lockCurrent()
+	if err != nil {
+		return "", false, err
+	}
+	defer unlock()
+	d, ok := s.digests[eventID]
+	return d, ok, nil
 }
 
 // Head returns a snapshot of the last committed record.

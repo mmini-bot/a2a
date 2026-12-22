@@ -22,6 +22,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/mmini-bot/a2a/internal/delegationaudit"
 	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
@@ -47,28 +48,29 @@ type Heads struct {
 
 // Record binds a verified request to its original admission decision.
 type Record struct {
-	Seq                uint64          `json:"seq"`
-	Domain             string          `json:"domain"`
-	OriginNode         string          `json:"origin_node"`
-	ReceiverNode       string          `json:"receiver_node"`
-	RequestID          string          `json:"request_id"`
-	SubjectNode        string          `json:"subject_node"`
-	Agent              string          `json:"agent"`
-	Destination        string          `json:"destination"`
-	CredentialID       string          `json:"credential_id"`
-	CredentialIssuer   string          `json:"credential_issuer"`
-	CredentialDigest   string          `json:"credential_digest"`
-	CredentialNotAfter string          `json:"credential_not_after"`
-	ProofID            string          `json:"proof_id"`
-	CallerKey          string          `json:"caller_key"`
-	MsgID              string          `json:"msg_id"`
-	From               string          `json:"from"`
-	IdempotencyKey     string          `json:"idempotency_key"`
-	ActionDigest       string          `json:"action_digest"`
-	EnvelopeDigest     string          `json:"envelope_digest"`
-	Heads              Heads           `json:"heads"`
-	Receipt            json.RawMessage `json:"receipt"`
-	AdmittedAt         string          `json:"admitted_at"`
+	Seq                uint64                 `json:"seq"`
+	Domain             string                 `json:"domain"`
+	OriginNode         string                 `json:"origin_node"`
+	ReceiverNode       string                 `json:"receiver_node"`
+	RequestID          string                 `json:"request_id"`
+	SubjectNode        string                 `json:"subject_node"`
+	Agent              string                 `json:"agent"`
+	Destination        string                 `json:"destination"`
+	CredentialID       string                 `json:"credential_id"`
+	CredentialIssuer   string                 `json:"credential_issuer"`
+	CredentialDigest   string                 `json:"credential_digest"`
+	CredentialNotAfter string                 `json:"credential_not_after"`
+	ProofID            string                 `json:"proof_id"`
+	CallerKey          string                 `json:"caller_key"`
+	MsgID              string                 `json:"msg_id"`
+	From               string                 `json:"from"`
+	IdempotencyKey     string                 `json:"idempotency_key"`
+	ActionDigest       string                 `json:"action_digest"`
+	EnvelopeDigest     string                 `json:"envelope_digest"`
+	Heads              Heads                  `json:"heads"`
+	Receipt            json.RawMessage        `json:"receipt"`
+	AdmittedAt         string                 `json:"admitted_at"`
+	Audit              *delegationaudit.Event `json:"audit"`
 }
 
 func validToken(v string) bool {
@@ -110,6 +112,21 @@ func (r Record) validate() error {
 	if len(r.Receipt) > 64<<10 || !json.Valid(r.Receipt) || bytes.TrimSpace(r.Receipt)[0] != '{' {
 		return fmt.Errorf("%w: receipt", ErrInvalid)
 	}
+	e := r.Audit
+	if err := e.Validate(); err != nil {
+		return fmt.Errorf("%w: audit: %w", ErrInvalid, err)
+	}
+	ref, err := delegationaudit.CredentialReference(r.Domain, r.CredentialIssuer, r.CredentialID)
+	if err != nil || e.CredentialReference != ref || e.Decision != "admission" ||
+		(e.VerificationStage != "commit" && e.VerificationStage != "receipt") ||
+		e.ReceiverNode != r.ReceiverNode || e.AuthenticatedNode != r.OriginNode ||
+		e.CallerKID != r.CallerKey || e.Issuer != r.CredentialIssuer ||
+		e.RepresentedAgent != r.Agent || e.DestinationAgent != r.Destination ||
+		e.RequestID != r.RequestID || e.MsgID != r.MsgID || e.ActionDigest != r.ActionDigest ||
+		e.RosterSeq != r.Heads.RosterSeq || e.RosterDigest != r.Heads.RosterDigest ||
+		e.PolicySeq != r.Heads.PolicySeq || e.PolicyDigest != r.Heads.PolicyDigest {
+		return fmt.Errorf("%w: audit binding", ErrInvalid)
+	}
 	return nil
 }
 
@@ -125,6 +142,8 @@ type Store struct {
 	cpSeq                    uint64
 	cpDigest                 string
 	head                     *Record
+	audit                    *delegationaudit.Stream
+	pending                  []*delegationaudit.Event
 	file                     *os.File
 	size, end                int64 // Physical size and end of the last accepted record.
 	needsNewline             bool
@@ -135,7 +154,14 @@ type Store struct {
 }
 
 func (r Record) key() requestKey { return requestKey{r.Domain, r.OriginNode, r.RequestID} }
-func (r Record) clone() *Record  { r.Receipt = bytes.Clone(r.Receipt); return &r }
+func (r Record) clone() *Record {
+	r.Receipt = bytes.Clone(r.Receipt)
+	if r.Audit != nil {
+		event := *r.Audit
+		r.Audit = &event
+	}
+	return &r
+}
 
 func (r Record) matches(b Record) bool {
 	return r.key() == b.key() && r.ReceiverNode == b.ReceiverNode && r.SubjectNode == b.SubjectNode &&
@@ -165,6 +191,7 @@ func (s *Store) claim(r *Record, persist bool) error {
 			return err
 		}
 	}
+	s.pending = append(s.pending, r.Audit)
 	s.head = r
 	s.requests[r.key()] = r
 	s.credentials[cred], s.proofs[proof] = true, true
@@ -173,20 +200,23 @@ func (s *Store) claim(r *Record, persist bool) error {
 }
 
 // Create initializes a new journal and signed genesis checkpoint.
-func Create(dir, checkpointPath string, priv ed25519.PrivateKey) (*Store, error) {
-	return openStore(dir, checkpointPath, priv, true)
+func Create(dir, checkpointPath string, priv ed25519.PrivateKey, audit *delegationaudit.Stream) (*Store, error) {
+	return openStore(dir, checkpointPath, priv, audit, true)
 }
 
 // Open verifies existing storage and checkpoints any complete suffix.
-func Open(dir, checkpointPath string, priv ed25519.PrivateKey) (*Store, error) {
-	s, err := openStore(dir, checkpointPath, priv, false)
+func Open(dir, checkpointPath string, priv ed25519.PrivateKey, audit *delegationaudit.Stream) (*Store, error) {
+	s, err := openStore(dir, checkpointPath, priv, audit, false)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrMissing
 	}
 	return s, err
 }
 
-func openStore(dir, path string, priv ed25519.PrivateKey, create bool) (*Store, error) {
+func openStore(dir, path string, priv ed25519.PrivateKey, audit *delegationaudit.Stream, create bool) (*Store, error) {
+	if audit == nil {
+		return nil, fmt.Errorf("%w: missing audit stream", ErrInvalid)
+	}
 	if len(priv) != ed25519.PrivateKeySize || !bytes.Equal(priv, ed25519.NewKeyFromSeed(priv.Seed())) {
 		return nil, fmt.Errorf("%w: private key", ErrInvalid)
 	}
@@ -219,6 +249,7 @@ func openStore(dir, path string, priv ed25519.PrivateKey, create bool) (*Store, 
 		}
 	}
 	s := &Store{
+		audit:          audit,
 		priv:           bytes.Clone(priv),
 		checkpointPath: path,
 		prefix:         sha256.New(),
@@ -313,7 +344,7 @@ func openStore(dir, path string, priv ed25519.PrivateKey, create bool) (*Store, 
 var recordKeys = []string{"seq", "domain", "origin_node", "receiver_node", "request_id",
 	"subject_node", "agent", "destination", "credential_id", "credential_issuer",
 	"credential_digest", "credential_not_after", "proof_id", "caller_key", "msg_id", "from",
-	"idempotency_key", "action_digest", "envelope_digest", "heads", "receipt", "admitted_at"}
+	"idempotency_key", "action_digest", "envelope_digest", "heads", "receipt", "admitted_at", "audit"}
 var headKeys = []string{"roster_seq", "roster_digest", "policy_seq", "policy_digest"}
 
 func exactObject(m any, keys []string) bool {
@@ -340,8 +371,16 @@ func decodeRecord(line []byte) (Record, error) {
 	if obj, ok := v.(map[string]any); !ok || !exactObject(obj["heads"], headKeys) {
 		return r, fmt.Errorf("%w: heads members", ErrCorrupt)
 	}
-	if json.Unmarshal(line, &r) != nil {
+	wire := struct {
+		*Record
+		Audit json.RawMessage `json:"audit"`
+	}{Record: &r}
+	if json.Unmarshal(line, &wire) != nil {
 		return r, fmt.Errorf("%w: record type", ErrCorrupt)
+	}
+	r.Audit, err = delegationaudit.Parse(wire.Audit)
+	if err != nil {
+		return r, fmt.Errorf("%w: audit: %w", ErrCorrupt, err)
 	}
 	return r, nil
 }
@@ -395,14 +434,27 @@ func (s *Store) replay() error {
 	if seq < s.cpSeq {
 		return ErrRollback
 	}
+	if seq > s.cpSeq {
+		// A suffix visible in the page cache may never have reached disk.
+		// Make the admission records durable before publishing their audit
+		// events, so a lost admission cannot leave permanent audit evidence.
+		if err := fsutil.SyncFile(s.file); err != nil {
+			return err
+		}
+	}
+	// Only publish audit evidence after verifying the entire journal and anchor.
+	if seq == 0 {
+		if _, _, err := s.audit.Head(); err != nil {
+			return err
+		}
+	}
+	if err := s.syncPending(); err != nil {
+		return err
+	}
 	if err := s.normalizeTail(); err != nil {
 		return err
 	}
 	if seq > s.cpSeq {
-		// A suffix visible in the page cache may never have reached disk.
-		if err := fsutil.SyncFile(s.file); err != nil {
-			return err
-		}
 		return s.writeCheckpoint(false)
 	}
 	// Settle the checkpoint entry itself before trusting an equal checkpoint.
@@ -500,7 +552,7 @@ func (s *Store) Lookup(domain, originNode, requestID string) (*Record, bool, err
 }
 
 // Admit atomically claims a verified request or returns its original decision.
-// A checkpoint failure leaves the admission committed. An exact retry repairs
+// An audit or checkpoint failure leaves the admission committed. An exact retry repairs
 // a missing update. If directory sync fails after rename, the disk checkpoint
 // is ahead of tracked state and the caller must close and reopen the store.
 // The time parameter is reserved for retention.
@@ -512,26 +564,61 @@ func (s *Store) Admit(rec Record, now time.Time) (*Record, bool, error) {
 		return nil, false, err
 	}
 	defer unlock()
+	if err := s.syncPending(); err != nil {
+		return nil, false, err
+	}
 	if err := rec.validate(); err != nil {
 		return nil, false, err
 	}
-	if old := s.requests[rec.key()]; old != nil && old.matches(rec) {
-		if s.cpSeq < uint64(len(s.requests)) {
-			if err := s.writeCheckpoint(false); err != nil {
-				return nil, false, err
-			}
+	committed := s.requests[rec.key()]
+	created := committed == nil || !committed.matches(rec)
+	if created {
+		committed = rec.clone()
+		committed.Seq = uint64(len(s.requests)) + 1
+		if err := s.claim(committed, true); err != nil {
+			return nil, false, err
 		}
-		return old.clone(), false, nil
+	} else {
+		s.pending = append(s.pending, committed.Audit)
 	}
-	rec.Seq = uint64(len(s.requests)) + 1
-	rec.Receipt = bytes.Clone(rec.Receipt)
-	if err := s.claim(&rec, true); err != nil {
+	if err := s.syncPending(); err != nil {
 		return nil, false, err
 	}
-	if err := s.writeCheckpoint(false); err != nil {
-		return nil, false, err
+	if s.cpSeq < s.head.Seq {
+		if err := s.writeCheckpoint(false); err != nil {
+			return nil, false, err
+		}
 	}
-	return rec.clone(), true, nil
+	return committed.clone(), created, nil
+}
+
+// Leave the first failed event queued. Append can fail after committing the
+// event, so always check its digest before attempting another append.
+func (s *Store) syncPending() error {
+	for len(s.pending) > 0 {
+		e := s.pending[0]
+		got, found, err := s.audit.LookupDigest(e.EventID)
+		if err != nil {
+			return err
+		}
+		if found {
+			want, err := e.Digest()
+			if err != nil {
+				return err
+			}
+			if got != want {
+				return fmt.Errorf("%w: admission audit digest mismatch", delegationaudit.ErrConflict)
+			}
+			if err := s.audit.SyncCheckpoint(); err != nil {
+				return err
+			}
+		} else if _, err := s.audit.Append(*e); err != nil {
+			return err
+		}
+		s.pending = s.pending[1:]
+	}
+	s.pending = nil
+	return nil
 }
 
 func (s *Store) appendRecord(r Record) error {

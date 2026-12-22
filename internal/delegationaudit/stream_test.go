@@ -497,6 +497,12 @@ func TestDirSyncFailureAndPlatformPromise(t *testing.T) {
 		t.Fatalf("stream after failed checkpoint publication: %v", err)
 	}
 	check(t, s.Close())
+	keep := fsutil.InjectDirSyncFailure(filepath.Dir(f.cp), fail)
+	_, err = Open(f.dir, f.cp, f.key)
+	keep()
+	if !errors.Is(err, fail) {
+		t.Fatalf("reopen accepted an unsettled checkpoint: %v", err)
+	}
 	s = f.stream(t, false)
 	verifyHead(t, s, appendEvent(t, s, 2))
 	check(t, s.Close())
@@ -509,4 +515,65 @@ func TestDirSyncFailureAndPlatformPromise(t *testing.T) {
 	check(t, gs.Close())
 	restore()
 	verifyHead(t, g.stream(t, false), r)
+}
+
+func TestLookupDigest(t *testing.T) {
+	f := setup(t)
+	s := f.stream(t, true)
+	stale := f.stream(t, false)
+	e := sample(1)
+	if d, ok, err := s.LookupDigest(e.EventID); err != nil || ok || d != "" {
+		t.Fatal(d, ok, err)
+	}
+	appendEvent(t, s, 1)
+	appendEvent(t, s, 2)
+	want, err := e.Digest()
+	check(t, err)
+	for _, stream := range []*Stream{s, f.stream(t, false)} {
+		for range 2 {
+			if d, ok, err := stream.LookupDigest(e.EventID); err != nil || !ok || d != want {
+				t.Fatal(d, ok, err)
+			}
+		}
+	}
+	if _, ok, err := stale.LookupDigest(e.EventID); err == nil || ok || !strings.Contains(err.Error(), "reopen") {
+		t.Fatal(ok, err)
+	}
+	check(t, s.Close())
+	if _, ok, err := s.LookupDigest(e.EventID); !errors.Is(err, os.ErrClosed) || ok {
+		t.Fatal(ok, err)
+	}
+}
+
+func TestSyncCheckpoint(t *testing.T) {
+	f := setup(t)
+	s := f.stream(t, true)
+	fail := errors.New("checkpoint failed")
+	restore := fsutil.InjectFileSyncFailure(filepath.Dir(f.cp), fail)
+	_, err := s.Append(sample(1))
+	restore()
+	if !errors.Is(err, fail) {
+		t.Fatal(err)
+	}
+	f.verifyCheckpoint(t, 0, GenesisLink)
+	if h, ok, err := s.Head(); err != nil || !ok || h.Seq != 1 {
+		t.Fatalf("head %v %v %v", h, ok, err)
+	}
+	if err := s.SyncCheckpoint(); err != nil {
+		t.Fatal(err)
+	}
+	f.verifyCheckpoint(t, 1, mustLink(t, sample(1)))
+	r := appendEvent(t, s, 2)
+	f.verifyCheckpoint(t, 2, r.Link)
+	check(t, s.Close())
+	if err := s.SyncCheckpoint(); err == nil {
+		t.Fatal("closed sync")
+	}
+}
+
+func mustLink(t *testing.T, e Event) string {
+	t.Helper()
+	d, err := e.Digest()
+	check(t, err)
+	return chainLink(GenesisLink, 1, d)
 }
