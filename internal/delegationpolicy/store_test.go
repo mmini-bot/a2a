@@ -64,7 +64,7 @@ func digestOf(t *testing.T, raw []byte, pub ed25519.PublicKey) string {
 func TestStoreInstallChain(t *testing.T) {
 	f := newFixture(t)
 	dir := privateTestDir(t)
-	s, err := CreateStore(dir, filepath.Join(privateTestDir(t), "checkpoint"), testStoreKey())
+	s, err := CreateStore(dir, filepath.Join(privateTestDir(t), "checkpoint"), testStoreKey(), f.policyPub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestStoreInstallChain(t *testing.T) {
 func TestOpenStoreValidatesHistory(t *testing.T) {
 	f := newFixture(t)
 	dir := privateTestDir(t)
-	s, err := CreateStore(dir, filepath.Join(privateTestDir(t), "checkpoint"), testStoreKey())
+	s, err := CreateStore(dir, filepath.Join(privateTestDir(t), "checkpoint"), testStoreKey(), f.policyPub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +110,7 @@ func TestOpenStoreValidatesHistory(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := OpenStore(dir, s.checkpointPath, testStoreKey()); err != nil {
+	if _, err := OpenStore(dir, s.checkpointPath, testStoreKey(), f.policyPub); err != nil {
 		t.Fatal(err)
 	}
 	path := s.policyPath(1)
@@ -118,7 +118,7 @@ func TestOpenStoreValidatesHistory(t *testing.T) {
 	if err := os.WriteFile(path, replacement, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := OpenStore(dir, s.checkpointPath, testStoreKey()); !errors.Is(err, ErrInvalid) {
+	if _, err := OpenStore(dir, s.checkpointPath, testStoreKey(), f.policyPub); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("broken link: %v", err)
 	}
 	if err := os.Remove(path); err != nil {
@@ -127,14 +127,14 @@ func TestOpenStoreValidatesHistory(t *testing.T) {
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := OpenStore(dir, s.checkpointPath, testStoreKey()); !errors.Is(err, ErrInvalid) {
+	if _, err := OpenStore(dir, s.checkpointPath, testStoreKey(), f.policyPub); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("policy directory: %v", err)
 	}
 }
 
 func TestStoreFirstPolicyMustBeSeqOne(t *testing.T) {
 	f := newFixture(t)
-	s := createTestStore(t, privateTestDir(t))
+	s := createTestStore(t, privateTestDir(t), f.policyPub)
 	raw := signedPolicy(t, f, func(p *Policy) { p.Seq = 2; p.Prev = "sha256:" + strings.Repeat("ab", 32) })
 	if _, err := s.Install(raw, f.policyPub); !errors.Is(err, ErrGap) {
 		t.Fatalf("first policy seq 2: got %v", err)
@@ -146,7 +146,7 @@ func TestStoreFirstPolicyMustBeSeqOne(t *testing.T) {
 
 func TestStoreGapRollbackAndBadSuccessor(t *testing.T) {
 	f := newFixture(t)
-	s := createTestStore(t, privateTestDir(t))
+	s := createTestStore(t, privateTestDir(t), f.policyPub)
 	raws := chain(t, f, 2)
 	for _, raw := range raws {
 		if _, err := s.Install(raw, f.policyPub); err != nil {
@@ -177,7 +177,7 @@ func TestStoreGapRollbackAndBadSuccessor(t *testing.T) {
 
 func TestStoreRejectsSameRosterSeqDifferentDigest(t *testing.T) {
 	f := newFixture(t)
-	s := createTestStore(t, privateTestDir(t))
+	s := createTestStore(t, privateTestDir(t), f.policyPub)
 	raw1 := signedPolicy(t, f, nil)
 	if _, err := s.Install(raw1, f.policyPub); err != nil {
 		t.Fatal(err)
@@ -195,7 +195,7 @@ func TestStoreRejectsSameRosterSeqDifferentDigest(t *testing.T) {
 
 func TestStoreConflictAndFork(t *testing.T) {
 	f := newFixture(t)
-	s := createTestStore(t, privateTestDir(t))
+	s := createTestStore(t, privateTestDir(t), f.policyPub)
 	raws := chain(t, f, 2)
 	if _, err := s.Install(raws[0], f.policyPub); err != nil {
 		t.Fatal(err)
@@ -231,7 +231,7 @@ func TestStoreConflictAndFork(t *testing.T) {
 	if string(readBytes(t, s.checkpointPath)) != before {
 		t.Fatal("fork changed checkpoint")
 	}
-	reopened, err := OpenStore(s.dir, s.checkpointPath, testStoreKey())
+	reopened, err := OpenStore(s.dir, s.checkpointPath, testStoreKey(), f.policyPub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +255,7 @@ func TestStoreConflictAndFork(t *testing.T) {
 
 func TestStoreConflictAtSupersededSequence(t *testing.T) {
 	f := newFixture(t)
-	s := createTestStore(t, privateTestDir(t))
+	s := createTestStore(t, privateTestDir(t), f.policyPub)
 	raws := chain(t, f, 3)
 	for _, raw := range raws {
 		if _, err := s.Install(raw, f.policyPub); err != nil {
@@ -296,7 +296,7 @@ func TestStoreConflictAtSupersededSequence(t *testing.T) {
 func TestStoreConcurrentConflictAndSuccessor(t *testing.T) {
 	f := newFixture(t)
 	for i := 0; i < 200; i++ {
-		s := createTestStore(t, privateTestDir(t))
+		s := createTestStore(t, privateTestDir(t), f.policyPub)
 		raw1 := signedPolicy(t, f, nil)
 		if _, err := s.Install(raw1, f.policyPub); err != nil {
 			t.Fatal(err)
@@ -334,7 +334,7 @@ func TestStoreConcurrentConflictAndSuccessor(t *testing.T) {
 
 func TestStoreConcurrentInstallSameSequence(t *testing.T) {
 	f := newFixture(t)
-	s := createTestStore(t, privateTestDir(t))
+	s := createTestStore(t, privateTestDir(t), f.policyPub)
 	raw1 := signedPolicy(t, f, nil)
 	if _, err := s.Install(raw1, f.policyPub); err != nil {
 		t.Fatal(err)
@@ -374,7 +374,7 @@ func TestStoreConcurrentInstallSameSequence(t *testing.T) {
 func TestStoreRefusesCorruptOrForeignFiles(t *testing.T) {
 	f := newFixture(t)
 	dir := privateTestDir(t)
-	s := createTestStore(t, dir)
+	s := createTestStore(t, dir, f.policyPub)
 	raw1 := signedPolicy(t, f, nil)
 	if _, err := s.Install(raw1, f.policyPub); err != nil {
 		t.Fatal(err)
@@ -423,7 +423,8 @@ func TestStoreRefusesCorruptOrForeignFiles(t *testing.T) {
 }
 
 func TestResolveForkWaitsForStoreLock(t *testing.T) {
-	s, err := CreateStore(privateTestDir(t), filepath.Join(privateTestDir(t), "checkpoint"), testStoreKey())
+	f := newFixture(t)
+	s, err := CreateStore(privateTestDir(t), filepath.Join(privateTestDir(t), "checkpoint"), testStoreKey(), f.policyPub)
 	if err != nil {
 		t.Fatal(err)
 	}

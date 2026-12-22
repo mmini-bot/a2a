@@ -99,8 +99,57 @@ func privateMode(fi os.FileInfo, want os.FileMode) bool {
 	return runtime.GOOS == "windows" || fi.Mode().Perm() == want
 }
 
-func newStore(dir, path string, priv ed25519.PrivateKey, create bool) (*Store, error) {
-	if dir == "" || path == "" || len(priv) != ed25519.PrivateKeySize || !bytes.Equal(priv, ed25519.NewKeyFromSeed(priv.Seed())) {
+// realPath resolves the longest existing prefix before adding missing components.
+func realPath(path string) (string, error) {
+	prefix := path
+	for {
+		_, err := os.Lstat(prefix)
+		if err == nil {
+			break
+		}
+		if !os.IsNotExist(err) || filepath.Dir(prefix) == prefix {
+			return "", err
+		}
+		prefix = filepath.Dir(prefix)
+	}
+	real, err := filepath.EvalSymlinks(prefix)
+	if err != nil {
+		return "", err
+	}
+	tail, err := filepath.Rel(prefix, path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(real, tail), nil
+}
+
+func inside(dir, path string) bool {
+	if !strings.EqualFold(filepath.VolumeName(dir), filepath.VolumeName(path)) {
+		return false
+	}
+	rel, err := filepath.Rel(dir, path)
+	return err != nil || (!filepath.IsAbs(rel) && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func checkDirectory(path string, allowMissing bool) error {
+	fi, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		if allowMissing {
+			return nil
+		}
+		return ErrMissing
+	}
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() || !privateMode(fi, 0700) {
+		return invalidf("unsafe policy directory %s", path)
+	}
+	return nil
+}
+
+func newStore(dir, path string, priv ed25519.PrivateKey, policyKey ed25519.PublicKey, create bool) (*Store, error) {
+	if len(policyKey) != ed25519.PublicKeySize || dir == "" || path == "" || len(priv) != ed25519.PrivateKeySize || !bytes.Equal(priv, ed25519.NewKeyFromSeed(priv.Seed())) {
 		return nil, ErrInvalid
 	}
 	dir, err := filepath.Abs(dir)
@@ -111,11 +160,22 @@ func newStore(dir, path string, priv ed25519.PrivateKey, create bool) (*Store, e
 	if err != nil {
 		return nil, err
 	}
-	parent := filepath.Dir(path)
-	if dir == parent {
+	dir, err = realPath(dir)
+	if err != nil {
+		return nil, err
+	}
+	parent, err := realPath(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	path = filepath.Join(parent, filepath.Base(path))
+	if inside(dir, parent) || inside(dir, path) {
 		return nil, ErrInvalid
 	}
-	_, err = os.Lstat(path)
+	fi, err := os.Lstat(path)
+	if err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return nil, ErrCheckpoint
+	}
 	if create && err == nil {
 		return nil, os.ErrExist
 	}
@@ -126,31 +186,27 @@ func newStore(dir, path string, priv ed25519.PrivateKey, create bool) (*Store, e
 		return nil, err
 	}
 	for _, d := range []string{dir, parent} {
-		if create {
-			if err := os.MkdirAll(d, 0700); err != nil {
-				return nil, err
-			}
-		}
-		fi, err := os.Lstat(d)
-		if os.IsNotExist(err) {
-			return nil, ErrMissing
-		}
-		if err != nil {
+		if err := checkDirectory(d, create); err != nil {
 			return nil, err
 		}
-		if !fi.IsDir() || !privateMode(fi, 0700) {
-			return nil, invalidf("unsafe policy directory %s", d)
-		}
 	}
-	return &Store{dir: dir, checkpointPath: path, priv: bytes.Clone(priv)}, nil
+	return &Store{dir: dir, checkpointPath: path, priv: bytes.Clone(priv), policyKey: bytes.Clone(policyKey)}, nil
 }
 
 // CreateStore initializes empty storage. Protect the checkpoint and key
 // independently. Restoring both files and checkpoint can hide a rollback.
-// A failed creation may leave directories and a lock file for a retry.
-func CreateStore(dir, checkpointPath string, priv ed25519.PrivateKey) (*Store, error) {
-	s, err := newStore(dir, checkpointPath, priv, true)
+// Retry CreateStore if no checkpoint remains. It settles pending directory
+// syncs even if the directories or lock already exist. If a checkpoint
+// remains, use OpenStore to validate it and sync its parent.
+func CreateStore(dir, checkpointPath string, priv ed25519.PrivateKey, policyKey ed25519.PublicKey) (*Store, error) {
+	s, err := newStore(dir, checkpointPath, priv, policyKey, true)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := fsutil.CreateFileExclusive(s.lockPath(), nil, 0600); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	if err := checkDirectory(s.dir, false); err != nil {
 		return nil, err
 	}
 	unlock, err := lockStore(s.lockPath())
@@ -179,10 +235,9 @@ func CreateStore(dir, checkpointPath string, priv ed25519.PrivateKey) (*Store, e
 
 // OpenStore verifies the entire chain before checkpointing any suffix left
 // by an interrupted install. Until publication that suffix has no independent
-// rollback protection. Recovery checks structure and continuity because
-// only Install has the pinned policy verification key.
-func OpenStore(dir, checkpointPath string, priv ed25519.PrivateKey) (*Store, error) {
-	s, err := newStore(dir, checkpointPath, priv, false)
+// rollback protection. Recovery authenticates every policy with policyKey.
+func OpenStore(dir, checkpointPath string, priv ed25519.PrivateKey, policyKey ed25519.PublicKey) (*Store, error) {
+	s, err := newStore(dir, checkpointPath, priv, policyKey, false)
 	if err != nil {
 		return nil, err
 	}
@@ -275,8 +330,12 @@ func (s *Store) publish(u unsignedCheckpoint, create bool) error {
 	// the new name visible. Only genesis is removed on failure.
 	if create {
 		_, err = fsutil.CreateFileExclusive(s.checkpointPath, raw, 0600)
+		if err == nil {
+			err = checkDirectory(filepath.Dir(s.checkpointPath), false)
+		}
 		if err != nil && !errors.Is(err, os.ErrExist) {
-			if os.Remove(s.checkpointPath) == nil {
+			current, readErr := os.ReadFile(s.checkpointPath)
+			if readErr == nil && bytes.Equal(current, raw) && os.Remove(s.checkpointPath) == nil {
 				_, _ = fsutil.SyncDir(filepath.Dir(s.checkpointPath))
 			}
 		}

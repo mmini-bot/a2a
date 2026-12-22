@@ -20,9 +20,9 @@ import (
 )
 
 func testStoreKey() ed25519.PrivateKey { return ed25519.NewKeyFromSeed(make([]byte, 32)) }
-func createTestStore(t *testing.T, dir string) *Store {
+func createTestStore(t *testing.T, dir string, pub ed25519.PublicKey) *Store {
 	t.Helper()
-	s, err := CreateStore(dir, filepath.Join(privateTestDir(t), "checkpoint"), testStoreKey())
+	s, err := CreateStore(dir, filepath.Join(privateTestDir(t), "checkpoint"), testStoreKey(), pub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,46 +57,48 @@ func checkPoint(t *testing.T, s *Store, seq int64, digest string) {
 func TestStoreLifecycle(t *testing.T) {
 	root := privateTestDir(t)
 	dir, path := filepath.Join(root, "store"), filepath.Join(root, "protected", "cp")
+	pub, _ := newKey(t)
 	key := testStoreKey()
-	_, err := OpenStore(dir, path, key)
+	_, err := OpenStore(dir, path, key, pub)
 	requireError(t, err, ErrMissing)
 	_, err = os.Stat(dir)
 	requireError(t, err, os.ErrNotExist)
-	_, err = CreateStore(dir, filepath.Join(dir, "cp"), key)
+	_, err = CreateStore(dir, filepath.Join(dir, "cp"), key, pub)
 	requireError(t, err, ErrInvalid)
 	for _, bad := range []ed25519.PrivateKey{nil, make([]byte, 64)} {
-		_, err = CreateStore(dir, path, bad)
+		_, err = CreateStore(dir, path, bad, pub)
 		requireError(t, err, ErrInvalid)
-		_, err = OpenStore(dir, path, bad)
+		_, err = OpenStore(dir, path, bad, pub)
 		requireError(t, err, ErrInvalid)
 	}
-	s, err := CreateStore(dir, path, key)
+	s, err := CreateStore(dir, path, key, pub)
 	requireError(t, err, nil)
 	clear(key)
 	checkPoint(t, s, 0, fmt.Sprintf("sha256:%x", sha256.Sum256(nil)))
 	key = testStoreKey()
-	_, err = OpenStore(dir, path, key)
+	_, err = OpenStore(dir, path, key, pub)
 	requireError(t, err, nil)
-	_, err = CreateStore(dir, path, key)
+	_, err = CreateStore(dir, path, key, pub)
 	requireError(t, err, os.ErrExist)
-	_, err = OpenStore(filepath.Join(root, "absent"), path, key)
+	_, err = OpenStore(filepath.Join(root, "absent"), path, key, pub)
 	requireError(t, err, ErrMissing)
 	requireError(t, os.Remove(path), nil)
 	requireError(t, os.Remove(s.lockPath()), nil)
-	_, err = OpenStore(dir, path, key)
+	_, err = OpenStore(dir, path, key, pub)
 	requireError(t, err, ErrMissing)
 	_, err = os.Stat(s.lockPath())
 	requireError(t, err, os.ErrNotExist)
 	for _, name := range []string{s.policyPath(1), s.forkPath(), filepath.Join(dir, "other")} {
 		putBytes(t, name, []byte("evidence"))
-		_, err = CreateStore(dir, path, key)
+		_, err = CreateStore(dir, path, key, pub)
 		requireError(t, err, ErrInvalid)
 		requireError(t, os.Remove(name), nil)
 	}
 }
 
 func TestStrictCheckpoint(t *testing.T) {
-	s := createTestStore(t, privateTestDir(t))
+	f := newFixture(t)
+	s := createTestStore(t, privateTestDir(t), f.policyPub)
 	raw := readBytes(t, s.checkpointPath)
 	var doc map[string]any
 	requireError(t, json.Unmarshal(raw, &doc), nil)
@@ -110,7 +112,7 @@ func TestStrictCheckpoint(t *testing.T) {
 		t.Fatal("bad genesis")
 	}
 	_, wrong := newKey(t)
-	_, err = OpenStore(s.dir, s.checkpointPath, wrong)
+	_, err = OpenStore(s.dir, s.checkpointPath, wrong, f.policyPub)
 	requireError(t, err, ErrCheckpoint)
 	bad := [][]byte{
 		bytes.Replace(raw, []byte(`"v":1`), []byte(`"v":1,"v":1`), 1),
@@ -129,11 +131,11 @@ func TestStrictCheckpoint(t *testing.T) {
 	sig[0] ^= 1
 	doc["sig"] = base64.StdEncoding.EncodeToString(sig)
 	bad = append(bad, mustJSON(t, doc))
-	f := newFixture(t)
+
 	policy := f.signed(t)
 	for _, b := range bad {
 		putBytes(t, s.checkpointPath, b)
-		_, err = OpenStore(s.dir, s.checkpointPath, testStoreKey())
+		_, err = OpenStore(s.dir, s.checkpointPath, testStoreKey(), f.policyPub)
 		requireError(t, err, ErrCheckpoint)
 		_, err = s.Install(policy, f.policyPub)
 		requireError(t, err, ErrCheckpoint)
@@ -143,8 +145,8 @@ func TestStrictCheckpoint(t *testing.T) {
 func TestStoreRecovery(t *testing.T) {
 	f := newFixture(t)
 	raws := chain(t, f, 3)
-	s := createTestStore(t, privateTestDir(t))
-	reopen := func() (*Store, error) { return OpenStore(s.dir, s.checkpointPath, testStoreKey()) }
+	s := createTestStore(t, privateTestDir(t), f.policyPub)
+	reopen := func() (*Store, error) { return OpenStore(s.dir, s.checkpointPath, testStoreKey(), f.policyPub) }
 	stale, err := reopen()
 	requireError(t, err, nil)
 	_, err = s.Install(raws[0], f.policyPub)
@@ -196,7 +198,7 @@ func TestCheckpointSync(t *testing.T) {
 			if kind != "file" && runtime.GOOS == "windows" {
 				t.Skip("no directory sync")
 			}
-			s := createTestStore(t, privateTestDir(t))
+			s := createTestStore(t, privateTestDir(t), f.policyPub)
 			parent := filepath.Dir(s.checkpointPath)
 			var restore func()
 			switch kind {
@@ -209,7 +211,7 @@ func TestCheckpointSync(t *testing.T) {
 			}
 			_, err := s.Install(raw, f.policyPub)
 			_, retryErr := s.Install(raw, f.policyPub)
-			_, openErr := OpenStore(s.dir, s.checkpointPath, testStoreKey())
+			_, openErr := OpenStore(s.dir, s.checkpointPath, testStoreKey(), f.policyPub)
 			restore()
 			requireError(t, err, failure)
 			requireError(t, retryErr, failure)
@@ -225,21 +227,26 @@ func TestCheckpointSync(t *testing.T) {
 }
 
 func TestGenesisCleanupAndModes(t *testing.T) {
+	f := newFixture(t)
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix modes and directory sync")
 	}
 	dir, parent := privateTestDir(t), privateTestDir(t)
 	path := filepath.Join(parent, "checkpoint")
+	realParent, symErr := filepath.EvalSymlinks(parent)
+	if symErr != nil {
+		t.Fatal(symErr)
+	}
 	failure := errors.New("sync failed")
-	restore := fsutil.InjectDirSyncFailure(parent, failure)
-	_, err := CreateStore(dir, path, testStoreKey())
+	restore := fsutil.InjectDirSyncFailure(realParent, failure)
+	_, err := CreateStore(dir, path, testStoreKey(), f.policyPub)
 	restore()
 	requireError(t, err, failure)
 	_, err = os.Stat(path)
 	requireError(t, err, os.ErrNotExist)
-	s, err := CreateStore(dir, path, testStoreKey())
+	s, err := CreateStore(dir, path, testStoreKey(), f.policyPub)
 	requireError(t, err, nil)
-	f := newFixture(t)
+
 	_, err = s.Install(f.signed(t), f.policyPub)
 	requireError(t, err, nil)
 	for name, mode := range map[string]os.FileMode{dir: 0700, parent: 0700, path: 0600, s.policyPath(1): 0600} {
@@ -249,15 +256,15 @@ func TestGenesisCleanupAndModes(t *testing.T) {
 			t.Fatalf("mode of %s: %v", name, fi.Mode())
 		}
 		requireError(t, os.Chmod(name, mode|0044), nil)
-		_, err = OpenStore(dir, path, testStoreKey())
+		_, err = OpenStore(dir, path, testStoreKey(), f.policyPub)
 		requireError(t, err, ErrInvalid)
 		requireError(t, os.Chmod(name, mode), nil)
 	}
 }
 
 func TestConcurrentCheckpoint(t *testing.T) {
-	s := createTestStore(t, privateTestDir(t))
 	f := newFixture(t)
+	s := createTestStore(t, privateTestDir(t), f.policyPub)
 	for i, raw := range chain(t, f, 4) {
 		var wg sync.WaitGroup
 		for range 4 {
@@ -286,8 +293,8 @@ func privateTestDir(t *testing.T) string {
 }
 
 func TestStaleAfterFailedPublication(t *testing.T) {
-	s := createTestStore(t, privateTestDir(t))
 	f := newFixture(t)
+	s := createTestStore(t, privateTestDir(t), f.policyPub)
 	raws := chain(t, f, 2)
 	failure := errors.New("checkpoint file sync failed")
 	restore := fsutil.InjectFileSyncFailure(filepath.Dir(s.checkpointPath), failure)
@@ -295,9 +302,142 @@ func TestStaleAfterFailedPublication(t *testing.T) {
 	restore()
 	requireError(t, err, failure)
 	// Another handle recovered the suffix before the first handle retried.
-	other, err := OpenStore(s.dir, s.checkpointPath, testStoreKey())
+	other, err := OpenStore(s.dir, s.checkpointPath, testStoreKey(), f.policyPub)
 	requireError(t, err, nil)
 	_, err = s.Install(raws[1], f.policyPub)
 	requireError(t, err, ErrCheckpoint)
 	checkPoint(t, other, 1, digestOf(t, raws[0], f.policyPub))
+}
+
+func TestStoreAuthenticatesHistoryBeforeRecovery(t *testing.T) {
+	f := newFixture(t)
+	docs := chain(t, f, 4)
+	for _, n := range []int{0, 2} {
+		t.Run(fmt.Sprintf("checkpoint-%d", n), func(t *testing.T) {
+			s := createTestStore(t, privateTestDir(t), f.policyPub)
+			for _, raw := range docs[:n] {
+				_, err := s.Install(raw, f.policyPub)
+				requireError(t, err, nil)
+			}
+			before := readBytes(t, s.checkpointPath)
+			p, err := Parse(docs[0])
+			requireError(t, err, nil)
+			sig, err := base64.StdEncoding.DecodeString(p.Sig)
+			requireError(t, err, nil)
+			sig[0] ^= 1
+			bad := bytes.Replace(docs[0], []byte(p.Sig), []byte(base64.StdEncoding.EncodeToString(sig)), 1)
+			_, err = Parse(bad)
+			requireError(t, err, nil)
+			putBytes(t, s.policyPath(1), bad)
+			_, err = s.Install(docs[n], f.policyPub)
+			requireError(t, err, ErrCorrupt)
+			if n > 0 {
+				_, err = os.Stat(s.policyPath(3))
+				requireError(t, err, os.ErrNotExist)
+				// Simulate a valid suffix left by an interrupted install.
+				putBytes(t, s.policyPath(3), docs[2])
+			}
+			_, err = OpenStore(s.dir, s.checkpointPath, testStoreKey(), f.policyPub)
+			requireError(t, err, ErrCorrupt)
+			if !bytes.Equal(before, readBytes(t, s.checkpointPath)) {
+				t.Fatal("checkpoint changed after signature corruption")
+			}
+			if n > 0 && !bytes.Equal(docs[2], readBytes(t, s.policyPath(3))) {
+				t.Fatal("recovery modified suffix")
+			}
+		})
+	}
+}
+
+func TestStorePinsPolicyKey(t *testing.T) {
+	f, other := newFixture(t), newFixture(t)
+	dir, path := privateTestDir(t), filepath.Join(privateTestDir(t), "cp")
+	for _, bad := range []ed25519.PublicKey{nil, make([]byte, 33)} {
+		_, err := CreateStore(dir, path, testStoreKey(), bad)
+		requireError(t, err, ErrInvalid)
+		_, err = OpenStore(dir, path, testStoreKey(), bad)
+		requireError(t, err, ErrInvalid)
+	}
+	pub := bytes.Clone(f.policyPub)
+	s, err := CreateStore(dir, path, testStoreKey(), pub)
+	requireError(t, err, nil)
+	clear(pub)
+	_, err = s.Install(other.signed(t), other.policyPub)
+	requireError(t, err, ErrInvalid)
+	_, err = s.Install(f.signed(t), f.policyPub)
+	requireError(t, err, nil)
+	_, err = OpenStore(dir, path, testStoreKey(), other.policyPub)
+	requireError(t, err, ErrCorrupt)
+}
+
+func TestCheckpointLocation(t *testing.T) {
+	root := privateTestDir(t)
+	dir := filepath.Join(root, "store")
+	pub, _ := newKey(t)
+	reject := func(d, path string) {
+		t.Helper()
+		_, err := CreateStore(d, path, testStoreKey(), pub)
+		requireError(t, err, ErrInvalid)
+		_, err = OpenStore(d, path, testStoreKey(), pub)
+		requireError(t, err, ErrInvalid)
+	}
+	reject(dir, filepath.Join(dir, ".protected", "cp"))
+	reject(dir, dir)
+	_, err := CreateStore(dir, filepath.Join(root, "store-backup", "cp"), testStoreKey(), pub)
+	requireError(t, err, nil)
+	t.Run("aliases", func(t *testing.T) {
+		alias := filepath.Join(root, "alias")
+		if err := os.Symlink(dir, alias); err != nil {
+			t.Skip(err)
+		}
+		reject(dir, filepath.Join(alias, "cp"))
+		reject(alias, filepath.Join(dir, "missing", "cp"))
+		nested := filepath.Join(dir, ".protected")
+		requireError(t, os.Mkdir(nested, 0700), nil)
+		link := filepath.Join(root, "link")
+		requireError(t, os.Symlink(nested, link), nil)
+		reject(dir, filepath.Join(link, "cp"))
+		reject(dir, filepath.Join(link, "missing", "cp"))
+		leaf := filepath.Join(root, "leaf")
+		requireError(t, os.Symlink(filepath.Join(dir, "absent"), leaf), nil)
+		reject(dir, leaf)
+	})
+}
+
+func TestCreateStoreRetriesDirectorySync(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory sync unsupported")
+	}
+	for _, name := range []string{"policy", "checkpoint"} {
+		t.Run(name, func(t *testing.T) {
+			root := privateTestDir(t)
+			dir := filepath.Join(root, "policies")
+			if name == "checkpoint" {
+				dir = privateTestDir(t)
+			}
+			path := filepath.Join(root, "protected", "cp")
+			pub, _ := newKey(t)
+			realRoot, symErr := filepath.EvalSymlinks(root)
+			if symErr != nil {
+				t.Fatal(symErr)
+			}
+			failure := errors.New("parent sync failed")
+			func() {
+				restore := fsutil.InjectDirSyncFailure(realRoot, failure)
+				defer restore()
+				// Even after mkdir succeeds, retry must still sync the parent.
+				for range 2 {
+					_, err := CreateStore(dir, path, testStoreKey(), pub)
+					requireError(t, err, failure)
+					_, err = OpenStore(dir, path, testStoreKey(), pub)
+					requireError(t, err, ErrMissing)
+				}
+			}()
+			_, err := CreateStore(dir, path, testStoreKey(), pub)
+			requireError(t, err, nil)
+			s, err := OpenStore(dir, path, testStoreKey(), pub)
+			requireError(t, err, nil)
+			checkPoint(t, s, 0, genesisDigest)
+		})
+	}
 }

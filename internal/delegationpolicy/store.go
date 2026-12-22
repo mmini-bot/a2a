@@ -1,6 +1,7 @@
 package delegationpolicy
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
@@ -28,7 +29,7 @@ const forkFileName = "fork.json"
 // Store is the receiver's durable delegation policy chain: one accepted policy
 // per sequence number, the highest accepted sequence and digest being the head.
 // The directory is trusted local storage (host trust boundary); the policy
-// files themselves carry the signature and are verified on install.
+// files themselves carry the signature and are verified on every read.
 //
 // Install verifies the signature against the pinned policy signing key, checks
 // the chain (section 2.6): the first policy is seq 1, a successor must pass
@@ -42,6 +43,7 @@ const forkFileName = "fork.json"
 type Store struct {
 	dir, checkpointPath string
 	priv                ed25519.PrivateKey
+	policyKey           ed25519.PublicKey
 	mu                  sync.Mutex // Protect the handle's recovery state across Install calls.
 	accepted            unsignedCheckpoint
 	pending             unsignedCheckpoint
@@ -57,6 +59,9 @@ type Store struct {
 // successor is installed before the fork is recorded, or it is refused with
 // ErrForked.
 func (s *Store) Install(raw []byte, policyKey ed25519.PublicKey) (*Policy, error) {
+	if !bytes.Equal(policyKey, s.policyKey) {
+		return nil, ErrInvalid
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	unlock, err := lockStore(s.lockPath())
@@ -310,7 +315,7 @@ func (s *Store) readPolicy(seq int64) (*Policy, error) {
 	if err != nil {
 		return nil, err
 	}
-	p, err := Parse(raw)
+	p, err := Verify(raw, s.policyKey)
 	if err != nil {
 		return nil, err
 	}
