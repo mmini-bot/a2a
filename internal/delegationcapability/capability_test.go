@@ -128,7 +128,7 @@ func TestSignedResponses(t *testing.T) {
 	}
 	r := fixture(t, func(c *x.Capability) { c.Protection = x.ProtectionRequiredBounded; c.Freshness = []string{"bounded"} })
 	r.Requirement.Protection = x.ProtectionRequiredBounded
-	withheld(t, r, ErrUnsupported)
+	withheld(t, r, ErrInvalid)
 	r.Requirement.Freshness = "bounded"
 	accept(t, r)
 }
@@ -227,4 +227,76 @@ func TestTime(t *testing.T) {
 	withheld(t, r, ErrExpired)
 	r.Trusted.Now = r.Trusted.Now.Add(-1)
 	accept(t, r)
+}
+
+func operationFixture(t *testing.T, operation, kind string, freshness []string, protection string, requirement Requirement) QualifyRequest {
+	t.Helper()
+	pub := priv.Public().(ed25519.PublicKey)
+	base := fixture(t, nil)
+	base.Query.Operation = operation
+	base.Query.MessageKind = kind
+	d, err := base.Query.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &x.Capability{
+		V: 1, Type: x.CapabilityType, Domain: base.Query.Domain,
+		RequesterNode: base.Query.From, ReceiverNode: base.Query.To,
+		Challenge: base.Query.Challenge, RequestDigest: d,
+		SubjectAgent: base.Query.SubjectAgent, RepresentedAgent: base.Query.RepresentedAgent,
+		Operation: operation, MessageKind: kind, DestinationAgent: base.Query.DestinationAgent,
+		ProtocolVersions: []int64{1}, CredentialVersions: []int64{2},
+		Freshness: freshness, Protection: protection,
+		RosterSeq: base.Heads.RosterSeq, RosterDigest: base.Heads.RosterDigest,
+		PolicySeq: base.Heads.PolicySeq, PolicyDigest: base.Heads.PolicyDigest,
+		IssuedAt: base.Query.CreatedAt, NotAfter: ids.Format(epoch.Add(300 * time.Second)),
+		KeyID: identity.Fingerprint(pub),
+	}
+	raw, err := x.SignCapability(c, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base.ResponseRaw, base.Requirement = raw, requirement
+	return base
+}
+
+func TestOperationFreshnessEligibility(t *testing.T) {
+	bounded := Requirement{x.ProtectionRequiredBounded, "bounded", 1, 2}
+	for _, tc := range [][2]string{{"send.task", "msg.task"}, {"send.reply", "msg.reply"}} {
+		r := operationFixture(t, tc[0], tc[1], []string{"bounded"}, x.ProtectionRequiredBounded, bounded)
+		withheld(t, r, ErrNotEligible)
+		if _, ok := NewCache().Get(r.Query, r.ExpectedReceiver, r.ExpectedRequester, bounded, r.Heads, r.Trusted); ok {
+			t.Fatal("ineligible query hit cache")
+		}
+	}
+	fresh := Requirement{x.ProtectionRequiredFresh, "fresh", 1, 2}
+	for _, tc := range [][2]string{{"send.task", "msg.task"}, {"send.reply", "msg.reply"}, {"send.text", "msg.text"}} {
+		r := operationFixture(t, tc[0], tc[1], []string{"fresh"}, x.ProtectionRequiredFresh, fresh)
+		a := accept(t, r)
+		c := NewCache()
+		if err := c.Put(a, r.Trusted); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := c.Get(r.Query, r.ExpectedReceiver, r.ExpectedRequester, bounded, r.Heads, r.Trusted); ok {
+			t.Fatal("bounded requirement hit fresh cache entry")
+		}
+	}
+	// Contradictory protection/freshness pairs are invalid rather than cacheable.
+	bad := []Requirement{
+		{x.ProtectionRequiredFresh, "bounded", 1, 2},
+		{x.ProtectionRequiredBounded, "fresh", 1, 2},
+	}
+	for _, want := range bad {
+		r := operationFixture(t, "send.text", "msg.text", []string{want.Freshness}, want.Protection, want)
+		withheld(t, r, ErrInvalid)
+	}
+	r := operationFixture(t, "send.text", "msg.text", []string{"bounded"}, x.ProtectionRequiredBounded, bounded)
+	a := accept(t, r)
+	c := NewCache()
+	if err := c.Put(a, r.Trusted); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.Get(r.Query, r.ExpectedReceiver, r.ExpectedRequester, Requirement{x.ProtectionRequiredBounded, "fresh", 1, 2}, r.Heads, r.Trusted); ok {
+		t.Fatal("contradictory requirement hit cache")
+	}
 }

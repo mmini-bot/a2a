@@ -25,6 +25,7 @@ var (
 	ErrExpired            = errors.New("capability expired")
 	ErrFuture             = errors.New("capability issued in the future")
 	ErrCacheFull          = errors.New("capability cache full")
+	ErrNotEligible        = errors.New("operation ineligible for freshness class")
 )
 
 type Requirement struct {
@@ -35,6 +36,26 @@ type Requirement struct {
 func (r Requirement) valid() bool {
 	return (r.Protection == exchange.ProtectionRequiredFresh || r.Protection == exchange.ProtectionRequiredBounded) &&
 		(r.Freshness == "fresh" || r.Freshness == "bounded") && r.ProtocolVersion == 1 && r.CredentialVersion == 2
+}
+
+// validFor rejects requirement/protection contradictions and bounds bounded
+// freshness to send.text as required by the operation table.
+func (r Requirement) validFor(operation string) bool {
+	if !r.valid() {
+		return false
+	}
+	if (r.Protection == exchange.ProtectionRequiredFresh && r.Freshness != "fresh") ||
+		(r.Protection == exchange.ProtectionRequiredBounded && r.Freshness != "bounded") {
+		return false
+	}
+	switch operation {
+	case "send.text":
+		return true
+	case "send.task", "send.reply":
+		return r.Freshness == "fresh"
+	default:
+		return false
+	}
 }
 
 type Heads struct {
@@ -101,6 +122,13 @@ func expiry(t, end time.Time) time.Time {
 func Qualify(r QualifyRequest) (*Acceptance, error) {
 	q, want := r.Query, r.Requirement
 	if q == nil || !want.valid() {
+		return nil, ErrInvalid
+	}
+	if !want.validFor(q.Operation) {
+		if (want.Protection == exchange.ProtectionRequiredFresh && want.Freshness == "fresh") ||
+			(want.Protection == exchange.ProtectionRequiredBounded && want.Freshness == "bounded") {
+			return nil, ErrNotEligible
+		}
 		return nil, ErrInvalid
 	}
 	c, err := exchange.VerifyCapability(r.ResponseRaw, r.ReceiverKey)

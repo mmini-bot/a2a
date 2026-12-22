@@ -18,7 +18,7 @@ type Cache struct {
 func NewCache() *Cache { return &Cache{entries: make(map[CacheKey]Acceptance)} }
 
 func (c *Cache) Put(a *Acceptance, now delegationclock.TrustedTime) error {
-	if a == nil || a.original == nil {
+	if a == nil || a.original == nil || !a.Requirement.validFor(a.Operation) {
 		return ErrInvalid
 	}
 	copyA := *a
@@ -56,7 +56,7 @@ func (c *Cache) Put(a *Acceptance, now delegationclock.TrustedTime) error {
 // Get reuses compatibility for the same action and heads across challenges.
 // RequestDigest still identifies the original exchange.
 func (c *Cache) Get(q *delegationexchange.CapabilityQuery, receiver, requester string, want Requirement, h Heads, now delegationclock.TrustedTime) (*Acceptance, bool) {
-	if q == nil || q.To != receiver || q.From != requester || !want.valid() {
+	if q == nil || q.To != receiver || q.From != requester || !want.validFor(q.Operation) {
 		return nil, false
 	}
 	if _, err := q.Digest(); err != nil {
