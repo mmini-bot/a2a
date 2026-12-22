@@ -160,7 +160,7 @@ func TestConcurrent(t *testing.T) {
 			case 3:
 				v, err = m.Recheck(sample(int64(i)))
 			}
-			if err != nil && (v != (TrustedTime{}) || (err != ErrClosed && err != ErrNoReading && err != ErrClockRollback && !errors.Is(err, ErrCorrupt))) {
+			if err != nil && (v != (TrustedTime{}) || (!(i%4 == 2 && err == ErrClockJump) && err != ErrClosed && err != ErrNoReading && err != ErrClockRollback && !errors.Is(err, ErrCorrupt))) {
 				t.Error(v, err)
 			}
 		})
@@ -449,7 +449,7 @@ func TestHighWater(t *testing.T) {
 	s.Wall = base.Add(time.Millisecond - 1)
 	observe(t, n, s, ErrClockRollback)
 	s.Wall = base.Add(time.Millisecond)
-	observe(t, n, s, nil)
+	observe(t, n, s, ErrClockJump)
 	observe(t, n, sample(1), nil)
 }
 
@@ -571,9 +571,9 @@ func TestRestartPending(t *testing.T) {
 			if !m.pending {
 				t.Fatal("lost pending")
 			}
-			run((120+time.Duration(i))*sec, sec, ErrClockJump)
-			run((120+time.Duration(i))*sec, sec, ErrClockJump)
-			run((121+time.Duration(i))*sec, sec, ErrClockJump)
+			run((120+2*time.Duration(i))*sec, sec, ErrClockJump)
+			run((120+2*time.Duration(i))*sec, sec, ErrClockJump)
+			run((121+2*time.Duration(i))*sec, sec, ErrClockJump)
 			run((120+time.Duration(i))*sec, 2*sec, ErrClockRollback)
 			_, err := m.Current()
 			check(t, err, ErrNoReading)
@@ -586,7 +586,8 @@ func TestRestartPending(t *testing.T) {
 		if m.pending {
 			t.Fatal("still pending")
 		}
-		run(182*sec, 0, nil)
+		run(182*sec, 0, ErrClockJump)
+		run(183*sec, sec, nil)
 	}
 }
 
@@ -686,4 +687,65 @@ func TestReopenedRecoveryBounds(t *testing.T) {
 		}
 		observe(t, m, exact(124*time.Second, 3*time.Second), nil)
 	}
+}
+
+func TestRepeatedJumpHighWater(t *testing.T) {
+	const sec = time.Second
+	for _, restart := range []bool{false, true} {
+		m := fresh(t)
+		observe(t, m, exact(0, 0), nil)
+		observe(t, m, exact(60*sec, sec), ErrClockJump)
+		if restart {
+			m.Close()
+			m = reopen(t, m)
+			observe(t, m, exact(61*sec, sec), ErrClockJump)
+		}
+		highest := exact(120*sec, sec)
+		observe(t, m, highest, ErrClockJump)
+		seq := m.seq
+		observe(t, m, highest, ErrClockJump)
+		observe(t, m, exact(130*sec, 0), ErrMonotonicRollback)
+		observe(t, m, exact(61*sec, 2*sec), ErrClockRollback)
+		if m.seq != seq || !m.seen.Equal(highest.Wall) || !m.anchor.Wall.Equal(highest.Wall) {
+			t.Fatal("recovery origin changed on retry or rollback")
+		}
+		n := reopen(t, m)
+		if !n.pending || !n.floor.Equal(highest.Wall) {
+			t.Fatal(n.pending, n.floor)
+		}
+		observe(t, n, exact(61*sec, 2*sec), ErrClockRollback)
+		observe(t, m, exact(121*sec, 2*sec), nil)
+	}
+}
+
+func TestFailedJumpReplayAfterOpen(t *testing.T) {
+	m := fresh(t)
+	observe(t, m, exact(0, 0), nil)
+	jump := exact(time.Minute, time.Second)
+	failure := errors.New("floor sync failed")
+	restore := fsutil.InjectFileSyncFailure(filepath.Dir(m.path), failure)
+	v, err := m.Observe(jump)
+	restore()
+	if !errors.Is(err, failure) || v != (TrustedTime{}) {
+		t.Fatal(v, err)
+	}
+	m.Close()
+	m = reopen(t, m)
+	if m.pending {
+		t.Fatal("failed publication unexpectedly persisted")
+	}
+	invalid := jump
+	invalid.Synchronized = false
+	observe(t, m, invalid, ErrUnsynchronized)
+	invalid = jump
+	invalid.Uncertainty = -1
+	observe(t, m, invalid, ErrUncertainty)
+	observe(t, m, exact(0, 0), ErrClockRollback)
+	observe(t, m, jump, ErrClockJump)
+	observe(t, m, jump, ErrClockJump)
+	observe(t, m, exact(time.Minute, 2*time.Second), ErrClockRollback)
+	_, err = m.Current()
+	check(t, err, ErrNoReading)
+	observe(t, m, exact(61*time.Second, 2*time.Second), nil)
+	observe(t, m, exact(62*time.Second, 3*time.Second), nil)
 }

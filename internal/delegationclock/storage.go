@@ -123,6 +123,9 @@ func Create(floorPath, checkpointPath string, priv ed25519.PrivateKey) (*Monitor
 
 // Open requires both files. A failed update may have published a rename even
 // when directory sync failed. Reopen to settle it before trusting new samples.
+// A failed jump publication can leave both files unchanged. The first valid
+// sample after Open establishes an origin and returns ErrClockJump. Trust
+// requires a consistent sample with strictly advancing monotonic time.
 func Open(floorPath, checkpointPath string, priv ed25519.PrivateKey) (*Monitor, error) {
 	return start(floorPath, checkpointPath, priv, false)
 }
@@ -167,6 +170,7 @@ func start(path, cp string, priv ed25519.PrivateKey, create bool) (*Monitor, err
 	m.seen = m.floor
 	if !create {
 		// The persisted millisecond may have contained a later accepted instant.
+		m.warmup = true
 		m.seen = m.floor.Add(time.Millisecond)
 	}
 	return m, nil

@@ -37,7 +37,8 @@ type Monitor struct {
 	raw, checkpoint  []byte
 	baseline, anchor Sample
 	low, high        time.Duration
-	pending          bool // Durable. While pending, anchor holds the recovery origin if known.
+	pending          bool // Durable recovery state.
+	warmup           bool // Every Open requires fresh evidence, even after a clean load.
 	current          TrustedTime
 	closed           bool
 }
@@ -99,7 +100,14 @@ func (m *Monitor) observe(s Sample) (TrustedTime, error) {
 	if s.Wall.Before(m.seen) {
 		return zero, ErrClockRollback
 	}
-	if m.pending && m.anchor.Synchronized && s.Monotonic <= m.anchor.Monotonic {
+	recovering := m.pending || m.warmup
+	if recovering && m.anchor.Synchronized && s.Monotonic < m.anchor.Monotonic {
+		return zero, ErrMonotonicRollback
+	}
+	// A later wall at the same monotonic instant raises the recovery origin
+	// even when the uncertainty windows overlap. An exact retry proves nothing.
+	repeated := recovering && m.anchor.Synchronized && s.Monotonic == m.anchor.Monotonic
+	if repeated && s.Wall.Equal(m.anchor.Wall) {
 		return zero, ErrClockJump
 	}
 	if m.baseline.Synchronized && s.Monotonic < m.baseline.Monotonic {
@@ -107,10 +115,10 @@ func (m *Monitor) observe(s Sample) (TrustedTime, error) {
 	}
 
 	// Keep the common offset interval across every sample since the anchor.
-	// After reopening pending, the first sample establishes a new origin only.
+	// After every Open, the first sample establishes a new origin only.
 	low, high := -s.Uncertainty, s.Uncertainty
-	jump := m.pending && !m.anchor.Synchronized
-	if m.anchor.Synchronized {
+	jump := repeated || (recovering && !m.anchor.Synchronized)
+	if m.anchor.Synchronized && !jump {
 		// Both monotonic readings are nonnegative and ordered.
 		expected := m.anchor.Wall.Add(s.Monotonic - m.anchor.Monotonic)
 		if expected.Before(m.anchor.Wall) || expected.Year() > 9999 {
@@ -141,6 +149,7 @@ func (m *Monitor) observe(s Sample) (TrustedTime, error) {
 		return zero, ErrClockJump
 	}
 
+	m.warmup = false
 	m.baseline = s
 	m.current = reading
 	return reading, nil
