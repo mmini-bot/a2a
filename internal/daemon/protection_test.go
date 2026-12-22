@@ -185,3 +185,32 @@ func TestProtectionConflictingCachedEnvelope(t *testing.T) {
 		t.Fatalf("conflict changed cached row: %+v", r)
 	}
 }
+
+func TestProtectionRedeliveryAfterRestart(t *testing.T) {
+	a, b, _, _ := receiptNodes(t)
+	e, w := signedProtectionText(t, a)
+	if ans := b.acceptInbound("a", w, pathPull); ans.Status != store.AnswerAccepted {
+		t.Fatal(ans)
+	}
+	fresh, err := store.Open(b.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.st = fresh
+	if ans := b.acceptInbound("a", w, pathPushedByPeer); ans.Status != store.AnswerAccepted || ans.Reason != "" {
+		t.Fatalf("unchanged redelivery after restart: %+v", ans)
+	}
+	installProtection(t, b, dp.RequiredFresh)
+	fresh, err = store.Open(b.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.st = fresh
+	if ans := b.acceptInbound("a", w, pathPushedByPeer); ans.Status != store.AnswerRejected || ans.Reason != "protected_required" {
+		t.Fatalf("newly enforced redelivery after restart: %+v", ans)
+	}
+	r, ok := b.st.GetIn("a", e.MsgID)
+	if !ok || r.Answer.Status != store.AnswerAccepted || r.AttemptsSeen != 2 {
+		t.Fatalf("new policy changed cached row: %+v", r)
+	}
+}

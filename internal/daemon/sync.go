@@ -700,9 +700,12 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 			return nil
 		}
 		// A message identifier identifies one immutable signed envelope.
-		// Conflicting bytes must not inherit its cached answer or receipt.
-		if !bytes.Equal(r.Envelope, w.Envelope) || r.Kind != e.Kind ||
-			r.FromAgent != e.FromAgent || r.ToAgent != e.ToAgent ||
+		// Compare canonical signed bytes so store reloads that pretty-print the
+		// stored JSON still recognise the same redelivery.
+		storedCanonical, storedErr := envelope.CanonicalRaw(r.Envelope)
+		incomingCanonical, incomingErr := envelope.CanonicalRaw(w.Envelope)
+		if storedErr != nil || incomingErr != nil || !bytes.Equal(storedCanonical, incomingCanonical) ||
+			r.Kind != e.Kind || r.FromAgent != e.FromAgent || r.ToAgent != e.ToAgent ||
 			r.PayloadHash != e.PayloadHash || r.CorrelationID != e.CorrelationID ||
 			r.InReplyTo != e.InReplyTo || r.IdempotencyKey != e.IdempotencyKey {
 			return errConflictingEnvelope
