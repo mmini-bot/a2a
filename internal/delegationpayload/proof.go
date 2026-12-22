@@ -21,7 +21,7 @@ import (
 
 const (
 	ProofType     = "delegation.proof"
-	MaxProofBytes = 16 << 10
+	MaxProofBytes = 4 << 10
 )
 
 var (

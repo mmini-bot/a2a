@@ -1,11 +1,9 @@
 package delegationpayload
 
 import (
-	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
-	"unicode/utf8"
 
 	"github.com/mmini-bot/a2a/internal/credential"
 	"github.com/mmini-bot/a2a/internal/delegationexchange"
@@ -13,9 +11,11 @@ import (
 )
 
 const (
-	ProtectedType     = "delegation.protected"
-	MaxProtectedBytes = 32 << 10
-	MaxDataBytes      = 8192
+	ProtectedType        = "delegation.protected"
+	MaxProtectedBytes    = 32 << 10
+	MaxDataBytes         = 8192
+	MaxCredentialBytes   = 8 << 10
+	MaxAuthMetadataBytes = 16 << 10
 )
 
 // Protected retains the received subdocuments. Treat parsed results as immutable.
@@ -42,12 +42,18 @@ func ParseProtected(raw []byte) (*Protected, error) {
 		return nil, ErrInvalid
 	}
 	var kind, data string
-	if string(fields["v"]) != "1" || json.Unmarshal(fields["type"], &kind) != nil || kind != ProtectedType || json.Unmarshal(fields["data"], &data) != nil {
+	if string(fields["v"]) != "1" || len(fields["data"]) == 0 || string(fields["data"]) == "null" || json.Unmarshal(fields["type"], &kind) != nil || kind != ProtectedType || json.Unmarshal(fields["data"], &data) != nil {
 		return nil, ErrInvalid
 	}
 	b, ok := decode64(data)
-	if !ok || len(b) == 0 || len(b) > MaxDataBytes || !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
+	if !ok || len(b) > MaxDataBytes {
 		return nil, fmt.Errorf("%w: data", ErrInvalid)
+	}
+	if len(fields["action"])+len(fields["credential"])+len(fields["proof"]) > MaxAuthMetadataBytes {
+		return nil, fmt.Errorf("%w: authorization metadata size", ErrInvalid)
+	}
+	if len(fields["credential"]) > MaxCredentialBytes || len(fields["proof"]) > MaxProofBytes {
+		return nil, fmt.Errorf("%w: authorization document size", ErrInvalid)
 	}
 	p := &Protected{Data: b, ActionRaw: fields["action"], CredentialRaw: fields["credential"], ProofRaw: fields["proof"]}
 	var err error

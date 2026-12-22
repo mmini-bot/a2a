@@ -135,7 +135,7 @@ func strict(t *testing.T, m object, limit int, parse func([]byte) error) {
 func TestProof(t *testing.T) {
 	t.Parallel()
 	m := fixture(t, []byte("a"))["proof"].(object)
-	strict(t, m, 16384, func(b []byte) error { _, err := ParseProof(b); return err })
+	strict(t, m, 4096, func(b []byte) error { _, err := ParseProof(b); return err })
 	raw := encode(t, m)
 	p, err := VerifyProof(raw, cp)
 	expect(t, err, nil)
@@ -197,10 +197,12 @@ func TestProtected(t *testing.T) {
 	expect(t, err, ErrSignature)
 	_, err = VerifyProtected(raw, cp, cp)
 	expect(t, err, ErrSignature)
-	for _, b := range [][]byte{nil, {0}, {0xff}, append(data, 'a')} {
+	for _, b := range [][]byte{nil, {0}, {0xff}} {
 		_, err = ParseProtected(encode(t, fixture(t, b)))
-		expect(t, err, ErrInvalid)
+		expect(t, err, nil)
 	}
+	_, err = ParseProtected(encode(t, fixture(t, append(data, 'a'))))
+	expect(t, err, ErrInvalid)
 	for _, s := range []string{"YQ", "YR==", "YQ==\n", "_w==", "!!!!"} {
 		m["data"] = s
 		_, err = ParseProtected(encode(t, m))
@@ -300,7 +302,7 @@ func TestEnvelope(t *testing.T) {
 	t.Parallel()
 	p, err := ParseProtected(encode(t, fixture(t, []byte("a"))))
 	expect(t, err, nil)
-	env := EnvelopeBinding{message, "origin", "sender", "receiver", "inbox", request, at(0), at(10000), 3}
+	env := EnvelopeBinding{message, "origin", "sender", "receiver", "inbox", request, at(0), at(10000), 3, nil, nil}
 	expect(t, CheckEnvelope(p, env), nil)
 	for _, change := range []func(*EnvelopeBinding, bool){
 		func(e *EnvelopeBinding, b bool) {
@@ -432,4 +434,104 @@ func TestNestedValidation(t *testing.T) {
 		_, err := ParseProtected(encode(t, x))
 		expect(t, err, ErrInvalid)
 	}
+}
+
+func operationFixture(t *testing.T, operation, kind, schema string, params object) object {
+	t.Helper()
+	data := []byte("a")
+	m := fixture(t, data)
+	a := m["action"].(object)
+	a["operation"], a["message_kind"] = operation, kind
+	a["parameters"] = params
+	ad := hash(encode(t, a))
+	var c credential.CredentialV2
+	rawC := encode(t, m["credential"])
+	expect(t, json.Unmarshal(rawC, &c), nil)
+	c.Operation, c.MessageKind, c.ActionDigest, c.Scope = operation, kind, ad, []string{operation}
+	cr, err := credential.SignV2(&c, issuer)
+	expect(t, err, nil)
+	var cred object
+	expect(t, json.Unmarshal(cr, &cred), nil)
+	m["credential"] = cred
+	var q Proof
+	rawQ := encode(t, m["proof"])
+	expect(t, json.Unmarshal(rawQ, &q), nil)
+	q.ActionDigest, q.CredentialDigest = ad, hash(cr)
+	pr, err := SignProof(&q, caller)
+	expect(t, err, nil)
+	var proof object
+	expect(t, json.Unmarshal(pr, &proof), nil)
+	m["proof"] = proof
+	return m
+}
+
+func TestReplyCorrelationEnvelope(t *testing.T) {
+	t.Parallel()
+	text := EnvelopeBinding{message, "origin", "sender", "receiver", "inbox", request, at(0), at(10000), 3, nil, nil}
+	for _, tc := range []struct {
+		op, kind, schema string
+		params           object
+	}{
+		{"send.text", "msg.text", "text", object{"v": 1, "schema": "text", "content_type": "text/plain; charset=utf-8"}},
+		{"send.task", "msg.task", "task", object{"v": 1, "schema": "task", "content_type": "text/plain; charset=utf-8"}},
+	} {
+		m := operationFixture(t, tc.op, tc.kind, tc.schema, tc.params)
+		p, err := ParseProtected(encode(t, m))
+		expect(t, err, nil)
+		expect(t, CheckEnvelope(p, text), nil)
+		for _, edit := range []func(*EnvelopeBinding){
+			func(e *EnvelopeBinding) { v := other; e.InReplyTo = &v },
+			func(e *EnvelopeBinding) { v := ""; e.InReplyTo = &v },
+			func(e *EnvelopeBinding) { v := ""; e.CorrelationID = &v },
+			func(e *EnvelopeBinding) { v := "corr"; e.CorrelationID = &v },
+		} {
+			x := text
+			edit(&x)
+			expect(t, CheckEnvelope(p, x), ErrBinding)
+		}
+	}
+	reply := func(correlation string) (*Protected, EnvelopeBinding) {
+		m := operationFixture(t, "send.reply", "msg.reply", "reply", object{
+			"v": 1, "schema": "reply", "content_type": "text/plain; charset=utf-8",
+			"in_reply_to": other, "correlation_id": correlation,
+		})
+		p, err := ParseProtected(encode(t, m))
+		expect(t, err, nil)
+		env := text
+		in := other
+		env.InReplyTo = &in
+		if correlation != "" {
+			corr := correlation
+			env.CorrelationID = &corr
+		}
+		return p, env
+	}
+	p, env := reply("corr")
+	expect(t, CheckEnvelope(p, env), nil)
+	bad := env
+	expect(t, CheckEnvelope(p, EnvelopeBinding{message, "origin", "sender", "receiver", "inbox", request, at(0), at(10000), 3, nil, nil}), ErrBinding)
+	w := "0192f1a0-0001-7000-8000-000000000099"
+	bad.InReplyTo = &w
+	expect(t, CheckEnvelope(p, bad), ErrBinding)
+	bad = env
+	c := "wrong"
+	bad.CorrelationID = &c
+	expect(t, CheckEnvelope(p, bad), ErrBinding)
+	bad = env
+	bad.CorrelationID = nil
+	expect(t, CheckEnvelope(p, bad), ErrBinding)
+	bad = env
+	empty := ""
+	bad.CorrelationID = &empty
+	expect(t, CheckEnvelope(p, bad), ErrBinding)
+
+	p, env = reply("")
+	expect(t, CheckEnvelope(p, env), nil)
+	bad = env
+	bad.CorrelationID = &empty
+	expect(t, CheckEnvelope(p, bad), ErrBinding)
+	bad = env
+	c = "unexpected"
+	bad.CorrelationID = &c
+	expect(t, CheckEnvelope(p, bad), ErrBinding)
 }

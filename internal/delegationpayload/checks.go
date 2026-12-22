@@ -10,6 +10,7 @@ import (
 type EnvelopeBinding struct {
 	MsgID, From, FromAgent, To, ToAgent, IdempotencyKey, CreatedAt, Deadline string
 	RosterSeq                                                                uint64
+	InReplyTo, CorrelationID                                                 *string
 }
 
 // CheckEnvelope binds a parsed payload to authenticated transport fields.
@@ -28,6 +29,22 @@ func CheckEnvelope(p *Protected, env EnvelopeBinding) error {
 		env.To != c.AudienceNode || env.To != c.DestinationNode || env.To != a.DestinationNode ||
 		env.ToAgent != c.DestinationAgent || env.ToAgent != a.DestinationAgent ||
 		env.IdempotencyKey != c.RequestID || env.CreatedAt != q.CreatedAt || env.Deadline != q.Deadline || env.RosterSeq != c.RosterSeq {
+		return ErrBinding
+	}
+	if a.Parameters.Schema != "reply" {
+		if env.InReplyTo != nil || env.CorrelationID != nil {
+			return ErrBinding
+		}
+		return nil
+	}
+	if env.InReplyTo == nil || *env.InReplyTo != a.Parameters.InReplyTo {
+		return ErrBinding
+	}
+	if a.Parameters.CorrelationID == nil || *a.Parameters.CorrelationID == "" {
+		if env.CorrelationID != nil {
+			return ErrBinding
+		}
+	} else if env.CorrelationID == nil || *env.CorrelationID != *a.Parameters.CorrelationID {
 		return ErrBinding
 	}
 	return nil
