@@ -7,13 +7,10 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationexchange"
 )
 
-// ResolveQuery answers an admission query from the durable admission state
-// (design section 4.9): it never signs the response and never decides
-// authorization. It returns one of the delegationexchange decisions
-// DecisionAdmitted, DecisionConflict or DecisionUnseen, and the original
-// signed receipt object only for admitted (nil otherwise).
-// The store never prunes admissions and records no terminal rejections,
-// so ResolveQuery never returns DecisionUnknown or DecisionRejected.
+// ResolveQuery returns admitted with a private receipt, rejected for an exact
+// terminal denial, conflict for reused identifiers, or unseen. It never returns
+// unknown because no records are pruned and no unresolved transactions are
+// tracked here. It neither authorizes requests nor signs responses.
 func (s *Store) ResolveQuery(q *delegationexchange.AdmissionQuery) (decision string, receipt json.RawMessage, err error) {
 	if s == nil || q == nil {
 		return "", nil, ErrInvalid
@@ -29,14 +26,16 @@ func (s *Store) ResolveQuery(q *delegationexchange.AdmissionQuery) (decision str
 	if _, err := q.Digest(); err != nil {
 		return "", nil, err
 	}
-	if r := s.requests[requestKey{q.Domain, q.From, q.RequestID}]; r != nil {
-		if r.ReceiverNode == q.To && r.MsgID == q.MsgID &&
-			r.ActionDigest == q.ActionDigest && r.EnvelopeDigest == q.EnvelopeDigest {
-			return delegationexchange.DecisionAdmitted, bytes.Clone(r.Receipt), nil
-		}
-		return delegationexchange.DecisionConflict, nil, nil
+	key := requestKey{q.Domain, q.From, q.RequestID}
+	a, r := s.requests[key], s.rejections.requests[key]
+	if a != nil && a.ReceiverNode == q.To && a.MsgID == q.MsgID && a.ActionDigest == q.ActionDigest && a.EnvelopeDigest == q.EnvelopeDigest {
+		return delegationexchange.DecisionAdmitted, bytes.Clone(a.Receipt), nil
 	}
-	if s.messages[[2]string{q.From, q.MsgID}] {
+	if r != nil && r.ReceiverNode == q.To && r.MsgID == q.MsgID && r.ActionDigest == q.ActionDigest && r.EnvelopeDigest == q.EnvelopeDigest {
+		return delegationexchange.DecisionRejected, nil, nil
+	}
+	msg := [2]string{q.From, q.MsgID}
+	if a != nil || r != nil || s.messages[msg] || s.rejections.messages[msg] {
 		return delegationexchange.DecisionConflict, nil, nil
 	}
 	return delegationexchange.DecisionUnseen, nil, nil

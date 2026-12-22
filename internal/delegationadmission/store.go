@@ -90,6 +90,8 @@ func (r Record) validate() error {
 	case !identity.ValidNodeID(r.OriginNode) || !identity.ValidNodeID(r.ReceiverNode) ||
 		!identity.ValidNodeID(r.SubjectNode) || !identity.ValidNodeID(r.From) || !identity.ValidAgentName(r.Agent):
 		return fmt.Errorf("%w: node or agent", ErrInvalid)
+	case r.From != r.OriginNode:
+		return fmt.Errorf("%w: authenticated origin mismatch", ErrInvalid)
 	case !validUUIDv7(r.RequestID) || !validUUIDv7(r.MsgID) || r.RequestID == r.MsgID || r.IdempotencyKey != r.RequestID:
 		return fmt.Errorf("%w: request or transport id", ErrInvalid)
 	case !digestRe.MatchString(r.CredentialDigest) || !digestRe.MatchString(r.ActionDigest) ||
@@ -132,25 +134,34 @@ func (r Record) validate() error {
 
 type requestKey struct{ domain, origin, id string }
 
-// Store serializes access to a journal. Share one open store among callers.
-// If another writer advances the journal, reopen to rebuild the indexes.
+type journalState struct {
+	name, checkpointPath string
+	priv                 ed25519.PrivateKey
+	prefix               hash.Hash
+	seq, cpSeq           uint64
+	cpDigest             string
+	file                 *os.File
+	size, end            int64 // Physical size and end of the last accepted record.
+	needsNewline         bool
+}
+
+func newJournal(name, path string, priv ed25519.PrivateKey) journalState {
+	return journalState{name: name, checkpointPath: path, priv: priv, prefix: sha256.New()}
+}
+
+// Store serializes both journals. Reopen after another writer advances either.
 type Store struct {
-	mu                       sync.Mutex
-	lockPath, checkpointPath string
-	priv                     ed25519.PrivateKey
-	prefix                   hash.Hash
-	cpSeq                    uint64
-	cpDigest                 string
-	head                     *Record
-	audit                    *delegationaudit.Stream
-	pending                  []*delegationaudit.Event
-	file                     *os.File
-	size, end                int64 // Physical size and end of the last accepted record.
-	needsNewline             bool
-	requests                 map[requestKey]*Record
-	credentials, proofs      map[[3]string]bool
-	subjects                 map[[5]string]bool
-	messages, idempotency    map[[2]string]bool
+	mu       sync.Mutex
+	lockPath string
+	journalState
+	rejections            rejectionStore
+	head                  *Record
+	audit                 *delegationaudit.Stream
+	pending               []*delegationaudit.Event
+	requests              map[requestKey]*Record
+	credentials, proofs   map[[3]string]bool
+	subjects              map[[5]string]bool
+	messages, idempotency map[[2]string]bool
 }
 
 func (r Record) key() requestKey { return requestKey{r.Domain, r.OriginNode, r.RequestID} }
@@ -183,7 +194,8 @@ func (s *Store) claim(r *Record, persist bool) error {
 	if s.credentials[cred] || s.proofs[proof] {
 		return ErrReplay
 	}
-	if s.requests[r.key()] != nil || s.subjects[subject] || s.messages[msg] || s.idempotency[idem] {
+	if s.requests[r.key()] != nil || s.subjects[subject] || s.messages[msg] || s.idempotency[idem] ||
+		s.rejections.messages[[2]string{r.OriginNode, r.MsgID}] {
 		return ErrRequestConflict
 	}
 	if persist {
@@ -199,7 +211,7 @@ func (s *Store) claim(r *Record, persist bool) error {
 	return nil
 }
 
-// Create initializes a new journal and signed genesis checkpoint.
+// Create initializes both journals and their signed genesis checkpoints.
 func Create(dir, checkpointPath string, priv ed25519.PrivateKey, audit *delegationaudit.Stream) (*Store, error) {
 	return openStore(dir, checkpointPath, priv, audit, true)
 }
@@ -233,9 +245,11 @@ func openStore(dir, path string, priv ed25519.PrivateKey, audit *delegationaudit
 		return nil, fmt.Errorf("%w: checkpoint directory", ErrInvalid)
 	}
 	journal := filepath.Join(dir, "admission.journal")
+	rejectionPath := filepath.Join(dir, rejectionFileName)
+	files := []string{journal, rejectionPath, path, path + ".rejections"}
 	if !create {
 		// Avoid creating even the lock file when storage is missing.
-		for _, name := range []string{journal, path} {
+		for _, name := range files {
 			if _, err := os.Stat(name); err != nil {
 				return nil, err
 			}
@@ -248,18 +262,22 @@ func openStore(dir, path string, priv ed25519.PrivateKey, audit *delegationaudit
 			}
 		}
 	}
+	priv = bytes.Clone(priv)
 	s := &Store{
-		audit:          audit,
-		priv:           bytes.Clone(priv),
-		checkpointPath: path,
-		prefix:         sha256.New(),
-		lockPath:       filepath.Join(dir, ".lock"),
-		requests:       make(map[requestKey]*Record),
-		credentials:    make(map[[3]string]bool),
-		proofs:         make(map[[3]string]bool),
-		subjects:       make(map[[5]string]bool),
-		messages:       make(map[[2]string]bool),
-		idempotency:    make(map[[2]string]bool),
+		audit:        audit,
+		journalState: newJournal("admission", path, priv),
+		rejections: rejectionStore{
+			journalState: newJournal("rejection", path+".rejections", priv),
+			requests:     make(map[requestKey]*Rejection),
+			messages:     make(map[[2]string]bool),
+		},
+		lockPath:    filepath.Join(dir, ".lock"),
+		requests:    make(map[requestKey]*Record),
+		credentials: make(map[[3]string]bool),
+		proofs:      make(map[[3]string]bool),
+		subjects:    make(map[[5]string]bool),
+		messages:    make(map[[2]string]bool),
+		idempotency: make(map[[2]string]bool),
 	}
 	if create {
 		// Let fsutil durably create any missing journal directory ancestors.
@@ -291,54 +309,81 @@ func openStore(dir, path string, priv ed25519.PrivateKey, audit *delegationaudit
 			return nil, err
 		}
 	}
-	if _, err := os.Lstat(s.lockPath); err == nil {
-		if err := checkMode(s.lockPath, 0o600); err != nil {
-			return nil, err
-		}
+	if err := checkMode(s.lockPath, 0o600); err != nil {
+		return nil, err
 	}
 
 	if create {
-		if _, err = os.Lstat(path); err == nil {
-			return nil, os.ErrExist
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		if _, err = fsutil.CreateFileExclusive(journal, nil, 0600); err != nil {
-			return nil, err
-		}
-		if err = s.writeCheckpoint(true); err != nil {
-			// A directory sync can fail after publication. Keep both files in
-			// that case, and only undo creation if the checkpoint is absent.
-			if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
-				removeErr := os.Remove(journal)
-				_, syncErr := fsutil.SyncDir(dir)
-				return nil, errors.Join(err, removeErr, syncErr)
+		for _, name := range files {
+			if _, err := os.Lstat(name); err == nil {
+				return nil, os.ErrExist
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return nil, err
 			}
+		}
+		if err := s.createJournals(dir, journal, rejectionPath); err != nil {
 			return nil, err
 		}
 	}
-	for _, item := range []struct {
-		path string
-		mode os.FileMode
-	}{{s.lockPath, 0o600}, {journal, 0o600}, {path, 0o600}} {
-		if err := checkMode(item.path, item.mode); err != nil {
+	for _, name := range files {
+		if err := checkMode(name, 0600); err != nil {
 			return nil, err
 		}
 	}
-	s.file, err = os.OpenFile(journal, os.O_RDWR, 0600)
-	if err != nil {
+	if err := s.journalState.open(journal); err != nil {
 		return nil, err
 	}
-	cp, err := s.readCheckpoint()
-	if err == nil {
-		s.cpSeq, s.cpDigest = cp.Seq, cp.Digest
-		err = s.replay()
-	}
-	if err != nil {
+	if err := s.rejections.open(rejectionPath); err != nil {
 		s.file.Close()
 		return nil, err
 	}
+	if err := s.replay(); err != nil {
+		s.file.Close()
+		s.rejections.file.Close()
+		return nil, err
+	}
 	return s, nil
+}
+
+func (s *Store) createJournals(dir, admission, rejection string) (err error) {
+	// Exclusive creation can fail after publication during directory sync.
+	// Preserve each published checkpoint and its corresponding journal.
+	for _, pair := range []struct{ journal, checkpoint string }{
+		{admission, s.checkpointPath}, {rejection, s.rejections.checkpointPath},
+	} {
+		_, err = fsutil.CreateFileExclusive(pair.journal, nil, 0600)
+		if errors.Is(err, os.ErrExist) {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				return
+			}
+			if _, statErr := os.Lstat(pair.checkpoint); errors.Is(statErr, os.ErrNotExist) {
+				if removeErr := os.Remove(pair.journal); !errors.Is(removeErr, os.ErrNotExist) {
+					_, syncErr := fsutil.SyncDir(dir)
+					err = errors.Join(err, removeErr, syncErr)
+				}
+			}
+		}()
+		if err != nil {
+			return err
+		}
+	}
+	if err = s.writeCheckpoint(true); err != nil {
+		return err
+	}
+	return s.rejections.writeCheckpoint(true)
+}
+
+func (s *journalState) open(path string) error {
+	cp, err := s.readCheckpoint()
+	if err != nil {
+		return err
+	}
+	s.cpSeq, s.cpDigest = cp.Seq, cp.Digest
+	s.file, err = os.OpenFile(path, os.O_RDWR, 0600)
+	return err
 }
 
 var recordKeys = []string{"seq", "domain", "origin_node", "receiver_node", "request_id",
@@ -400,50 +445,30 @@ func checkMode(path string, want os.FileMode) error {
 }
 
 func (s *Store) replay() error {
-	reader := bufio.NewReader(s.file)
-	for {
-		line, err := reader.ReadBytes('\n')
-		if err != nil && err != io.EOF {
-			return err
-		}
-		s.size += int64(len(line))
-		// A trailing fragment that is valid JSON but an invalid record
-		// fails closed with ErrCorrupt below.
-		if err == io.EOF && !json.Valid(line) {
-			break
-		}
-		r, derr := decodeRecord(line)
-		if derr != nil || r.Seq != uint64(len(s.requests))+1 || r.validate() != nil || s.claim(&r, false) != nil {
-			return fmt.Errorf("%w at byte %d", ErrCorrupt, s.end)
-		}
-		s.end = s.size
-		if err == io.EOF {
-			// Verify the normalized boundary before writing the missing newline.
-			s.needsNewline = true
-			line = append(line, '\n')
-		}
-		s.prefix.Write(line)
-		if r.Seq == s.cpSeq && s.digest() != s.cpDigest {
-			return ErrCorrupt
-		}
-		if err == io.EOF {
-			break
+	// Verify both anchors before publishing audit events or repairing either file.
+	if err := s.scan(0, func(line []byte, seq uint64) bool {
+		r, err := decodeRecord(line)
+		return err == nil && r.Seq == seq && r.validate() == nil && s.claim(&r, false) == nil
+	}); err != nil {
+		return err
+	}
+	if err := s.rejections.replay(); err != nil {
+		return err
+	}
+	for key := range s.messages {
+		if s.rejections.messages[key] {
+			return fmt.Errorf("%w: message exists in both journals", ErrCorrupt)
 		}
 	}
-	seq := uint64(len(s.requests))
-	if seq < s.cpSeq {
-		return ErrRollback
-	}
-	if seq > s.cpSeq {
-		// A suffix visible in the page cache may never have reached disk.
-		// Make the admission records durable before publishing their audit
-		// events, so a lost admission cannot leave permanent audit evidence.
-		if err := fsutil.SyncFile(s.file); err != nil {
-			return err
+	for _, j := range []*journalState{&s.journalState, &s.rejections.journalState} {
+		// A visible suffix may still be in the page cache.
+		if j.seq > j.cpSeq {
+			if err := fsutil.SyncFile(j.file); err != nil {
+				return err
+			}
 		}
 	}
-	// Only publish audit evidence after verifying the entire journal and anchor.
-	if seq == 0 {
+	if s.seq == 0 {
 		if _, _, err := s.audit.Head(); err != nil {
 			return err
 		}
@@ -451,10 +476,67 @@ func (s *Store) replay() error {
 	if err := s.syncPending(); err != nil {
 		return err
 	}
+	if err := s.settle(); err != nil {
+		return err
+	}
+	return s.rejections.settle()
+}
+
+func (s *journalState) scan(limit int, accept func([]byte, uint64) bool) error {
+	reader := bufio.NewReaderSize(s.file, max(4096, limit+1))
+	for {
+		var line []byte
+		var err error
+		if limit == 0 {
+			line, err = reader.ReadBytes('\n')
+		} else {
+			line, err = reader.ReadSlice('\n')
+			if err == bufio.ErrBufferFull || len(bytes.TrimSuffix(line, []byte{'\n'})) > limit {
+				return ErrCorrupt
+			}
+		}
+		if err != nil && err != io.EOF {
+			return err
+		}
+		s.size += int64(len(line))
+		// A trailing fragment that is valid JSON but an invalid record
+		// fails closed with ErrCorrupt below.
+		if err == io.EOF && !json.Valid(line) {
+			// A complete rejection followed by garbage is not a torn record.
+			if limit != 0 && json.NewDecoder(bytes.NewReader(line)).Decode(new(json.RawMessage)) == nil {
+				return ErrCorrupt
+			}
+			break
+		}
+		if s.seq+1 == 0 || !accept(bytes.TrimSuffix(line, []byte{'\n'}), s.seq+1) {
+			return fmt.Errorf("%w: %s at byte %d", ErrCorrupt, s.name, s.end)
+		}
+		s.seq++
+		s.end = s.size
+		if err == io.EOF {
+			// Verify the normalized boundary before writing the missing newline.
+			s.needsNewline = true
+			line = append(line, '\n')
+		}
+		s.prefix.Write(line)
+		if s.seq == s.cpSeq && s.digest() != s.cpDigest {
+			return ErrCorrupt
+		}
+		if err == io.EOF {
+			break
+		}
+	}
+	if s.seq < s.cpSeq {
+		return ErrRollback
+	}
+	return nil
+}
+
+func (s *journalState) settle() error {
 	if err := s.normalizeTail(); err != nil {
 		return err
 	}
-	if seq > s.cpSeq {
+	if s.seq > s.cpSeq {
 		return s.writeCheckpoint(false)
 	}
 	// Settle the checkpoint entry itself before trusting an equal checkpoint.
@@ -466,7 +548,7 @@ func (s *Store) replay() error {
 
 // Repair under the Open lock so a later append always changes the size
 // observed by every open handle, even if it exactly replaces a torn tail.
-func (s *Store) normalizeTail() error {
+func (s *journalState) normalizeTail() error {
 	switch {
 	case s.size != s.end:
 		if err := s.file.Truncate(s.end); err != nil {
@@ -485,16 +567,16 @@ func (s *Store) normalizeTail() error {
 	return fsutil.SyncFile(s.file)
 }
 
-// Close releases the journal handle.
+// Close releases both journal handles.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	unlock, err := lockStore(s.lockPath)
 	if err != nil {
-		return errors.Join(err, s.file.Close())
+		return errors.Join(err, s.file.Close(), s.rejections.file.Close())
 	}
 	defer unlock()
-	return s.file.Close()
+	return errors.Join(s.file.Close(), s.rejections.file.Close())
 }
 
 func (s *Store) lock() (func(), error) {
@@ -502,22 +584,33 @@ func (s *Store) lock() (func(), error) {
 	if err != nil {
 		return nil, err
 	}
+	for _, j := range []*journalState{&s.journalState, &s.rejections.journalState} {
+		if err := j.checkCurrent(); err != nil {
+			unlock()
+			return nil, err
+		}
+	}
+	return unlock, nil
+}
+
+// checkCurrent detects a replaced file, a changed size or a changed on-disk
+// checkpoint. It assumes an untrusted party cannot rewrite the journal in
+// place at the same size while this handle is open; the signed checkpoint
+// prefix check on the next Open detects such mutation.
+func (s *journalState) checkCurrent() error {
 	info, err := s.file.Stat()
 	if err != nil {
-		unlock()
-		return nil, err
+		return err
 	}
 	current, err := os.Stat(s.file.Name())
 	if err != nil || !os.SameFile(info, current) || info.Size() != s.size {
-		unlock()
-		return nil, errors.New("admission journal changed: reopen store")
+		return fmt.Errorf("%s journal changed: reopen store", s.name)
 	}
 	cp, err := s.readCheckpoint()
 	if err != nil || cp.Seq != s.cpSeq || cp.Digest != s.cpDigest {
-		unlock()
-		return nil, errors.New("admission checkpoint changed: reopen store")
+		return fmt.Errorf("%s checkpoint changed: reopen store", s.name)
 	}
-	return unlock, nil
+	return nil
 }
 
 // Head returns a private copy of the last committed admission.
@@ -574,7 +667,7 @@ func (s *Store) Admit(rec Record, now time.Time) (*Record, bool, error) {
 	created := committed == nil || !committed.matches(rec)
 	if created {
 		committed = rec.clone()
-		committed.Seq = uint64(len(s.requests)) + 1
+		committed.Seq = s.seq + 1
 		if err := s.claim(committed, true); err != nil {
 			return nil, false, err
 		}
@@ -631,18 +724,23 @@ func (s *Store) appendRecord(r Record) error {
 	if _, err := decodeRecord(bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})); err != nil {
 		return fmt.Errorf("%w: record is not replayable", ErrInvalid)
 	}
-	_, err := s.file.WriteAt(buf.Bytes(), s.end)
+	return s.appendLine(buf.Bytes())
+}
+
+func (s *journalState) appendLine(line []byte) error {
+	_, err := s.file.WriteAt(line, s.end)
 	if err == nil {
 		err = fsutil.SyncFile(s.file)
 	}
 	if err != nil {
 		if rollbackErr := s.file.Truncate(s.end); rollbackErr != nil {
-			return fmt.Errorf("admission journal needs reopen: %w", errors.Join(err, rollbackErr))
+			return fmt.Errorf("%s journal needs reopen: %w", s.name, errors.Join(err, rollbackErr))
 		}
 		return err
 	}
-	s.prefix.Write(buf.Bytes())
-	s.end += int64(buf.Len())
+	s.seq++
+	s.prefix.Write(line)
+	s.end += int64(len(line))
 	s.size = s.end
 	return nil
 }
