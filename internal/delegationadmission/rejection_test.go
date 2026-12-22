@@ -2,6 +2,7 @@ package delegationadmission
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -317,4 +318,69 @@ func TestRejectionRollbackPrecedesAdmissionRepair(t *testing.T) {
 	if !bytes.Equal(readBytes(t, s.file.Name()), torn) || !bytes.Equal(readBytes(t, s.checkpointPath), genesis) {
 		t.Fatal("admission evidence changed")
 	}
+}
+
+func TestRejectAdmissionMessageCollisions(t *testing.T) {
+	s := createTestStore(t, privateTempDir(t))
+	r := rejectionFor(sampleRecord())
+	rejectNew(t, s, r, 1)
+	adm := sampleRecord()
+	adm.OriginNode, adm.From = r.OriginNode, r.OriginNode
+	adm.MsgID = r.MsgID
+	adm.RequestID = ids.UUIDv7()
+	adm.IdempotencyKey = adm.RequestID
+	adm.Audit = buildAudit(adm)
+	if got, created, err := s.Admit(adm, time.Time{}); got != nil || created || !errors.Is(err, ErrRequestConflict) {
+		t.Fatalf("admit after rejection: %v %v %v", got, created, err)
+	}
+	adm2 := sampleRecord()
+	adm2.Audit = buildAudit(adm2)
+	admitNew(t, s, adm2, 1)
+	rej := rejectionFor(adm2)
+	rej.RequestID = ids.UUIDv7()
+	if got, created, err := s.Reject(rej, time.Time{}); got != nil || created || !errors.Is(err, ErrRequestConflict) {
+		t.Fatalf("reject after admission: %v %v %v", got, created, err)
+	}
+}
+
+func TestCrossJournalMessageCollisionsOnOpen(t *testing.T) {
+	dir := privateTempDir(t)
+	s := createTestStore(t, dir)
+	r := rejectionFor(sampleRecord())
+	rejectNew(t, s, r, 1)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	adm := sampleRecord()
+	adm.OriginNode, adm.From = r.OriginNode, r.OriginNode
+	adm.MsgID = r.MsgID
+	adm.RequestID = ids.UUIDv7()
+	adm.IdempotencyKey = adm.RequestID
+	adm.Audit = buildAudit(adm)
+	adm.Seq = 1
+	line, err := json.Marshal(adm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(dir, "admission.journal")
+	overwrite(t, journal, append(readBytes(t, journal), append(line, '\n')...))
+	expectOpenError(t, dir, ErrCorrupt)
+
+	dir2 := privateTempDir(t)
+	s2 := createTestStore(t, dir2)
+	admitted := sampleRecord()
+	admitNew(t, s2, admitted, 1)
+	if err := s2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rej := rejectionFor(admitted)
+	rej.RequestID = ids.UUIDv7()
+	rej.Seq = 1
+	line, err = json.Marshal(rej)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejJournal := filepath.Join(dir2, "rejections.journal")
+	overwrite(t, rejJournal, append(readBytes(t, rejJournal), append(line, '\n')...))
+	expectOpenError(t, dir2, ErrCorrupt)
 }

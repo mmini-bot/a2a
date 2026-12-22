@@ -90,6 +90,8 @@ func (r Record) validate() error {
 	case !identity.ValidNodeID(r.OriginNode) || !identity.ValidNodeID(r.ReceiverNode) ||
 		!identity.ValidNodeID(r.SubjectNode) || !identity.ValidNodeID(r.From) || !identity.ValidAgentName(r.Agent):
 		return fmt.Errorf("%w: node or agent", ErrInvalid)
+	case r.From != r.OriginNode:
+		return fmt.Errorf("%w: authenticated origin mismatch", ErrInvalid)
 	case !validUUIDv7(r.RequestID) || !validUUIDv7(r.MsgID) || r.RequestID == r.MsgID || r.IdempotencyKey != r.RequestID:
 		return fmt.Errorf("%w: request or transport id", ErrInvalid)
 	case !digestRe.MatchString(r.CredentialDigest) || !digestRe.MatchString(r.ActionDigest) ||
@@ -192,7 +194,8 @@ func (s *Store) claim(r *Record, persist bool) error {
 	if s.credentials[cred] || s.proofs[proof] {
 		return ErrReplay
 	}
-	if s.requests[r.key()] != nil || s.subjects[subject] || s.messages[msg] || s.idempotency[idem] {
+	if s.requests[r.key()] != nil || s.subjects[subject] || s.messages[msg] || s.idempotency[idem] ||
+		s.rejections.messages[[2]string{r.OriginNode, r.MsgID}] {
 		return ErrRequestConflict
 	}
 	if persist {
@@ -452,6 +455,11 @@ func (s *Store) replay() error {
 	if err := s.rejections.replay(); err != nil {
 		return err
 	}
+	for key := range s.messages {
+		if s.rejections.messages[key] {
+			return fmt.Errorf("%w: message exists in both journals", ErrCorrupt)
+		}
+	}
 	for _, j := range []*journalState{&s.journalState, &s.rejections.journalState} {
 		// A visible suffix may still be in the page cache.
 		if j.seq > j.cpSeq {
@@ -585,6 +593,10 @@ func (s *Store) lock() (func(), error) {
 	return unlock, nil
 }
 
+// checkCurrent detects a replaced file, a changed size or a changed on-disk
+// checkpoint. It assumes an untrusted party cannot rewrite the journal in
+// place at the same size while this handle is open; the signed checkpoint
+// prefix check on the next Open detects such mutation.
 func (s *journalState) checkCurrent() error {
 	info, err := s.file.Stat()
 	if err != nil {

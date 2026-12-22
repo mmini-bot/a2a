@@ -194,7 +194,7 @@ func TestConflicts(t *testing.T) {
 	}
 	other := old
 	other.Domain = "other.test"
-	other.From = "other"
+	other.OriginNode, other.From = "other", "other"
 	other.Audit = buildAudit(other)
 	admitNew(t, s, other, 2)
 }
@@ -216,6 +216,7 @@ func TestValidation(t *testing.T) {
 		"length":            func(r *Record) { r.Domain = strings.Repeat("a", 129) },
 		"from":              func(r *Record) { r.From = "agent-a@node-a" },
 		"origin":            func(r *Record) { r.OriginNode = "" },
+		"origin mismatch":   func(r *Record) { r.From = "node-d" },
 		"receiver":          func(r *Record) { r.ReceiverNode = "" },
 		"subject":           func(r *Record) { r.SubjectNode = "" },
 		"agent":             func(r *Record) { r.Agent = "" },
