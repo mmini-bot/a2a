@@ -304,7 +304,7 @@ func TestAppendRollbackFailure(t *testing.T) {
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	s := &Store{file: f}
+	s := &Store{journalState: journalState{file: f}}
 	if err := s.appendRecord(sampleRecord()); !errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), "needs reopen") {
 		t.Fatalf("failed rollback: %v", err)
 	}

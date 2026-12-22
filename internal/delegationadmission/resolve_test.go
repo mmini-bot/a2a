@@ -97,3 +97,52 @@ func TestResolveQueryErrors(t *testing.T) {
 		t.Fatalf("stale handle: %q, %s, %v", d, receipt, err)
 	}
 }
+
+func TestResolveRejectionAndReplacement(t *testing.T) {
+	dir := privateTempDir(t)
+	s := createTestStore(t, dir)
+	original := sampleRecord()
+	rejectNew(t, s, rejectionFor(original), 1)
+	q := queryFor(original)
+	check := func(query delegationexchange.AdmissionQuery, want string) {
+		t.Helper()
+		got, receipt, err := s.ResolveQuery(&query)
+		if err != nil || got != want || receipt != nil {
+			t.Fatalf("query %+v = %q %s %v, want %s", query, got, receipt, err, want)
+		}
+	}
+	check(q, delegationexchange.DecisionRejected)
+	for _, change := range []func(*delegationexchange.AdmissionQuery){
+		func(b *delegationexchange.AdmissionQuery) { b.To = "node-d" },
+		func(b *delegationexchange.AdmissionQuery) { b.MsgID = ids.UUIDv7() },
+		func(b *delegationexchange.AdmissionQuery) { b.ActionDigest = original.Heads.PolicyDigest },
+		func(b *delegationexchange.AdmissionQuery) { b.EnvelopeDigest = original.Heads.PolicyDigest },
+		func(b *delegationexchange.AdmissionQuery) { b.Domain = "other.test" },
+		func(b *delegationexchange.AdmissionQuery) { b.RequestID = ids.UUIDv7() },
+	} {
+		b := q
+		change(&b)
+		check(b, delegationexchange.DecisionConflict)
+	}
+	other := q
+	other.From = "node-d"
+	check(other, delegationexchange.DecisionUnseen)
+	different := rejectionFor(sampleRecord())
+	different.OriginNode, different.MsgID = other.From, other.MsgID
+	rejectNew(t, s, different, 2)
+	check(other, delegationexchange.DecisionConflict)
+	check(queryFor(sampleRecord()), delegationexchange.DecisionUnseen)
+	replacement := sampleRecord()
+	replacement.RequestID, replacement.IdempotencyKey = q.RequestID, q.RequestID
+	replacement.EnvelopeDigest = original.Heads.PolicyDigest
+	replacement.Audit = buildAudit(replacement)
+	admitNew(t, s, replacement, 1)
+	s = openTestStore(t, dir)
+	check(q, delegationexchange.DecisionRejected)
+	fresh := queryFor(replacement)
+	if got, receipt, err := s.ResolveQuery(&fresh); err != nil || got != delegationexchange.DecisionAdmitted || !bytes.Equal(receipt, replacement.Receipt) {
+		t.Fatal(got, receipt, err)
+	}
+	fresh.MsgID = q.MsgID
+	check(fresh, delegationexchange.DecisionConflict)
+}

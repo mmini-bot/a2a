@@ -59,7 +59,7 @@ func decodeCheckpoint(raw []byte, dst *checkpoint) error {
 	return nil
 }
 
-func (s *Store) readCheckpoint() (checkpoint, error) {
+func (s *journalState) readCheckpoint() (checkpoint, error) {
 	var cp checkpoint
 	f, err := os.Open(s.checkpointPath)
 	if err != nil {
@@ -87,8 +87,8 @@ func (s *Store) readCheckpoint() (checkpoint, error) {
 	return cp, nil
 }
 
-func (s *Store) writeCheckpoint(create bool) error {
-	u := unsignedCheckpoint{1, uint64(len(s.requests)), s.digest(), identity.Fingerprint(s.priv.Public().(ed25519.PublicKey))}
+func (s *journalState) writeCheckpoint(create bool) error {
+	u := unsignedCheckpoint{1, s.seq, s.digest(), identity.Fingerprint(s.priv.Public().(ed25519.PublicKey))}
 	msg, err := jcs.Marshal(u)
 	if err != nil {
 		return err
@@ -109,6 +109,6 @@ func (s *Store) writeCheckpoint(create bool) error {
 	return nil
 }
 
-func (s *Store) digest() string {
+func (s *journalState) digest() string {
 	return fmt.Sprintf("sha256:%x", s.prefix.Sum(nil))
 }
