@@ -470,3 +470,24 @@ func TestConcurrentPreparation(t *testing.T) {
 		})
 	}
 }
+
+func TestLifetimeMeasuredFromIssuedAt(t *testing.T) {
+	// Delayed NotBefore must not shorten the measured credential lifetime.
+	_, err := Prepare(fixture(t, "text", p.RequiredFresh, func(doc *policy.Policy, c *credential.CredentialV2) {
+		c.NotBefore = at(-39000)
+		doc.Rules[0].MaxLifetimeSeconds = 59
+	}))
+	expect(t, err, ErrRule)
+	// Exact policy lifetime with delayed NotBefore is accepted.
+	r := fixture(t, "text", p.RequiredFresh, func(doc *policy.Policy, c *credential.CredentialV2) {
+		c.NotBefore = at(-39000)
+	})
+	_, err = Prepare(r)
+	expect(t, err, nil)
+	// One millisecond over the policy lifetime is rejected.
+	r = fixture(t, "text", p.RequiredFresh, func(doc *policy.Policy, c *credential.CredentialV2) {
+		c.NotAfter = at(20001)
+	})
+	_, err = Prepare(r)
+	expect(t, err, ErrRule)
+}

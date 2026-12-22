@@ -176,7 +176,7 @@ func match(req Request, p *delegationpayload.Protected, r *delegationpolicy.Rule
 	}
 	// Policy and credential validation enforce status keys, zero depth,
 	// no parent, single use, exact scope and canonical validity timestamps.
-	start, err := ids.Parse(c.NotBefore)
+	issued, err := ids.Parse(c.IssuedAt)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrRule, err)
 	}
@@ -184,7 +184,7 @@ func match(req Request, p *delegationpayload.Protected, r *delegationpolicy.Rule
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrRule, err)
 	}
-	if !validLifetime(end.Sub(start), r.MaxLifetimeSeconds) {
+	if !validLifetime(end.Sub(issued), r.MaxLifetimeSeconds) {
 		return fmt.Errorf("%w: credential lifetime", ErrRule)
 	}
 	return nil
