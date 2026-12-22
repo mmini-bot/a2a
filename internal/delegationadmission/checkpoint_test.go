@@ -143,9 +143,23 @@ func TestJournalEvidence(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			overwrite(t, journal, tc.data)
-			expectOpenError(t, dir, tc.want)
+			fresh := filepath.Join(t.TempDir(), "probe")
+			stream := testAudit(t, fresh)
+			opened, err := Open(dir, checkpointFile(dir), testKey, stream)
+			if opened != nil {
+				opened.Close()
+			}
+			if !errors.Is(err, tc.want) || !errors.Is(err, ErrInvalid) {
+				t.Fatalf("Open = %v, want %v", err, tc.want)
+			}
 			if !bytes.Equal(readBytes(t, journal), tc.data) {
 				t.Fatal("journal evidence changed")
+			}
+			if len(readBytes(t, fresh+"-audit/audit.journal")) != 0 {
+				t.Fatal("audit stream published before journal acceptance")
+			}
+			if h, ok, err := stream.Head(); err != nil || ok || h != nil {
+				t.Fatalf("audit head after rejection: %v %v %v", h, ok, err)
 			}
 		})
 	}
@@ -821,5 +835,39 @@ func TestAuditCheckpointRetry(t *testing.T) {
 	if h, ok, err := s.audit.Head(); err != nil || !ok || h.Seq != 1 || h.Event != *r.Audit {
 		t.Fatal(h, err)
 	}
+	checkAuditCheckpoint(t, dir, 1, *r.Audit)
 	admitNew(t, s, sampleRecord(), 2)
+}
+
+func checkAuditCheckpoint(t *testing.T, dir string, seq uint64, e delegationaudit.Event) {
+	t.Helper()
+	raw := readBytes(t, filepath.Join(dir+"-audit-checkpoint", "head"))
+	var cp struct {
+		V     int    `json:"v"`
+		Seq   uint64 `json:"seq"`
+		Link  string `json:"link"`
+		KeyID string `json:"key_id"`
+		Sig   string `json:"sig"`
+	}
+	if err := json.Unmarshal(raw, &cp); err != nil {
+		t.Fatal(err)
+	}
+	dig, err := e.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := delegationaudit.GenesisLink
+	link := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(fmt.Sprintf("delegation-audit-v1\n%d\n%s\n%s", seq, prev, dig))))
+	pub := auditTestKey.Public().(ed25519.PublicKey)
+	if cp.V != 1 || cp.Seq != seq || cp.Link != link || cp.KeyID != identity.Fingerprint(pub) {
+		t.Fatalf("bad audit checkpoint %+v", cp)
+	}
+	sig, err := base64.StdEncoding.Strict().DecodeString(cp.Sig)
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		t.Fatal(err)
+	}
+	msg := fmt.Sprintf(`{"key_id":%q,"link":%q,"seq":%d,"v":1}`, cp.KeyID, cp.Link, cp.Seq)
+	if !ed25519.Verify(pub, []byte(msg), sig) {
+		t.Fatal("bad audit checkpoint signature")
+	}
 }

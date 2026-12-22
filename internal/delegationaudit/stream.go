@@ -285,6 +285,9 @@ func (s *Stream) replay(cp checkpoint) error {
 		}
 		return s.writeCheckpoint(false)
 	}
+	if _, err := fsutil.SyncDir(filepath.Dir(s.path)); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -374,6 +377,26 @@ func (s *Stream) Append(e Event) (Record, error) {
 		return Record{}, err
 	}
 	return s.head, nil
+}
+
+// SyncCheckpoint publishes a signed checkpoint for the journal head when an
+// earlier append committed the event but its checkpoint write failed. The
+// journal is synced before the checkpoint advances.
+func (s *Stream) SyncCheckpoint() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlock, err := s.lockCurrent()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if s.cpSeq == s.head.Seq {
+		return nil
+	}
+	if err := fsutil.SyncFile(s.file); err != nil {
+		return err
+	}
+	return s.writeCheckpoint(false)
 }
 
 // LookupDigest returns the canonical event digest for an exact event ID.

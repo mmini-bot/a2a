@@ -538,3 +538,36 @@ func TestLookupDigest(t *testing.T) {
 		t.Fatal(ok, err)
 	}
 }
+
+func TestSyncCheckpoint(t *testing.T) {
+	f := setup(t)
+	s := f.stream(t, true)
+	fail := errors.New("checkpoint failed")
+	restore := fsutil.InjectFileSyncFailure(filepath.Dir(f.cp), fail)
+	_, err := s.Append(sample(1))
+	restore()
+	if !errors.Is(err, fail) {
+		t.Fatal(err)
+	}
+	f.verifyCheckpoint(t, 0, GenesisLink)
+	if h, ok, err := s.Head(); err != nil || !ok || h.Seq != 1 {
+		t.Fatalf("head %v %v %v", h, ok, err)
+	}
+	if err := s.SyncCheckpoint(); err != nil {
+		t.Fatal(err)
+	}
+	f.verifyCheckpoint(t, 1, mustLink(t, sample(1)))
+	r := appendEvent(t, s, 2)
+	f.verifyCheckpoint(t, 2, r.Link)
+	check(t, s.Close())
+	if err := s.SyncCheckpoint(); err == nil {
+		t.Fatal("closed sync")
+	}
+}
+
+func mustLink(t *testing.T, e Event) string {
+	t.Helper()
+	d, err := e.Digest()
+	check(t, err)
+	return chainLink(GenesisLink, 1, d)
+}

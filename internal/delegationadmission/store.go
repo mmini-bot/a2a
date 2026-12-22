@@ -605,6 +605,9 @@ func (s *Store) syncPending() error {
 			if got != want {
 				return fmt.Errorf("%w: admission audit digest mismatch", delegationaudit.ErrConflict)
 			}
+			if err := s.audit.SyncCheckpoint(); err != nil {
+				return err
+			}
 		} else if _, err := s.audit.Append(*e); err != nil {
 			return err
 		}

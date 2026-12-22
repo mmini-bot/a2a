@@ -47,13 +47,14 @@ func buildAudit(r Record) *delegationaudit.Event {
 	}
 }
 
+var auditTestKey = ed25519.NewKeyFromSeed([]byte(strings.Repeat("a", ed25519.SeedSize)))
+
 func testAudit(t *testing.T, dir string) *delegationaudit.Stream {
 	t.Helper()
-	key := ed25519.NewKeyFromSeed([]byte(strings.Repeat("a", ed25519.SeedSize)))
 	path := filepath.Join(dir+"-audit-checkpoint", "head")
-	stream, err := delegationaudit.Open(dir+"-audit", path, key)
+	stream, err := delegationaudit.Open(dir+"-audit", path, auditTestKey)
 	if errors.Is(err, delegationaudit.ErrMissing) {
-		stream, err = delegationaudit.Create(dir+"-audit", path, key)
+		stream, err = delegationaudit.Create(dir+"-audit", path, auditTestKey)
 	}
 	if err != nil {
 		t.Fatal(err)
