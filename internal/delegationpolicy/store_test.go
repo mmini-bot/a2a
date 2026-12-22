@@ -466,3 +466,28 @@ func TestResolveForkWaitsForStoreLock(t *testing.T) {
 		t.Fatalf("fork marker after resolution: %v %v", forked, err)
 	}
 }
+
+func TestVerifiedHeadRefusesRollback(t *testing.T) {
+	f := newFixture(t)
+	dir := privateTestDir(t)
+	s, err := CreateStore(dir, filepath.Join(privateTestDir(t), "checkpoint"), testStoreKey(), f.policyPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raws := chain(t, f, 2)
+	for _, raw := range raws {
+		if _, err := s.Install(raw, f.policyPub); err != nil {
+			t.Fatal(err)
+		}
+	}
+	head, err := s.VerifiedHead()
+	if err != nil || head == nil || head.Seq != 2 {
+		t.Fatalf("verified head: %+v %v", head, err)
+	}
+	if err := os.Remove(s.policyPath(2)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.VerifiedHead(); !errors.Is(err, ErrStorageRollback) {
+		t.Fatalf("rollback accepted: %v", err)
+	}
+}

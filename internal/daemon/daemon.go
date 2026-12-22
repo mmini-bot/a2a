@@ -27,6 +27,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/config"
 	"github.com/mmini-bot/a2a/internal/credential"
 	"github.com/mmini-bot/a2a/internal/delegation"
+	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	"github.com/mmini-bot/a2a/internal/delegationprotection"
 	"github.com/mmini-bot/a2a/internal/enckeys"
 	"github.com/mmini-bot/a2a/internal/envelope"
@@ -90,15 +91,16 @@ func (n *Node) armThirdPartyFault() {
 
 // Node is one running daemon.
 type Node struct {
-	dataDir    string
-	version    string
-	cfg        *config.Config
-	keys       *identity.Keys
-	protection *delegationprotection.Selector
-	rs         *roster.Store
-	st         *store.Store
-	log        *slog.Logger
-	verifier   *auth.Verifier
+	dataDir          string
+	version          string
+	cfg              *config.Config
+	keys             *identity.Keys
+	protection       *delegationprotection.Selector
+	delegationPolicy *delegationpolicy.Policy
+	rs               *roster.Store
+	st               *store.Store
+	log              *slog.Logger
+	verifier         *auth.Verifier
 	// agents holds the local API's bearer tokens, each scoped to one agent
 	// (step one of the host-signature work; see internal/agenttok).
 	agents *agenttok.Store
@@ -342,6 +344,10 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	if err != nil {
 		return cfgErr(fmt.Errorf("protection: %w", err))
 	}
+	delegationStore, err := loadDelegationPolicy(dataDir, cfg, keys)
+	if err != nil {
+		return cfgErr(fmt.Errorf("delegation policy: %w", err))
+	}
 	enc, err := enckeys.Open(dataDir, keys.Enc)
 	if err != nil {
 		return cfgErr(fmt.Errorf("encryption key history: %w", err))
@@ -394,8 +400,9 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	}
 	n := &Node{
 		dataDir: dataDir, version: version, cfg: cfg, keys: keys, rs: rs, st: st, log: logger, enc: enc, agents: agents,
-		protection: protection,
-		verifier:   verifier, start: time.Now(), incarnation: ids.Random(8),
+		protection:       protection,
+		delegationPolicy: delegationStore,
+		verifier:         verifier, start: time.Now(), incarnation: ids.Random(8),
 		outSem: make(chan struct{}, exchange.MaxOutboundSessions), inSem: make(chan struct{}, exchange.MaxInboundSessions),
 		fatal: make(chan error, 4), peers: map[string]*peer{}, conns: newConnTracker(),
 		blobs: newBlobState(), xlog: newExchangeLog(), probes: &probeWatch{first: map[string]bool{}},

@@ -26,15 +26,11 @@ import (
 	"github.com/mmini-bot/a2a/internal/roster"
 )
 
-// startListener serves /v1/sync, /v1/probe and /v1/roster over TLS with the
-// node's self-signed certificate (pinned by SPKI in the roster).
-// bindListener binds the peer listener and builds its server without serving.
-// The daemon start binds it before anything is published; startListener is the
-// bind-and-serve shape the wire tests use.
-func (n *Node) bindListener() (net.Listener, *http.Server, error) {
+func (n *Node) peerMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/sync", n.admit(n.handleSync))
 	mux.HandleFunc("POST /v1/probe", n.admit(n.handleProbe))
+	mux.HandleFunc("POST "+capabilityPath, n.admit(n.handleDelegationCapabilities))
 	mux.HandleFunc("GET /v1/roster/{seq}", n.admit(n.handleRoster))
 	mux.HandleFunc("POST /v1/blob/session", n.admit(n.handleBlobSession))
 	mux.HandleFunc("GET /v1/blob/{hash}", n.admitWith(n.handleBlobGet, admitOpts{selector: blobGetSelector}))
@@ -49,8 +45,15 @@ func (n *Node) bindListener() (net.Listener, *http.Server, error) {
 		mux.HandleFunc("POST /v1/hub/fetch", n.admit(n.handleHubFetch))
 		mux.HandleFunc("POST /v1/hub/ack", n.admit(n.handleHubAck))
 	}
+	return mux
+}
+
+// bindListener binds the peer listener and builds its server without serving.
+// The daemon start binds it before anything is published; startListener is the
+// bind-and-serve shape the wire tests use.
+func (n *Node) bindListener() (net.Listener, *http.Server, error) {
 	srv := &http.Server{
-		Handler:           mux,
+		Handler:           n.peerMux(),
 		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{n.keys.TLS}, MinVersion: tls.VersionTLS13},
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       exchange.SessionTimeout,
