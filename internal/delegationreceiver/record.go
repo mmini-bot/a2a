@@ -67,7 +67,7 @@ func BuildAdmissionRecord(p *Prepared, req RecordRequest) (delegationadmission.R
 	}
 	return delegationadmission.Record{
 		Domain: c.Domain, OriginNode: c.SubjectNode, ReceiverNode: c.AudienceNode, RequestID: c.RequestID,
-		SubjectNode: c.SubjectNode, Agent: c.SubjectAgent, Destination: c.DestinationAgent,
+		SubjectNode: c.SubjectNode, Agent: c.RepresentedAgent, Destination: c.DestinationAgent,
 		CredentialID: c.ID, CredentialIssuer: c.Issuer, CredentialDigest: p.CredentialDigest, CredentialNotAfter: c.NotAfter,
 		ProofID: q.ProofID, CallerKey: q.CallerKID, MsgID: q.MsgID, From: c.SubjectNode, IdempotencyKey: q.IdempotencyKey,
 		ActionDigest: p.ActionDigest, EnvelopeDigest: req.EnvelopeDigest,

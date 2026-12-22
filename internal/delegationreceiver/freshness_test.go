@@ -23,6 +23,11 @@ func evidence(t *testing.T, state protection.State) (*Prepared, FreshnessRequest
 
 func subjectEvidence(t *testing.T, state protection.State, subject string) (*Prepared, FreshnessRequest) {
 	t.Helper()
+	return evidenceWithSnapshot(t, state, subject, nil)
+}
+
+func evidenceWithSnapshot(t *testing.T, state protection.State, subject string, edit func(*ex.SnapshotResponse)) (*Prepared, FreshnessRequest) {
+	t.Helper()
 	pub, key, err := ed25519.GenerateKey(nil)
 	expect(t, err, nil)
 	input := fixtureWithSubject(t, "text", state, subject, func(doc *delegationpolicy.Policy, _ *credential.CredentialV2) {
@@ -55,13 +60,17 @@ func subjectEvidence(t *testing.T, state protection.State, subject string) (*Pre
 		PolicySeq: q.PolicySeq, PolicyDigest: q.PolicyDigest, Challenge: strings.Repeat("b", 64), CreatedAt: at(0)}
 	d, err = s.Digest()
 	expect(t, err, nil)
-	snapshot, err := ex.SignSnapshotResponse(&ex.SnapshotResponse{V: 1, Type: ex.SnapshotType, Domain: s.Domain,
+	sr := &ex.SnapshotResponse{V: 1, Type: ex.SnapshotType, Domain: s.Domain,
 		ReceiverNode: s.ReceiverNode, StatusNode: s.StatusNode, StatusKID: identity.Fingerprint(pub),
 		Issuer: s.Issuer, RuleID: s.RuleID, RosterSeq: s.RosterSeq, RosterDigest: s.RosterDigest, PolicySeq: s.PolicySeq,
 		PolicyDigest: s.PolicyDigest, Challenge: s.Challenge, RequestDigest: d, RevocationSequence: 6,
 		Complete: true, RuleEnabled: true, IssuedAt: at(0), NotAfter: at(30000),
 		ActiveCredentials: []ex.ActiveCredential{{ID: c.ID, RequestID: c.RequestID, CredentialDigest: p.CredentialDigest,
-			ActionDigest: p.ActionDigest, NotAfter: c.NotAfter}}}, key)
+			ActionDigest: p.ActionDigest, NotAfter: c.NotAfter}}}
+	if edit != nil {
+		edit(sr)
+	}
+	snapshot, err := ex.SignSnapshotResponse(sr, key)
 	expect(t, err, nil)
 	return p, FreshnessRequest{Availability: store, Trusted: input.Trusted, Online: true, StatusKey: pub,
 		StatusQuery: q, StatusResponse: raw, SnapshotQuery: s, SnapshotResponse: snapshot}
@@ -180,5 +189,26 @@ func TestFreshnessFailures(t *testing.T) {
 			rejectEvidence(t, p, r, delegationclock.ErrInvalid)
 		}
 		*s = orig
+	}
+}
+
+func TestBoundedDependenciesDerivedFromPrepared(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*ex.SnapshotResponse)
+	}{
+		{"caller kid", func(r *ex.SnapshotResponse) { r.RevokedKIDs = []string{identity.Fingerprint(cp)} }},
+		{"issuer kid", func(r *ex.SnapshotResponse) { r.RevokedKIDs = []string{identity.Fingerprint(ip)} }},
+		{"subject agent", func(r *ex.SnapshotResponse) { r.DisabledAgents = []string{"caller"} }},
+		{"represented agent", func(r *ex.SnapshotResponse) { r.DisabledAgents = []string{"sender"} }},
+		{"destination agent", func(r *ex.SnapshotResponse) { r.DisabledAgents = []string{"inbox"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, r := evidenceWithSnapshot(t, protection.RequiredBounded, "caller", tc.edit)
+			if len(r.RevokedKIDs) != 0 || len(r.DisabledAgents) != 0 {
+				t.Fatal("fixture supplied optional dependencies")
+			}
+			rejectEvidence(t, p, r, av.ErrRevoked)
+		})
 	}
 }

@@ -48,7 +48,7 @@ func TestBuildAdmissionRecord(t *testing.T) {
 		expect(t, ids.ValidateUUIDv7(id), nil)
 		want := admission.Record{
 			Domain: "lab&test", OriginNode: "origin", ReceiverNode: "receiver", RequestID: request,
-			SubjectNode: "origin", Agent: "caller", Destination: "inbox", CredentialID: p.Protected.Credential.ID,
+			SubjectNode: "origin", Agent: "sender", Destination: "inbox", CredentialID: p.Protected.Credential.ID,
 			CredentialIssuer: "issuer", CredentialDigest: p.CredentialDigest, CredentialNotAfter: at(20000),
 			ProofID: other, CallerKey: identity.Fingerprint(cp), MsgID: message, From: "origin", IdempotencyKey: request,
 			ActionDigest: p.ActionDigest, EnvelopeDigest: req.EnvelopeDigest,
@@ -127,8 +127,7 @@ func TestRecordFailures(t *testing.T) {
 
 func TestBoundedAdmission(t *testing.T) {
 	t.Parallel()
-	// The admission store currently binds Record.Agent to the represented agent.
-	p, r := subjectEvidence(t, protection.RequiredBounded, "sender")
+	p, r := subjectEvidence(t, protection.RequiredBounded, "caller")
 	rec, err := BuildAdmissionRecord(p, recordInput(t, p, r))
 	expect(t, err, nil)
 	root, err := filepath.EvalSymlinks(t.TempDir())

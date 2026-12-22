@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	av "github.com/mmini-bot/a2a/internal/delegationavailability"
@@ -125,12 +126,16 @@ func verifyFreshness(p *Prepared, req FreshnessRequest) (*FreshnessResult, error
 		q.Issuer != c.Issuer || q.RuleID != c.RuleID) {
 		return nil, av.ErrConflict
 	}
+	// Snapshot revocation checks must not depend on optional caller lists:
+	// derive every key and agent established by the verified request.
+	kids := append([]string{c.CallerKID, c.IssuerKID, identity.Fingerprint(req.StatusKey)}, req.RevokedKIDs...)
+	agents := append([]string{c.SubjectAgent, c.RepresentedAgent, c.DestinationAgent}, req.DisabledAgents...)
 	a, err := req.Availability.AcceptBounded(av.SnapshotRequest{
 		Trusted: req.Trusted, Query: q, ResponseRaw: req.SnapshotResponse, StatusKey: req.StatusKey, Heads: heads,
 		Operation: operation, CredentialID: c.ID, CredentialDigest: p.CredentialDigest,
 		RequestID: c.RequestID, ActionDigest: p.ActionDigest,
-		CredentialNotAfter: credentialEnd, PolicyNotAfter: policyEnd, RevokedKIDs: req.RevokedKIDs,
-		DisabledAgents: req.DisabledAgents, LocalRevoked: req.LocalRevoked,
+		CredentialNotAfter: credentialEnd, PolicyNotAfter: policyEnd, RevokedKIDs: uniqueSorted(kids),
+		DisabledAgents: uniqueSorted(agents), LocalRevoked: req.LocalRevoked,
 	})
 	if err != nil {
 		return nil, err
@@ -139,4 +144,17 @@ func verifyFreshness(p *Prepared, req FreshnessRequest) (*FreshnessResult, error
 		FreshnessClass: "bounded", RevocationSequence: a.Revision,
 		IssuedAt: a.IssuedAt, NotAfter: a.NotAfter, ValidUntil: a.ValidUntil, Snapshot: a,
 	}, nil
+}
+
+func uniqueSorted(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
