@@ -498,3 +498,39 @@ func TestGenesisPreLinkFailurePreservesExistingCheckpoint(t *testing.T) {
 	requireError(t, s.publish(s.accepted, true), failure)
 	checkPoint(t, s, 0, genesisDigest)
 }
+
+func TestCheckpointParentRelocated(t *testing.T) {
+	root := privateTestDir(t)
+	dir := filepath.Join(root, "Store")
+	parent := filepath.Join(root, "protected")
+	path := filepath.Join(parent, "cp")
+	f := newFixture(t)
+	raws := chain(t, f, 2)
+	s, err := CreateStore(dir, path, testStoreKey(), f.policyPub)
+	requireError(t, err, nil)
+	_, err = s.Install(raws[0], f.policyPub)
+	requireError(t, err, nil)
+	before := readBytes(t, path)
+	moved := filepath.Join(dir, ".protected")
+	requireError(t, os.Rename(parent, moved), nil)
+	if err := os.Symlink(moved, parent); err != nil {
+		t.Skip(err)
+	}
+	_, err = s.Install(raws[1], f.policyPub)
+	requireError(t, err, ErrInvalid)
+	_, err = os.Lstat(s.policyPath(2))
+	requireError(t, err, os.ErrNotExist)
+	requireError(t, s.publish(s.accepted, false), ErrInvalid)
+	requireError(t, s.syncCheckpointDir(), ErrInvalid)
+	_, err = OpenStore(dir, path, testStoreKey(), f.policyPub)
+	requireError(t, err, ErrInvalid)
+	// The rename carried the original checkpoint along with the directory.
+	cp := filepath.Join(moved, "cp")
+	if !bytes.Equal(before, readBytes(t, cp)) {
+		t.Fatal("relocated checkpoint changed")
+	}
+	requireError(t, os.Remove(cp), nil)
+	requireError(t, s.publish(s.accepted, false), ErrInvalid)
+	_, err = os.Lstat(cp)
+	requireError(t, err, os.ErrNotExist)
+}

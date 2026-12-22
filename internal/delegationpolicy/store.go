@@ -42,6 +42,7 @@ const forkFileName = "fork.json"
 // and dot-files) so a policy file cannot hide under a wrong name.
 type Store struct {
 	dir, checkpointPath string
+	checkpointParent    os.FileInfo
 	priv                ed25519.PrivateKey
 	policyKey           ed25519.PublicKey
 	mu                  sync.Mutex // Protect the handle's recovery state across Install calls.
@@ -69,6 +70,9 @@ func (s *Store) Install(raw []byte, policyKey ed25519.PublicKey) (*Policy, error
 		return nil, err
 	}
 	defer unlock()
+	if err := s.checkCheckpointLocation(false); err != nil {
+		return nil, err
+	}
 	cp, err := s.readCheckpoint()
 	if err != nil {
 		return nil, err
@@ -103,7 +107,7 @@ func (s *Store) Install(raw []byte, policyKey ed25519.PublicKey) (*Policy, error
 	}
 	if s.unsettled {
 		// A previous rename succeeded but its directory sync failed.
-		if _, err := fsutil.SyncDir(filepath.Dir(s.checkpointPath)); err != nil {
+		if err := s.syncCheckpointDir(); err != nil {
 			return nil, err
 		}
 		s.unsettled = false
