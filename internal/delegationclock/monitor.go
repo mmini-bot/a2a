@@ -2,6 +2,7 @@ package delegationclock
 
 import (
 	"crypto/ed25519"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -41,6 +42,7 @@ type Monitor struct {
 	warmup           bool // Every Open requires fresh evidence, even after a clean load.
 	current          TrustedTime
 	closed           bool
+	broken           bool
 }
 
 func (m *Monitor) Close() error {
@@ -57,6 +59,9 @@ func (m *Monitor) Current() (TrustedTime, error) {
 	defer m.mu.Unlock()
 	if m.closed || m.current.Now.IsZero() {
 		return TrustedTime{}, ErrNoReading
+	}
+	if m.broken {
+		return TrustedTime{}, fmt.Errorf("%w: reopen clock monitor", ErrCorrupt)
 	}
 	unlock, err := m.checkedLock()
 	if err != nil {
@@ -80,6 +85,9 @@ func (m *Monitor) observe(s Sample) (TrustedTime, error) {
 	var zero TrustedTime
 	if m.closed {
 		return zero, ErrClosed
+	}
+	if m.broken {
+		return zero, fmt.Errorf("%w: reopen clock monitor", ErrCorrupt)
 	}
 	unlock, err := m.checkedLock()
 	if err != nil {
@@ -137,6 +145,9 @@ func (m *Monitor) observe(s Sample) (TrustedTime, error) {
 	}
 	if floor := s.Wall.Truncate(time.Millisecond); floor.After(m.floor) || jump != m.pending {
 		if err := m.advance(floor, jump); err != nil {
+			if jump {
+				m.broken = true
+			}
 			return zero, err
 		}
 	}

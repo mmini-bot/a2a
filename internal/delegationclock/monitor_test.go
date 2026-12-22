@@ -749,3 +749,34 @@ func TestFailedJumpReplayAfterOpen(t *testing.T) {
 	observe(t, m, exact(61*time.Second, 2*time.Second), nil)
 	observe(t, m, exact(62*time.Second, 3*time.Second), nil)
 }
+
+func TestFailedRepeatedJumpPublicationInvalidates(t *testing.T) {
+	const sec = time.Second
+	for _, advancing := range []bool{false, true} {
+		m := fresh(t)
+		observe(t, m, exact(0, 0), nil)
+		observe(t, m, exact(60*sec, sec), ErrClockJump)
+		next := exact(120*sec, sec)
+		if advancing {
+			next = exact(120*sec, 2*sec)
+		}
+		failure := errors.New("floor sync failed")
+		restore := fsutil.InjectFileSyncFailure(filepath.Dir(m.path), failure)
+		v, err := m.Observe(next)
+		restore()
+		if !errors.Is(err, failure) || v != (TrustedTime{}) {
+			t.Fatal(v, err)
+		}
+		for _, s := range []Sample{exact(61*sec, 2*sec), exact(121*sec, 3*sec)} {
+			if v, err := m.Observe(s); v != (TrustedTime{}) || !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("sample %v after failed jump: %v %v", s, v, err)
+			}
+		}
+		if _, err := m.Current(); !errors.Is(err, ErrCorrupt) {
+			t.Fatal(err)
+		}
+		m.Close()
+		m = reopen(t, m)
+		observe(t, m, exact(61*sec, 2*sec), ErrClockJump)
+	}
+}
