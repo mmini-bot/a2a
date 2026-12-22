@@ -129,6 +129,7 @@ func TestResolveRejectionAndReplacement(t *testing.T) {
 	check(other, delegationexchange.DecisionUnseen)
 	different := rejectionFor(sampleRecord())
 	different.OriginNode, different.MsgID = other.From, other.MsgID
+	different.Audit = denialAudit(different)
 	rejectNew(t, s, different, 2)
 	check(other, delegationexchange.DecisionConflict)
 	check(queryFor(sampleRecord()), delegationexchange.DecisionUnseen)
