@@ -3,6 +3,9 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -39,6 +42,30 @@ func TestProtectionEnabledJSON(t *testing.T) {
 		var got Config
 		if err := json.Unmarshal(raw, &got); err != nil || got.ProtectionEnabled != enabled {
 			t.Fatalf("round trip: %v, %v", got.ProtectionEnabled, err)
+		}
+	}
+}
+
+func TestConfigDelegationPolicy(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		enabled bool
+		key     string
+		valid   bool
+	}{
+		{false, "", true}, {false, "bad", true}, {true, "", false}, {true, "bad", false},
+		{true, "ed25519:" + strings.Repeat("AB", 32), false}, {true, "ed25519:" + strings.Repeat("ab", 32), true},
+	} {
+		raw, err := json.Marshal(map[string]any{"delegation_policy_enabled": tc.enabled, "delegation_policy_key": tc.key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, configFile), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load(dir)
+		if (err == nil) != tc.valid || err == nil && (c.DelegationPolicyEnabled != tc.enabled || c.DelegationPolicyKey != tc.key) {
+			t.Errorf("%+v: config=%v err=%v", tc, c, err)
 		}
 	}
 }
