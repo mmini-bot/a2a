@@ -76,7 +76,8 @@ type GoogleA2AConfig struct {
 
 // Config is dataDir/config.json, written once by `a2a init`.
 type Config struct {
-	NodeID string `json:"node_id"`
+	NodeID            string `json:"node_id"`
+	ProtectionEnabled bool   `json:"protection_enabled,omitempty"`
 	// Listen is the peer listener bind address; empty means no listener.
 	Listen string `json:"listen"`
 	// Advertise is the URL put in the roster for this node (empty: none).

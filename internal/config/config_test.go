@@ -1,6 +1,8 @@
 package config
 
 import (
+	"bytes"
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -21,6 +23,22 @@ func TestDefaultDataDirPerOS(t *testing.T) {
 	for _, goos := range []string{"linux", "darwin", "windows"} {
 		if DefaultDataDir(goos) == "" {
 			t.Errorf("no data dir for %s", goos)
+		}
+	}
+}
+
+func TestProtectionEnabledJSON(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		raw, err := json.Marshal(Config{ProtectionEnabled: enabled})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(raw, []byte(`"protection_enabled"`)) != enabled {
+			t.Fatalf("unexpected protection field: %s", raw)
+		}
+		var got Config
+		if err := json.Unmarshal(raw, &got); err != nil || got.ProtectionEnabled != enabled {
+			t.Fatalf("round trip: %v, %v", got.ProtectionEnabled, err)
 		}
 	}
 }
