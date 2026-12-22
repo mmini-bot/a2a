@@ -54,6 +54,11 @@ func Allow(profile Profile, online, haveValidFresh, haveValidSnapshot bool, oper
 			return nil
 		}
 	case ProfileFresh:
+		switch operation {
+		case "send.text", "send.task", "send.reply":
+		default:
+			return ErrNotEligible
+		}
 	default:
 		return ErrInvalid
 	}

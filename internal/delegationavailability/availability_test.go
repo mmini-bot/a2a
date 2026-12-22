@@ -339,6 +339,12 @@ func TestAllow(t *testing.T) {
 		}
 		wantErr(t, Allow(ProfileBounded, online, fresh, snapshot, "send.file"), ErrNotEligible)
 	}
+	for _, op := range []string{"send.text", "send.task", "send.reply"} {
+		wantErr(t, Allow(ProfileFresh, true, true, false, op), nil)
+	}
+	for _, op := range []string{"", "send.file", "send.TEXT", "send.task ", "send.reply.v2"} {
+		wantErr(t, Allow(ProfileFresh, true, true, true, op), ErrNotEligible)
+	}
 	wantErr(t, Allow("other", true, true, true, "send.text"), ErrInvalid)
 }
 

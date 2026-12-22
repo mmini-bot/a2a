@@ -131,7 +131,7 @@ func TestStrictReplay(t *testing.T) {
 		reopen(t, s, ErrCorrupt)
 	}
 	put(t, path, strings.Replace(line, ":2", ":0", 1))
-	mark(t, reopen(t, s, nil), 0)
+	reopen(t, s, ErrCorrupt)
 }
 
 func TestCheckpointRecovery(t *testing.T) {
@@ -266,5 +266,21 @@ func TestCreateAndOpen(t *testing.T) {
 	wantErr(t, err, ErrMissing)
 	if _, err = os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatal(err)
+	}
+}
+
+func TestZeroTimestampReplayRejected(t *testing.T) {
+	s := freshStore(t)
+	dir, cp := s.dir, s.checkpointPath
+	must(t, s.Close())
+	before := read(t, cp)
+	line := `{"seq":1,"domain":"domain","issuer":"issuer","revocation_sequence":1,"recorded_at":"0001-01-01T00:00:00.000Z"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "revocation.journal"), []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := OpenStore(dir, cp, ed25519.NewKeyFromSeed(make([]byte, 32)))
+	wantErr(t, err, ErrCorrupt)
+	if read(t, cp) != before {
+		t.Fatal("rejected replay changed checkpoint")
 	}
 }

@@ -351,7 +351,7 @@ func (s *Store) HighWater(domain, issuer string) (uint64, error) {
 // Advance compares and persists under one lock. Equal revisions also finish
 // checkpoint publication after a previous caller saw a persistence error.
 func (s *Store) Advance(domain, issuer string, sequence uint64, at time.Time) error {
-	if !validScope(domain, issuer) || sequence >= 1<<53 || at.IsZero() {
+	if !validScope(domain, issuer) || sequence >= 1<<53 || at.IsZero() || at.Year() > 9999 {
 		return ErrInvalid
 	}
 	stamp := ids.Format(at)
@@ -429,11 +429,15 @@ func (s *Store) accept(line []byte) bool {
 		return false
 	}
 	at, err := ids.Parse(e.RecordedAt)
-	if err != nil || ids.Format(at) != e.RecordedAt {
+	if err != nil || at.IsZero() || ids.Format(at) != e.RecordedAt {
 		return false
 	}
 	key := scope{e.Domain, e.Issuer}
-	if old, ok := s.marks[key]; ok && old >= e.Revision {
+	old, ok := s.marks[key]
+	if !ok && e.Revision == 0 {
+		return false
+	}
+	if ok && old >= e.Revision {
 		return false
 	}
 	s.marks[key] = e.Revision
