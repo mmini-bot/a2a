@@ -1,6 +1,7 @@
 package delegationissuance
 
 import (
+	"crypto/ed25519"
 	"errors"
 	"os"
 	"path/filepath"
@@ -48,10 +49,7 @@ func at(t *testing.T, s string) time.Time {
 }
 
 func TestChallengeLifecycle(t *testing.T) {
-	s, err := OpenStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := createTestIssuance(t)
 	rid := ids.UUIDv7()
 	ch := newChallenge(t, rid)
 	if err := s.RecordChallenge(ch); err != nil {
@@ -101,10 +99,7 @@ func TestChallengeLifecycle(t *testing.T) {
 }
 
 func TestIssuanceHistory(t *testing.T) {
-	s, err := OpenStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := createTestIssuance(t)
 	rid := ids.UUIDv7()
 	ch := newChallenge(t, rid)
 	now := at(t, "2026-12-20T10:00:06.000Z")
@@ -161,22 +156,17 @@ func TestIssuanceHistory(t *testing.T) {
 }
 
 func TestStoreRefusesNonRegularFiles(t *testing.T) {
-	dir := t.TempDir()
-	s, err := OpenStore(dir)
-	if err != nil {
+	s, ch, _ := issueFixture(t)
+	rid := ch.RequestID
+	path := s.file.Name()
+	if err := os.Rename(path, path+".old"); err != nil {
 		t.Fatal(err)
 	}
-	rid := ids.UUIDv7()
-	ch := newChallenge(t, rid)
-	// A directory where the consumed marker would go.
-	if err := os.Mkdir(filepath.Join(dir, "challenges", ch.Challenge+".consumed"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.RecordChallenge(ch); err != nil {
+	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.ConsumeChallenge(ch.Challenge, rid, at(t, "2026-12-20T10:00:05.000Z")); !errors.Is(err, ErrInvalid) || errors.Is(err, ErrConsumed) {
-		t.Fatalf("non-regular consumed path: %v", err)
+		t.Fatalf("non-regular journal: %v", err)
 	}
 }
 
@@ -208,10 +198,7 @@ func TestRecordChallengeValidation(t *testing.T) {
 		"too long":        func(c *delegationexchange.IssueChallenge) { c.NotAfter = "2026-12-20T10:00:30.001Z" },
 	} {
 		t.Run(name, func(t *testing.T) {
-			s, err := OpenStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
+			s := createTestIssuance(t)
 			ch := newChallenge(t, ids.UUIDv7())
 			mutate(ch)
 			if err := s.RecordChallenge(ch); !errors.Is(err, ErrInvalid) {
@@ -225,7 +212,7 @@ func TestConsumeNoncanonicalTimestamp(t *testing.T) {
 	for _, field := range []string{"issued_at", "not_after"} {
 		t.Run(field, func(t *testing.T) {
 			s, ch, _ := issueFixture(t)
-			path := s.challengePath(ch.Challenge)
+			path := s.file.Name()
 			raw, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)
@@ -244,15 +231,21 @@ func TestConsumeNoncanonicalTimestamp(t *testing.T) {
 	}
 }
 
-func TestExistingMarkerErrorDirectory(t *testing.T) {
-	s, ch, _ := issueFixture(t)
-	path := s.consumedPath(ch.Challenge)
-	if err := os.Mkdir(path, 0o700); err != nil {
+func createTestIssuance(t *testing.T) *Store {
+	t.Helper()
+	root := t.TempDir()
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	// Exercise the post-create check directly because ConsumeChallenge
-	// rejects a preexisting directory before attempting exclusive creation.
-	if err := existingMarkerError(path); !errors.Is(err, ErrInvalid) || errors.Is(err, ErrConsumed) {
-		t.Fatalf("directory after exclusive create: %v", err)
+	s, err := CreateStore(filepath.Join(root, "store"), filepath.Join(root, "safe", "checkpoint"), priv)
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return s
 }

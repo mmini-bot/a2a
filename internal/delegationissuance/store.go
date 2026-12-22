@@ -7,17 +7,13 @@
 package delegationissuance
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"time"
 	"unicode/utf8"
 
 	"github.com/mmini-bot/a2a/internal/delegationexchange"
-	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
 )
@@ -73,27 +69,9 @@ type IssuanceRecord struct {
 }
 
 type consumedMarker struct {
-	Challenge string `json:"challenge"`
-	RequestID string `json:"request_id"`
-
+	Challenge  string `json:"challenge"`
+	RequestID  string `json:"request_id"`
 	ConsumedAt string `json:"consumed_at"`
-}
-
-// Store is the issuer's issuance state directory: challenges/ holds one
-// record and one .consumed marker per challenge, issuances/ holds one record
-// per logical request id.
-type Store struct {
-	dir string
-}
-
-// OpenStore creates the store directories.
-func OpenStore(dir string) (*Store, error) {
-	for _, sub := range []string{"", "challenges", "issuances"} {
-		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
-			return nil, err
-		}
-	}
-	return &Store{dir: dir}, nil
 }
 
 func validIdentityText(s string) bool {
@@ -137,6 +115,26 @@ func (s *Store) RecordChallenge(ch *delegationexchange.IssueChallenge) error {
 	if ch == nil {
 		return fmt.Errorf("%w: nil challenge", ErrInvalid)
 	}
+	rec := challengeRecord(ch)
+	if err := validateChallenge(rec); err != nil {
+		return err
+	}
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	op := mutation{"challenge", rec.Challenge}
+	if existing, ok := s.challenges[rec.Challenge]; ok {
+		if existing == rec && s.needsAck(op) {
+			return s.acknowledge(op)
+		}
+		return ErrDuplicate
+	}
+	return s.commit(op, challengeEntry{header{s.seq + 1, op.kind}, rec}, func() { s.challenges[rec.Challenge] = rec })
+}
+
+func validateChallenge(ch ChallengeRecord) error {
 	if !challengeRe.MatchString(ch.Challenge) || !requestIDRe.MatchString(ch.RequestID) {
 		return fmt.Errorf("%w: challenge or request id format", ErrInvalid)
 	}
@@ -157,28 +155,21 @@ func (s *Store) RecordChallenge(ch *delegationexchange.IssueChallenge) error {
 	if !keyIDRe.MatchString(ch.IssuerKID) || !keyIDRe.MatchString(ch.CallerKID) {
 		return fmt.Errorf("%w: invalid key id", ErrInvalid)
 	}
-	if ch.RosterSeq <= 0 || ch.PolicySeq <= 0 || !digestRe.MatchString(ch.RosterDigest) || !digestRe.MatchString(ch.PolicyDigest) {
+	if ch.RosterSeq <= 0 || ch.PolicySeq <= 0 || ch.RosterSeq >= 1<<53 || ch.PolicySeq >= 1<<53 ||
+		!digestRe.MatchString(ch.RosterDigest) || !digestRe.MatchString(ch.PolicyDigest) {
 		return fmt.Errorf("%w: invalid roster or policy binding", ErrInvalid)
-	}
-	rec := challengeRecord(ch)
-	body, err := json.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	// Like other stores, ignore the durability result. Without directory sync,
-	// only the journal-level guarantee holds.
-	if _, err := fsutil.CreateFileExclusive(s.challengePath(ch.Challenge), body, 0o600); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return ErrDuplicate
-		}
-		return err
 	}
 	return nil
 }
 
 // ConsumeChallenge marks a challenge as used once within its validity interval.
 func (s *Store) ConsumeChallenge(challenge, requestID string, now time.Time) error {
-	rec, err := s.readChallenge(challenge)
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	rec, err := s.lookupChallenge(challenge)
 	if err != nil {
 		return err
 	}
@@ -188,6 +179,21 @@ func (s *Store) ConsumeChallenge(challenge, requestID string, now time.Time) err
 	if requestID != rec.RequestID {
 		return ErrMismatch
 	}
+	op := mutation{"consumed", challenge}
+	if s.consumed[challenge] && s.needsAck(op) {
+		return s.acknowledge(op)
+	}
+	if err := validTime(*rec, now); err != nil {
+		return err
+	}
+	if s.consumed[challenge] {
+		return ErrConsumed
+	}
+	m := consumedMarker{challenge, requestID, ids.Format(now)}
+	return s.commit(op, consumedEntry{header{s.seq + 1, op.kind}, m}, func() { s.consumed[challenge] = true })
+}
+
+func validTime(rec ChallengeRecord, now time.Time) error {
 	issued, err := parseTimestamp(rec.IssuedAt)
 	if err != nil {
 		return fmt.Errorf("%w: stored challenge has a bad issued_at", ErrInvalid)
@@ -201,29 +207,6 @@ func (s *Store) ConsumeChallenge(challenge, requestID string, now time.Time) err
 	}
 	if !now.Before(notAfter) {
 		return ErrExpired
-	}
-	var m consumedMarker
-	m.Challenge = challenge
-	m.RequestID = requestID
-
-	m.ConsumedAt = ids.Format(now)
-	body, err := json.Marshal(m)
-	if err != nil {
-		return err
-	}
-	path := s.consumedPath(challenge)
-	if fi, err := os.Lstat(path); err == nil {
-		if !fi.Mode().IsRegular() {
-			return fmt.Errorf("%w: %s is not a regular file", ErrInvalid, path)
-		}
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	if _, err := fsutil.CreateFileExclusive(path, body, 0o600); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return existingMarkerError(path)
-		}
-		return err
 	}
 	return nil
 }
@@ -239,61 +222,38 @@ func (s *Store) RecordIssuance(requestID, requestDigest, challenge, actionDigest
 	}
 	// The logical request id is the identity: an identical retry returns the
 	// committed record, a different digest is a conflict.
-	if existing, err := s.LookupIssuance(requestID); err != nil {
-		return nil, false, err
-	} else if existing != nil {
-		if existing.RequestDigest != requestDigest {
-			return nil, false, ErrConflict
-		}
-		return existing, false, nil
-	}
-	m, err := s.readConsumed(challenge)
+	unlock, err := s.lock()
 	if err != nil {
 		return nil, false, err
 	}
-	if m == nil {
+	defer unlock()
+	op := mutation{"issuance", requestID}
+	if existing, ok := s.issuances[requestID]; ok {
+		if existing.RequestDigest != requestDigest {
+			return nil, false, ErrConflict
+		}
+		if s.needsAck(op) {
+			if err := s.acknowledge(op); err != nil {
+				return nil, false, err
+			}
+		}
+		return &existing, false, nil
+	}
+	if !s.consumed[challenge] {
 		return nil, false, fmt.Errorf("%w: challenge has not been consumed", ErrInvalid)
 	}
-	if m.RequestID != requestID {
+	bound := s.challenges[challenge]
+	if bound.RequestID != requestID || bound.ActionDigest != actionDigest {
 		return nil, false, ErrMismatch
 	}
-	bound, err := s.readChallenge(challenge)
-	if err != nil {
+	rec := IssuanceRecord{requestID, requestDigest, challenge, actionDigest, ids.Format(now)}
+	if _, err := parseTimestamp(rec.RecordedAt); err != nil {
 		return nil, false, err
 	}
-	if bound == nil || bound.ActionDigest != actionDigest {
-		return nil, false, ErrMismatch
-	}
-	rec := &IssuanceRecord{
-		RequestID:     requestID,
-		RequestDigest: requestDigest,
-		Challenge:     challenge,
-		ActionDigest:  actionDigest,
-		RecordedAt:    ids.Format(now),
-	}
-	body, err := json.Marshal(rec)
-	if err != nil {
+	if err := s.commit(op, issuanceEntry{header{s.seq + 1, op.kind}, rec}, func() { s.issuances[requestID] = rec }); err != nil {
 		return nil, false, err
 	}
-	// Like other stores, ignore the durability result. Without directory sync,
-	// only the journal-level guarantee holds.
-	if _, err := fsutil.CreateFileExclusive(s.issuancePath(requestID), body, 0o600); err != nil {
-		if !errors.Is(err, os.ErrExist) {
-			return nil, false, err
-		}
-		existing, rerr := s.LookupIssuance(requestID)
-		if rerr != nil {
-			return nil, false, rerr
-		}
-		if existing == nil {
-			return nil, false, fmt.Errorf("%w: issuance record disappeared", ErrInvalid)
-		}
-		if existing.RequestDigest != requestDigest {
-			return nil, false, ErrConflict
-		}
-		return existing, false, nil
-	}
-	return rec, true, nil
+	return &rec, true, nil
 }
 
 // LookupIssuance returns the committed issuance for requestID, or nil.
@@ -301,98 +261,39 @@ func (s *Store) LookupIssuance(requestID string) (*IssuanceRecord, error) {
 	if !requestIDRe.MatchString(requestID) {
 		return nil, fmt.Errorf("%w: request id format", ErrInvalid)
 	}
-	raw, err := readRegular(s.issuancePath(requestID))
+	unlock, err := s.lock()
 	if err != nil {
 		return nil, err
 	}
-	if raw == nil {
+	defer unlock()
+	rec, ok := s.issuances[requestID]
+	if !ok {
 		return nil, nil
 	}
-	var rec IssuanceRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
-		return nil, fmt.Errorf("%w: issuance record: %v", ErrInvalid, err)
-	}
-	if rec.RequestID != requestID {
-		return nil, fmt.Errorf("%w: issuance record does not match its file name", ErrInvalid)
+	if s.pending == (mutation{"issuance", requestID}) {
+		if err := s.repair(); err != nil {
+			return nil, err
+		}
 	}
 	return &rec, nil
 }
 
 func (s *Store) readChallenge(challenge string) (*ChallengeRecord, error) {
+	unlock, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	return s.lookupChallenge(challenge)
+}
+
+func (s *Store) lookupChallenge(challenge string) (*ChallengeRecord, error) {
 	if !challengeRe.MatchString(challenge) {
 		return nil, fmt.Errorf("%w: challenge format", ErrInvalid)
 	}
-	raw, err := readRegular(s.challengePath(challenge))
-	if err != nil || raw == nil {
-		return nil, err
-	}
-	var rec ChallengeRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
-		return nil, fmt.Errorf("%w: challenge record: %v", ErrInvalid, err)
-	}
-	if rec.Challenge != challenge {
-		return nil, fmt.Errorf("%w: challenge record does not match its file name", ErrInvalid)
-	}
-	return &rec, nil
-}
-
-func (s *Store) readConsumed(challenge string) (*consumedMarker, error) {
-	if !challengeRe.MatchString(challenge) {
-		return nil, fmt.Errorf("%w: challenge format", ErrInvalid)
-	}
-	raw, err := readRegular(s.consumedPath(challenge))
-	if err != nil || raw == nil {
-		return nil, err
-	}
-	var m consumedMarker
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, fmt.Errorf("%w: consumed marker: %v", ErrInvalid, err)
-	}
-	if m.Challenge != challenge {
-		return nil, fmt.Errorf("%w: consumed marker does not match its file name", ErrInvalid)
-	}
-	return &m, nil
-}
-
-// readRegular reads a regular file and returns nil bytes for a missing one.
-func readRegular(path string) ([]byte, error) {
-	fi, err := os.Lstat(path)
-	if os.IsNotExist(err) {
+	rec, ok := s.challenges[challenge]
+	if !ok {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %s is not a regular file", ErrInvalid, path)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return raw, nil
-}
-
-func (s *Store) challengePath(challenge string) string {
-	return filepath.Join(s.dir, "challenges", challenge+".json")
-}
-
-func (s *Store) consumedPath(challenge string) string {
-	return filepath.Join(s.dir, "challenges", challenge+".consumed")
-}
-
-func (s *Store) issuancePath(requestID string) string {
-	return filepath.Join(s.dir, "issuances", requestID+".json")
-}
-
-// Recheck the marker after exclusive creation loses a race.
-func existingMarkerError(path string) error {
-	fi, err := os.Lstat(path)
-	if err != nil {
-		return fmt.Errorf("%w: cannot inspect existing marker: %w", ErrInvalid, err)
-	}
-	if !fi.Mode().IsRegular() {
-		return fmt.Errorf("%w: %s is not a regular file", ErrInvalid, path)
-	}
-	return ErrConsumed
+	return &rec, nil
 }

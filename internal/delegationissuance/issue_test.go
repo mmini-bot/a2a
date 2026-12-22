@@ -4,7 +4,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"os"
 	"strings"
 	"testing"
 
@@ -14,10 +13,7 @@ import (
 
 func issueFixture(t *testing.T) (*Store, *delegationexchange.IssueChallenge, *delegationexchange.IssueRequest) {
 	t.Helper()
-	s, err := OpenStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := createTestIssuance(t)
 	ch := newChallenge(t, ids.UUIDv7())
 	q := delegationexchange.IssueQuery{
 		V: ch.V, Type: delegationexchange.IssueQueryType, Domain: ch.Domain, Issuer: ch.Issuer,
@@ -32,6 +28,7 @@ func issueFixture(t *testing.T) (*Store, *delegationexchange.IssueChallenge, *de
 			Parameters: delegationexchange.Parameters{V: 1, Schema: "text", ContentType: delegationexchange.TextContentType},
 		},
 	}
+	var err error
 	ch.RequestDigest, err = q.Digest()
 	if err != nil {
 		t.Fatal(err)
@@ -137,8 +134,8 @@ func TestIssueStoredBindings(t *testing.T) {
 	for _, field := range strings.Fields("issuer rule_id caller_kid subject_node subject_agent request_id request_digest action_digest client_nonce issued_at not_after domain issuer_kid roster_seq roster_digest policy_seq policy_digest") {
 		t.Run(field, func(t *testing.T) {
 			s, ch, req := issueFixture(t)
-			path := s.challengePath(ch.Challenge)
-			raw, err := os.ReadFile(path)
+			original := read(t, s.file.Name())
+			raw, err := json.Marshal(challengeRecord(ch))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -154,9 +151,17 @@ func TestIssueStoredBindings(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(path, raw, 0600); err != nil {
+			// Missing bindings are corrupt on disk. Exercise the separate
+			// Issue mismatch check against the same incomplete binding.
+			path := s.file.Name()
+			put(t, path, `{"seq":1,"kind":"challenge","challenge":`+string(raw)+"}\n")
+			reopen(t, s, ErrCorrupt)
+			put(t, path, original)
+			var changed ChallengeRecord
+			if err := json.Unmarshal(raw, &changed); err != nil {
 				t.Fatal(err)
 			}
+			s.challenges[ch.Challenge] = changed
 			if _, _, err := Issue(s, req, at(t, ch.IssuedAt)); !errors.Is(err, ErrMismatch) {
 				t.Fatalf("missing binding: %v", err)
 			}
@@ -165,10 +170,8 @@ func TestIssueStoredBindings(t *testing.T) {
 }
 
 func TestIssueUnknown(t *testing.T) {
-	s, ch, req := issueFixture(t)
-	if err := os.Remove(s.challengePath(ch.Challenge)); err != nil {
-		t.Fatal(err)
-	}
+	_, ch, req := issueFixture(t)
+	s := createTestIssuance(t)
 	if _, _, err := Issue(s, req, at(t, ch.IssuedAt)); !errors.Is(err, ErrUnknown) {
 		t.Fatalf("unknown challenge: %v", err)
 	}
