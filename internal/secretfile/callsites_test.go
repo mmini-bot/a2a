@@ -37,6 +37,7 @@ var privateModeWriters = []allowance{
 	{"internal/delegationpolicy/", "signed delegation policy documents and the fork marker: no private key and no bearer"},
 	{"internal/delegationissuance/", "issuance challenge records, consumption markers and issuance history: document metadata, no private key and no bearer"},
 	{"internal/delegationadmission/", "receiver admission records: identifiers, digests and the signed receipt, no private key and no bearer"},
+	{"internal/delegationaudit/", "protected admission audit journal, lock and signed checkpoints: digests and public metadata, no private key and no bearer"},
 	{"internal/enckeys/enckeys.go", "the record beside a retained key holds its id and retirement time, not the key itself"},
 	{"internal/identity/agentkeys.go", "the record beside an agent key holds the public key, not the private one"},
 	{"internal/roster/roster.go", "the audit log: what happened, not what it happened with"},
