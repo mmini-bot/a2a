@@ -5,13 +5,17 @@ package delegationadmission
 import (
 	"bufio"
 	"bytes"
+	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +25,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/jcs"
 )
 
 var (
@@ -99,6 +104,9 @@ func (r Record) validate() error {
 	if t, err := ids.Parse(r.AdmittedAt); err != nil || ids.Format(t) != r.AdmittedAt {
 		return fmt.Errorf("%w: admitted_at", ErrInvalid)
 	}
+	if r.Heads.RosterSeq >= 1<<53 || r.Heads.PolicySeq >= 1<<53 {
+		return fmt.Errorf("%w: heads sequence outside JCS range", ErrInvalid)
+	}
 	if len(r.Receipt) > 64<<10 || !json.Valid(r.Receipt) || bytes.TrimSpace(r.Receipt)[0] != '{' {
 		return fmt.Errorf("%w: receipt", ErrInvalid)
 	}
@@ -110,15 +118,20 @@ type requestKey struct{ domain, origin, id string }
 // Store serializes access to a journal. Share one open store among callers.
 // If another writer advances the journal, reopen to rebuild the indexes.
 type Store struct {
-	mu                    sync.Mutex
-	lockPath              string
-	file                  *os.File
-	size, end             int64 // Physical size and end of the last accepted record.
-	needsNewline          bool
-	requests              map[requestKey]*Record
-	credentials, proofs   map[[3]string]bool
-	subjects              map[[5]string]bool
-	messages, idempotency map[[2]string]bool
+	mu                       sync.Mutex
+	lockPath, checkpointPath string
+	priv                     ed25519.PrivateKey
+	prefix                   hash.Hash
+	cpSeq                    uint64
+	cpDigest                 string
+	head                     *Record
+	file                     *os.File
+	size, end                int64 // Physical size and end of the last accepted record.
+	needsNewline             bool
+	requests                 map[requestKey]*Record
+	credentials, proofs      map[[3]string]bool
+	subjects                 map[[5]string]bool
+	messages, idempotency    map[[2]string]bool
 }
 
 func (r Record) key() requestKey { return requestKey{r.Domain, r.OriginNode, r.RequestID} }
@@ -152,47 +165,199 @@ func (s *Store) claim(r *Record, persist bool) error {
 			return err
 		}
 	}
+	s.head = r
 	s.requests[r.key()] = r
 	s.credentials[cred], s.proofs[proof] = true, true
 	s.subjects[subject], s.messages[msg], s.idempotency[idem] = true, true, true
 	return nil
 }
 
-// Open creates the journal if necessary and reconstructs all claims.
-func Open(dir string) (*Store, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+// Create initializes a new journal and signed genesis checkpoint.
+func Create(dir, checkpointPath string, priv ed25519.PrivateKey) (*Store, error) {
+	return openStore(dir, checkpointPath, priv, true)
+}
+
+// Open verifies existing storage and checkpoints any complete suffix.
+func Open(dir, checkpointPath string, priv ed25519.PrivateKey) (*Store, error) {
+	s, err := openStore(dir, checkpointPath, priv, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrMissing
+	}
+	return s, err
+}
+
+func openStore(dir, path string, priv ed25519.PrivateKey, create bool) (*Store, error) {
+	if len(priv) != ed25519.PrivateKeySize || !bytes.Equal(priv, ed25519.NewKeyFromSeed(priv.Seed())) {
+		return nil, fmt.Errorf("%w: private key", ErrInvalid)
+	}
+	dir, err := filepath.Abs(dir)
+	if err != nil {
 		return nil, err
 	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	parent := filepath.Dir(path)
+	if dir == parent {
+		return nil, fmt.Errorf("%w: checkpoint directory", ErrInvalid)
+	}
+	journal := filepath.Join(dir, "admission.journal")
+	if !create {
+		// Avoid creating even the lock file when storage is missing.
+		for _, name := range []string{journal, path} {
+			if _, err := os.Stat(name); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if create {
+		if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
+			if err := checkMode(dir, 0o700); err != nil {
+				return nil, err
+			}
+		}
+	}
 	s := &Store{
-		lockPath:    filepath.Join(dir, ".lock"),
-		requests:    make(map[requestKey]*Record),
-		credentials: make(map[[3]string]bool),
-		proofs:      make(map[[3]string]bool),
-		subjects:    make(map[[5]string]bool),
-		messages:    make(map[[2]string]bool),
-		idempotency: make(map[[2]string]bool),
+		priv:           bytes.Clone(priv),
+		checkpointPath: path,
+		prefix:         sha256.New(),
+		lockPath:       filepath.Join(dir, ".lock"),
+		requests:       make(map[requestKey]*Record),
+		credentials:    make(map[[3]string]bool),
+		proofs:         make(map[[3]string]bool),
+		subjects:       make(map[[5]string]bool),
+		messages:       make(map[[2]string]bool),
+		idempotency:    make(map[[2]string]bool),
+	}
+	if create {
+		// Let fsutil durably create any missing journal directory ancestors.
+		if _, err = fsutil.CreateFileExclusive(s.lockPath, nil, 0600); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
 	}
 	unlock, err := lockStore(s.lockPath)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
-	s.file, err = os.OpenFile(filepath.Join(dir, "admission.journal"), os.O_RDWR|os.O_CREATE, 0o600)
+	info, err := os.Stat(dir)
 	if err != nil {
 		return nil, err
 	}
-	// Sync even on reopen in case a previous creation failed to sync.
-	if _, err = fsutil.SyncDir(dir); err == nil {
-		err = s.replay()
+	if err := checkMode(dir, 0o700); err != nil {
+		return nil, err
+	}
+	other, err := os.Stat(parent)
+	if err == nil && os.SameFile(info, other) {
+		return nil, fmt.Errorf("%w: checkpoint directory", ErrInvalid)
+	}
+	if err != nil && (!create || !errors.Is(err, os.ErrNotExist)) {
+		return nil, err
 	}
 	if err == nil {
-		err = s.normalizeTail()
+		if err := checkMode(parent, 0o700); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := os.Lstat(s.lockPath); err == nil {
+		if err := checkMode(s.lockPath, 0o600); err != nil {
+			return nil, err
+		}
+	}
+
+	if create {
+		if _, err = os.Lstat(path); err == nil {
+			return nil, os.ErrExist
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if _, err = fsutil.CreateFileExclusive(journal, nil, 0600); err != nil {
+			return nil, err
+		}
+		if err = s.writeCheckpoint(true); err != nil {
+			// A directory sync can fail after publication. Keep both files in
+			// that case, and only undo creation if the checkpoint is absent.
+			if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+				removeErr := os.Remove(journal)
+				_, syncErr := fsutil.SyncDir(dir)
+				return nil, errors.Join(err, removeErr, syncErr)
+			}
+			return nil, err
+		}
+	}
+	for _, item := range []struct {
+		path string
+		mode os.FileMode
+	}{{s.lockPath, 0o600}, {journal, 0o600}, {path, 0o600}} {
+		if err := checkMode(item.path, item.mode); err != nil {
+			return nil, err
+		}
+	}
+	s.file, err = os.OpenFile(journal, os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	cp, err := s.readCheckpoint()
+	if err == nil {
+		s.cpSeq, s.cpDigest = cp.Seq, cp.Digest
+		err = s.replay()
 	}
 	if err != nil {
 		s.file.Close()
 		return nil, err
 	}
 	return s, nil
+}
+
+var recordKeys = []string{"seq", "domain", "origin_node", "receiver_node", "request_id",
+	"subject_node", "agent", "destination", "credential_id", "credential_issuer",
+	"credential_digest", "credential_not_after", "proof_id", "caller_key", "msg_id", "from",
+	"idempotency_key", "action_digest", "envelope_digest", "heads", "receipt", "admitted_at"}
+var headKeys = []string{"roster_seq", "roster_digest", "policy_seq", "policy_digest"}
+
+func exactObject(m any, keys []string) bool {
+	obj, ok := m.(map[string]any)
+	if !ok || len(obj) != len(keys) {
+		return false
+	}
+	for _, key := range keys {
+		if obj[key] == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// decodeRecord requires one exact record object with exact heads members so
+// duplicate, unknown or wrong-case names cannot reach the indexes.
+func decodeRecord(line []byte) (Record, error) {
+	var r Record
+	v, err := jcs.Decode(line)
+	if err != nil || !exactObject(v, recordKeys) {
+		return r, fmt.Errorf("%w: record members", ErrCorrupt)
+	}
+	if obj, ok := v.(map[string]any); !ok || !exactObject(obj["heads"], headKeys) {
+		return r, fmt.Errorf("%w: heads members", ErrCorrupt)
+	}
+	if json.Unmarshal(line, &r) != nil {
+		return r, fmt.Errorf("%w: record type", ErrCorrupt)
+	}
+	return r, nil
+}
+
+func checkMode(path string, want os.FileMode) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode().Perm() != want {
+		return fmt.Errorf("%w: unsafe mode %v on %s", ErrInvalid, info.Mode().Perm(), path)
+	}
+	return nil
 }
 
 func (s *Store) replay() error {
@@ -206,18 +371,45 @@ func (s *Store) replay() error {
 		// A trailing fragment that is valid JSON but an invalid record
 		// fails closed with ErrCorrupt below.
 		if err == io.EOF && !json.Valid(line) {
-			return nil
+			break
 		}
-		var r Record
-		if json.Unmarshal(line, &r) != nil || r.Seq != uint64(len(s.requests))+1 || r.validate() != nil || s.claim(&r, false) != nil {
+		r, derr := decodeRecord(line)
+		if derr != nil || r.Seq != uint64(len(s.requests))+1 || r.validate() != nil || s.claim(&r, false) != nil {
 			return fmt.Errorf("%w at byte %d", ErrCorrupt, s.end)
 		}
 		s.end = s.size
 		if err == io.EOF {
+			// Verify the normalized boundary before writing the missing newline.
 			s.needsNewline = true
-			return nil
+			line = append(line, '\n')
+		}
+		s.prefix.Write(line)
+		if r.Seq == s.cpSeq && s.digest() != s.cpDigest {
+			return ErrCorrupt
+		}
+		if err == io.EOF {
+			break
 		}
 	}
+	seq := uint64(len(s.requests))
+	if seq < s.cpSeq {
+		return ErrRollback
+	}
+	if err := s.normalizeTail(); err != nil {
+		return err
+	}
+	if seq > s.cpSeq {
+		// A suffix visible in the page cache may never have reached disk.
+		if err := fsutil.SyncFile(s.file); err != nil {
+			return err
+		}
+		return s.writeCheckpoint(false)
+	}
+	// Settle the checkpoint entry itself before trusting an equal checkpoint.
+	if _, err := fsutil.SyncDir(filepath.Dir(s.checkpointPath)); err != nil {
+		return err
+	}
+	return nil
 }
 
 // Repair under the Open lock so a later append always changes the size
@@ -238,7 +430,7 @@ func (s *Store) normalizeTail() error {
 		return nil
 	}
 	s.size = s.end
-	return s.file.Sync()
+	return fsutil.SyncFile(s.file)
 }
 
 // Close releases the journal handle.
@@ -263,11 +455,32 @@ func (s *Store) lock() (func(), error) {
 		unlock()
 		return nil, err
 	}
-	if info.Size() != s.size {
+	current, err := os.Stat(s.file.Name())
+	if err != nil || !os.SameFile(info, current) || info.Size() != s.size {
 		unlock()
 		return nil, errors.New("admission journal changed: reopen store")
 	}
+	cp, err := s.readCheckpoint()
+	if err != nil || cp.Seq != s.cpSeq || cp.Digest != s.cpDigest {
+		unlock()
+		return nil, errors.New("admission checkpoint changed: reopen store")
+	}
 	return unlock, nil
+}
+
+// Head returns a private copy of the last committed admission.
+func (s *Store) Head() (*Record, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlock, err := s.lock()
+	if err != nil {
+		return nil, false, err
+	}
+	defer unlock()
+	if s.head == nil {
+		return nil, false, nil
+	}
+	return s.head.clone(), true, nil
 }
 
 // Lookup returns a private copy of the original decision, if present.
@@ -287,6 +500,9 @@ func (s *Store) Lookup(domain, originNode, requestID string) (*Record, bool, err
 }
 
 // Admit atomically claims a verified request or returns its original decision.
+// A checkpoint failure leaves the admission committed. An exact retry repairs
+// a missing update. If directory sync fails after rename, the disk checkpoint
+// is ahead of tracked state and the caller must close and reopen the store.
 // The time parameter is reserved for retention.
 func (s *Store) Admit(rec Record, now time.Time) (*Record, bool, error) {
 	s.mu.Lock()
@@ -300,11 +516,19 @@ func (s *Store) Admit(rec Record, now time.Time) (*Record, bool, error) {
 		return nil, false, err
 	}
 	if old := s.requests[rec.key()]; old != nil && old.matches(rec) {
+		if s.cpSeq < uint64(len(s.requests)) {
+			if err := s.writeCheckpoint(false); err != nil {
+				return nil, false, err
+			}
+		}
 		return old.clone(), false, nil
 	}
 	rec.Seq = uint64(len(s.requests)) + 1
 	rec.Receipt = bytes.Clone(rec.Receipt)
 	if err := s.claim(&rec, true); err != nil {
+		return nil, false, err
+	}
+	if err := s.writeCheckpoint(false); err != nil {
 		return nil, false, err
 	}
 	return rec.clone(), true, nil
@@ -317,9 +541,12 @@ func (s *Store) appendRecord(r Record) error {
 	if err := enc.Encode(r); err != nil {
 		return err
 	}
+	if _, err := decodeRecord(bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})); err != nil {
+		return fmt.Errorf("%w: record is not replayable", ErrInvalid)
+	}
 	_, err := s.file.WriteAt(buf.Bytes(), s.end)
 	if err == nil {
-		err = s.file.Sync()
+		err = fsutil.SyncFile(s.file)
 	}
 	if err != nil {
 		if rollbackErr := s.file.Truncate(s.end); rollbackErr != nil {
@@ -327,6 +554,7 @@ func (s *Store) appendRecord(r Record) error {
 		}
 		return err
 	}
+	s.prefix.Write(buf.Bytes())
 	s.end += int64(buf.Len())
 	s.size = s.end
 	return nil

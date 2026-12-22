@@ -1,6 +1,7 @@
 package delegationadmission
 
 import (
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"os"
@@ -27,9 +28,29 @@ func sampleRecord() Record {
 	}
 }
 
+var testKey = ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+
+func checkpointFile(dir string) string { return filepath.Join(dir, "protected", "checkpoint") }
+
+func privateTempDir(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(t.TempDir(), "journal")
+}
+
+func createTestStore(t *testing.T, dir string) *Store {
+	t.Helper()
+	s, err := Create(dir, checkpointFile(dir), testKey)
+	return trackStore(t, s, err)
+}
+
 func openTestStore(t *testing.T, dir string) *Store {
 	t.Helper()
-	s, err := Open(dir)
+	s, err := Open(dir, checkpointFile(dir), testKey)
+	return trackStore(t, s, err)
+}
+
+func trackStore(t *testing.T, s *Store, err error) *Store {
+	t.Helper()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +82,7 @@ func checkLookup(t *testing.T, s *Store, r Record) {
 }
 
 func TestAdmission(t *testing.T) {
-	s := openTestStore(t, filepath.Join(t.TempDir(), "store"))
+	s := createTestStore(t, filepath.Join(t.TempDir(), "store"))
 	r := sampleRecord()
 	r.Seq = 99
 	if got, ok, err := s.Lookup(r.Domain, r.OriginNode, r.RequestID); got != nil || ok || err != nil {
@@ -88,7 +109,7 @@ func TestAdmission(t *testing.T) {
 }
 
 func TestConflicts(t *testing.T) {
-	s := openTestStore(t, t.TempDir())
+	s := createTestStore(t, privateTempDir(t))
 	old := sampleRecord()
 	admitNew(t, s, old, 1)
 	for _, tc := range []struct {
@@ -135,7 +156,7 @@ func TestConflicts(t *testing.T) {
 }
 
 func TestValidation(t *testing.T) {
-	s := openTestStore(t, t.TempDir())
+	s := createTestStore(t, privateTempDir(t))
 	for name, change := range map[string]func(*Record){
 		"domain space":      func(r *Record) { r.Domain = "example test" },
 		"offset":            func(r *Record) { r.CredentialNotAfter = "2026-12-20T10:01:00.000+00:00" },
@@ -188,8 +209,8 @@ func TestValidation(t *testing.T) {
 func TestReopen(t *testing.T) {
 	for _, tail := range []string{"normal", "torn", "missing newline"} {
 		t.Run(tail, func(t *testing.T) {
-			dir := t.TempDir()
-			s := openTestStore(t, dir)
+			dir := privateTempDir(t)
+			s := createTestStore(t, dir)
 			first := admitNew(t, s, sampleRecord(), 1)
 			if err := s.Close(); err != nil {
 				t.Fatal(err)
@@ -265,11 +286,14 @@ func TestCorrupt(t *testing.T) {
 		"gap":       line(a) + line(gap),
 	} {
 		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := privateTempDir(t)
+			if err := createTestStore(t, dir).Close(); err != nil {
+				t.Fatal(err)
+			}
 			if err := os.WriteFile(filepath.Join(dir, "admission.journal"), []byte(body), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := Open(dir); !errors.Is(err, ErrCorrupt) {
+			if _, err := Open(dir, checkpointFile(dir), testKey); !errors.Is(err, ErrCorrupt) {
 				t.Fatal(err)
 			}
 		})
@@ -279,7 +303,7 @@ func TestCorrupt(t *testing.T) {
 func TestConcurrentAdmission(t *testing.T) {
 	for _, mode := range []string{"proof", "identical"} {
 		t.Run(mode, func(t *testing.T) {
-			s := openTestStore(t, t.TempDir())
+			s := createTestStore(t, privateTempDir(t))
 			base := sampleRecord()
 			type result struct {
 				created bool
@@ -319,8 +343,8 @@ func TestConcurrentAdmission(t *testing.T) {
 }
 
 func TestStaleWriter(t *testing.T) {
-	dir := t.TempDir()
-	a, b := openTestStore(t, dir), openTestStore(t, dir)
+	dir := privateTempDir(t)
+	a, b := createTestStore(t, dir), openTestStore(t, dir)
 	first := admitNew(t, a, sampleRecord(), 1)
 	if _, created, err := b.Admit(sampleRecord(), time.Time{}); created || err == nil {
 		t.Fatal("stale writer accepted a claim")
@@ -329,7 +353,10 @@ func TestStaleWriter(t *testing.T) {
 }
 
 func TestStaleWriterAfterTornTail(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateTempDir(t)
+	if err := createTestStore(t, dir).Close(); err != nil {
+		t.Fatal(err)
+	}
 	first, second := sampleRecord(), sampleRecord()
 	first.Seq, second.Seq = 1, 2
 	line, err := json.Marshal(first)

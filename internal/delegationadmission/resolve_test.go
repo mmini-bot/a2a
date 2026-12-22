@@ -21,8 +21,8 @@ func queryFor(r Record) delegationexchange.AdmissionQuery {
 }
 
 func TestResolveQuery(t *testing.T) {
-	dir := t.TempDir()
-	s := openTestStore(t, dir)
+	dir := privateTempDir(t)
+	s := createTestStore(t, dir)
 	r := sampleRecord()
 	r.ActionDigest = "sha256:" + strings.Repeat("11", 32)
 	r.EnvelopeDigest = "sha256:" + strings.Repeat("22", 32)
@@ -76,8 +76,8 @@ func TestResolveQuery(t *testing.T) {
 }
 
 func TestResolveQueryErrors(t *testing.T) {
-	dir := t.TempDir()
-	s := openTestStore(t, dir)
+	dir := privateTempDir(t)
+	s := createTestStore(t, dir)
 	r := sampleRecord()
 	q := queryFor(r)
 	if d, receipt, err := (*Store)(nil).ResolveQuery(&q); !errors.Is(err, ErrInvalid) || d != "" || receipt != nil {
