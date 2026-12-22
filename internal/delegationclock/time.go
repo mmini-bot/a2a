@@ -54,6 +54,8 @@ func (t TrustedTime) valid(times ...time.Time) bool {
 }
 func (t TrustedTime) latest() time.Time { return t.Now.UTC().Add(t.Uncertainty) }
 
+// CheckCredentialWindow enforces the protocol maximum. Callers must also
+// enforce policy lifetime and expiry, or use CheckCredentialWindowWithPolicy.
 func (t TrustedTime) CheckCredentialWindow(issuedAt, notBefore, notAfter time.Time) error {
 	if !t.valid(issuedAt, notBefore, notAfter) || issuedAt.UTC().After(notBefore) || !notBefore.UTC().Before(notAfter) {
 		return ErrInvalid
@@ -68,6 +70,17 @@ func (t TrustedTime) CheckCredentialWindow(issuedAt, notBefore, notAfter time.Ti
 		return ErrExpired
 	}
 	return nil
+}
+
+// CheckCredentialWindowWithPolicy additionally checks the issuing policy.
+func (t TrustedTime) CheckCredentialWindowWithPolicy(issuedAt, notBefore, notAfter, policyNotAfter time.Time, policyLimit time.Duration) error {
+	if err := t.CheckCredentialWindow(issuedAt, notBefore, notAfter); err != nil {
+		return err
+	}
+	if notAfter.UTC().Sub(issuedAt) > policyLimit {
+		return ErrLifetime
+	}
+	return t.CheckPolicy(policyNotAfter)
 }
 
 func (t TrustedTime) CheckIssuancePlausible(issuedAt time.Time) error {

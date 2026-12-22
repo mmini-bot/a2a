@@ -65,3 +65,30 @@ func TestRules(t *testing.T) {
 		check(t, err, ErrInvalid)
 	}
 }
+
+func TestProofCreationBoundary(t *testing.T) {
+	now := time.Unix(1000, 123)
+	v, _ := NewTrusted(now, time.Second)
+	proof := func(created time.Time) error {
+		return v.CheckProof(created, now.Add(10*time.Second), now.Add(-time.Minute), now.Add(time.Minute))
+	}
+	check(t, proof(now), nil)
+	limit := now.Add(v.Uncertainty + 2*time.Second)
+	check(t, proof(limit), nil)
+	check(t, proof(limit.Add(1)), ErrFuture)
+}
+
+func TestCredentialPolicy(t *testing.T) {
+	now := time.Unix(1000, 0)
+	v, _ := NewTrusted(now, time.Second)
+	start := now.Add(-10 * time.Second)
+	window := func(lifetime, limit, expiry time.Duration) error {
+		return v.CheckCredentialWindowWithPolicy(start, start, start.Add(lifetime), now.Add(expiry), limit)
+	}
+	check(t, window(90*time.Second, time.Minute, time.Hour), ErrLifetime)
+	check(t, window(time.Minute+1, time.Minute, time.Hour), ErrLifetime)
+	check(t, window(time.Minute, time.Minute, time.Second+1), nil)
+	check(t, window(time.Minute, time.Minute, time.Second), ErrPolicyExpired)
+	check(t, window(MaxLifetime, time.Hour, time.Hour), nil)
+	check(t, window(MaxLifetime+1, time.Hour, time.Hour), ErrLifetime)
+}

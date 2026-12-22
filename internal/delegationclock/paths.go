@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/mmini-bot/a2a/internal/fsutil"
 )
@@ -65,32 +66,49 @@ func checkMode(path string, dir bool) error {
 	return nil
 }
 
-// Walk existing ancestors too, including aliases on case-insensitive volumes.
-// The lock publication makes the floor directory available for SameFile.
-func (m *Monitor) location(create bool) error {
-	dir, parent := filepath.Dir(m.path), filepath.Dir(m.cpPath)
-	if err := checkMode(dir, true); err != nil {
+// rejectAncestor checks resolved names and filesystem identities. For missing
+// directories conservatively reject case aliases before publishing the lock.
+func rejectAncestor(dir, child string) error {
+	info, err := os.Stat(dir)
+	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	floorDir, err := os.Stat(dir)
-	if err != nil {
-		return err
-	}
-	real, err := realPath(parent)
-	if err != nil || real != parent {
-		return ErrCheckpoint
-	}
-	for p := parent; ; p = filepath.Dir(p) {
-		fi, err := os.Stat(p)
-		if err == nil && os.SameFile(floorDir, fi) {
+	for p := child; ; p = filepath.Dir(p) {
+		if dir == p || (info == nil && strings.EqualFold(dir, p)) {
 			return ErrCheckpoint
 		}
-		if err != nil && !os.IsNotExist(err) {
-			return err
+		if info != nil {
+			fi, err := os.Stat(p)
+			if err == nil && os.SameFile(info, fi) {
+				return ErrCheckpoint
+			}
+			if err != nil && !os.IsNotExist(err) {
+				return err
+			}
 		}
 		if filepath.Dir(p) == p {
-			break
+			return nil
 		}
+	}
+}
+
+func (m *Monitor) location(create bool) error {
+	dir, parent := filepath.Dir(m.path), filepath.Dir(m.cpPath)
+	for _, d := range []string{dir, parent} {
+		real, err := realPath(d)
+		if err != nil || real != d {
+			return ErrCheckpoint
+		}
+	}
+	// Disjoint parents also exclude the floor and its .lock and .previous siblings.
+	if err := rejectAncestor(dir, parent); err != nil {
+		return err
+	}
+	if err := rejectAncestor(parent, dir); err != nil {
+		return err
+	}
+	if err := checkMode(dir, true); err != nil && !(create && os.IsNotExist(err)) {
+		return err
 	}
 	if err := checkMode(parent, true); err != nil && !(create && os.IsNotExist(err)) {
 		return fmt.Errorf("%w: %w", ErrCheckpoint, err)
@@ -101,7 +119,7 @@ func (m *Monitor) location(create bool) error {
 func (m *Monitor) lock(create bool) (func(), error) {
 	lock := m.path + ".lock"
 	if create {
-		if err := checkMode(filepath.Dir(lock), true); err != nil && !os.IsNotExist(err) {
+		if err := m.location(true); err != nil {
 			return nil, err
 		}
 		if _, err := fsutil.CreateFileExclusive(lock, nil, 0600); err != nil && !errors.Is(err, os.ErrExist) {

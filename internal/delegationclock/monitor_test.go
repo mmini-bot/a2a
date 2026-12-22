@@ -114,6 +114,7 @@ func TestTolerance(t *testing.T) {
 		s.Uncertainty = MaxUncertainty
 		observe(t, m, s, nil)
 		s = sample(5)
+		s.Uncertainty = MaxUncertainty
 		s.Monotonic -= delta
 		var want error
 		if delta < -4*time.Second {
@@ -127,6 +128,7 @@ func TestTolerance(t *testing.T) {
 }
 func TestConcurrent(t *testing.T) {
 	m := fresh(t)
+	peer := reopen(t, m)
 	var wg sync.WaitGroup
 	for i := range 16 {
 		wg.Go(func() {
@@ -134,13 +136,37 @@ func TestConcurrent(t *testing.T) {
 			if i%2 == 0 {
 				fn = m.Recheck
 			}
-			if _, err := fn(sample(0)); err != nil {
+			if _, err := fn(sample(0)); err != nil && err != ErrClockRollback && !errors.Is(err, ErrCorrupt) {
 				t.Error(err)
 			}
 		})
 	}
+	wg.Go(func() {
+		if err := peer.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	for i := range 16 {
+		wg.Go(func() {
+			var v TrustedTime
+			var err error
+			switch i % 4 {
+			case 0:
+				v, err = m.Current()
+			case 1:
+				v, err = peer.Current()
+			case 2:
+				v, err = peer.Observe(sample(int64(i)))
+			case 3:
+				v, err = m.Recheck(sample(int64(i)))
+			}
+			if err != nil && (v != (TrustedTime{}) || (err != ErrClosed && err != ErrNoReading && err != ErrClockRollback && !errors.Is(err, ErrCorrupt))) {
+				t.Error(v, err)
+			}
+		})
+	}
 	wg.Wait()
-	if reopen(t, m).seq != 1 {
+	if n := reopen(t, m); n.seq == 0 || !n.floor.After(sample(0).Wall) {
 		t.Fatal("unexpected advance")
 	}
 }
@@ -217,6 +243,9 @@ func TestPaths(t *testing.T) {
 	for _, parent := range []string{dir, filepath.Join(dir, "nested")} {
 		_, err = Create(p, filepath.Join(parent, "cp"), key)
 		check(t, err, ErrInvalid)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
 	}
 	alias := filepath.Join(filepath.Dir(dir), "alias")
 	if os.Symlink(dir, alias) == nil {
@@ -345,4 +374,108 @@ func TestRecoveryRequiresIncrease(t *testing.T) {
 	put(t, m.path+".previous", raw)
 	_, err := Open(m.path, m.cpPath, key)
 	check(t, err, ErrCorrupt)
+}
+
+func TestCumulativeDrift(t *testing.T) {
+	for _, direction := range []time.Duration{-1, 1} {
+		m := fresh(t)
+		for i := 0; i <= 9; i++ {
+			s := sample(int64(i))
+			s.Monotonic -= direction * time.Duration(i) * 250 * time.Millisecond
+			if i < 9 {
+				observe(t, m, s, nil)
+				continue
+			}
+			if direction < 0 {
+				prev, anchor, seen, floor, seq, current := m.baseline, m.anchor, m.seen, m.floor, m.seq, m.current
+				observe(t, m, s, ErrClockRollback)
+				if prev != m.baseline || anchor != m.anchor || seen != m.seen || floor != m.floor || seq != m.seq || current != m.current {
+					t.Fatal("rollback changed state")
+				}
+			} else {
+				observe(t, m, s, ErrClockJump)
+				earlier := s
+				earlier.Wall = earlier.Wall.Add(-1)
+				observe(t, m, earlier, ErrClockRollback)
+				s.Wall = s.Wall.Add(time.Second)
+				s.Monotonic += time.Second
+				observe(t, m, s, nil)
+			}
+		}
+	}
+}
+
+func TestEndpointTolerance(t *testing.T) {
+	for _, direction := range []time.Duration{-1, 1} {
+		m := fresh(t)
+		first := sample(0)
+		first.Uncertainty = MaxUncertainty
+		observe(t, m, first, nil)
+		s := sample(5)
+		s.Monotonic -= direction * 3 * time.Second
+		observe(t, m, s, nil)
+		// Move back toward the anchor, exceeding only the adjacent budget.
+		next := sample(10)
+		next.Uncertainty = 0
+		next.Monotonic -= direction * (2*time.Second - 1)
+		want := ErrClockRollback
+		if direction < 0 {
+			want = ErrClockJump
+		}
+		observe(t, m, next, want)
+	}
+}
+
+func TestHighWater(t *testing.T) {
+	m := fresh(t)
+	s := sample(0)
+	s.Uncertainty = 0
+	base := s.Wall.Truncate(time.Millisecond)
+	s.Wall = base.Add(800 * time.Microsecond)
+	observe(t, m, s, nil)
+	s.Wall = s.Wall.Add(100 * time.Microsecond)
+	s.Monotonic += 100 * time.Microsecond
+	observe(t, m, s, nil)
+	s.Wall = base.Add(100 * time.Microsecond)
+	s.Uncertainty = time.Second
+	observe(t, m, s, ErrClockRollback)
+	_, err := m.Recheck(s)
+	check(t, err, ErrClockRollback)
+	v, err := m.Current()
+	if err != nil || !v.Now.Equal(base.Add(900*time.Microsecond)) {
+		t.Fatal(v, err)
+	}
+	n := reopen(t, m)
+	s.Wall = base.Add(time.Millisecond - 1)
+	observe(t, n, s, ErrClockRollback)
+	s.Wall = base.Add(time.Millisecond)
+	observe(t, n, s, nil)
+	observe(t, n, sample(1), nil)
+}
+
+func TestDisjointStorage(t *testing.T) {
+	p, c := paths(t)
+	dir := filepath.Dir(p)
+	root := filepath.Dir(dir)
+	for _, cp := range []string{p, p + ".lock", p + ".previous", filepath.Join(root, "cp"), filepath.Join(dir, "sub", "cp")} {
+		_, err := Create(p, cp, key)
+		check(t, err, ErrCheckpoint)
+		entries, err := os.ReadDir(root)
+		if err != nil || len(entries) != 0 {
+			t.Fatal(entries, err)
+		}
+	}
+	alias := filepath.Join(root, "alias")
+	if os.Symlink(root, alias) == nil {
+		for _, cp := range []string{filepath.Join(alias, "cp"), filepath.Join(alias, "Floor", "clock.lock")} {
+			_, err := Create(p, cp, key)
+			check(t, err, ErrCheckpoint)
+			if _, err = os.Stat(dir); !os.IsNotExist(err) {
+				t.Fatal("created floor directory", err)
+			}
+		}
+	}
+	if _, err := Create(p, c, key); err != nil {
+		t.Fatal(err)
+	}
 }

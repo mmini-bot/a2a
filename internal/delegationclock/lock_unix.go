@@ -12,7 +12,7 @@ import (
 // and across processes (the store file descriptor is per open, so a second
 // attempt in the same process waits like any other).
 func lockStore(path string) (func(), error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return nil, err
 	}

@@ -12,7 +12,7 @@ import (
 // Windows has no flock; LockFileEx on the first byte is the equivalent, and
 // the lock is held until the handle is closed.
 func lockStore(path string) (func(), error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return nil, err
 	}

@@ -163,6 +163,11 @@ func start(path, cp string, priv ed25519.PrivateKey, create bool) (*Monitor, err
 	if err != nil {
 		return nil, err
 	}
+	m.seen = m.floor
+	if !create {
+		// The persisted millisecond may have contained a later accepted instant.
+		m.seen = m.floor.Add(time.Millisecond)
+	}
 	return m, nil
 }
 

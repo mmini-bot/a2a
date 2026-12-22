@@ -29,15 +29,15 @@ type Sample struct {
 }
 
 type Monitor struct {
-	mu              sync.Mutex
-	path, cpPath    string
-	priv            ed25519.PrivateKey
-	floor           time.Time
-	seq             uint64
-	raw, checkpoint []byte
-	baseline        Sample
-	current         TrustedTime
-	closed          bool
+	mu               sync.Mutex
+	path, cpPath     string
+	priv             ed25519.PrivateKey
+	floor, seen      time.Time
+	seq              uint64
+	raw, checkpoint  []byte
+	baseline, anchor Sample
+	current          TrustedTime
+	closed           bool
 }
 
 func (m *Monitor) Close() error {
@@ -63,15 +63,15 @@ func (m *Monitor) Current() (TrustedTime, error) {
 	return m.current, nil
 }
 
-// Observe preserves the original instant. Only floor and elapsed wall comparisons
-// truncate to milliseconds. A forward jump raises the durable floor and resets
-// the baseline without accepting the sample. Recovery needs a consistent sample.
-func (m *Monitor) Observe(s Sample) (TrustedTime, error) { return m.observe(s, false) }
+// Observe compares full-precision wall times. Only the durable floor is truncated.
+// A forward jump raises the high-water mark and starts a new drift interval
+// without accepting the reading. Recovery requires a subsequent consistent sample.
+func (m *Monitor) Observe(s Sample) (TrustedTime, error) { return m.observe(s) }
 
-// Recheck immediately before commit also forbids sub-millisecond regression.
-func (m *Monitor) Recheck(s Sample) (TrustedTime, error) { return m.observe(s, true) }
+// Recheck applies the same high-water and drift checks immediately before commit.
+func (m *Monitor) Recheck(s Sample) (TrustedTime, error) { return m.observe(s) }
 
-func (m *Monitor) observe(s Sample, recheck bool) (TrustedTime, error) {
+func (m *Monitor) observe(s Sample) (TrustedTime, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var zero TrustedTime
@@ -93,28 +93,33 @@ func (m *Monitor) observe(s Sample, recheck bool) (TrustedTime, error) {
 	if s.Wall.IsZero() || s.Monotonic < 0 || s.Wall.UTC().Year() > 9999 {
 		return zero, ErrInvalid
 	}
-	s.Wall = reading.Now.Truncate(time.Millisecond)
-	if s.Wall.Before(m.floor) || (recheck && reading.Now.Before(m.current.Now)) {
+	s.Wall = reading.Now
+	if s.Wall.Before(m.seen) {
 		return zero, ErrClockRollback
 	}
 	jump := false
-	if prev := m.baseline; prev.Synchronized {
-		if s.Monotonic < prev.Monotonic {
+	if m.baseline.Synchronized {
+		if s.Monotonic < m.baseline.Monotonic {
 			return zero, ErrMonotonicRollback
 		}
-		// Both endpoints contribute uncertainty, bounded in total by four seconds.
-		// The durable floor ensures nonnegative wall elapsed time.
-		tolerance := 2 * max(prev.Uncertainty, s.Uncertainty)
-		delta := s.Wall.Sub(prev.Wall) - (s.Monotonic - prev.Monotonic)
-		if delta < -tolerance {
-			return zero, ErrClockRollback
+		// Check both intervals before changing state. Rollback takes precedence.
+		for _, start := range [...]Sample{m.baseline, m.anchor} {
+			tolerance := start.Uncertainty + s.Uncertainty
+			delta := s.Wall.Sub(start.Wall) - (s.Monotonic - start.Monotonic)
+			if delta < -tolerance {
+				return zero, ErrClockRollback
+			}
+			jump = jump || delta > tolerance
 		}
-		jump = delta > tolerance
 	}
-	if s.Wall.After(m.floor) {
-		if err := m.advance(s.Wall); err != nil {
+	if floor := s.Wall.Truncate(time.Millisecond); floor.After(m.floor) {
+		if err := m.advance(floor); err != nil {
 			return zero, err
 		}
+	}
+	m.seen = s.Wall
+	if !m.anchor.Synchronized || jump {
+		m.anchor = s
 	}
 	m.baseline = s
 	if jump {
