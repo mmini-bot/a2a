@@ -52,11 +52,17 @@ func issueChallengeQuery(t *testing.T, p *delegationpolicy.Policy) dx.IssueQuery
 
 func issueNode(t *testing.T, state dp.State, capPolicy bool) (*reachNode, ed25519.PrivateKey, *ds.Store) {
 	t.Helper()
+	_, b, caller, status := issuePair(t, state, capPolicy)
+	return b, caller, status
+}
+
+func issuePair(t *testing.T, state dp.State, capPolicy bool) (*reachNode, *reachNode, ed25519.PrivateKey, *ds.Store) {
+	t.Helper()
 	pub, caller, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, b := capabilityPair(t, nil)
+	a, b := capabilityPair(t, nil)
 	installProtection(t, b, state)
 	statusKey, err := identity.GenerateCoordinatorKey(filepath.Join(b.dataDir, "keys", "delegation-status.ed25519"))
 	if err != nil {
@@ -113,7 +119,8 @@ func issueNode(t *testing.T, state dp.State, capPolicy bool) (*reachNode, ed2551
 	}
 	t.Cleanup(func() { _ = status.Close() })
 	b.delegationStatus = status
-	return b, caller, status
+	a.delegationPolicy = b.delegationPolicy
+	return a, b, caller, status
 }
 
 func TestDelegationIssueChallenge(t *testing.T) {
