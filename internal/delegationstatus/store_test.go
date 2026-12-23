@@ -575,3 +575,64 @@ func TestNestedStoreDirectories(t *testing.T) {
 	}
 	d.open(t, nil)
 }
+
+func TestCheckpointTempInPlaceTamperRejected(t *testing.T) {
+	d := layout(t)
+	s := d.create(t)
+	register(t, s.a, sample(1))
+	orig := s.syncCheckpoint
+	tampered := false
+	s.syncCheckpoint = func(f *os.File) error {
+		if err := orig(f); err != nil {
+			return err
+		}
+		if !tampered {
+			tampered = true
+			if _, err := f.WriteAt(bytes.Repeat([]byte("x"), 16), 0); err != nil {
+				return err
+			}
+		}
+		return orig(f)
+	}
+	if err := s.RevokeID(uuid(100)); !errors.Is(err, ErrStorage) && !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("tampered temp accepted: %v", err)
+	}
+	if !tampered {
+		t.Fatal("hook not exercised")
+	}
+	_ = s.Close()
+}
+
+func TestCheckpointPathSubstitutionRestoresPrevious(t *testing.T) {
+	d := layout(t)
+	s := d.create(t)
+	register(t, s.a, sample(1))
+	if err := s.RevokeID(uuid(100)); err != nil {
+		t.Fatal(err)
+	}
+	orig := s.renameCheckpoint
+	swapped := false
+	s.renameCheckpoint = func(old, new string) error {
+		if !swapped {
+			swapped = true
+			if err := os.Remove(old); err != nil {
+				return err
+			}
+			if err := os.WriteFile(old, []byte("unrelated"), 0600); err != nil {
+				return err
+			}
+		}
+		return orig(old, new)
+	}
+	if err := s.RevokeID(uuid(101)); !errors.Is(err, ErrCorrupt) && !errors.Is(err, ErrStorage) {
+		t.Fatalf("substitution accepted: %v", err)
+	}
+	if !swapped {
+		t.Fatal("hook not exercised")
+	}
+	_ = s.Close()
+	s2 := d.open(t, nil)
+	if seq, err := s2.RevocationSequence(); err != nil || seq < 1 {
+		t.Fatalf("restored sequence: %d %v", seq, err)
+	}
+}

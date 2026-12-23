@@ -63,7 +63,7 @@ func (s *Store) writeCheckpoint(create bool) error {
 	}
 	if create {
 		var f *os.File
-		f, err = os.OpenFile(s.path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		f, err = os.OpenFile(s.path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 		if err != nil {
 			return err
 		}
@@ -93,15 +93,30 @@ func (s *Store) writeCheckpoint(create bool) error {
 }
 
 func (s *Store) writeAndClose(f *os.File, raw []byte) (os.FileInfo, error) {
-	fi, err := f.Stat()
-	if err == nil {
+	var fi os.FileInfo
+	var err error
+	if _, err = f.Write(raw); err == nil {
 		err = f.Chmod(0600)
 	}
 	if err == nil {
-		_, err = f.Write(raw)
+		err = s.syncCheckpoint(f)
+	}
+	// Validate the exact bytes through the open descriptor immediately before
+	// publication; in-place writes after sync must not be renamed over state.
+	if err == nil {
+		fi, err = f.Stat()
+	}
+	if err == nil && (!fi.Mode().IsRegular() || fi.Size() != int64(len(raw))) {
+		err = ErrCorrupt
 	}
 	if err == nil {
-		err = s.syncCheckpoint(f)
+		var got []byte
+		if _, err = f.Seek(0, 0); err == nil {
+			got, err = io.ReadAll(io.LimitReader(f, int64(len(raw))+1))
+		}
+		if err == nil && !bytes.Equal(got, raw) {
+			err = ErrCorrupt
+		}
 	}
 	return fi, errors.Join(err, f.Close())
 }
@@ -130,12 +145,62 @@ func (s *Store) replaceCheckpoint(raw, expected []byte) (bool, error) {
 	if err = s.checkPublication(expected); err != nil {
 		return false, err
 	}
-	if err = os.Rename(f.Name(), s.path); err != nil {
+	if err = s.renameCheckpoint(f.Name(), s.path); err != nil {
 		return false, err
 	}
 	s.checkpointInfo = info
+	if err = verifyPublished(s.path, info, raw); err != nil {
+		if len(expected) > 0 {
+			if ci, ce := privateFile(s.path); ce == nil {
+				s.checkpointInfo = ci
+				if current, re := readBounded(s.path, 4096); re == nil {
+					_, rr := s.replaceCheckpoint(expected, current)
+					return false, errors.Join(err, rr)
+				}
+			}
+		}
+		return false, err
+	}
 	_, err = s.syncParent(dir)
-	return true, err
+	if err != nil && len(expected) > 0 {
+		if current, re := readBounded(s.path, 4096); re == nil && bytes.Equal(current, raw) {
+			_, rr := s.replaceCheckpoint(expected, raw)
+			err = errors.Join(err, rr)
+		}
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func readBounded(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, limit+1))
+}
+
+func verifyPublished(path string, info os.FileInfo, raw []byte) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(fi, info) || fi.Size() != int64(len(raw)) {
+		return ErrCorrupt
+	}
+	got, err := io.ReadAll(io.LimitReader(f, int64(len(raw))+1))
+	if err != nil || !bytes.Equal(got, raw) {
+		return ErrCorrupt
+	}
+	return nil
 }
 
 func (s *Store) checkPublication(expected []byte) error {

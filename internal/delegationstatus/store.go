@@ -32,6 +32,7 @@ type Store struct {
 	mu                     sync.Mutex
 	lock                   *os.File
 	syncCheckpoint         func(*os.File) error
+	renameCheckpoint       func(string, string) error
 	syncParent             func(string) (fsutil.Durability, error)
 	a                      *Authority
 	priv                   ed25519.PrivateKey
@@ -72,7 +73,7 @@ func openStore(dir, path string, priv ed25519.PrivateKey, cfg Config, create boo
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{syncCheckpoint: fsutil.SyncFile, syncParent: fsutil.SyncDir, prefix: sha256.New(), a: a, priv: bytes.Clone(priv), path: path}
+	s := &Store{syncCheckpoint: fsutil.SyncFile, syncParent: fsutil.SyncDir, renameCheckpoint: os.Rename, prefix: sha256.New(), a: a, priv: bytes.Clone(priv), path: path}
 	if err = s.start(filepath.Join(dir, "journal.jsonl"), create); err != nil {
 		if s.file != nil {
 			s.file.Close()
