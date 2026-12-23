@@ -107,7 +107,7 @@ func TestStorePaths(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		return
 	}
-	for _, p := range []string{d.dir, filepath.Dir(d.path), d.journal, d.path} {
+	for _, p := range []string{d.dir, filepath.Dir(d.path), d.journal, d.path, d.path + ".lock"} {
 		fi, err := os.Stat(p)
 		check(t, err, nil)
 		check(t, os.Chmod(p, fi.Mode().Perm()|0044), nil)
@@ -444,14 +444,13 @@ func TestStoreReplaceDuringPublication(t *testing.T) {
 	old := read(t, d.path)
 	replacement := filepath.Join(d.dir, "replacement")
 	write(t, replacement, read(t, d.journal))
-	s.publish = func(path string, data []byte, mode os.FileMode) (fsutil.Durability, error) {
+	s.syncParent = func(dir string) (fsutil.Durability, error) {
+		s.syncParent = fsutil.SyncDir
 		check(t, os.Rename(replacement, d.journal), nil)
-		durability, err := fsutil.WriteFileAtomic(path, data, mode)
-		check(t, err, nil)
-		if bytes.Equal(old, read(t, path)) {
+		if bytes.Equal(old, read(t, d.path)) {
 			t.Fatal("checkpoint never advanced")
 		}
-		return durability, nil
+		return fsutil.SyncDir(dir)
 	}
 	check(t, s.RevokeID(uuid(2)), ErrStorage)
 	check(t, s.Close(), ErrClosed)
@@ -485,6 +484,94 @@ func TestStoreReplaceDuringCommit(t *testing.T) {
 	check(t, s.Close(), ErrClosed)
 	if !bytes.Equal(old, read(t, d.path)) {
 		t.Fatal("checkpoint advanced")
+	}
+	d.open(t, nil)
+}
+
+func TestPersistentLockAfterJournalReplacement(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows denies replacement of the open journal")
+	}
+	d := layout(t)
+	s := d.create(t)
+	write(t, d.journal+".new", read(t, d.journal))
+	check(t, os.Rename(d.journal+".new", d.journal), nil)
+	d.open(t, ErrConflict)
+	check(t, s.Close(), nil)
+	check(t, d.open(t, nil).Close(), nil)
+	check(t, os.Link(d.path+".lock", d.path+".alias"), nil)
+	d.open(t, ErrInvalid)
+	check(t, os.Rename(d.path+".lock", d.path+".old"), nil)
+	d.open(t, ErrMissing)
+}
+
+func TestCheckpointChangedBeforeRestore(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		d := layout(t)
+		s := d.create(t)
+		newer := []byte("another publisher")
+		s.syncParent = func(string) (fsutil.Durability, error) {
+			s.syncParent = fsutil.SyncDir
+			if replace {
+				write(t, d.path+".new", newer)
+				check(t, os.Rename(d.path+".new", d.path), nil)
+			} else {
+				write(t, d.path, newer)
+			}
+			return 0, errors.New("directory sync failed")
+		}
+		check(t, s.RevokeID(uuid(1)), ErrStorage)
+		if !bytes.Equal(read(t, d.path), newer) {
+			t.Fatal("restoration overwrote another publication")
+		}
+	}
+}
+
+func TestCheckpointTempSubstitution(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows denies replacement of an open file")
+	}
+	d := layout(t)
+	s := d.create(t)
+	old := read(t, d.path)
+	var name string
+	unrelated := []byte("unrelated")
+	s.syncCheckpoint = func(f *os.File) error {
+		name = f.Name()
+		check(t, os.Rename(name, name+".saved"), nil)
+		write(t, name, unrelated)
+		return errors.New("file sync failed")
+	}
+	check(t, s.RevokeID(uuid(1)), ErrStorage)
+	if !bytes.Equal(read(t, name), unrelated) || !bytes.Equal(read(t, d.path), old) {
+		t.Fatal("failed publication changed unrelated file or checkpoint")
+	}
+	write(t, filepath.Join(d.dir, ".tmp-stale"), unrelated)
+	d.open(t, nil)
+}
+
+func TestNestedStoreDirectories(t *testing.T) {
+	d := layout(t)
+	root := filepath.Dir(d.dir)
+	d.dir = filepath.Join(root, "one", "two", "three")
+	d.path = filepath.Join(root, "four", "five", "six", "checkpoint")
+	if runtime.GOOS != "windows" {
+		for _, parent := range []string{"one", "one", "four", "four"} {
+			restore := fsutil.InjectDirSyncFailure(filepath.Join(root, parent), errors.New("sync failed"))
+			_, err := CreateStore(d.dir, d.path, d.priv, cfg)
+			restore()
+			check(t, err, ErrStorage)
+		}
+	}
+	check(t, d.create(t).Close(), nil)
+	for _, dir := range []string{d.dir, filepath.Dir(d.path)} {
+		for p := dir; p != root; p = filepath.Dir(p) {
+			fi, err := os.Lstat(p)
+			check(t, err, nil)
+			if !fi.IsDir() || runtime.GOOS != "windows" && fi.Mode().Perm() != 0700 {
+				t.Fatalf("invalid directory %s: %v", p, fi.Mode())
+			}
+		}
 	}
 	d.open(t, nil)
 }

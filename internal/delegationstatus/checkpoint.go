@@ -9,8 +9,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-
-	"github.com/mmini-bot/a2a/internal/fsutil"
 )
 
 type checkpoint struct {
@@ -63,36 +61,110 @@ func (s *Store) writeCheckpoint(create bool) error {
 	if err = s.verifyJournal(); err != nil {
 		return err
 	}
+	if create {
+		var f *os.File
+		f, err = os.OpenFile(s.path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		s.checkpointInfo, err = s.writeAndClose(f, raw)
+		if err == nil {
+			_, err = s.syncParent(filepath.Dir(s.path))
+		}
+	} else {
+		var published bool
+		published, err = s.replaceCheckpoint(raw, s.accepted)
+		if !published {
+			return err
+		}
+	}
 	previous := s.accepted
-	_, err = s.publish(s.path, raw, 0600)
 	if err == nil {
 		s.accepted = raw
-		s.checkpointInfo, err = privateFile(s.path)
-		if err == nil {
-			err = s.validateStorage()
-		}
+		err = s.validateStorage()
 	}
 	if err != nil && !create {
-		// A directory sync can fail after rename. Restore only our own
-		// publication in the original checkpoint directory.
-		parent, parentErr := checkDir(filepath.Dir(s.path), filepath.Dir(s.file.Name()), false)
-		if parentErr != nil || !os.SameFile(parent, s.parent) {
-			return errors.Join(err, ErrInvalid)
-		}
-		s.checkpointInfo, parentErr = privateFile(s.path)
-		if parentErr != nil {
-			return errors.Join(err, parentErr)
-		}
-		current, readErr := s.checkpointBytes()
-		if readErr != nil {
-			return errors.Join(err, readErr)
-		}
-		if bytes.Equal(current, raw) {
-			_, restoreErr := fsutil.WriteFileAtomic(s.path, previous, 0600)
-			return errors.Join(err, restoreErr)
-		}
+		// The journal may have changed. Restore only if our publication
+		// still owns the checkpoint path under the same persistent lock.
+		_, restoreErr := s.replaceCheckpoint(previous, raw)
+		return errors.Join(err, restoreErr)
 	}
 	return err
+}
+
+func (s *Store) writeAndClose(f *os.File, raw []byte) (os.FileInfo, error) {
+	fi, err := f.Stat()
+	if err == nil {
+		err = f.Chmod(0600)
+	}
+	if err == nil {
+		_, err = f.Write(raw)
+	}
+	if err == nil {
+		err = s.syncCheckpoint(f)
+	}
+	return fi, errors.Join(err, f.Close())
+}
+
+// Never unlink a temporary pathname on failure. It may have been reused.
+func (s *Store) replaceCheckpoint(raw, expected []byte) (bool, error) {
+	dir := filepath.Dir(s.path)
+	if err := s.checkPublication(expected); err != nil {
+		return false, err
+	}
+	f, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return false, err
+	}
+	info, err := s.writeAndClose(f, raw)
+	if err != nil {
+		return false, err
+	}
+	tmp, err := privateFile(f.Name())
+	if err != nil {
+		return false, err
+	}
+	if !os.SameFile(tmp, info) {
+		return false, ErrInvalid
+	}
+	if err = s.checkPublication(expected); err != nil {
+		return false, err
+	}
+	if err = os.Rename(f.Name(), s.path); err != nil {
+		return false, err
+	}
+	s.checkpointInfo = info
+	_, err = s.syncParent(dir)
+	return true, err
+}
+
+func (s *Store) checkPublication(expected []byte) error {
+	dir := filepath.Dir(s.path)
+	parent, err := checkDir(dir, filepath.Dir(s.file.Name()), false)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(parent, s.parent) {
+		return ErrInvalid
+	}
+	if err = s.checkLock(); err != nil {
+		return err
+	}
+	cp, err := privateFile(s.path)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(cp, s.checkpointInfo) {
+		return ErrInvalid
+	}
+	current, err := s.checkpointBytes()
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(current, expected) {
+		return ErrCorrupt
+	}
+	return nil
 }
 
 func privateFile(path string) (os.FileInfo, error) {
@@ -152,6 +224,11 @@ func (s *Store) checkPaths(name string, create bool) error {
 		return ErrInvalid
 	}
 	s.parent = pi
+	if s.lock != nil {
+		if err := s.checkLock(); err != nil {
+			return err
+		}
+	}
 	if create {
 		if _, err = os.Lstat(s.path); err == nil {
 			return os.ErrExist

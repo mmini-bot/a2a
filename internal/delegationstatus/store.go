@@ -26,11 +26,13 @@ var (
 	ErrStorage  = errors.New("status storage failure")
 )
 
-// Store holds an exclusive journal lock until Close or an I/O failure.
+// Store holds exclusive journal and checkpoint locks until Close or an I/O failure.
 // The outer lock keeps readers out until the checkpoint is durable.
 type Store struct {
 	mu                     sync.Mutex
-	publish                func(string, []byte, os.FileMode) (fsutil.Durability, error)
+	lock                   *os.File
+	syncCheckpoint         func(*os.File) error
+	syncParent             func(string) (fsutil.Durability, error)
 	a                      *Authority
 	priv                   ed25519.PrivateKey
 	file                   *os.File
@@ -45,6 +47,8 @@ type Store struct {
 // CreateStore requires separate, non-nested journal and checkpoint directories.
 // Keep the checkpoint independently protected. Replacing both files with a
 // matching older pair cannot be detected from these files alone.
+// Keep checkpointPath+".lock" permanently in place, including after Close.
+// Failed writes can leave .tmp-* files for offline recovery. Open ignores them.
 func CreateStore(dir, checkpointPath string, priv ed25519.PrivateKey, cfg Config) (*Store, error) {
 	return openStore(dir, checkpointPath, priv, cfg, true)
 }
@@ -68,10 +72,13 @@ func openStore(dir, path string, priv ed25519.PrivateKey, cfg Config, create boo
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{publish: fsutil.WriteFileAtomic, prefix: sha256.New(), a: a, priv: bytes.Clone(priv), path: path}
+	s := &Store{syncCheckpoint: fsutil.SyncFile, syncParent: fsutil.SyncDir, prefix: sha256.New(), a: a, priv: bytes.Clone(priv), path: path}
 	if err = s.start(filepath.Join(dir, "journal.jsonl"), create); err != nil {
 		if s.file != nil {
 			s.file.Close()
+		}
+		if s.lock != nil {
+			s.lock.Close()
 		}
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w: %w", ErrMissing, err)
@@ -101,6 +108,12 @@ func (s *Store) start(name string, create bool) error {
 			return err
 		}
 		flags |= os.O_CREATE | os.O_EXCL
+	}
+	if err := s.acquireLock(create); err != nil {
+		return err
+	}
+	if err := s.checkPaths(name, create); err != nil {
+		return err
 	}
 	f, err := os.OpenFile(name, flags, 0600)
 	if err != nil {
@@ -142,14 +155,75 @@ func (s *Store) start(name string, create bool) error {
 	return s.replay(cp)
 }
 
+func (s *Store) acquireLock(create bool) error {
+	path := s.path + ".lock"
+	var err error
+	if create {
+		s.lock, err = os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil && !os.IsExist(err) {
+			return err
+		}
+	}
+	if s.lock == nil {
+		if _, err = privateFile(path); err != nil {
+			return err
+		}
+		s.lock, err = os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			return err
+		}
+	}
+	if err = lockJournal(s.lock); err != nil {
+		return fmt.Errorf("%w: checkpoint lock: %w", ErrConflict, err)
+	}
+	if err = s.checkLock(); err != nil {
+		return err
+	}
+	if create {
+		_, err = fsutil.SyncDir(filepath.Dir(path))
+	}
+	return err
+}
+
+func (s *Store) checkLock() error {
+	fi, err := privateFile(s.path + ".lock")
+	if err != nil {
+		return err
+	}
+	opened, err := s.lock.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(fi, opened) {
+		return ErrInvalid
+	}
+	return nil
+}
+
+// Retry every ancestor sync because a previous attempt may have stopped
+// after mkdir but before making that entry durable.
 func ensureDir(dir string) error {
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	parent := filepath.Dir(dir)
+	if parent == dir {
+		return nil
+	}
+	if err := ensureDir(parent); err != nil {
 		return err
 	}
-	if err := os.Chmod(dir, 0700); err != nil {
+	fi, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		if err = os.Mkdir(dir, 0700); err != nil {
+			return err
+		}
+		if err = os.Chmod(dir, 0700); err != nil {
+			return err
+		}
+	} else if err != nil {
 		return err
+	} else if !fi.IsDir() {
+		return ErrInvalid
 	}
-	_, err := fsutil.SyncDir(filepath.Dir(dir))
+	_, err = fsutil.SyncDir(parent)
 	return err
 }
 
@@ -163,7 +237,7 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) closeLocked() error {
-	err := s.file.Close()
+	err := errors.Join(s.file.Close(), s.lock.Close())
 	s.file = nil
 	clear(s.priv)
 	return err
