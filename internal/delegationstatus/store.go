@@ -99,7 +99,12 @@ func (s *Store) start(name string, create bool) error {
 	}
 	flags := os.O_RDWR
 	if create {
-		if err := s.checkPaths(name, true); err != nil {
+		if fi, err := os.Lstat(name); err == nil {
+			if !fi.Mode().IsRegular() {
+				return ErrInvalid
+			}
+			return os.ErrExist
+		} else if !os.IsNotExist(err) {
 			return err
 		}
 		if err := ensureDir(filepath.Dir(name)); err != nil {
