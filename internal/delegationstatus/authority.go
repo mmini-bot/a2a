@@ -27,8 +27,9 @@ var (
 	ErrInvalid  = errors.New("invalid delegation status input")
 	ErrConflict = errors.New("conflicting delegation status state")
 	// Unknown and revoked are wire decisions, not exchange failures.
-	ErrUnknown = errors.New("unknown credential")
-	ErrRevoked = errors.New("revoked credential")
+	ErrUnknown  = errors.New("unknown credential")
+	ErrRevoked  = errors.New("revoked credential")
+	ErrTooLarge = errors.New("snapshot exceeds size limit")
 
 	kidPattern    = regexp.MustCompile(`^sha256:[0-9a-f]{32}$`)
 	digestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
@@ -308,5 +309,14 @@ func (a *Authority) SnapshotResponse(ctx context.Context, q *dx.SnapshotQuery, n
 	slices.Sort(s.DisabledAgents)
 	s.RevokedKIDs = slices.Compact(s.RevokedKIDs)
 	s.DisabledAgents = slices.Compact(s.DisabledAgents)
+	raw, err := jcs.Marshal(s)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	// The signer adds one base64 Ed25519 signature member; keep a wide margin
+	// so a complete snapshot always remains parseable after signing.
+	if len(raw)+1024 > dx.MaxSnapshotBytes {
+		return nil, ErrTooLarge
+	}
 	return s, nil
 }

@@ -454,3 +454,15 @@ func TestNilQueriesAndNonCanonicalTimeRejected(t *testing.T) {
 		t.Fatalf("non-canonical snapshot time: %v", err)
 	}
 }
+
+func TestSnapshotSizeBounded(t *testing.T) {
+	a := setup(t)
+	for i := 1; i <= 5000; i++ {
+		register(t, a, sample(i))
+	}
+	sq := snapshot()
+	got, err := a.SnapshotResponse(context.Background(), &sq, now)
+	if !errors.Is(err, ErrTooLarge) || got != nil {
+		t.Fatalf("oversized snapshot: %v %v", got, err)
+	}
+}
