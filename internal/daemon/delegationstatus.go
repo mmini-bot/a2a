@@ -7,10 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/auth"
 	dx "github.com/mmini-bot/a2a/internal/delegationexchange"
+	"github.com/mmini-bot/a2a/internal/delegationpolicy"
+	"github.com/mmini-bot/a2a/internal/delegationstatus"
+	"github.com/mmini-bot/a2a/internal/identity"
 )
 
 const (
@@ -23,6 +28,52 @@ const (
 type DelegationStatusAuthority interface {
 	StatusResponse(ctx context.Context, q *dx.StatusQuery, now time.Time) (*dx.StatusResponse, error)
 	SnapshotResponse(ctx context.Context, q *dx.SnapshotQuery, now time.Time) (*dx.SnapshotResponse, error)
+}
+
+func (n *Node) loadDelegationStatus() (*delegationstatus.Store, error) {
+	if !n.cfg.DelegationStatusEnabled {
+		return nil, nil
+	}
+	p := n.delegationPolicy
+	if n.protection == nil || p == nil {
+		return nil, errors.New("protection and delegation policy required")
+	}
+	var rule *delegationpolicy.Rule
+	for i := range p.Rules {
+		if p.Rules[i].RuleID == n.cfg.DelegationStatusRuleID {
+			if rule != nil {
+				return nil, errors.New("duplicate status rule")
+			}
+			rule = &p.Rules[i]
+		}
+	}
+	if rule == nil {
+		return nil, errors.New("missing status rule")
+	}
+	if rule.StatusNode != n.cfg.NodeID || rule.StatusKey != identity.SignKeyString(n.keys.Sign.Public().(ed25519.PublicKey)) {
+		return nil, errors.New("status rule does not authorize local node and key")
+	}
+	if p.Seq < 1 || p.Seq > 1<<53-1 || !n.policyRosterCurrent() {
+		return nil, errors.New("invalid or stale delegation heads")
+	}
+	digest, err := p.Digest()
+	if err != nil {
+		return nil, err
+	}
+	cfg := delegationstatus.Config{Domain: p.Domain, Issuer: rule.Issuer, RuleID: rule.RuleID, StatusNode: n.cfg.NodeID, StatusKID: n.keys.KeyID()}
+	store, err := delegationstatus.OpenStore(filepath.Join(n.dataDir, "state", "delegation-status"), filepath.Join(n.dataDir, "protected", "delegation-status.head"), n.keys.Sign, cfg)
+	if err != nil {
+		return nil, err
+	}
+	heads := delegationstatus.Heads{RosterSeq: p.RosterSeq, RosterDigest: p.RosterDigest, PolicySeq: p.Seq, PolicyDigest: digest}
+	if err = store.SetHeads(heads); err == nil {
+		err = store.SetRuleEnabled(rule.Enabled)
+	}
+	if err != nil {
+		store.Close()
+		return nil, err
+	}
+	return store, nil
 }
 
 func fetchAuthorityResponse[
@@ -73,17 +124,23 @@ func (n *Node) handleDelegationStatus(w http.ResponseWriter, r *http.Request, pe
 	}
 	// Keep the authenticated query intact across the authority call.
 	query := *q
-	resp, err := n.delegationStatus.StatusResponse(r.Context(), &query, time.Now().UTC())
-	if err != nil || resp == nil {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	n.authorityMu.Lock()
+	answer, err := n.delegationStatus.StatusResponse(ctx, &query, time.Now().UTC())
+	if err != nil || answer == nil || ctx.Err() != nil {
+		n.authorityMu.Unlock()
 		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	resp := *answer
+	n.authorityMu.Unlock()
 	invalid := func() { http.Error(w, "authority_invalid", http.StatusServiceUnavailable) }
 	if resp.StatusNode != n.cfg.NodeID || resp.ReceiverNode != peerID || resp.Domain != q.Domain || resp.StatusKID != n.keys.KeyID() {
 		invalid()
 		return
 	}
-	raw, err := dx.SignStatusResponse(resp, n.keys.Sign)
+	raw, err := dx.SignStatusResponse(&resp, n.keys.Sign)
 	if err != nil {
 		invalid()
 		return
@@ -115,17 +172,27 @@ func (n *Node) handleDelegationSnapshot(w http.ResponseWriter, r *http.Request, 
 	}
 	// Keep the authenticated query intact across the authority call.
 	query := *q
-	resp, err := n.delegationStatus.SnapshotResponse(r.Context(), &query, time.Now().UTC())
-	if err != nil || resp == nil {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	n.authorityMu.Lock()
+	answer, err := n.delegationStatus.SnapshotResponse(ctx, &query, time.Now().UTC())
+	if err != nil || answer == nil || ctx.Err() != nil {
+		n.authorityMu.Unlock()
 		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	resp := *answer
+	resp.ActiveCredentials = slices.Clone(answer.ActiveCredentials)
+	resp.RevokedIDs = slices.Clone(answer.RevokedIDs)
+	resp.RevokedKIDs = slices.Clone(answer.RevokedKIDs)
+	resp.DisabledAgents = slices.Clone(answer.DisabledAgents)
+	n.authorityMu.Unlock()
 	invalid := func() { http.Error(w, "authority_invalid", http.StatusServiceUnavailable) }
 	if resp.StatusNode != n.cfg.NodeID || resp.ReceiverNode != peerID || resp.Domain != q.Domain || resp.StatusKID != n.keys.KeyID() {
 		invalid()
 		return
 	}
-	raw, err := dx.SignSnapshotResponse(resp, n.keys.Sign)
+	raw, err := dx.SignSnapshotResponse(&resp, n.keys.Sign)
 	if err != nil {
 		invalid()
 		return

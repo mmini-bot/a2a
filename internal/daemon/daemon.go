@@ -98,6 +98,7 @@ type Node struct {
 	protection       *delegationprotection.Selector
 	delegationPolicy *delegationpolicy.Policy
 	delegationStatus DelegationStatusAuthority
+	authorityMu      sync.Mutex // Protect borrowed answers until copied.
 	rs               *roster.Store
 	st               *store.Store
 	log              *slog.Logger
@@ -409,6 +410,14 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 		blobs: newBlobState(), xlog: newExchangeLog(), probes: &probeWatch{first: map[string]bool{}},
 		l3:     nodeL3Policy(logger),
 		attach: nodeAttachPolicy(logger),
+	}
+	status, err := n.loadDelegationStatus()
+	if err != nil {
+		return cfgErr(fmt.Errorf("delegation status: %w", err))
+	}
+	if status != nil {
+		defer status.Close()
+		n.delegationStatus = status
 	}
 	n.conns.log = logger
 	cs, err := credential.Open(filepath.Join(dataDir, "state", "credentials"))

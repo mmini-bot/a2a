@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -289,6 +290,100 @@ func TestDelegationStatusClientRejectsSignedTransport(t *testing.T) {
 			}
 			if _, _, err := a.fetchDelegationSnapshot(t.Context(), "b", s); err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// This authority reuses both its response structs and snapshot backing array.
+type recyclingAuthority struct {
+	fakeStatusAuthority
+	sharedStatus   dx.StatusResponse
+	sharedSnapshot dx.SnapshotResponse
+	entries        [1]dx.ActiveCredential
+}
+
+func (a *recyclingAuthority) StatusResponse(ctx context.Context, q *dx.StatusQuery, now time.Time) (*dx.StatusResponse, error) {
+	r, err := a.fakeStatusAuthority.StatusResponse(ctx, q, now)
+	a.sharedStatus = *r
+	return &a.sharedStatus, err
+}
+
+func (a *recyclingAuthority) SnapshotResponse(ctx context.Context, q *dx.SnapshotQuery, now time.Time) (*dx.SnapshotResponse, error) {
+	r, err := a.fakeStatusAuthority.SnapshotResponse(ctx, q, now)
+	a.sharedSnapshot = *r
+	a.entries[0] = r.ActiveCredentials[0]
+	a.entries[0].ActionDigest = "sha256:" + q.Challenge
+	a.sharedSnapshot.ActiveCredentials = a.entries[:]
+	a.sharedSnapshot.DisabledAgents = nil
+	return &a.sharedSnapshot, err
+}
+
+func TestDelegationStatusConcurrentCopies(t *testing.T) {
+	a, b := capabilityPair(t, nil)
+	installProtection(t, b, dp.RequiredFresh)
+	f := &recyclingAuthority{fakeStatusAuthority: fakeStatusAuthority{kid: b.keys.KeyID(), decision: dx.DecisionActive, enabled: true}}
+	b.delegationStatus = f
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			q, s := authorityQueries()
+			s.Challenge = strings.Repeat(string(rune('1'+i)), 64)
+			if _, _, err := a.fetchDelegationStatus(t.Context(), "b", q); err != nil {
+				t.Error(err)
+			}
+			_, got, err := a.fetchDelegationSnapshot(t.Context(), "b", s)
+			if err != nil || len(got.ActiveCredentials) != 1 || got.ActiveCredentials[0].ActionDigest != "sha256:"+s.Challenge {
+				t.Errorf("incorrect snapshot for request %d: %v", i, err)
+			}
+		})
+	}
+	wg.Wait()
+	if f.sharedStatus.Sig != "" || f.sharedSnapshot.Sig != "" || f.sharedSnapshot.DisabledAgents != nil {
+		t.Fatal("signing mutated authority state")
+	}
+}
+
+type waitingAuthority struct{ t *testing.T }
+
+func (a waitingAuthority) wait(ctx context.Context) error {
+	deadline, ok := ctx.Deadline()
+	if !ok || time.Until(deadline) > 3*time.Second {
+		a.t.Error("missing authority timeout")
+		return errors.New("unbounded")
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+func (a waitingAuthority) StatusResponse(ctx context.Context, _ *dx.StatusQuery, _ time.Time) (*dx.StatusResponse, error) {
+	return nil, a.wait(ctx)
+}
+func (a waitingAuthority) SnapshotResponse(ctx context.Context, _ *dx.SnapshotQuery, _ time.Time) (*dx.SnapshotResponse, error) {
+	return nil, a.wait(ctx)
+}
+
+func TestDelegationStatusTimeout(t *testing.T) {
+	for _, path := range []string{delegationStatusPath, delegationSnapshotPath} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			_, b := capabilityPair(t, nil)
+			installProtection(t, b, dp.RequiredFresh)
+			b.delegationStatus = waitingAuthority{t}
+			q, s := authorityQueries()
+			var query any = q
+			handler := b.handleDelegationStatus
+			if path == delegationSnapshotPath {
+				query = s
+				handler = b.handleDelegationSnapshot
+			}
+			body, err := json.Marshal(query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := httptest.NewRecorder()
+			handler(w, httptest.NewRequest("POST", path, nil), "a", body, &auth.Fields{})
+			if w.Code != 503 || w.Body.String() != "delegation_unavailable\n" {
+				t.Fatal(w.Code, w.Body.String())
 			}
 		})
 	}
