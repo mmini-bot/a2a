@@ -40,6 +40,9 @@ func (n *Node) loadDelegationIssuance() (*delegationissuance.Store, *delegationp
 		return nil, nil, errors.New("missing issuance rule")
 	}
 	rule := *found
+	if !rule.Enabled {
+		return nil, nil, errors.New("issuance rule is disabled")
+	}
 	pub := n.keys.Sign.Public().(ed25519.PublicKey)
 	if rule.Issuer != n.cfg.NodeID || rule.IssuerKey != identity.SignKeyString(pub) {
 		return nil, nil, errors.New("issuance rule does not authorize local node and key")
@@ -59,7 +62,7 @@ func (n *Node) loadDelegationIssuance() (*delegationissuance.Store, *delegationp
 }
 
 func (n *Node) handleDelegationIssueChallenge(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
-	if n.protection == nil || n.delegationIssuance == nil || n.delegationPolicy == nil || n.issuanceRule == nil {
+	if n.protection == nil || n.delegationIssuance == nil || n.delegationPolicy == nil || n.issuanceRule == nil || !n.issuanceRule.Enabled {
 		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}

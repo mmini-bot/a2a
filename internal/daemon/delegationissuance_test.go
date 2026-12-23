@@ -122,3 +122,26 @@ func TestDelegationIssueChallenge(t *testing.T) {
 		t.Fatalf("disabled status %d", rec.Code)
 	}
 }
+
+func TestDelegationIssueChallengeDisabledRule(t *testing.T) {
+	_, b := capabilityPair(t, nil)
+	installProtection(t, b, dp.RequiredFresh)
+	installCapabilityPolicy(t, b, func(p *delegationpolicy.Policy) {
+		p.Rules[0].Issuer = "b"
+		p.Rules[0].IssuerKey = b.pub.SignKey
+		p.Rules[0].Enabled = false
+	})
+	store, err := delegationissuance.CreateStore(filepath.Join(b.dataDir, "state", "delegation-issuance"),
+		filepath.Join(b.dataDir, "protected", "delegation-issuance.head"), b.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b.cfg.DelegationIssuerEnabled = true
+	b.cfg.DelegationIssuerRuleID = "text"
+	if s, r, err := b.loadDelegationIssuance(); err == nil || s != nil || r != nil {
+		t.Fatalf("disabled rule accepted: %v %v %v", s, r, err)
+	}
+}
