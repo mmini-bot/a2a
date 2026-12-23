@@ -466,3 +466,27 @@ func TestSnapshotSizeBounded(t *testing.T) {
 		t.Fatalf("oversized snapshot: %v %v", got, err)
 	}
 }
+
+func TestCredentialByRequestID(t *testing.T) {
+	a := setup(t)
+	c := sample(1)
+	_, _, err := a.CredentialByRequestID(c.RequestID)
+	check(t, err, ErrUnknown)
+	r := register(t, a, c)
+	b, d, err := a.CredentialByRequestID(c.RequestID)
+	check(t, err, nil)
+	want, err := jcs.Marshal(c)
+	check(t, err, nil)
+	if !slices.Equal(b, want) || d != r.CredentialDigest {
+		t.Fatal("incorrect reconstruction")
+	}
+	damaged := *r
+	damaged.CredentialDigest = hash("0")
+	a.records[c.ID] = damaged
+	_, _, err = a.CredentialByRequestID(c.RequestID)
+	check(t, err, ErrInvalid)
+	c.ID = uuid(2)
+	register(t, a, c)
+	_, _, err = a.CredentialByRequestID(c.RequestID)
+	check(t, err, ErrConflict)
+}

@@ -7,25 +7,31 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/auth"
+	"github.com/mmini-bot/a2a/internal/credential"
 	"github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/delegationissuance"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
+	dp "github.com/mmini-bot/a2a/internal/delegationprotection"
+	"github.com/mmini-bot/a2a/internal/delegationstatus"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/localapi"
 )
 
-const delegationIssueChallengePath = "/v1/delegation/issue/challenge"
+const delegationIssuePath = "/v1/delegation/issue"
+const delegationIssueChallengePath = delegationIssuePath + "/challenge"
 
 func (n *Node) loadDelegationIssuance() (*delegationissuance.Store, *delegationpolicy.Rule, error) {
 	if !n.cfg.DelegationIssuerEnabled {
 		return nil, nil, nil
 	}
 	p := n.delegationPolicy
-	if p == nil {
-		return nil, nil, errors.New("delegation policy required")
+	if p == nil || n.protection == nil {
+		return nil, nil, errors.New("protection and delegation policy required")
 	}
 	var found *delegationpolicy.Rule
 	for i := range p.Rules {
@@ -61,37 +67,33 @@ func (n *Node) loadDelegationIssuance() (*delegationissuance.Store, *delegationp
 	return store, &rule, nil
 }
 
-func (n *Node) handleDelegationIssueChallenge(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
-	if n.protection == nil || n.delegationIssuance == nil || n.delegationPolicy == nil || n.issuanceRule == nil || !n.issuanceRule.Enabled {
+func (n *Node) issuanceReady() bool {
+	r, p := n.issuanceRule, n.delegationPolicy
+	return n.protection != nil && n.delegationIssuance != nil && p != nil && r != nil && r.Enabled && r.MaxLifetimeSeconds > 0 && slices.Contains(p.Rules, *r)
+}
+
+func (n *Node) validateIssueQuery(w http.ResponseWriter, peerID string, q *delegationexchange.IssueQuery, now time.Time) (time.Time, bool) {
+	unavailable := func() (time.Time, bool) {
 		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
-		return
+		return time.Time{}, false
 	}
-	q, err := delegationexchange.ParseIssueQuery(body)
-	if err != nil {
-		http.Error(w, "bad_query", http.StatusBadRequest)
-		return
-	}
+	bad := func() (time.Time, bool) { http.Error(w, "bad_query", http.StatusBadRequest); return time.Time{}, false }
 	p, rule := n.delegationPolicy, *n.issuanceRule
-	bad := func() { http.Error(w, "bad_query", http.StatusBadRequest) }
-	unavailable := func() { http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable) }
-	if !n.policyRosterCurrent() {
-		unavailable()
-		return
+	start, err := ids.Parse(p.IssuedAt)
+	if err != nil || ids.Format(start) != p.IssuedAt || start.After(now.Add(2*time.Second)) || !n.policyRosterCurrent() {
+		return unavailable()
+	}
+	end, err := ids.Parse(p.NotAfter)
+	if err != nil || ids.Format(end) != p.NotAfter || !now.Before(end) {
+		return unavailable()
 	}
 	pd, err := p.Digest()
 	if err != nil {
-		unavailable()
-		return
+		return unavailable()
 	}
-	qd, err := q.Digest()
-	if err != nil {
-		bad()
-		return
-	}
-	callerPub, err := identity.ParseSignKey(rule.CallerKey)
-	if err != nil || q.CallerKID != identity.Fingerprint(callerPub) {
-		bad()
-		return
+	caller, err := identity.ParseSignKey(rule.CallerKey)
+	if err != nil || q.CallerKID != identity.Fingerprint(caller) {
+		return bad()
 	}
 	a := q.Action
 	if q.Issuer != n.cfg.NodeID || q.Domain != p.Domain || q.RuleID != rule.RuleID ||
@@ -101,18 +103,41 @@ func (n *Node) handleDelegationIssueChallenge(w http.ResponseWriter, r *http.Req
 		a.RepresentedAgent != rule.RepresentedAgent || a.AudienceNode != rule.AudienceNode ||
 		a.DestinationNode != rule.AudienceNode || a.DestinationAgent != rule.DestinationAgent ||
 		a.Operation != rule.Operation || a.MessageKind != rule.MessageKind || a.RequestID != a.IdempotencyKey {
+		return bad()
+	}
+
+	created, err := ids.Parse(q.CreatedAt)
+	if err != nil || ids.Format(created) != q.CreatedAt || now.Sub(created).Abs() > 5*time.Second {
+		return bad()
+	}
+	state, err := n.protection.Resolve(a.Operation, a.MessageKind, a.RepresentedAgent, a.DestinationAgent)
+	if err != nil || !dp.IsEnforced(state) {
+		return unavailable()
+	}
+	return end, true
+}
+
+func (n *Node) handleDelegationIssueChallenge(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
+	if !n.issuanceReady() {
+		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	bad := func() { http.Error(w, "bad_query", http.StatusBadRequest) }
+	unavailable := func() { http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable) }
+	q, err := delegationexchange.ParseIssueQuery(body)
+	if err != nil {
 		bad()
 		return
 	}
 	now := time.Now().UTC()
-	created, err := ids.Parse(q.CreatedAt)
-	if err != nil || ids.Format(created) != q.CreatedAt || now.Sub(created).Abs() > 5*time.Second {
-		bad()
+	policyEnd, ok := n.validateIssueQuery(w, peerID, q, now)
+	if !ok {
 		return
 	}
-	policyEnd, err := ids.Parse(p.NotAfter)
-	if err != nil || ids.Format(policyEnd) != p.NotAfter || !now.Before(policyEnd) {
-		unavailable()
+	a := q.Action
+	qd, err := q.Digest()
+	if err != nil {
+		bad()
 		return
 	}
 	issued, err := ids.Parse(ids.Format(now))
@@ -157,4 +182,122 @@ func (n *Node) handleDelegationIssueChallenge(w http.ResponseWriter, r *http.Req
 		return
 	}
 	n.writeSigned(w, r, peerID, f.Nonce, signed)
+}
+
+func (n *Node) handleDelegationIssue(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
+	status, _ := n.delegationStatus.(*delegationstatus.Store)
+	if status == nil || !n.issuanceReady() {
+		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	caller, err := identity.ParseSignKey(n.issuanceRule.CallerKey)
+	if err != nil {
+		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	req, err := delegationexchange.VerifyIssueRequest(body, caller, n.keys.Sign.Public().(ed25519.PublicKey))
+	if err != nil {
+		http.Error(w, "bad_query", http.StatusBadRequest)
+		return
+	}
+	// Verification already checked both nested documents and their mutual bindings.
+	q, _ := delegationexchange.ParseIssueQuery(req.Query)
+	ch, _ := delegationexchange.ParseIssueChallenge(req.Challenge)
+	raw := n.commitIssue(w, status, peerID, req, q, ch)
+	if raw != nil {
+		n.writeSigned(w, r, peerID, f.Nonce, raw)
+	}
+}
+
+func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store, peerID string, req *delegationexchange.IssueRequest, q *delegationexchange.IssueQuery, ch *delegationexchange.IssueChallenge) []byte {
+	n.statusAPIMu.Lock()
+	defer n.statusAPIMu.Unlock()
+	unavailable := func() []byte { http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable); return nil }
+	now := time.Now().UTC()
+	end, ok := n.validateIssueQuery(w, peerID, q, now)
+	if !ok {
+		return nil
+	}
+	start, _ := ids.Parse(ch.IssuedAt)
+	deadline, _ := ids.Parse(ch.NotAfter)
+	if now.Before(start) || !now.Before(deadline) {
+		http.Error(w, "bad_query", http.StatusBadRequest)
+		return nil
+	}
+
+	existing, err := n.delegationIssuance.LookupIssuance(ch.RequestID)
+	if err != nil {
+		return unavailable()
+	}
+	var signed []byte
+	if existing == nil {
+		if _, _, err := status.CredentialByRequestID(ch.RequestID); !errors.Is(err, delegationstatus.ErrUnknown) {
+			return unavailable()
+		}
+		c := n.issueCredential(q, ch, now, end)
+		signed, err = credential.SignV2(c, n.keys.Sign)
+		if err != nil || status.CheckIssuance(c, now) != nil {
+			return unavailable()
+		}
+	}
+	// Commit issuance first so status never advertises an uncommitted credential.
+	// A crash before registration leaves a permanent gap. Never mint on retry.
+	rec, created, err := delegationissuance.Issue(n.delegationIssuance, req, now)
+	switch {
+	case errors.Is(err, delegationissuance.ErrConflict):
+		http.Error(w, localapi.CodeConflict, http.StatusConflict)
+		return nil
+	case errors.Is(err, delegationissuance.ErrUnknown), errors.Is(err, delegationissuance.ErrMismatch),
+		errors.Is(err, delegationissuance.ErrConsumed), errors.Is(err, delegationissuance.ErrExpired),
+		errors.Is(err, delegationissuance.ErrNotYetValid):
+		http.Error(w, "bad_query", http.StatusBadRequest)
+		return nil
+	case err != nil:
+		return unavailable()
+	}
+	if created {
+		registered, err := status.RegisterCredential(signed)
+		if err != nil {
+			return unavailable()
+		}
+		n.audit(map[string]any{"side": "issuer", "event": "delegation_credential_issued", "id": registered.ID, "credential_digest": registered.CredentialDigest})
+	} else {
+		signed, _, err = status.CredentialByRequestID(ch.RequestID)
+		if err != nil {
+			return unavailable()
+		}
+		c, err := credential.VerifyV2(signed, n.keys.Sign.Public().(ed25519.PublicKey))
+		if err != nil || status.CheckIssuance(c, now) != nil {
+			return unavailable()
+		}
+	}
+	resp := &delegationexchange.IssueResponse{
+		V: delegationexchange.Version, Type: delegationexchange.IssueResponseType, Domain: q.Domain, Issuer: q.Issuer, IssuerKID: n.keys.KeyID(),
+		RequestDigest: rec.RequestDigest, Challenge: ch.Challenge, Credential: signed, IssuedAt: ids.Format(now),
+	}
+	if resp.CheckBindings(req) != nil {
+		return unavailable()
+	}
+	raw, err := delegationexchange.SignIssueResponse(resp, n.keys.Sign)
+	if err != nil {
+		return unavailable()
+	}
+	return raw
+}
+
+func (n *Node) issueCredential(q *delegationexchange.IssueQuery, ch *delegationexchange.IssueChallenge, now, end time.Time) *credential.CredentialV2 {
+	issued, _ := ids.Parse(ids.Format(now))
+	limit := issued.Add(time.Duration(n.issuanceRule.MaxLifetimeSeconds) * time.Second)
+	if limit.Before(end) {
+		end = limit
+	}
+	a := q.Action
+	return &credential.CredentialV2{
+		V: 2, Type: "delegation.credential", ID: ids.UUIDv7(), Issuer: q.Issuer, IssuerKID: n.keys.KeyID(), Domain: q.Domain, RuleID: q.RuleID,
+		RosterSeq: uint64(q.RosterSeq), RosterDigest: q.RosterDigest, PolicySeq: uint64(q.PolicySeq), PolicyDigest: q.PolicyDigest,
+		SubjectNode: a.SubjectNode, SubjectAgent: a.SubjectAgent, CallerKID: q.CallerKID, RepresentedAgent: a.RepresentedAgent,
+		AudienceNode: a.AudienceNode, DestinationNode: a.DestinationNode, DestinationAgent: a.DestinationAgent,
+		Scope: []string{a.Operation}, Operation: a.Operation, MessageKind: a.MessageKind, RequestID: a.RequestID, ActionDigest: ch.ActionDigest,
+		SingleUse: true, IssuedAt: ids.Format(issued), NotBefore: ids.Format(issued), NotAfter: ids.Format(end),
+	}
 }

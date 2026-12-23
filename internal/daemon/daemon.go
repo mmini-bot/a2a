@@ -100,6 +100,7 @@ type Node struct {
 	protection              *delegationprotection.Selector
 	delegationPolicy        *delegationpolicy.Policy
 	delegationStatus        DelegationStatusAuthority
+	statusSigningKey        ed25519.PrivateKey
 	delegationIssuance      *delegationissuance.Store
 	issuanceRule            *delegationpolicy.Rule
 	statusRulePolicyAllowed bool

@@ -50,7 +50,18 @@ func (n *Node) loadDelegationStatus() (*delegationstatus.Store, error) {
 	if rule == nil {
 		return nil, errors.New("missing status rule")
 	}
-	if rule.StatusNode != n.cfg.NodeID || rule.StatusKey != identity.SignKeyString(n.keys.Sign.Public().(ed25519.PublicKey)) {
+	// Co-located roles require distinct policy keys. The node key still
+	// authenticates transport and the local storage checkpoint.
+	key := n.keys.Sign
+	if rule.StatusNode == n.cfg.NodeID && rule.Issuer == rule.StatusNode {
+		var err error
+		key, err = identity.LoadEd25519(filepath.Join(n.dataDir, "keys", "delegation-status.ed25519"))
+		if err != nil {
+			return nil, fmt.Errorf("load delegation status key: %w", err)
+		}
+	}
+	pub := key.Public().(ed25519.PublicKey)
+	if rule.StatusNode != n.cfg.NodeID || rule.StatusKey != identity.SignKeyString(pub) {
 		return nil, errors.New("status rule does not authorize local node and key")
 	}
 	if p.Seq < 1 || p.Seq > 1<<53-1 || !n.policyRosterCurrent() {
@@ -60,7 +71,7 @@ func (n *Node) loadDelegationStatus() (*delegationstatus.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg := delegationstatus.Config{Domain: p.Domain, Issuer: rule.Issuer, RuleID: rule.RuleID, StatusNode: n.cfg.NodeID, StatusKID: n.keys.KeyID()}
+	cfg := delegationstatus.Config{Domain: p.Domain, Issuer: rule.Issuer, RuleID: rule.RuleID, StatusNode: n.cfg.NodeID, StatusKID: identity.Fingerprint(pub)}
 	store, err := delegationstatus.OpenStore(filepath.Join(n.dataDir, "state", "delegation-status"), filepath.Join(n.dataDir, "protected", "delegation-status.head"), n.keys.Sign, cfg)
 	if err != nil {
 		return nil, err
@@ -74,6 +85,7 @@ func (n *Node) loadDelegationStatus() (*delegationstatus.Store, error) {
 		store.Close()
 		return nil, err
 	}
+	n.statusSigningKey = key
 	n.statusRulePolicyAllowed = rule.Enabled
 	return store, nil
 }
@@ -148,10 +160,29 @@ func (n *Node) authorityCurrent(h delegationstatus.Heads) bool {
 	return err == nil && h == (delegationstatus.Heads{RosterSeq: p.RosterSeq, RosterDigest: p.RosterDigest, PolicySeq: p.Seq, PolicyDigest: digest}) && n.policyRosterCurrent()
 }
 
+func (n *Node) statusSigner() ed25519.PrivateKey {
+	if n.statusSigningKey != nil {
+		return n.statusSigningKey
+	}
+	return n.keys.Sign
+}
+
+func (n *Node) statusVerificationKey(peerID, domain, issuer, ruleID string) (ed25519.PublicKey, error) {
+	if p := n.delegationPolicy; p != nil {
+		for _, rule := range p.Rules {
+			if domain == p.Domain && rule.RuleID == ruleID && rule.Issuer == issuer && rule.StatusNode == peerID {
+				return identity.ParseSignKey(rule.StatusKey)
+			}
+		}
+		return nil, errors.New("status authority not authorized by policy")
+	}
+	return n.signKey(peerID)
+}
+
 func fetchAuthorityResponse[
 	Q interface{ Digest() (string, error) },
 	R interface{ CheckBindings(Q) error },
-](ctx context.Context, n *Node, peerID, path string, q Q,
+](ctx context.Context, n *Node, peerID, path, domain, issuer, ruleID string, q Q,
 	verify func([]byte, ed25519.PublicKey) (R, error),
 ) ([]byte, R, error) {
 	var zero R
@@ -170,7 +201,7 @@ func fetchAuthorityResponse[
 	if err != nil {
 		return nil, zero, fmt.Errorf("fetch %s: %w", path, err)
 	}
-	pub, err := n.signKey(peerID)
+	pub, err := n.statusVerificationKey(peerID, domain, issuer, ruleID)
 	if err != nil {
 		return nil, zero, err
 	}
@@ -202,11 +233,12 @@ func (n *Node) handleDelegationStatus(w http.ResponseWriter, r *http.Request, pe
 		return
 	}
 	invalid := func() { http.Error(w, "authority_invalid", http.StatusServiceUnavailable) }
-	if resp.StatusNode != n.cfg.NodeID || resp.ReceiverNode != peerID || resp.Domain != q.Domain || resp.StatusKID != n.keys.KeyID() {
+	key := n.statusSigner()
+	if resp.StatusNode != n.cfg.NodeID || resp.ReceiverNode != peerID || resp.Domain != q.Domain || resp.StatusKID != identity.Fingerprint(key.Public().(ed25519.PublicKey)) {
 		invalid()
 		return
 	}
-	raw, err := dx.SignStatusResponse(resp, n.keys.Sign)
+	raw, err := dx.SignStatusResponse(resp, key)
 	if err != nil {
 		invalid()
 		return
@@ -228,7 +260,7 @@ func (n *Node) fetchDelegationStatus(ctx context.Context, peerID string, q *dx.S
 	if q == nil || q.StatusNode != peerID || q.ReceiverNode != n.cfg.NodeID {
 		return nil, nil, errors.New("invalid delegation status query endpoints")
 	}
-	return fetchAuthorityResponse(ctx, n, peerID, delegationStatusPath, q, dx.VerifyStatusResponse)
+	return fetchAuthorityResponse(ctx, n, peerID, delegationStatusPath, q.Domain, q.Issuer, q.RuleID, q, dx.VerifyStatusResponse)
 }
 
 func (n *Node) handleDelegationSnapshot(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
@@ -254,11 +286,12 @@ func (n *Node) handleDelegationSnapshot(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	invalid := func() { http.Error(w, "authority_invalid", http.StatusServiceUnavailable) }
-	if resp.StatusNode != n.cfg.NodeID || resp.ReceiverNode != peerID || resp.Domain != q.Domain || resp.StatusKID != n.keys.KeyID() {
+	key := n.statusSigner()
+	if resp.StatusNode != n.cfg.NodeID || resp.ReceiverNode != peerID || resp.Domain != q.Domain || resp.StatusKID != identity.Fingerprint(key.Public().(ed25519.PublicKey)) {
 		invalid()
 		return
 	}
-	raw, err := dx.SignSnapshotResponse(resp, n.keys.Sign)
+	raw, err := dx.SignSnapshotResponse(resp, key)
 	if err != nil {
 		invalid()
 		return
@@ -280,5 +313,5 @@ func (n *Node) fetchDelegationSnapshot(ctx context.Context, peerID string, q *dx
 	if q == nil || q.StatusNode != peerID || q.ReceiverNode != n.cfg.NodeID {
 		return nil, nil, errors.New("invalid delegation snapshot query endpoints")
 	}
-	return fetchAuthorityResponse(ctx, n, peerID, delegationSnapshotPath, q, dx.VerifySnapshotResponse)
+	return fetchAuthorityResponse(ctx, n, peerID, delegationSnapshotPath, q.Domain, q.Issuer, q.RuleID, q, dx.VerifySnapshotResponse)
 }

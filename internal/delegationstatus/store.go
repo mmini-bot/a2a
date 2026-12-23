@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mmini-bot/a2a/internal/credential"
 	dx "github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/fsutil"
 )
@@ -412,4 +413,34 @@ func (s *Store) RecordCount() (int, error) {
 		return 0, err
 	}
 	return s.a.RecordCount(), nil
+}
+
+// CredentialByRequestID checks durable state before reconstructing a retry.
+func (s *Store) CredentialByRequestID(requestID string) ([]byte, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkCurrent(); err != nil {
+		return nil, "", err
+	}
+	return s.a.CredentialByRequestID(requestID)
+}
+
+// CheckIssuance checks coverage, heads and revocations before challenge consumption.
+// The daemon serializes this check and registration with operator mutations.
+func (s *Store) CheckIssuance(c *credential.CredentialV2, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkCurrent(); err != nil {
+		return err
+	}
+	a := s.a
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if c == nil || c.Domain != a.cfg.Domain || c.RuleID != a.cfg.RuleID || c.Issuer != a.cfg.Issuer {
+		return ErrInvalid
+	}
+	if !a.enabled || !a.eligible(Record{CredentialV2: *c}, now) {
+		return ErrRevoked
+	}
+	return nil
 }

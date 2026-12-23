@@ -362,3 +362,30 @@ func (a *Authority) RecordCount() int {
 	defer a.mu.RUnlock()
 	return len(a.records)
 }
+
+// CredentialByRequestID returns the unique canonical signed document and its digest.
+func (a *Authority) CredentialByRequestID(requestID string) ([]byte, string, error) {
+	if ids.ValidateUUIDv7(requestID) != nil {
+		return nil, "", ErrInvalid
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	var found Record
+	for _, r := range a.records {
+		if r.RequestID != requestID {
+			continue
+		}
+		if found.ID != "" {
+			return nil, "", ErrConflict
+		}
+		found = r
+	}
+	if found.ID == "" {
+		return nil, "", ErrUnknown
+	}
+	raw, err := jcs.Marshal(found.CredentialV2)
+	if err != nil || fmt.Sprintf("sha256:%x", sha256.Sum256(raw)) != found.CredentialDigest {
+		return nil, "", ErrInvalid
+	}
+	return raw, found.CredentialDigest, nil
+}
