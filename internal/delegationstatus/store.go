@@ -96,6 +96,9 @@ func openStore(dir, path string, priv ed25519.PrivateKey, cfg Config, create boo
 func (s *Store) start(name string, create bool) error {
 	flags := os.O_RDWR
 	if create {
+		if err := s.checkPaths(name, true); err != nil {
+			return err
+		}
 		if err := ensureDir(filepath.Dir(name)); err != nil {
 			return err
 		}

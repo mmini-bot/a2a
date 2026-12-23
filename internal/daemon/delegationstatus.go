@@ -93,6 +93,45 @@ func (n *Node) acquireAuthority(ctx context.Context) bool {
 
 func (n *Node) releaseAuthority() { <-n.authoritySem }
 
+// Keep the semaphore through copying even if the handler stops waiting.
+// A late result fits in the buffer without a receiver.
+func callAuthority[Q, R any](ctx context.Context, n *Node, query Q,
+	call func(context.Context, *Q, time.Time) (*R, error), cloneSlices func(*R),
+) *R {
+	if !n.acquireAuthority(ctx) {
+		return nil
+	}
+	result := make(chan *R, 1)
+	go func() {
+		defer n.releaseAuthority()
+		// An authority panic in this goroutine cannot reach HTTP recovery.
+		defer func() {
+			if recover() != nil {
+				result <- nil
+			}
+		}()
+		answer, err := call(ctx, &query, time.Now().UTC())
+		if err != nil || answer == nil {
+			result <- nil
+			return
+		}
+		resp := *answer
+		if cloneSlices != nil {
+			cloneSlices(&resp)
+		}
+		result <- &resp
+	}()
+	select {
+	case <-ctx.Done():
+		return nil
+	case resp := <-result:
+		if ctx.Err() != nil {
+			return nil
+		}
+		return resp
+	}
+}
+
 // The store checks the query against its heads under lock. Compare the
 // bound answer with the daemon's current policy and roster before sending.
 func (n *Node) authorityCurrent(h delegationstatus.Heads) bool {
@@ -153,28 +192,19 @@ func (n *Node) handleDelegationStatus(w http.ResponseWriter, r *http.Request, pe
 		http.Error(w, "bad_query", http.StatusBadRequest)
 		return
 	}
-	// Keep the authenticated query intact across the authority call.
-	query := *q
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	if !n.acquireAuthority(ctx) {
+	resp := callAuthority(ctx, n, *q, n.delegationStatus.StatusResponse, nil)
+	if resp == nil {
 		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	answer, err := n.delegationStatus.StatusResponse(ctx, &query, time.Now().UTC())
-	if err != nil || answer == nil || ctx.Err() != nil {
-		n.releaseAuthority()
-		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	resp := *answer
-	n.releaseAuthority()
 	invalid := func() { http.Error(w, "authority_invalid", http.StatusServiceUnavailable) }
 	if resp.StatusNode != n.cfg.NodeID || resp.ReceiverNode != peerID || resp.Domain != q.Domain || resp.StatusKID != n.keys.KeyID() {
 		invalid()
 		return
 	}
-	raw, err := dx.SignStatusResponse(&resp, n.keys.Sign)
+	raw, err := dx.SignStatusResponse(resp, n.keys.Sign)
 	if err != nil {
 		invalid()
 		return
@@ -209,32 +239,24 @@ func (n *Node) handleDelegationSnapshot(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, "bad_query", http.StatusBadRequest)
 		return
 	}
-	// Keep the authenticated query intact across the authority call.
-	query := *q
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	if !n.acquireAuthority(ctx) {
+	resp := callAuthority(ctx, n, *q, n.delegationStatus.SnapshotResponse, func(resp *dx.SnapshotResponse) {
+		resp.ActiveCredentials = slices.Clone(resp.ActiveCredentials)
+		resp.RevokedIDs = slices.Clone(resp.RevokedIDs)
+		resp.RevokedKIDs = slices.Clone(resp.RevokedKIDs)
+		resp.DisabledAgents = slices.Clone(resp.DisabledAgents)
+	})
+	if resp == nil {
 		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	answer, err := n.delegationStatus.SnapshotResponse(ctx, &query, time.Now().UTC())
-	if err != nil || answer == nil || ctx.Err() != nil {
-		n.releaseAuthority()
-		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	resp := *answer
-	resp.ActiveCredentials = slices.Clone(answer.ActiveCredentials)
-	resp.RevokedIDs = slices.Clone(answer.RevokedIDs)
-	resp.RevokedKIDs = slices.Clone(answer.RevokedKIDs)
-	resp.DisabledAgents = slices.Clone(answer.DisabledAgents)
-	n.releaseAuthority()
 	invalid := func() { http.Error(w, "authority_invalid", http.StatusServiceUnavailable) }
 	if resp.StatusNode != n.cfg.NodeID || resp.ReceiverNode != peerID || resp.Domain != q.Domain || resp.StatusKID != n.keys.KeyID() {
 		invalid()
 		return
 	}
-	raw, err := dx.SignSnapshotResponse(&resp, n.keys.Sign)
+	raw, err := dx.SignSnapshotResponse(resp, n.keys.Sign)
 	if err != nil {
 		invalid()
 		return

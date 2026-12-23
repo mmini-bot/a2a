@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/auth"
@@ -446,5 +447,66 @@ func TestDelegationStatusCanceledWaiter(t *testing.T) {
 	check(ctx)
 	if ctx.Err() == nil || time.Since(start) > time.Second {
 		t.Fatal("waiter did not return promptly on timeout")
+	}
+}
+
+type slowAuthority struct {
+	fakeStatusAuthority
+	once sync.Once
+}
+
+func (a *slowAuthority) delay() {
+	a.once.Do(func() { time.Sleep(4 * time.Second) })
+}
+
+func (a *slowAuthority) StatusResponse(ctx context.Context, q *dx.StatusQuery, now time.Time) (*dx.StatusResponse, error) {
+	a.delay()
+	return a.fakeStatusAuthority.StatusResponse(ctx, q, now)
+}
+
+func (a *slowAuthority) SnapshotResponse(ctx context.Context, q *dx.SnapshotQuery, now time.Time) (*dx.SnapshotResponse, error) {
+	a.delay()
+	return a.fakeStatusAuthority.SnapshotResponse(ctx, q, now)
+}
+
+func TestDelegationStatusUncooperativeAuthority(t *testing.T) {
+	for _, path := range []string{delegationStatusPath, delegationSnapshotPath} {
+		t.Run(path, func(t *testing.T) {
+			_, b := capabilityPair(t, nil)
+			installProtection(t, b, dp.RequiredFresh)
+			b.delegationStatus = &slowAuthority{fakeStatusAuthority: fakeStatusAuthority{
+				kid: b.keys.KeyID(), decision: dx.DecisionActive, enabled: true,
+			}}
+			synctest.Test(t, func(t *testing.T) {
+				q, s := authorityQueries()
+				var query any = q
+				handler := b.handleDelegationStatus
+				if path == delegationSnapshotPath {
+					query, handler = s, b.handleDelegationSnapshot
+				}
+				body, err := json.Marshal(query)
+				if err != nil {
+					t.Fatal(err)
+				}
+				request := func() *httptest.ResponseRecorder {
+					w := httptest.NewRecorder()
+					handler(w, httptest.NewRequest("POST", path, nil), "a", body, &auth.Fields{})
+					return w
+				}
+				start := time.Now()
+				w := request()
+				if w.Code != 503 || w.Body.String() != "delegation_unavailable\n" || time.Since(start) != 3*time.Second {
+					t.Fatal(time.Since(start), w.Code, w.Body.String())
+				}
+				if len(b.authoritySem) != 1 {
+					t.Fatal("released semaphore while authority still running")
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if w := request(); w.Code != 200 {
+					t.Fatal(w.Code, w.Body.String())
+				}
+			})
+		})
 	}
 }

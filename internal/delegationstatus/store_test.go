@@ -646,3 +646,13 @@ func TestPersistentSyncFailureBounded(t *testing.T) {
 	}
 	_ = s.Close()
 }
+
+func TestRejectedNestedCreateLeavesNoDirectories(t *testing.T) {
+	d := layout(t)
+	dir := filepath.Join(filepath.Dir(d.dir), "missing")
+	_, err := CreateStore(dir, filepath.Join(dir, "protected", "checkpoint"), d.priv, cfg)
+	check(t, err, ErrInvalid)
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatalf("expected missing journal directory, got %v", err)
+	}
+}
