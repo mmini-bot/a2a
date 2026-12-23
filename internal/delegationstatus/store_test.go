@@ -402,20 +402,67 @@ func TestStoreLiveTamper(t *testing.T) {
 	}
 }
 
-func TestStoreRecoverCreationLinks(t *testing.T) {
+func TestStoreRejectCreationLinks(t *testing.T) {
+	for _, journal := range []bool{true, false} {
+		d := layout(t)
+		check(t, d.create(t).Close(), nil)
+		path := d.path
+		if journal {
+			path = d.journal
+		}
+		alias := filepath.Join(filepath.Dir(path), ".tmp-123456789")
+		check(t, os.Link(path, alias), nil)
+		d.open(t, ErrInvalid)
+		if !bytes.Equal(read(t, alias), read(t, path)) {
+			t.Fatal("alias changed")
+		}
+	}
+}
+
+func TestStoreInterruptedCreation(t *testing.T) {
 	d := layout(t)
-	check(t, d.create(t).Close(), nil)
-	for _, path := range []string{d.journal, d.path} {
-		check(t, os.Link(path, filepath.Join(filepath.Dir(path), ".tmp-123456789")), nil)
+	restore := fsutil.InjectFileSyncFailure(d.dir, errors.New("injected"))
+	_, err := CreateStore(d.dir, d.path, d.priv, cfg)
+	restore()
+	check(t, err, ErrStorage)
+	old := read(t, d.journal)
+	d.open(t, ErrMissing)
+	_, err = CreateStore(d.dir, d.path, d.priv, cfg)
+	check(t, err, os.ErrExist)
+	if !bytes.Equal(old, read(t, d.journal)) {
+		t.Fatal("failed creation was reset")
 	}
-	s := d.open(t, nil)
-	for _, path := range []string{d.journal, d.path} {
-		_, err := os.Lstat(filepath.Join(filepath.Dir(path), ".tmp-123456789"))
-		check(t, err, os.ErrNotExist)
+}
+
+func TestStoreReplaceDuringPublication(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows denies replacement of the open journal")
 	}
+	d := layout(t)
+	s := d.create(t)
 	check(t, s.RevokeID(uuid(1)), nil)
-	check(t, s.Close(), nil)
-	d.open(t, nil)
+	old := read(t, d.path)
+	replacement := filepath.Join(d.dir, "replacement")
+	write(t, replacement, read(t, d.journal))
+	s.publish = func(path string, data []byte, mode os.FileMode) (fsutil.Durability, error) {
+		check(t, os.Rename(replacement, d.journal), nil)
+		durability, err := fsutil.WriteFileAtomic(path, data, mode)
+		check(t, err, nil)
+		if bytes.Equal(old, read(t, path)) {
+			t.Fatal("checkpoint never advanced")
+		}
+		return durability, nil
+	}
+	check(t, s.RevokeID(uuid(2)), ErrStorage)
+	check(t, s.Close(), ErrClosed)
+	if !bytes.Equal(old, read(t, d.path)) {
+		t.Fatal("checkpoint was not restored")
+	}
+	seq, err := d.open(t, nil).RevocationSequence()
+	check(t, err, nil)
+	if seq != 1 {
+		t.Fatalf("recovered sequence %d, want 1", seq)
+	}
 }
 
 func TestStoreReplaceDuringCommit(t *testing.T) {

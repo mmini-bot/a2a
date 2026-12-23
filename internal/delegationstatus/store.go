@@ -15,6 +15,7 @@ import (
 	"time"
 
 	dx "github.com/mmini-bot/a2a/internal/delegationexchange"
+	"github.com/mmini-bot/a2a/internal/fsutil"
 )
 
 var (
@@ -29,6 +30,7 @@ var (
 // The outer lock keeps readers out until the checkpoint is durable.
 type Store struct {
 	mu                     sync.Mutex
+	publish                func(string, []byte, os.FileMode) (fsutil.Durability, error)
 	a                      *Authority
 	priv                   ed25519.PrivateKey
 	file                   *os.File
@@ -66,7 +68,7 @@ func openStore(dir, path string, priv ed25519.PrivateKey, cfg Config, create boo
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{prefix: sha256.New(), a: a, priv: bytes.Clone(priv), path: path}
+	s := &Store{publish: fsutil.WriteFileAtomic, prefix: sha256.New(), a: a, priv: bytes.Clone(priv), path: path}
 	if err = s.start(filepath.Join(dir, "journal.jsonl"), create); err != nil {
 		if s.file != nil {
 			s.file.Close()
@@ -87,17 +89,20 @@ func (s *Store) start(name string, create bool) error {
 	if err := s.checkPaths(name, create); err != nil {
 		return err
 	}
+	flags := os.O_RDWR
 	if create {
-		line, err := s.header()
-		if err != nil {
+		if err := ensureDir(filepath.Dir(name)); err != nil {
 			return err
 		}
-		if _, err = createPrivate(name, line, 0600); err != nil {
+		if err := ensureDir(filepath.Dir(s.path)); err != nil {
 			return err
 		}
-		s.advance(line)
+		if err := s.checkPaths(name, true); err != nil {
+			return err
+		}
+		flags |= os.O_CREATE | os.O_EXCL
 	}
-	f, err := os.OpenFile(name, os.O_RDWR, 0)
+	f, err := os.OpenFile(name, flags, 0600)
 	if err != nil {
 		return err
 	}
@@ -109,6 +114,22 @@ func (s *Store) start(name string, create bool) error {
 		return err
 	}
 	if create {
+		// Keep the exclusive descriptor locked through publication. A failed
+		// creation leaves its journal in place so retries cannot reset it.
+		line, err := s.header()
+		if err != nil {
+			return err
+		}
+		if _, err = f.Write(line); err != nil {
+			return err
+		}
+		if err = fsutil.SyncFile(f); err != nil {
+			return err
+		}
+		if _, err = fsutil.SyncDir(filepath.Dir(name)); err != nil {
+			return err
+		}
+		s.advance(line)
 		if err = s.writeCheckpoint(true); err != nil {
 			return err
 		}
@@ -119,6 +140,17 @@ func (s *Store) start(name string, create bool) error {
 		return err
 	}
 	return s.replay(cp)
+}
+
+func ensureDir(dir string) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		return err
+	}
+	_, err := fsutil.SyncDir(filepath.Dir(dir))
+	return err
 }
 
 func (s *Store) Close() error {

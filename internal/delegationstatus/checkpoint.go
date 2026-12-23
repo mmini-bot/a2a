@@ -1,11 +1,12 @@
 package delegationstatus
 
 import (
+	"bytes"
 	"crypto/ed25519"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 
@@ -62,76 +63,36 @@ func (s *Store) writeCheckpoint(create bool) error {
 	if err = s.verifyJournal(); err != nil {
 		return err
 	}
-	write := fsutil.WriteFileAtomic
-	if create {
-		write = createPrivate
-	}
-	if _, err = write(s.path, raw, 0600); err != nil {
-		return err
-	}
-	s.accepted = raw
-	s.checkpointInfo, err = privateFile(s.path)
-	if err != nil {
-		return err
-	}
-	return s.validateStorage()
-}
-
-// CreateFileExclusive removes its temporary link after its own directory sync.
-func createPrivate(path string, data []byte, mode os.FileMode) (fsutil.Durability, error) {
-	if d, err := fsutil.CreateFileExclusive(path, data, mode); err != nil {
-		return d, err
-	}
-	return fsutil.SyncDir(filepath.Dir(path))
-}
-
-var temporaryName = regexp.MustCompile(`^\.tmp-[0-9]{1,10}$`)
-
-// Only recover a second link matching os.CreateTemp(dir, ".tmp-*") on open.
-// Recheck the target after cleanup and reject all other aliases.
-func recoverPrivate(path string) (os.FileInfo, error) {
-	fi, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0600) {
-		return nil, ErrInvalid
-	}
-	switch linkCount(path, fi) {
-	case 1:
-		return fi, nil
-	case 2:
-		dir := filepath.Dir(path)
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return nil, err
-		}
-		for _, entry := range entries {
-			if !temporaryName.MatchString(entry.Name()) || strings.EqualFold(entry.Name(), filepath.Base(path)) {
-				continue
-			}
-			tmp := filepath.Join(dir, entry.Name())
-			other, err := os.Lstat(tmp)
-			if err != nil || !os.SameFile(fi, other) {
-				continue
-			}
-			if err = os.Remove(tmp); err != nil {
-				return nil, err
-			}
-			if _, err = fsutil.SyncDir(dir); err != nil {
-				return nil, err
-			}
-			current, err := privateFile(path)
-			if err != nil {
-				return nil, err
-			}
-			if !os.SameFile(fi, current) {
-				return nil, ErrInvalid
-			}
-			return current, nil
+	previous := s.accepted
+	_, err = s.publish(s.path, raw, 0600)
+	if err == nil {
+		s.accepted = raw
+		s.checkpointInfo, err = privateFile(s.path)
+		if err == nil {
+			err = s.validateStorage()
 		}
 	}
-	return nil, ErrInvalid
+	if err != nil && !create {
+		// A directory sync can fail after rename. Restore only our own
+		// publication in the original checkpoint directory.
+		parent, parentErr := checkDir(filepath.Dir(s.path), filepath.Dir(s.file.Name()), false)
+		if parentErr != nil || !os.SameFile(parent, s.parent) {
+			return errors.Join(err, ErrInvalid)
+		}
+		s.checkpointInfo, parentErr = privateFile(s.path)
+		if parentErr != nil {
+			return errors.Join(err, parentErr)
+		}
+		current, readErr := s.checkpointBytes()
+		if readErr != nil {
+			return errors.Join(err, readErr)
+		}
+		if bytes.Equal(current, raw) {
+			_, restoreErr := fsutil.WriteFileAtomic(s.path, previous, 0600)
+			return errors.Join(err, restoreErr)
+		}
+	}
+	return err
 }
 
 func privateFile(path string) (os.FileInfo, error) {
@@ -200,15 +161,11 @@ func (s *Store) checkPaths(name string, create bool) error {
 		}
 		return nil
 	}
-	inspect := privateFile
-	if s.file == nil {
-		inspect = recoverPrivate
-	}
-	journal, err := inspect(name)
+	journal, err := privateFile(name)
 	if err != nil {
 		return err
 	}
-	cp, err := inspect(s.path)
+	cp, err := privateFile(s.path)
 	if err != nil {
 		return err
 	}
@@ -228,7 +185,7 @@ func (s *Store) checkJournal() error {
 	if err != nil {
 		return err
 	}
-	if !os.SameFile(fi, opened) || (s.size != 0 && fi.Size() != s.size) {
+	if !os.SameFile(fi, opened) || fi.Size() != opened.Size() || (s.size != 0 && fi.Size() != s.size) {
 		return ErrCorrupt
 	}
 	return nil
