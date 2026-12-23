@@ -99,6 +99,7 @@ type Node struct {
 	protection       *delegationprotection.Selector
 	delegationPolicy *delegationpolicy.Policy
 	delegationStatus DelegationStatusAuthority
+	statusAPIMu      sync.Mutex // Keep local mutations and multi-read summaries consistent.
 	authorityOnce    sync.Once
 	authoritySem     chan struct{} // Protect borrowed answers until copied.
 	rs               *roster.Store

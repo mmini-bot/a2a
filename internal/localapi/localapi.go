@@ -648,3 +648,36 @@ func (c *Client) DoResponse(method, path string, in, out any) (http.Header, erro
 	}
 	return resp.Header, nil
 }
+
+type DelegationStatusCredentialRequest struct {
+	Credential json.RawMessage `json:"credential"`
+}
+type DelegationStatusCredentialResponse struct {
+	ID                 string `json:"id"`
+	CredentialDigest   string `json:"credential_digest,omitempty"`
+	RevocationSequence int64  `json:"revocation_sequence"`
+}
+type DelegationStatusRevokeRequest struct {
+	Kind  string `json:"kind"`
+	Value string `json:"value"`
+}
+type DelegationStatusRevokeResponse struct {
+	RevocationSequence int64 `json:"revocation_sequence"`
+}
+type DelegationStatusRuleRequest struct {
+	Enabled bool `json:"enabled"`
+}
+type DelegationStatusRuleResponse struct {
+	Enabled            bool  `json:"enabled"`
+	RevocationSequence int64 `json:"revocation_sequence"`
+}
+type DelegationStatusSummary struct {
+	Enabled            bool   `json:"enabled"`
+	RuleEnabled        bool   `json:"rule_enabled"`
+	RevocationSequence int64  `json:"revocation_sequence"`
+	RecordCount        int    `json:"record_count"`
+	RosterSeq          int64  `json:"roster_seq"`
+	RosterDigest       string `json:"roster_digest"`
+	PolicySeq          int64  `json:"policy_seq"`
+	PolicyDigest       string `json:"policy_digest"`
+}

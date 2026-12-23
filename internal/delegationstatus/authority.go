@@ -350,3 +350,15 @@ func (a *Authority) SnapshotResponse(ctx context.Context, q *dx.SnapshotQuery, n
 	}
 	return s, nil
 }
+
+func (a *Authority) RuleEnabled() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.enabled
+}
+
+func (a *Authority) RecordCount() int {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return len(a.records)
+}
