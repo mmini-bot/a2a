@@ -32,6 +32,7 @@ func (n *Node) peerMux() *http.ServeMux {
 	mux.HandleFunc("POST /v1/probe", n.admit(n.handleProbe))
 	mux.HandleFunc("POST "+capabilityPath, n.admit(n.handleDelegationCapabilities))
 	mux.HandleFunc("POST "+delegationStatusPath, n.admit(n.handleDelegationStatus))
+	mux.HandleFunc("POST "+delegationIssueChallengePath, n.admit(n.handleDelegationIssueChallenge))
 	mux.HandleFunc("POST "+delegationSnapshotPath, n.admit(n.handleDelegationSnapshot))
 	mux.HandleFunc("GET /v1/roster/{seq}", n.admit(n.handleRoster))
 	mux.HandleFunc("POST /v1/blob/session", n.admit(n.handleBlobSession))

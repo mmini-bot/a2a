@@ -27,6 +27,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/config"
 	"github.com/mmini-bot/a2a/internal/credential"
 	"github.com/mmini-bot/a2a/internal/delegation"
+	"github.com/mmini-bot/a2a/internal/delegationissuance"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	"github.com/mmini-bot/a2a/internal/delegationprotection"
 	"github.com/mmini-bot/a2a/internal/delegationstatus"
@@ -99,6 +100,8 @@ type Node struct {
 	protection              *delegationprotection.Selector
 	delegationPolicy        *delegationpolicy.Policy
 	delegationStatus        DelegationStatusAuthority
+	delegationIssuance      *delegationissuance.Store
+	issuanceRule            *delegationpolicy.Rule
 	statusRulePolicyAllowed bool
 	statusAPIMu             sync.Mutex // Keep local mutations and multi-read summaries consistent.
 	authorityOnce           sync.Once
@@ -465,6 +468,15 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	if status != nil {
 		defer status.Close()
 		n.delegationStatus = status
+	}
+	issuanceStore, rule, err := n.loadDelegationIssuance()
+	if err != nil {
+		return cfgErr(fmt.Errorf("delegation issuance: %w", err))
+	}
+	if issuanceStore != nil {
+		defer issuanceStore.Close()
+		n.delegationIssuance = issuanceStore
+		n.issuanceRule = rule
 	}
 	ledger, err := delegation.Open(dataDir, n.rosterSignKey, func(ev map[string]any) error {
 		n.audit(ev)

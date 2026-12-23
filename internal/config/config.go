@@ -81,6 +81,8 @@ type Config struct {
 	DelegationPolicyKey     string `json:"delegation_policy_key,omitempty"`
 	DelegationStatusEnabled bool   `json:"delegation_status_enabled,omitempty"`
 	DelegationStatusRuleID  string `json:"delegation_status_rule_id,omitempty"`
+	DelegationIssuerEnabled bool   `json:"delegation_issuer_enabled,omitempty"`
+	DelegationIssuerRuleID  string `json:"delegation_issuer_rule_id,omitempty"`
 	ProtectionEnabled       bool   `json:"protection_enabled,omitempty"`
 	// Listen is the peer listener bind address; empty means no listener.
 	Listen string `json:"listen"`
@@ -234,10 +236,16 @@ func Load(dataDir string) (*Config, error) {
 		}
 		return nil, err
 	}
-	if c.DelegationStatusEnabled {
-		id := c.DelegationStatusRuleID
-		if len(id) == 0 || len(id) > 128 || strings.IndexFunc(id, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
-			return nil, errors.New("invalid delegation_status_rule_id")
+	for _, rule := range []struct {
+		enabled bool
+		id      string
+		name    string
+	}{{c.DelegationStatusEnabled, c.DelegationStatusRuleID, "delegation_status_rule_id"}, {c.DelegationIssuerEnabled, c.DelegationIssuerRuleID, "delegation_issuer_rule_id"}} {
+		if rule.enabled {
+			id := rule.id
+			if len(id) == 0 || len(id) > 128 || strings.IndexFunc(id, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
+				return nil, errors.New("invalid " + rule.name)
+			}
 		}
 	}
 	if c.DelegationPolicyEnabled {
