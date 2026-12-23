@@ -1,0 +1,263 @@
+package delegationstatus
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	stdhash "hash"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	dx "github.com/mmini-bot/a2a/internal/delegationexchange"
+	"github.com/mmini-bot/a2a/internal/fsutil"
+)
+
+var (
+	ErrMissing  = errors.New("missing status storage")
+	ErrCorrupt  = errors.New("corrupt status storage")
+	ErrRollback = errors.New("status journal disagrees with checkpoint")
+	ErrClosed   = errors.New("status store closed")
+	ErrStorage  = errors.New("status storage failure")
+)
+
+// Store holds an exclusive journal lock until Close or an I/O failure.
+// The outer lock keeps readers out until the checkpoint is durable.
+type Store struct {
+	mu                     sync.Mutex
+	a                      *Authority
+	priv                   ed25519.PrivateKey
+	file                   *os.File
+	path                   string
+	parent, checkpointInfo os.FileInfo
+	head                   checkpoint
+	size                   int64
+	prefix                 stdhash.Hash
+	accepted               []byte // Exact signed checkpoint, verified on open or signed locally.
+}
+
+// CreateStore requires separate, non-nested journal and checkpoint directories.
+// Keep the checkpoint independently protected. Replacing both files with a
+// matching older pair cannot be detected from these files alone.
+func CreateStore(dir, checkpointPath string, priv ed25519.PrivateKey, cfg Config) (*Store, error) {
+	return openStore(dir, checkpointPath, priv, cfg, true)
+}
+
+// OpenStore never creates missing storage.
+func OpenStore(dir, checkpointPath string, priv ed25519.PrivateKey, cfg Config) (*Store, error) {
+	return openStore(dir, checkpointPath, priv, cfg, false)
+}
+
+func openStore(dir, path string, priv ed25519.PrivateKey, cfg Config, create bool) (*Store, error) {
+	a, err := New(cfg)
+	if err != nil || dir == "" || path == "" || len(priv) != ed25519.PrivateKeySize || !priv.Equal(ed25519.NewKeyFromSeed(priv.Seed())) {
+		return nil, ErrInvalid
+	}
+	dir, err = filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	s := &Store{prefix: sha256.New(), a: a, priv: bytes.Clone(priv), path: path}
+	if err = s.start(filepath.Join(dir, "journal.jsonl"), create); err != nil {
+		if s.file != nil {
+			s.file.Close()
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %w", ErrMissing, err)
+		}
+		if errors.Is(err, ErrInvalid) || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrRollback) || errors.Is(err, ErrConflict) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %w", ErrStorage, err)
+	}
+	a.beforeChange = s.appendEntry
+	return s, nil
+}
+
+func (s *Store) start(name string, create bool) error {
+	if err := s.checkPaths(name, create); err != nil {
+		return err
+	}
+	if create {
+		line, err := s.header()
+		if err != nil {
+			return err
+		}
+		if _, err = fsutil.CreateFileExclusive(name, line, 0600); err != nil {
+			return err
+		}
+		s.advance(line)
+	}
+	f, err := os.OpenFile(name, os.O_RDWR|os.O_APPEND, 0)
+	if err != nil {
+		return err
+	}
+	s.file = f
+	if err = lockJournal(f); err != nil {
+		return fmt.Errorf("%w: journal lock: %w", ErrConflict, err)
+	}
+	if err = s.checkJournal(); err != nil {
+		return err
+	}
+	if create {
+		if err = s.writeCheckpoint(true); err != nil {
+			return err
+		}
+		return s.checkPaths(name, false)
+	}
+	cp, err := s.readCheckpoint()
+	if err != nil {
+		return err
+	}
+	return s.replay(cp)
+}
+
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.file == nil {
+		return ErrClosed
+	}
+	return s.closeLocked()
+}
+
+func (s *Store) closeLocked() error {
+	err := s.file.Close()
+	s.file = nil
+	clear(s.priv)
+	return err
+}
+
+// checkCurrent protects cached answers against path replacement, rollback
+// and same-size edits while the store is open. Caller holds mu.
+func (s *Store) checkCurrent() error {
+	if s.file == nil {
+		return ErrClosed
+	}
+	if err := s.validateStorage(); err != nil {
+		_ = s.closeLocked()
+		return fmt.Errorf("%w: %w", ErrStorage, err)
+	}
+	return nil
+}
+
+func (s *Store) validateStorage() error {
+	if err := s.checkPaths(s.file.Name(), false); err != nil {
+		return err
+	}
+	if err := s.checkJournal(); err != nil {
+		return err
+	}
+	raw, err := s.checkpointBytes()
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(raw, s.accepted) {
+		return ErrCorrupt
+	}
+	h := sha256.New()
+	if _, err = io.Copy(h, io.NewSectionReader(s.file, 0, s.size)); err != nil {
+		return err
+	}
+	if !bytes.Equal(h.Sum(nil), s.prefix.Sum(nil)) {
+		return ErrCorrupt
+	}
+	return nil
+}
+
+func (s *Store) mutate(fn func(*Authority) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkCurrent(); err != nil {
+		return err
+	}
+	old := s.head
+	err := fn(s.a)
+	if err == nil && old != s.head {
+		if e := s.writeCheckpoint(false); e != nil {
+			err = fmt.Errorf("%w: checkpoint: %w", ErrStorage, e)
+		}
+	}
+	if errors.Is(err, ErrStorage) {
+		_ = s.closeLocked()
+	}
+	return err
+}
+
+func (s *Store) RegisterCredential(raw []byte) (*Record, error) {
+	var r *Record
+	err := s.mutate(func(a *Authority) error {
+		var e error
+		r, e = a.RegisterCredential(raw)
+		return e
+	})
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (s *Store) RevokeID(id string) error {
+	return s.mutate(func(a *Authority) error { return a.RevokeID(id) })
+}
+
+func (s *Store) RevokeKID(kid string) error {
+	return s.mutate(func(a *Authority) error { return a.RevokeKID(kid) })
+}
+
+func (s *Store) DisableAgent(agent string) error {
+	return s.mutate(func(a *Authority) error { return a.DisableAgent(agent) })
+}
+
+func (s *Store) SetRuleEnabled(enabled bool) error {
+	return s.mutate(func(a *Authority) error { return a.setRuleEnabled(enabled) })
+}
+
+func (s *Store) SetHeads(h Heads) error {
+	return s.mutate(func(a *Authority) error { return a.SetHeads(h) })
+}
+
+func (s *Store) CopyHeads() (Heads, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkCurrent(); err != nil {
+		return Heads{}, err
+	}
+	return s.a.CopyHeads(), nil
+}
+
+func (s *Store) RevocationSequence() (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkCurrent(); err != nil {
+		return 0, err
+	}
+	return s.a.RevocationSequence(), nil
+}
+
+func (s *Store) StatusResponse(ctx context.Context, q *dx.StatusQuery, now time.Time) (*dx.StatusResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkCurrent(); err != nil {
+		return nil, err
+	}
+	return s.a.StatusResponse(ctx, q, now)
+}
+
+func (s *Store) SnapshotResponse(ctx context.Context, q *dx.SnapshotQuery, now time.Time) (*dx.SnapshotResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkCurrent(); err != nil {
+		return nil, err
+	}
+	return s.a.SnapshotResponse(ctx, q, now)
+}

@@ -1,0 +1,394 @@
+package delegationstatus
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"sync"
+	"testing"
+
+	"github.com/mmini-bot/a2a/internal/fsutil"
+)
+
+type disk struct {
+	dir, path, journal string
+	priv               ed25519.PrivateKey
+}
+
+func layout(t *testing.T) disk {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	check(t, err, nil)
+	_, priv, err := ed25519.GenerateKey(nil)
+	check(t, err, nil)
+	dir := filepath.Join(root, "store")
+	return disk{dir, filepath.Join(root, "anchor", "checkpoint"), filepath.Join(dir, "journal.jsonl"), priv}
+}
+func (d disk) create(t *testing.T) *Store {
+	t.Helper()
+	s, err := CreateStore(d.dir, d.path, d.priv, cfg)
+	check(t, err, nil)
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+func (d disk) open(t *testing.T, want error) *Store {
+	t.Helper()
+	s, err := OpenStore(d.dir, d.path, d.priv, cfg)
+	check(t, err, want)
+	if s != nil {
+		t.Cleanup(func() { _ = s.Close() })
+	}
+	return s
+}
+func read(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	check(t, err, nil)
+	return b
+}
+func write(t *testing.T, path string, b []byte) {
+	t.Helper()
+	check(t, os.WriteFile(path, b, 0600), nil)
+}
+
+func TestStoreLifecycle(t *testing.T) {
+	d := layout(t)
+	d.open(t, ErrMissing)
+	_, err := CreateStore(d.dir, d.path, nil, cfg)
+	check(t, err, ErrInvalid)
+	s := d.create(t)
+	_, err = CreateStore(d.dir, d.path, d.priv, cfg)
+	check(t, err, os.ErrExist)
+	d.open(t, ErrConflict)
+	check(t, s.Close(), nil)
+	check(t, s.Close(), ErrClosed)
+	_, err = s.RegisterCredential(nil)
+	check(t, err, ErrClosed)
+	for _, e := range []error{s.RevokeID(""), s.RevokeKID(""), s.DisableAgent(""), s.SetRuleEnabled(false), s.SetHeads(Heads{})} {
+		check(t, e, ErrClosed)
+	}
+	_, err = s.CopyHeads()
+	check(t, err, ErrClosed)
+	_, err = s.RevocationSequence()
+	check(t, err, ErrClosed)
+	_, err = s.StatusResponse(nil, nil, now)
+	check(t, err, ErrClosed)
+	_, err = s.SnapshotResponse(nil, nil, now)
+	check(t, err, ErrClosed)
+	s = d.open(t, nil)
+	check(t, s.Close(), nil)
+	bad := cfg
+	bad.StatusKID = key("d")
+	_, err = OpenStore(d.dir, d.path, d.priv, bad)
+	check(t, err, ErrCorrupt)
+	_, err = OpenStore(d.dir, d.path, layout(t).priv, cfg)
+	check(t, err, ErrCorrupt)
+	for _, path := range []string{d.path, d.journal} {
+		b := read(t, path)
+		check(t, os.Remove(path), nil)
+		d.open(t, ErrMissing)
+		write(t, path, b)
+	}
+}
+
+func TestStorePaths(t *testing.T) {
+	d := layout(t)
+	for _, p := range []string{filepath.Join(d.dir, "checkpoint"), filepath.Join(d.dir, "sub", "checkpoint"), filepath.Join(filepath.Dir(d.dir), "checkpoint")} {
+		_, err := CreateStore(d.dir, p, d.priv, cfg)
+		check(t, err, ErrInvalid)
+	}
+	check(t, d.create(t).Close(), nil)
+	if runtime.GOOS == "windows" {
+		return
+	}
+	for _, p := range []string{d.dir, filepath.Dir(d.path), d.journal, d.path} {
+		fi, err := os.Stat(p)
+		check(t, err, nil)
+		check(t, os.Chmod(p, fi.Mode().Perm()|0044), nil)
+		d.open(t, ErrInvalid)
+		check(t, os.Chmod(p, fi.Mode().Perm()), nil)
+		check(t, os.Rename(p, p+".old"), nil)
+		check(t, os.Symlink(p+".old", p), nil)
+		d.open(t, ErrInvalid)
+		check(t, os.Remove(p), nil)
+		check(t, os.Rename(p+".old", p), nil)
+	}
+	check(t, os.Link(d.journal, d.journal+".alias"), nil)
+	d.open(t, ErrInvalid)
+}
+
+func TestStoreAuthorityParity(t *testing.T) {
+	d := layout(t)
+	s := d.create(t)
+	a := setup(t)
+	check(t, s.SetHeads(heads), nil)
+	var records []*Record
+	for i := 1; i <= 4; i++ {
+		c := sample(i)
+		if i == 4 {
+			c.RosterSeq = 2
+			c.RosterDigest = hash("e")
+			c.CallerKID = key("f")
+			c.SubjectAgent = "other"
+		}
+		records = append(records, register(t, a, c))
+		_, err := s.RegisterCredential(raw(t, c))
+		check(t, err, nil)
+	}
+	compare := func() {
+		t.Helper()
+		h, err := s.CopyHeads()
+		check(t, err, nil)
+		seq, err := s.RevocationSequence()
+		check(t, err, nil)
+		if h != a.CopyHeads() || seq != a.RevocationSequence() {
+			t.Fatal("state differs")
+		}
+		before := s.head
+		for _, r := range records {
+			got, e := s.RegisterCredential(raw(t, r.CredentialV2))
+			check(t, e, nil)
+			if !reflect.DeepEqual(r, got) {
+				t.Fatal("record differs")
+			}
+			q := query(r)
+			q.RosterSeq, q.RosterDigest = h.RosterSeq, h.RosterDigest
+			x, e := s.StatusResponse(context.Background(), &q, now)
+			check(t, e, nil)
+			y, e := a.StatusResponse(context.Background(), &q, now)
+			check(t, e, nil)
+			if !reflect.DeepEqual(x, y) {
+				t.Fatal("status differs")
+			}
+		}
+		if before != s.head {
+			t.Fatal("duplicate registration appended")
+		}
+		q := snapshot()
+		q.RosterSeq, q.RosterDigest = h.RosterSeq, h.RosterDigest
+		x, e := s.SnapshotResponse(context.Background(), &q, now)
+		check(t, e, nil)
+		y, e := a.SnapshotResponse(context.Background(), &q, now)
+		check(t, e, nil)
+		if !reflect.DeepEqual(x, y) {
+			t.Fatal("snapshot differs")
+		}
+	}
+	restart := func() { compare(); check(t, s.Close(), nil); s = d.open(t, nil); compare() }
+	restart()
+	check(t, a.RevokeID(uuid(1)), nil)
+	check(t, s.RevokeID(uuid(1)), nil)
+	check(t, a.RevokeKID(key("c")), nil)
+	check(t, s.RevokeKID(key("c")), nil)
+	check(t, a.DisableAgent("caller"), nil)
+	check(t, s.DisableAgent("caller"), nil)
+	a.SetRuleEnabled(false)
+	check(t, s.SetRuleEnabled(false), nil)
+	restart()
+	before := s.head
+	check(t, s.RevokeID(uuid(1)), nil)
+	check(t, s.RevokeKID(key("c")), nil)
+	check(t, s.DisableAgent("caller"), nil)
+	check(t, s.SetRuleEnabled(false), nil)
+	for _, e := range []error{s.SetHeads(Heads{}), s.RevokeID("bad"), s.RevokeKID("bad"), s.DisableAgent("")} {
+		check(t, e, ErrInvalid)
+	}
+	_, err := s.RegisterCredential(nil)
+	check(t, err, ErrInvalid)
+	c := sample(1)
+	c.ActionDigest = hash("a")
+	_, err = s.RegisterCredential(raw(t, c))
+	check(t, err, ErrConflict)
+	if before != s.head {
+		t.Fatal("unexpected write")
+	}
+	a.SetRuleEnabled(true)
+	check(t, s.SetRuleEnabled(true), nil)
+	h := heads
+	h.RosterSeq, h.RosterDigest = 2, hash("e")
+	check(t, a.SetHeads(h), nil)
+	check(t, s.SetHeads(h), nil)
+	check(t, s.SetHeads(heads), ErrConflict)
+	restart()
+}
+
+func TestStoreRecovery(t *testing.T) {
+	d := layout(t)
+	s := d.create(t)
+	old := read(t, d.path)
+	check(t, s.SetHeads(heads), nil)
+	check(t, s.RevokeID(uuid(1)), nil)
+	head := s.head
+	check(t, s.Close(), nil)
+	journal, cp := read(t, d.journal), read(t, d.path)
+	lines := bytes.SplitAfter(journal, []byte("\n"))
+	join := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+	bad := func(b []byte, want error) {
+		t.Helper()
+		write(t, d.journal, b)
+		d.open(t, want)
+		if !bytes.Equal(b, read(t, d.journal)) || !bytes.Equal(cp, read(t, d.path)) {
+			t.Fatal("failed recovery changed storage")
+		}
+	}
+	bad(nil, ErrRollback)
+	bad(journal[:len(journal)-1], ErrRollback)
+	bad(join(lines[0], lines[1]), ErrRollback)
+	bad(join(lines[0], lines[2]), ErrCorrupt)
+	bad(join(lines[0], lines[2], lines[1]), ErrCorrupt)
+	bad(join(lines[0], lines[1], lines[1], lines[2]), ErrCorrupt)
+	bad(join(journal, []byte("bad\n")), ErrCorrupt)
+	for _, line := range lines[:3] {
+		var v signed[entry]
+		check(t, json.Unmarshal(line, &v), nil)
+		for i := 0; i < 5; i++ {
+			w := v
+			switch i {
+			case 0:
+				w.Body.Seq++
+			case 1:
+				w.Body.Prev = hash("e")
+			case 2:
+				w.Body.Kind = "other"
+			case 3:
+				w.Body.Payload = json.RawMessage("null")
+			case 4:
+				w.Sig = bytes.Clone(w.Sig)
+				w.Sig[0] ^= 1
+			}
+			b, err := json.Marshal(w)
+			check(t, err, nil)
+			bad(bytes.Replace(journal, line, append(b, '\n'), 1), ErrCorrupt)
+		}
+	}
+	for _, e := range []entry{
+		{head.Count, head.Digest, "revoke_id", json.RawMessage(`"invalid"`)},
+		{head.Count, head.Digest, "set_rule", json.RawMessage("null")},
+		{head.Count, head.Digest, "bogus", json.RawMessage("true")},
+		{head.Count, hash("a"), "set_rule", json.RawMessage("false")},
+		{head.Count + 1, head.Digest, "set_rule", json.RawMessage("false")},
+	} {
+		b, err := sign(d.priv, journalPrefix, e)
+		check(t, err, nil)
+		bad(join(journal, b, []byte("\n")), ErrCorrupt)
+	}
+	write(t, d.journal, journal)
+	for _, b := range [][]byte{nil, []byte("{"), append(bytes.Clone(cp), ' ')} {
+		write(t, d.path, b)
+		d.open(t, ErrCorrupt)
+	}
+	var v signed[checkpoint]
+	check(t, json.Unmarshal(cp, &v), nil)
+	v.Sig[0] ^= 1
+	b, err := json.Marshal(v)
+	check(t, err, nil)
+	write(t, d.path, b)
+	d.open(t, ErrCorrupt)
+	head.Digest = hash("a")
+	b, err = sign(d.priv, checkpointPrefix, head)
+	check(t, err, nil)
+	write(t, d.path, b)
+	d.open(t, ErrRollback)
+	write(t, d.path, old)
+	write(t, d.journal, join(journal, []byte(`{"body":`)))
+	s = d.open(t, nil)
+	if !bytes.Equal(journal, read(t, d.journal)) || !bytes.Equal(cp, read(t, d.path)) {
+		t.Fatal("repair differs")
+	}
+	check(t, s.Close(), nil)
+}
+
+func TestStoreSyncFailure(t *testing.T) {
+	d := layout(t)
+	s := d.create(t)
+	old := read(t, d.path)
+	restore := fsutil.InjectFileSyncFailure(filepath.Dir(d.path), errors.New("injected"))
+	err := s.RevokeID(uuid(1))
+	restore()
+	check(t, err, ErrStorage)
+	check(t, s.SetHeads(heads), ErrClosed)
+	_, err = s.StatusResponse(nil, nil, now)
+	check(t, err, ErrClosed)
+	if !bytes.Equal(old, read(t, d.path)) {
+		t.Fatal("checkpoint advanced")
+	}
+	s = d.open(t, nil)
+	seq, err := s.RevocationSequence()
+	check(t, err, nil)
+	if seq != 1 || bytes.Equal(old, read(t, d.path)) {
+		t.Fatal("suffix lost")
+	}
+}
+
+func TestStoreConcurrent(t *testing.T) {
+	d := layout(t)
+	s := d.create(t)
+	check(t, s.SetHeads(heads), nil)
+	r := register(t, setup(t), sample(1))
+	q, sq := query(r), snapshot()
+	var wg sync.WaitGroup
+	for i := 1; i <= 8; i++ {
+		b := raw(t, sample(i))
+		wg.Go(func() {
+			_, e := s.RegisterCredential(b)
+			if e != nil {
+				t.Error(e)
+			}
+			if e = s.RevokeID(uuid(i)); e != nil {
+				t.Error(e)
+			}
+		})
+		wg.Go(func() {
+			if e := s.SetHeads(heads); e != nil {
+				t.Error(e)
+			}
+			if _, e := s.StatusResponse(context.Background(), &q, now); e != nil {
+				t.Error(e)
+			}
+			if _, e := s.SnapshotResponse(context.Background(), &sq, now); e != nil {
+				t.Error(e)
+			}
+		})
+		wg.Go(func() {
+			other, e := OpenStore(d.dir, d.path, d.priv, cfg)
+			if other != nil {
+				other.Close()
+			}
+			if !errors.Is(e, ErrConflict) {
+				t.Errorf("lock: %v", e)
+			}
+		})
+	}
+	wg.Wait()
+	check(t, s.Close(), nil)
+	seq, err := d.open(t, nil).RevocationSequence()
+	check(t, err, nil)
+	if seq != 8 {
+		t.Fatal(seq)
+	}
+}
+
+func TestStoreLiveTamper(t *testing.T) {
+	for _, journal := range []bool{true, false} {
+		d := layout(t)
+		s := d.create(t)
+		check(t, s.SetHeads(heads), nil)
+		path := d.path
+		if journal {
+			path = d.journal
+		}
+		b := read(t, path)
+		b[len(b)/2] ^= 1
+		write(t, path, b)
+		q := snapshot()
+		_, err := s.SnapshotResponse(context.Background(), &q, now)
+		check(t, err, ErrStorage)
+		check(t, s.RevokeID(uuid(1)), ErrClosed)
+	}
+}
