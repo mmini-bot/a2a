@@ -202,7 +202,7 @@ func (n *Node) admitDelegationProtected(p *receiver.Prepared, fresh *receiver.Fr
 	pc, e7 := ids.Parse(p.Protected.Proof.CreatedAt)
 	pd, e8 := ids.Parse(p.Protected.Proof.Deadline)
 	if e7 != nil || e8 != nil || ids.Format(pc) != p.Protected.Proof.CreatedAt || ids.Format(pd) != p.Protected.Proof.Deadline ||
-		now.Before(pc) || !now.Before(pd) || now.Sub(pc) > delegationclock.MaxProofAge || pd.After(na) {
+		now.Before(pc) || !now.Before(pd) || now.Add(delegationclock.MaxUncertainty).Sub(pc) > delegationclock.MaxProofAge || pd.After(na) {
 		return nil, errors.New("stale proof deadline")
 	}
 	highWater, err := n.delegationAvailability.HighWater(p.Policy.Domain, p.Rule.Issuer)
