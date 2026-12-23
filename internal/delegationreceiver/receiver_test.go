@@ -502,7 +502,7 @@ func TestPrepareInbound(t *testing.T) {
 		schema := "text"
 		r := fixture(t, schema, state, nil)
 		in := Inbound{
-			Path: r.Gate.Path, OuterKind: r.Gate.OuterKind, Selector: r.Gate.Selector,
+			NodeID: "receiver", Path: r.Gate.Path, OuterKind: r.Gate.OuterKind, Selector: r.Gate.Selector,
 			Plaintext: r.Plaintext, PolicyRaw: r.PolicyRaw, PolicyKey: r.PolicyKey,
 			Trusted: r.Trusted, Envelope: r.Envelope,
 		}
@@ -525,7 +525,7 @@ func TestPrepareInbound(t *testing.T) {
 	refuse := func(name string, mutate func(*Inbound)) {
 		t.Helper()
 		in := Inbound{
-			Path: base.Gate.Path, OuterKind: base.Gate.OuterKind, Selector: base.Gate.Selector,
+			NodeID: "receiver", Path: base.Gate.Path, OuterKind: base.Gate.OuterKind, Selector: base.Gate.Selector,
 			Plaintext: base.Plaintext, PolicyRaw: base.PolicyRaw, PolicyKey: base.PolicyKey,
 			Trusted: base.Trusted, Envelope: base.Envelope,
 		}
@@ -535,6 +535,9 @@ func TestPrepareInbound(t *testing.T) {
 		}
 	}
 	refuse("malformed plaintext", func(in *Inbound) { in.Plaintext = []byte("{") })
+	refuse("empty local node", func(in *Inbound) { in.NodeID = "" })
+	refuse("wrong local node", func(in *Inbound) { in.NodeID = "other" })
+	refuse("wrong envelope recipient", func(in *Inbound) { in.Envelope.To = "other" })
 	refuse("wrong policy key", func(in *Inbound) {
 		pub, _, err := ed25519.GenerateKey(nil)
 		if err != nil {
@@ -551,7 +554,7 @@ func TestPrepareInbound(t *testing.T) {
 		doc.Rules[0].Enabled = false
 	})
 	if got, err := PrepareInbound(Inbound{
-		Path: disabled.Gate.Path, OuterKind: disabled.Gate.OuterKind, Selector: disabled.Gate.Selector,
+		NodeID: "receiver", Path: disabled.Gate.Path, OuterKind: disabled.Gate.OuterKind, Selector: disabled.Gate.Selector,
 		Plaintext: disabled.Plaintext, PolicyRaw: disabled.PolicyRaw, PolicyKey: disabled.PolicyKey,
 		Trusted: disabled.Trusted, Envelope: disabled.Envelope,
 	}); got != nil || err == nil {
@@ -561,7 +564,7 @@ func TestPrepareInbound(t *testing.T) {
 		doc.Rules[0].RuleID = "two"
 	})
 	if got, err := PrepareInbound(Inbound{
-		Path: missing.Gate.Path, OuterKind: missing.Gate.OuterKind, Selector: missing.Gate.Selector,
+		NodeID: "receiver", Path: missing.Gate.Path, OuterKind: missing.Gate.OuterKind, Selector: missing.Gate.Selector,
 		Plaintext: missing.Plaintext, PolicyRaw: missing.PolicyRaw, PolicyKey: missing.PolicyKey,
 		Trusted: missing.Trusted, Envelope: missing.Envelope,
 	}); got != nil || !errors.Is(err, ErrRule) {

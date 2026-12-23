@@ -56,6 +56,7 @@ type Prepared struct {
 // Inbound carries the unverified wire fields needed to construct a Request
 // without trusting the payload's rule or key claims.
 type Inbound struct {
+	NodeID    string
 	Path      delegationpath.Path
 	OuterKind string
 	Selector  *delegationprotection.Selector
@@ -70,9 +71,16 @@ type Inbound struct {
 // derives caller and issuer keys from the signed policy, then runs Prepare.
 // Parsed identity fields are not trusted until Prepare authenticates them.
 func PrepareInbound(in Inbound) (*Prepared, error) {
+	if !identity.ValidNodeID(in.NodeID) {
+		return nil, errors.New("invalid local receiver node")
+	}
 	parsed, err := delegationpayload.ParseProtected(in.Plaintext)
 	if err != nil {
 		return nil, err
+	}
+	if in.Envelope.To != in.NodeID || parsed.Credential.AudienceNode != in.NodeID ||
+		parsed.Credential.DestinationNode != in.NodeID || parsed.Action.DestinationNode != in.NodeID {
+		return nil, errors.New("protected destination is not local node")
 	}
 	policyDoc, err := delegationpolicy.Verify(in.PolicyRaw, in.PolicyKey)
 	if err != nil {
