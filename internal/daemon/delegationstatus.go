@@ -7,10 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/auth"
 	dx "github.com/mmini-bot/a2a/internal/delegationexchange"
+	"github.com/mmini-bot/a2a/internal/delegationpolicy"
+	"github.com/mmini-bot/a2a/internal/delegationstatus"
+	"github.com/mmini-bot/a2a/internal/identity"
 )
 
 const (
@@ -23,6 +28,122 @@ const (
 type DelegationStatusAuthority interface {
 	StatusResponse(ctx context.Context, q *dx.StatusQuery, now time.Time) (*dx.StatusResponse, error)
 	SnapshotResponse(ctx context.Context, q *dx.SnapshotQuery, now time.Time) (*dx.SnapshotResponse, error)
+}
+
+func (n *Node) loadDelegationStatus() (*delegationstatus.Store, error) {
+	if !n.cfg.DelegationStatusEnabled {
+		return nil, nil
+	}
+	p := n.delegationPolicy
+	if n.protection == nil || p == nil {
+		return nil, errors.New("protection and delegation policy required")
+	}
+	var rule *delegationpolicy.Rule
+	for i := range p.Rules {
+		if p.Rules[i].RuleID == n.cfg.DelegationStatusRuleID {
+			if rule != nil {
+				return nil, errors.New("duplicate status rule")
+			}
+			rule = &p.Rules[i]
+		}
+	}
+	if rule == nil {
+		return nil, errors.New("missing status rule")
+	}
+	if rule.StatusNode != n.cfg.NodeID || rule.StatusKey != identity.SignKeyString(n.keys.Sign.Public().(ed25519.PublicKey)) {
+		return nil, errors.New("status rule does not authorize local node and key")
+	}
+	if p.Seq < 1 || p.Seq > 1<<53-1 || !n.policyRosterCurrent() {
+		return nil, errors.New("invalid or stale delegation heads")
+	}
+	digest, err := p.Digest()
+	if err != nil {
+		return nil, err
+	}
+	cfg := delegationstatus.Config{Domain: p.Domain, Issuer: rule.Issuer, RuleID: rule.RuleID, StatusNode: n.cfg.NodeID, StatusKID: n.keys.KeyID()}
+	store, err := delegationstatus.OpenStore(filepath.Join(n.dataDir, "state", "delegation-status"), filepath.Join(n.dataDir, "protected", "delegation-status.head"), n.keys.Sign, cfg)
+	if err != nil {
+		return nil, err
+	}
+	heads := delegationstatus.Heads{RosterSeq: p.RosterSeq, RosterDigest: p.RosterDigest, PolicySeq: p.Seq, PolicyDigest: digest}
+	if err = store.SetHeads(heads); err == nil {
+		err = store.SetRuleEnabled(rule.Enabled)
+	}
+	if err != nil {
+		store.Close()
+		return nil, err
+	}
+	return store, nil
+}
+
+func (n *Node) acquireAuthority(ctx context.Context) bool {
+	n.authorityOnce.Do(func() { n.authoritySem = make(chan struct{}, 1) })
+	select {
+	case <-ctx.Done():
+		return false
+	case n.authoritySem <- struct{}{}:
+		// Both cases may be ready for an already canceled request.
+		if ctx.Err() != nil {
+			n.releaseAuthority()
+			return false
+		}
+		return true
+	}
+}
+
+func (n *Node) releaseAuthority() { <-n.authoritySem }
+
+// Keep the semaphore through copying even if the handler stops waiting.
+// A late result fits in the buffer without a receiver.
+func callAuthority[Q, R any](ctx context.Context, n *Node, query Q,
+	call func(context.Context, *Q, time.Time) (*R, error), cloneSlices func(*R),
+) *R {
+	if !n.acquireAuthority(ctx) {
+		return nil
+	}
+	result := make(chan *R, 1)
+	go func() {
+		defer n.releaseAuthority()
+		// An authority panic in this goroutine cannot reach HTTP recovery.
+		defer func() {
+			if recover() != nil {
+				result <- nil
+			}
+		}()
+		answer, err := call(ctx, &query, time.Now().UTC())
+		if err != nil || answer == nil {
+			result <- nil
+			return
+		}
+		resp := *answer
+		if cloneSlices != nil {
+			cloneSlices(&resp)
+		}
+		result <- &resp
+	}()
+	select {
+	case <-ctx.Done():
+		return nil
+	case resp := <-result:
+		if ctx.Err() != nil {
+			return nil
+		}
+		return resp
+	}
+}
+
+// The store checks the query against its heads under lock. Compare the
+// bound answer with the daemon's current policy and roster before sending.
+func (n *Node) authorityCurrent(h delegationstatus.Heads) bool {
+	if _, stored := n.delegationStatus.(*delegationstatus.Store); !stored && !n.cfg.DelegationStatusEnabled {
+		return true
+	}
+	p := n.delegationPolicy
+	if p == nil {
+		return false
+	}
+	digest, err := p.Digest()
+	return err == nil && h == (delegationstatus.Heads{RosterSeq: p.RosterSeq, RosterDigest: p.RosterDigest, PolicySeq: p.Seq, PolicyDigest: digest}) && n.policyRosterCurrent()
 }
 
 func fetchAuthorityResponse[
@@ -71,10 +192,10 @@ func (n *Node) handleDelegationStatus(w http.ResponseWriter, r *http.Request, pe
 		http.Error(w, "bad_query", http.StatusBadRequest)
 		return
 	}
-	// Keep the authenticated query intact across the authority call.
-	query := *q
-	resp, err := n.delegationStatus.StatusResponse(r.Context(), &query, time.Now().UTC())
-	if err != nil || resp == nil {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	resp := callAuthority(ctx, n, *q, n.delegationStatus.StatusResponse, nil)
+	if resp == nil {
 		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -91,6 +212,11 @@ func (n *Node) handleDelegationStatus(w http.ResponseWriter, r *http.Request, pe
 	signed, err := dx.ParseStatusResponse(raw)
 	if err != nil || signed.CheckBindings(q) != nil {
 		invalid()
+		return
+	}
+	heads := delegationstatus.Heads{RosterSeq: signed.RosterSeq, RosterDigest: signed.RosterDigest, PolicySeq: signed.PolicySeq, PolicyDigest: signed.PolicyDigest}
+	if !n.authorityCurrent(heads) || ctx.Err() != nil {
+		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	n.writeSigned(w, r, peerID, f.Nonce, raw)
@@ -113,10 +239,15 @@ func (n *Node) handleDelegationSnapshot(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, "bad_query", http.StatusBadRequest)
 		return
 	}
-	// Keep the authenticated query intact across the authority call.
-	query := *q
-	resp, err := n.delegationStatus.SnapshotResponse(r.Context(), &query, time.Now().UTC())
-	if err != nil || resp == nil {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	resp := callAuthority(ctx, n, *q, n.delegationStatus.SnapshotResponse, func(resp *dx.SnapshotResponse) {
+		resp.ActiveCredentials = slices.Clone(resp.ActiveCredentials)
+		resp.RevokedIDs = slices.Clone(resp.RevokedIDs)
+		resp.RevokedKIDs = slices.Clone(resp.RevokedKIDs)
+		resp.DisabledAgents = slices.Clone(resp.DisabledAgents)
+	})
+	if resp == nil {
 		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -133,6 +264,11 @@ func (n *Node) handleDelegationSnapshot(w http.ResponseWriter, r *http.Request, 
 	signed, err := dx.ParseSnapshotResponse(raw)
 	if err != nil || signed.CheckBindings(q) != nil {
 		invalid()
+		return
+	}
+	heads := delegationstatus.Heads{RosterSeq: signed.RosterSeq, RosterDigest: signed.RosterDigest, PolicySeq: signed.PolicySeq, PolicyDigest: signed.PolicyDigest}
+	if !n.authorityCurrent(heads) || ctx.Err() != nil {
+		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	n.writeSigned(w, r, peerID, f.Nonce, raw)

@@ -81,6 +81,9 @@ func newReachNode(t *testing.T, id, coordPub string) *reachNode {
 func newReachNodeWith(t *testing.T, id, coordPub string, listening bool) *reachNode {
 	t.Helper()
 	dir := t.TempDir()
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = real
+	}
 	var listen, advertise string
 	if listening {
 		listen = freeAddr(t)

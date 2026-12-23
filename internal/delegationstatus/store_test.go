@@ -646,3 +646,36 @@ func TestPersistentSyncFailureBounded(t *testing.T) {
 	}
 	_ = s.Close()
 }
+
+func TestRejectedNestedCreateLeavesNoDirectories(t *testing.T) {
+	d := layout(t)
+	dir := filepath.Join(filepath.Dir(d.dir), "missing")
+	_, err := CreateStore(dir, filepath.Join(dir, "protected", "checkpoint"), d.priv, cfg)
+	check(t, err, ErrInvalid)
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatalf("expected missing journal directory, got %v", err)
+	}
+}
+
+func TestCreateRejectsJournalLeafBeforeCreatingCheckpoint(t *testing.T) {
+	d := layout(t)
+	if err := os.MkdirAll(d.dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(d.dir, "target")
+	if err := os.WriteFile(target, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, d.journal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CreateStore(d.dir, d.path, d.priv, cfg); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("symlink journal leaf: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Dir(d.path)); !os.IsNotExist(err) {
+		t.Fatalf("checkpoint directory was created: %v", err)
+	}
+	if _, err := os.Lstat(d.path + ".lock"); !os.IsNotExist(err) {
+		t.Fatalf("lock was created: %v", err)
+	}
+}

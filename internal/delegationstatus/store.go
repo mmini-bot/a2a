@@ -99,6 +99,14 @@ func (s *Store) start(name string, create bool) error {
 	}
 	flags := os.O_RDWR
 	if create {
+		if fi, err := os.Lstat(name); err == nil {
+			if !fi.Mode().IsRegular() {
+				return ErrInvalid
+			}
+			return os.ErrExist
+		} else if !os.IsNotExist(err) {
+			return err
+		}
 		if err := ensureDir(filepath.Dir(name)); err != nil {
 			return err
 		}
@@ -147,7 +155,10 @@ func (s *Store) start(name string, create bool) error {
 		if err = s.writeCheckpoint(true); err != nil {
 			return err
 		}
-		return s.checkPaths(name, false)
+		if err = s.checkPaths(name, false); err != nil {
+			return err
+		}
+		return nil
 	}
 	cp, err := s.readCheckpoint()
 	if err != nil {
@@ -356,8 +367,14 @@ func (s *Store) RevocationSequence() (int64, error) {
 }
 
 func (s *Store) StatusResponse(ctx context.Context, q *dx.StatusQuery, now time.Time) (*dx.StatusResponse, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if err := s.checkCurrent(); err != nil {
 		return nil, err
 	}
@@ -365,8 +382,14 @@ func (s *Store) StatusResponse(ctx context.Context, q *dx.StatusQuery, now time.
 }
 
 func (s *Store) SnapshotResponse(ctx context.Context, q *dx.SnapshotQuery, now time.Time) (*dx.SnapshotResponse, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if err := s.checkCurrent(); err != nil {
 		return nil, err
 	}

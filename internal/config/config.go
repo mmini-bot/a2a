@@ -79,6 +79,8 @@ type Config struct {
 	NodeID                  string `json:"node_id"`
 	DelegationPolicyEnabled bool   `json:"delegation_policy_enabled,omitempty"`
 	DelegationPolicyKey     string `json:"delegation_policy_key,omitempty"`
+	DelegationStatusEnabled bool   `json:"delegation_status_enabled,omitempty"`
+	DelegationStatusRuleID  string `json:"delegation_status_rule_id,omitempty"`
 	ProtectionEnabled       bool   `json:"protection_enabled,omitempty"`
 	// Listen is the peer listener bind address; empty means no listener.
 	Listen string `json:"listen"`
@@ -231,6 +233,12 @@ func Load(dataDir string) (*Config, error) {
 			return nil, fmt.Errorf("%w: %s has no config.json (run `a2a init` once; the daemon never re-creates a store)", ErrDataDirLost, dataDir)
 		}
 		return nil, err
+	}
+	if c.DelegationStatusEnabled {
+		id := c.DelegationStatusRuleID
+		if len(id) == 0 || len(id) > 128 || strings.IndexFunc(id, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
+			return nil, errors.New("invalid delegation_status_rule_id")
+		}
 	}
 	if c.DelegationPolicyEnabled {
 		if _, err := c.PolicyPublicKey(); err != nil {

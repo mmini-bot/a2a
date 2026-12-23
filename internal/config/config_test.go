@@ -69,3 +69,29 @@ func TestConfigDelegationPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigDelegationStatus(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		raw            string
+		valid, enabled bool
+	}{
+		{`{}`, true, false},
+		{`{"delegation_status_rule_id":"bad id"}`, true, false},
+		{`{"delegation_status_enabled":true,"delegation_status_rule_id":"text"}`, true, true},
+		{`{"delegation_status_enabled":true}`, false, false},
+		{`{"delegation_status_enabled":"yes"}`, false, false},
+		{`{"delegation_status_enabled":true,"delegation_status_rule_id":4}`, false, false},
+		{`{"delegation_status_enabled":true,"delegation_status_rule_id":"a b"}`, false, false},
+		{`{"delegation_status_enabled":true,"delegation_status_rule_id":"\u00ff"}`, false, false},
+		{`{"delegation_status_enabled":true,"delegation_status_rule_id":"` + strings.Repeat("a", 129) + `"}`, false, false},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, configFile), []byte(tc.raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load(dir)
+		if (err == nil) != tc.valid || err == nil && (c.DelegationStatusEnabled != tc.enabled || tc.enabled && c.DelegationStatusRuleID != "text") {
+			t.Errorf("%s: %v, %v", tc.raw, c, err)
+		}
+	}
+}

@@ -43,6 +43,16 @@ func loadDelegationPolicy(dataDir string, cfg *config.Config, keys *identity.Key
 	return p, nil
 }
 
+func (n *Node) policyRosterCurrent() bool {
+	if n.rs == nil {
+		return false
+	}
+	current, raw := n.rs.Current()
+	digest, err := roster.Hash(raw)
+	seq := n.rs.Seq()
+	return current != nil && len(raw) > 0 && err == nil && seq > 0 && seq <= 1<<53-1 && current.Seq == seq && int64(seq) == n.delegationPolicy.RosterSeq && digest == n.delegationPolicy.RosterDigest
+}
+
 func (n *Node) handleDelegationCapabilities(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
 	const maxSeq = 1<<53 - 1
 	unavailable := func() { http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable) }
@@ -71,10 +81,7 @@ func (n *Node) handleDelegationCapabilities(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	current, raw := n.rs.Current()
-	digest, err := roster.Hash(raw)
-	seq := n.rs.Seq()
-	if current == nil || len(raw) == 0 || err != nil || seq == 0 || seq > maxSeq || current.Seq != seq || int64(seq) != policy.RosterSeq || digest != policy.RosterDigest {
+	if !n.policyRosterCurrent() {
 		http.Error(w, "stale_heads", http.StatusServiceUnavailable)
 		return
 	}
@@ -113,7 +120,7 @@ func (n *Node) handleDelegationCapabilities(w http.ResponseWriter, r *http.Reque
 		SubjectAgent: q.SubjectAgent, RepresentedAgent: q.RepresentedAgent, Operation: q.Operation,
 		MessageKind: q.MessageKind, DestinationAgent: q.DestinationAgent,
 		ProtocolVersions: []int64{1}, CredentialVersions: []int64{2}, Freshness: []string{fresh}, Protection: string(state),
-		RosterSeq: int64(seq), RosterDigest: digest, PolicySeq: policy.Seq, PolicyDigest: pd,
+		RosterSeq: policy.RosterSeq, RosterDigest: policy.RosterDigest, PolicySeq: policy.Seq, PolicyDigest: pd,
 		IssuedAt: ids.Format(now), NotAfter: ids.Format(end), KeyID: n.keys.KeyID(),
 	}
 	signed, err := delegationexchange.SignCapability(&c, n.keys.Sign)
