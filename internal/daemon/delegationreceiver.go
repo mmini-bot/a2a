@@ -104,7 +104,21 @@ func (n *Node) receiverCurrent(p *receiver.Prepared) error {
 	if !found {
 		return errors.New("receiver rule not enabled in policy")
 	}
+	if p.Rule.Freshness != p.RequiredFreshness {
+		return errors.New("receiver freshness does not match rule")
+	}
 	c := p.Protected.Credential
+	a, proof := p.Protected.Action, p.Protected.Proof
+	if len(c.Scope) != 1 || c.Scope[0] != c.Operation || !c.SingleUse || c.Depth != 0 || c.ParentID != nil ||
+		c.Domain != a.Domain || c.SubjectNode != a.SubjectNode || c.SubjectAgent != a.SubjectAgent ||
+		c.RepresentedAgent != a.RepresentedAgent || c.AudienceNode != a.AudienceNode ||
+		c.DestinationNode != a.DestinationNode || c.DestinationAgent != a.DestinationAgent ||
+		c.Operation != a.Operation || c.MessageKind != a.MessageKind || c.RequestID != a.RequestID ||
+		proof.RequestID != a.RequestID || proof.CallerKID != c.CallerKID || proof.CredentialDigest != p.CredentialDigest ||
+		proof.ActionDigest != p.ActionDigest || proof.SubjectNode != a.SubjectNode || proof.SubjectAgent != a.SubjectAgent ||
+		proof.RepresentedAgent != a.RepresentedAgent || proof.AudienceNode != a.AudienceNode {
+		return errors.New("receiver credential or proof binding mismatch")
+	}
 	if uint64(local.RosterSeq) != c.RosterSeq || uint64(local.Seq) != c.PolicySeq ||
 		local.RosterDigest != c.RosterDigest || digest != c.PolicyDigest || local.Domain != c.Domain ||
 		p.Rule.Issuer != c.Issuer || p.Rule.RuleID != c.RuleID {
@@ -122,12 +136,27 @@ func (n *Node) receiverCurrent(p *receiver.Prepared) error {
 	return nil
 }
 
+func (n *Node) makeProtectedReceipt(peerID, msgID, envelopeDigest string, at time.Time) (json.RawMessage, error) {
+	rc := envelope.Receipt{For: msgID, Stage: envelope.StageAccepted, Detail: "delegation.v1 " + envelopeDigest, At: ids.Format(at.UTC())}
+	plain, err := json.Marshal(rc)
+	if err != nil {
+		return nil, err
+	}
+	_, raw, err := n.makeEnvelope(peerID, envelope.KindReceipt, plain, "application/json",
+		envOpts{InReplyTo: msgID, CorrelationID: envelope.StageAccepted, Deadline: wallClock(time.Now().Add(24 * time.Hour))})
+	return raw, err
+}
+
 // admitDelegationProtected commits a prepared request after freshness and
 // returns the original durable receipt. It does not accept or dispatch work.
 func (n *Node) admitDelegationProtected(p *receiver.Prepared, fresh *receiver.FreshnessResult, peerID, msgID, envelopeDigest string, now time.Time) (*ProtectedAdmission, error) {
 	if !identity.ValidNodeID(peerID) || ids.ValidateUUIDv7(msgID) != nil || !canonicalValidDigest(envelopeDigest) ||
-		fresh == nil || fresh.FreshnessClass == "" || now.IsZero() {
+		fresh == nil || fresh.FreshnessClass == "" || now.IsZero() || p == nil || p.Protected == nil ||
+		p.Protected.Proof == nil || p.Protected.Credential == nil {
 		return nil, errors.New("invalid admission input")
+	}
+	if msgID != p.Protected.Proof.MsgID || peerID != p.Protected.Credential.SubjectNode {
+		return nil, errors.New("admission endpoint does not match request")
 	}
 	now = now.UTC()
 	n.delegationAuthMu.Lock()
@@ -148,10 +177,10 @@ func (n *Node) admitDelegationProtected(p *receiver.Prepared, fresh *receiver.Fr
 	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || e6 != nil ||
 		ids.Format(nb) != c.NotBefore || ids.Format(na) != c.NotAfter || ids.Format(pe) != p.Policy.NotAfter ||
 		now.Before(nb) || !now.Before(na) || !now.Before(pe) || now.Before(fi) || fi.After(fn) ||
-		fv.Before(fn) || !now.Before(fv) {
+		fv.Before(fn) || !now.Before(fv) || !now.Before(fn) {
 		return nil, errors.New("stale credential or freshness result")
 	}
-	receipt, err := n.makeReceipt(peerID, msgID, envelope.StageAccepted, "", "delegation.v1 "+envelopeDigest)
+	receipt, err := n.makeProtectedReceipt(peerID, msgID, envelopeDigest, now)
 	if err != nil {
 		return nil, err
 	}

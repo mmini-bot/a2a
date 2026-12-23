@@ -176,6 +176,9 @@ func TestProtectedAdmissionRefusals(t *testing.T) {
 		*peer = "c"
 	})
 
+	if rec, ok, err := b.delegationAdmission.Lookup(prepared.Policy.Domain, prepared.Protected.Credential.SubjectNode, prepared.Protected.Credential.RequestID); err != nil || ok || rec != nil {
+		t.Fatal("refused admission persisted", ok, err)
+	}
 	b.delegationAdmission = nil
 	if _, err := b.admitDelegationProtected(prepared, fresh, "a", msgID, digest, now); !errors.Is(err, ErrDelegationReceiverUnavailable) {
 		t.Fatal("missing store accepted", err)
