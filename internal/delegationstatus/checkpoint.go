@@ -123,6 +123,10 @@ func (s *Store) writeAndClose(f *os.File, raw []byte) (os.FileInfo, error) {
 
 // Never unlink a temporary pathname on failure. It may have been reused.
 func (s *Store) replaceCheckpoint(raw, expected []byte) (bool, error) {
+	return s.publishCheckpoint(raw, expected, true)
+}
+
+func (s *Store) publishCheckpoint(raw, expected []byte, allowRestore bool) (bool, error) {
 	dir := filepath.Dir(s.path)
 	if err := s.checkPublication(expected); err != nil {
 		return false, err
@@ -150,25 +154,23 @@ func (s *Store) replaceCheckpoint(raw, expected []byte) (bool, error) {
 	}
 	s.checkpointInfo = info
 	if err = verifyPublished(s.path, info, raw); err != nil {
-		if len(expected) > 0 {
+		if allowRestore && len(expected) > 0 {
 			if ci, ce := privateFile(s.path); ce == nil {
 				s.checkpointInfo = ci
 				if current, re := readBounded(s.path, 4096); re == nil {
-					_, rr := s.replaceCheckpoint(expected, current)
+					var foreign checkpoint
+					if verify(s.priv.Public().(ed25519.PublicKey), checkpointPrefix, current, &foreign) == nil {
+						// Another valid publisher won the path; never overwrite it.
+						return false, err
+					}
+					_, rr := s.publishCheckpoint(expected, current, false)
 					return false, errors.Join(err, rr)
 				}
 			}
 		}
 		return false, err
 	}
-	_, err = s.syncParent(dir)
-	if err != nil && len(expected) > 0 {
-		if current, re := readBounded(s.path, 4096); re == nil && bytes.Equal(current, raw) {
-			_, rr := s.replaceCheckpoint(expected, raw)
-			err = errors.Join(err, rr)
-		}
-	}
-	if err != nil {
+	if _, err = s.syncParent(dir); err != nil {
 		return false, err
 	}
 	return true, nil

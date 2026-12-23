@@ -636,3 +636,13 @@ func TestCheckpointPathSubstitutionRestoresPrevious(t *testing.T) {
 		t.Fatalf("restored sequence: %d %v", seq, err)
 	}
 }
+
+func TestPersistentSyncFailureBounded(t *testing.T) {
+	d := layout(t)
+	s := d.create(t)
+	s.syncParent = func(string) (fsutil.Durability, error) { return 0, errors.New("persistent") }
+	if err := s.RevokeID(uuid(200)); !errors.Is(err, ErrStorage) {
+		t.Fatalf("persistent sync failure: %v", err)
+	}
+	_ = s.Close()
+}
