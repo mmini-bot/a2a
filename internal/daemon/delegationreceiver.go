@@ -1,0 +1,179 @@
+package daemon
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"time"
+
+	"github.com/mmini-bot/a2a/internal/delegationadmission"
+	"github.com/mmini-bot/a2a/internal/delegationaudit"
+	"github.com/mmini-bot/a2a/internal/delegationavailability"
+	receiver "github.com/mmini-bot/a2a/internal/delegationreceiver"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/ids"
+)
+
+var ErrDelegationReceiverUnavailable = errors.New("delegation receiver unavailable")
+
+type ProtectedAdmission struct {
+	Record  *delegationadmission.Record
+	Receipt json.RawMessage
+	Created bool
+}
+
+func (n *Node) loadDelegationReceiver() error {
+	if !n.cfg.DelegationReceiverEnabled {
+		return nil
+	}
+	if n.protection == nil || n.delegationPolicy == nil || n.rs == nil {
+		return errors.New("protection, policy and roster required")
+	}
+	if !n.policyRosterCurrent() {
+		return errors.New("stale policy or roster heads")
+	}
+	if _, err := n.delegationPolicy.Digest(); err != nil {
+		return err
+	}
+	audit, err := delegationaudit.Open(filepath.Join(n.dataDir, "state", "delegation-audit"),
+		filepath.Join(n.dataDir, "protected", "delegation-audit.head"), n.keys.Sign)
+	if err != nil {
+		return err
+	}
+	availability, err := delegationavailability.OpenStore(filepath.Join(n.dataDir, "state", "delegation-availability"),
+		filepath.Join(n.dataDir, "protected", "delegation-availability.head"), n.keys.Sign)
+	if err != nil {
+		_ = audit.Close()
+		return err
+	}
+	admission, err := delegationadmission.Open(filepath.Join(n.dataDir, "state", "delegation-admission"),
+		filepath.Join(n.dataDir, "protected", "delegation-admission.head"), n.keys.Sign, audit)
+	if err != nil {
+		_ = availability.Close()
+		_ = audit.Close()
+		return err
+	}
+	n.delegationAudit, n.delegationAvailability, n.delegationAdmission = audit, availability, admission
+	return nil
+}
+
+func canonicalValidDigest(s string) bool {
+	if len(s) != len("sha256:")+64 || s[:len("sha256:")] != "sha256:" {
+		return false
+	}
+	for _, c := range s[len("sha256:"):] {
+		if c < '0' || c > '9' {
+			if c < 'a' || c > 'f' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (n *Node) receiverCurrent(p *receiver.Prepared) error {
+	if n.protection == nil || n.delegationPolicy == nil || !n.policyRosterCurrent() ||
+		n.delegationAdmission == nil || n.delegationAvailability == nil || n.delegationAudit == nil {
+		return ErrDelegationReceiverUnavailable
+	}
+	if p == nil || p.Policy == nil || p.Rule == nil || p.Protected == nil || p.Protected.Credential == nil ||
+		p.Protected.Action == nil || p.Protected.Proof == nil {
+		return errors.New("invalid receiver preparation")
+	}
+	local := n.delegationPolicy
+	digest, err := local.Digest()
+	if err != nil {
+		return err
+	}
+	prepared, err := p.Policy.Digest()
+	if err != nil || digest != prepared || digest != p.PolicyDigest || local.Domain != p.Policy.Domain {
+		return errors.New("stale receiver policy")
+	}
+	found := false
+	for _, r := range local.Rules {
+		if r.RuleID == p.Rule.RuleID && r.Enabled {
+			if r != *p.Rule {
+				return errors.New("receiver rule does not match policy")
+			}
+			found = true
+			break
+		}
+	}
+	if !found {
+		return errors.New("receiver rule not enabled in policy")
+	}
+	c := p.Protected.Credential
+	if uint64(local.RosterSeq) != c.RosterSeq || uint64(local.Seq) != c.PolicySeq ||
+		local.RosterDigest != c.RosterDigest || digest != c.PolicyDigest || local.Domain != c.Domain ||
+		p.Rule.Issuer != c.Issuer || p.Rule.RuleID != c.RuleID {
+		return errors.New("receiver heads do not match credential")
+	}
+	nb, e1 := ids.Parse(c.NotBefore)
+	na, e2 := ids.Parse(c.NotAfter)
+	ia, e3 := ids.Parse(c.IssuedAt)
+	pe, e4 := ids.Parse(p.Policy.NotAfter)
+	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || ids.Format(nb) != c.NotBefore ||
+		ids.Format(na) != c.NotAfter || ids.Format(ia) != c.IssuedAt || ids.Format(pe) != p.Policy.NotAfter ||
+		nb.Before(ia) || !nb.Before(na) || na.After(pe) || na.Sub(ia) > time.Duration(p.Rule.MaxLifetimeSeconds)*time.Second {
+		return errors.New("receiver credential lifetime outside policy")
+	}
+	return nil
+}
+
+// admitDelegationProtected commits a prepared request after freshness and
+// returns the original durable receipt. It does not accept or dispatch work.
+func (n *Node) admitDelegationProtected(p *receiver.Prepared, fresh *receiver.FreshnessResult, peerID, msgID, envelopeDigest string, now time.Time) (*ProtectedAdmission, error) {
+	if !identity.ValidNodeID(peerID) || ids.ValidateUUIDv7(msgID) != nil || !canonicalValidDigest(envelopeDigest) ||
+		fresh == nil || fresh.FreshnessClass == "" || now.IsZero() {
+		return nil, errors.New("invalid admission input")
+	}
+	now = now.UTC()
+	n.delegationAuthMu.Lock()
+	defer n.delegationAuthMu.Unlock()
+	if err := n.receiverCurrent(p); err != nil {
+		return nil, err
+	}
+	if fresh.FreshnessClass != p.RequiredFreshness {
+		return nil, errors.New("stale freshness")
+	}
+	c := p.Protected.Credential
+	nb, e1 := ids.Parse(c.NotBefore)
+	na, e2 := ids.Parse(c.NotAfter)
+	pe, e3 := ids.Parse(p.Policy.NotAfter)
+	fi, e4 := ids.Parse(ids.Format(fresh.IssuedAt.UTC()))
+	fn, e5 := ids.Parse(ids.Format(fresh.NotAfter.UTC()))
+	fv, e6 := ids.Parse(ids.Format(fresh.ValidUntil.UTC()))
+	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || e6 != nil ||
+		ids.Format(nb) != c.NotBefore || ids.Format(na) != c.NotAfter || ids.Format(pe) != p.Policy.NotAfter ||
+		now.Before(nb) || !now.Before(na) || !now.Before(pe) || now.Before(fi) || fi.After(fn) ||
+		fv.Before(fn) || !now.Before(fv) {
+		return nil, errors.New("stale credential or freshness result")
+	}
+	receipt, err := n.makeReceipt(peerID, msgID, envelope.StageAccepted, "", "delegation.v1 "+envelopeDigest)
+	if err != nil {
+		return nil, err
+	}
+	e := n.storedReceipt(peerID, msgID, receipt)
+	if e == nil || e.CorrelationID != envelope.StageAccepted {
+		return nil, errors.New("invalid protected receipt")
+	}
+	rec, err := receiver.BuildAdmissionRecord(p, receiver.RecordRequest{
+		EnvelopeDigest: envelopeDigest, Receipt: receipt, AdmittedAt: now.UTC(), Freshness: fresh,
+	})
+	if err != nil {
+		return nil, err
+	}
+	committed, created, err := n.delegationAdmission.Admit(rec, now.UTC())
+	if err != nil {
+		return nil, fmt.Errorf("admission: %w", err)
+	}
+	out := &ProtectedAdmission{Record: committed, Receipt: committed.Receipt, Created: created}
+	if created {
+		n.audit(map[string]any{"side": "receiver", "event": "delegation_admitted", "msg_id": msgID,
+			"request_id": committed.RequestID, "credential_id": committed.CredentialID,
+			"envelope_digest": envelopeDigest, "created": true})
+	}
+	return out, nil
+}
