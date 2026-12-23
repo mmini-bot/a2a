@@ -214,7 +214,7 @@ func TestProtectedAdmissionRefusals(t *testing.T) {
 	})
 	check("proof too old", func(pr *receiver.Prepared, _ *receiver.FreshnessResult, _ *string, _ *string, _ *string, _ *time.Time) {
 		copyProof := *pr.Protected.Proof
-		copyProof.CreatedAt = ids.Format(now.Add(-31 * time.Second))
+		copyProof.CreatedAt = ids.Format(now.Add(-29 * time.Second))
 		pr.Protected.Proof = &copyProof
 	})
 	check("proof past credential", func(pr *receiver.Prepared, _ *receiver.FreshnessResult, _ *string, _ *string, _ *string, _ *time.Time) {
