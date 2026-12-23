@@ -75,7 +75,9 @@ func (n *Node) applyRosterSegment(peerID string, seg *exchange.RosterSegment) {
 		n.log.Warn("carried roster segment discarded: over the byte cap", "peer", peerID, "bytes", size)
 		return
 	}
+	n.delegationAuthMu.Lock()
 	installed, err := n.rs.InstallSegment(versions)
+	n.delegationAuthMu.Unlock()
 	switch {
 	case errors.Is(err, roster.ErrNotDurable):
 		// The versions are in history and the last is current, as a restart

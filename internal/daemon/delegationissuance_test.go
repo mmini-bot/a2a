@@ -20,6 +20,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	dp "github.com/mmini-bot/a2a/internal/delegationprotection"
 	ds "github.com/mmini-bot/a2a/internal/delegationstatus"
+	"github.com/mmini-bot/a2a/internal/exchange"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/localapi"
@@ -466,4 +467,18 @@ func TestDelegationIssueRequestTimeAndRosterLock(t *testing.T) {
 		t.Fatal(code)
 	}
 	<-rosterDone
+
+	segmentDone := make(chan struct{}, 1)
+	b.delegationAuthMu.Lock()
+	go func() {
+		b.applyRosterSegment("a", &exchange.RosterSegment{Versions: []json.RawMessage{json.RawMessage("invalid")}})
+		segmentDone <- struct{}{}
+	}()
+	select {
+	case <-segmentDone:
+		t.Fatal("roster segment bypassed delegation lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+	b.delegationAuthMu.Unlock()
+	<-segmentDone
 }
