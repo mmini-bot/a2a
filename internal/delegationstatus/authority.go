@@ -1,5 +1,5 @@
-// Package delegationstatus builds unsigned answers from trusted, in-memory
-// issuance and revocation state. Transport authentication, persistence, policy
+// Package delegationstatus builds unsigned answers from trusted
+// issuance and revocation state. Transport authentication, policy
 // evaluation and response signing belong to the caller.
 package delegationstatus
 
@@ -53,6 +53,9 @@ type Record struct {
 }
 
 type Authority struct {
+	// Store installs this hook before publishing the authority. It runs
+	// after validation and before any state change, under the write lock.
+	beforeChange   func(string, any) error
 	cfg            Config
 	mu             sync.RWMutex
 	heads          Heads
@@ -84,6 +87,13 @@ func New(cfg Config) (*Authority, error) {
 	}, nil
 }
 
+func (a *Authority) prepare(kind string, payload any) error {
+	if a.beforeChange != nil {
+		return a.beforeChange(kind, payload)
+	}
+	return nil
+}
+
 func (a *Authority) SetHeads(h Heads) error {
 	const maxSeq = 1<<53 - 1
 	if h.RosterSeq < 1 || h.PolicySeq < 1 || h.RosterSeq > maxSeq || h.PolicySeq > maxSeq ||
@@ -97,6 +107,12 @@ func (a *Authority) SetHeads(h Heads) error {
 		(h.RosterSeq == old.RosterSeq && h.RosterDigest != old.RosterDigest) ||
 		(h.PolicySeq == old.PolicySeq && h.PolicyDigest != old.PolicyDigest) {
 		return ErrConflict
+	}
+	if old == h {
+		return nil
+	}
+	if err := a.prepare("set_heads", h); err != nil {
+		return err
 	}
 	a.heads = h
 	return nil
@@ -131,6 +147,9 @@ func (a *Authority) RegisterCredential(raw []byte) (*Record, error) {
 		}
 		r = old
 	} else {
+		if err := a.prepare("register", canonical); err != nil {
+			return nil, err
+		}
 		a.records[r.ID] = r
 	}
 	// Scope is the only mutable member allowed by ParseV2 (ParentID is nil).
@@ -138,10 +157,13 @@ func (a *Authority) RegisterCredential(raw []byte) (*Record, error) {
 	return &r, nil
 }
 
-func (a *Authority) revoke(set map[string]bool, value string) error {
+func (a *Authority) revoke(kind string, set map[string]bool, value string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if !set[value] {
+		if err := a.prepare(kind, value); err != nil {
+			return err
+		}
 		set[value] = true
 		a.sequence++
 	}
@@ -152,31 +174,39 @@ func (a *Authority) RevokeID(id string) error {
 	if ids.ValidateUUIDv7(id) != nil || strings.ToLower(id) != id {
 		return ErrInvalid
 	}
-	return a.revoke(a.revokedIDs, id)
+	return a.revoke("revoke_id", a.revokedIDs, id)
 }
 
 func (a *Authority) RevokeKID(kid string) error {
 	if !kidPattern.MatchString(kid) {
 		return ErrInvalid
 	}
-	return a.revoke(a.revokedKIDs, kid)
+	return a.revoke("revoke_kid", a.revokedKIDs, kid)
 }
 
 func (a *Authority) DisableAgent(agent string) error {
 	if !identity.ValidAgentName(agent) {
 		return ErrInvalid
 	}
-	return a.revoke(a.disabledAgents, agent)
+	return a.revoke("disable_agent", a.disabledAgents, agent)
 }
 
 // SetRuleEnabled advances the sequence on each transition in either direction.
 func (a *Authority) SetRuleEnabled(enabled bool) {
+	_ = a.setRuleEnabled(enabled)
+}
+
+func (a *Authority) setRuleEnabled(enabled bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if enabled != a.enabled {
+		if err := a.prepare("set_rule", enabled); err != nil {
+			return err
+		}
 		a.enabled = enabled
 		a.sequence++
 	}
+	return nil
 }
 
 func (a *Authority) RevocationSequence() int64 {
