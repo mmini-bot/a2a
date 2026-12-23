@@ -69,7 +69,6 @@ func TestDelegationStatusStartup(t *testing.T) {
 	fail() // Missing store must not bootstrap.
 	offline, err := ds.CreateStore(dir, path, b.keys.Sign, cfg)
 	must(err)
-	must(offline.SetRuleEnabled(false))
 	q, snap := authorityQueries()
 	caller, err := identity.ParseSignKey(rule.CallerKey)
 	must(err)

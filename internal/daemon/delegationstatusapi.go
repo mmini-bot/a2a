@@ -115,6 +115,9 @@ func (n *Node) apiStatusRule(r *http.Request, s *ds.Store) (any, error) {
 	}
 	n.statusAPIMu.Lock()
 	defer n.statusAPIMu.Unlock()
+	if req.Enabled && !n.statusRulePolicyAllowed {
+		return nil, apiErr(localapi.CodeConflict, "policy rule is disabled")
+	}
 	if err := s.SetRuleEnabled(req.Enabled); err != nil {
 		return nil, statusStoreError(err)
 	}

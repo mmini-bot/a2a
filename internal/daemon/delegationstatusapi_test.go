@@ -16,6 +16,8 @@ import (
 	"github.com/mmini-bot/a2a/internal/agenttok"
 	"github.com/mmini-bot/a2a/internal/credential"
 	dx "github.com/mmini-bot/a2a/internal/delegationexchange"
+	"github.com/mmini-bot/a2a/internal/delegationpolicy"
+	dp "github.com/mmini-bot/a2a/internal/delegationprotection"
 	ds "github.com/mmini-bot/a2a/internal/delegationstatus"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
@@ -31,30 +33,9 @@ func TestDelegationStatusLocalAPI(t *testing.T) {
 		}
 	}
 	tokensFor(t, b.dataDir, "claude")
-	agents, err := agenttok.Open(b.dataDir)
-	must(err)
-	b.agents = agents
+	call := statusAPICaller(t, b)
 	op := readTokenFile(t, filepath.Join(b.dataDir, "run", "api.token"))
 	agent := readTokenFile(t, filepath.Join(b.dataDir, "run", "agents", "claude.token"))
-	mux := http.NewServeMux()
-	b.registerStatusRoutes(mux)
-	call := func(token, path, body string, want int) string {
-		t.Helper()
-		method := "POST"
-		if path == "" {
-			method = "GET"
-		}
-		r := httptest.NewRequest(method, "/local/v1/delegation/status"+path, strings.NewReader(body))
-		if token != "" {
-			r.Header.Set("Authorization", "Bearer "+token)
-		}
-		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, r)
-		if w.Code != want {
-			t.Errorf("%s: got %d want %d: %s", path, w.Code, want, w.Body)
-		}
-		return w.Body.String()
-	}
 	paths := []string{"", "/credential", "/rule", "/revoke"}
 	for _, path := range paths {
 		call("", path, "", 401)
@@ -70,6 +51,7 @@ func TestDelegationStatusLocalAPI(t *testing.T) {
 	defer func() { s.Close() }()
 	must(s.SetHeads(ds.Heads{RosterSeq: q.RosterSeq, RosterDigest: q.RosterDigest, PolicySeq: q.PolicySeq, PolicyDigest: q.PolicyDigest}))
 	b.delegationStatus = s
+	b.statusRulePolicyAllowed = true
 	for _, path := range paths {
 		call(agent, path, "", 403)
 		call("", path, "", 401)
@@ -80,12 +62,16 @@ func TestDelegationStatusLocalAPI(t *testing.T) {
 		return out
 	}
 	before := summary()
+	const enable = `{"enabled":true}`
+	atLimit := enable + strings.Repeat(" ", (1<<16)-len(enable))
+	call(op, "/rule", atLimit, 200)
+	call(op, "/rule", atLimit+" ", 400)
 	if !before.Enabled || !before.RuleEnabled || before.RecordCount != 0 || before.RosterSeq != q.RosterSeq || before.PolicySeq != q.PolicySeq || before.RosterDigest != q.RosterDigest || before.PolicyDigest != q.PolicyDigest {
 		t.Fatal(before)
 	}
 	for path, bodies := range map[string][]string{
-		"/credential": {`{}`, `{"credential":null}`, `{"credential":{}}`, `{"credential":`},
-		"/rule":       {`{}`, `{"enabled":null}`, `{"Enabled":false}`, `{"enabled":false,"x":1}`, `{"enabled":true,"enabled":false}`, `{"enabled":false}{}`, `{"enabled":false}` + strings.Repeat(" ", 1<<16)},
+		"/credential": {`{"credential":{"v":2,"v":2}}`, `{}`, `{"credential":null}`, `{"credential":{}}`, `{"credential":`},
+		"/rule":       {`[]`, `{"enabled":"false"}`, `{}`, `{"enabled":null}`, `{"Enabled":false}`, `{"enabled":false,"x":1}`, `{"enabled":true,"enabled":false}`, `{"enabled":false}{}`, `{"enabled":false}` + strings.Repeat(" ", 1<<16)},
 		"/revoke":     {`{"kind":"id"}`, `{"kind":"other","value":"caller"}`, `{"kind":"id","value":"bad"}`, `{"kind":"kid","value":"bad"}`, `{"kind":"agent","value":""}`, `{"kind":"agent","value":"caller","extra":0}`},
 	} {
 		for _, body := range bodies {
@@ -186,5 +172,117 @@ func TestDelegationStatusLocalAPI(t *testing.T) {
 	wg.Wait()
 	if got := summary(); got.RecordCount != 6 || got.RevocationSequence != seq+5 {
 		t.Fatal(got)
+	}
+}
+
+func statusAPICaller(t *testing.T, b *reachNode) func(string, string, string, int) string {
+	t.Helper()
+	agents, err := agenttok.Open(b.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.agents = agents
+	mux := http.NewServeMux()
+	b.registerStatusRoutes(mux)
+	return func(token, path, body string, want int) string {
+		t.Helper()
+		method := "POST"
+		if path == "" {
+			method = "GET"
+		}
+		r := httptest.NewRequest(method, "/local/v1/delegation/status"+path, strings.NewReader(body))
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Errorf("%s: got %d want %d: %s", path, w.Code, want, w.Body)
+		}
+		return w.Body.String()
+	}
+}
+
+func TestDelegationStatusRuleRestart(t *testing.T) {
+	_, b := capabilityPairWithSigner(t, newRosterSigner(t), nil)
+	installProtection(t, b, dp.RequiredFresh)
+	installCapabilityPolicy(t, b, func(p *delegationpolicy.Policy) {
+		p.Rules[0].StatusNode, p.Rules[0].StatusKey = "b", b.pub.SignKey
+	})
+	p := b.delegationPolicy
+	r := &p.Rules[0]
+	b.cfg.DelegationStatusEnabled = true
+	b.cfg.DelegationStatusRuleID = r.RuleID
+	cfg := ds.Config{Domain: p.Domain, Issuer: r.Issuer, RuleID: r.RuleID, StatusNode: "b", StatusKID: b.keys.KeyID()}
+	s, err := ds.CreateStore(filepath.Join(b.dataDir, "state", "delegation-status"), filepath.Join(b.dataDir, "protected", "delegation-status.head"), b.keys.Sign, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if s != nil {
+			s.Close()
+		}
+	}()
+	reload := func() {
+		t.Helper()
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		s, err = b.loadDelegationStatus()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.delegationStatus = s
+	}
+	call := statusAPICaller(t, b)
+	op := readTokenFile(t, filepath.Join(b.dataDir, "run", "api.token"))
+	check := func(want bool) {
+		t.Helper()
+		var summary localapi.DelegationStatusSummary
+		if err := json.Unmarshal([]byte(call(op, "", "", 200)), &summary); err != nil {
+			t.Fatal(err)
+		}
+		_, q := authorityQueries()
+		q.RosterSeq, q.RosterDigest = p.RosterSeq, p.RosterDigest
+		q.PolicySeq = p.Seq
+		q.PolicyDigest, err = p.Digest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := s.SnapshotResponse(t.Context(), q, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if summary.RuleEnabled != want || snap.RuleEnabled != want {
+			t.Fatalf("summary=%t snapshot=%t want %t", summary.RuleEnabled, snap.RuleEnabled, want)
+		}
+	}
+	reload()
+	check(true)
+	call(op, "/rule", `{"enabled":false}`, 200)
+	reload()
+	check(false)
+	call(op, "/rule", `{"enabled":true}`, 200)
+	check(true)
+	p.Seq++
+	r.Enabled = false
+	reload()
+	check(false)
+	body := call(op, "/rule", `{"enabled":true}`, 409)
+	if !strings.Contains(body, localapi.CodeConflict) || !strings.Contains(body, "policy rule is disabled") {
+		t.Fatal(body)
+	}
+	check(false)
+	call(op, "/rule", `{"enabled":false}`, 200)
+	p.Seq++
+	r.Enabled = true
+	reload()
+	check(false)
+}
+
+func TestDelegationStatusWrappedStorageError(t *testing.T) {
+	err := statusStoreError(fmt.Errorf("%w: %w", ds.ErrStorage, ds.ErrInvalid))
+	if e, ok := err.(*localapi.Error); !ok || e.Code != localapi.CodeInternal {
+		t.Fatal(err)
 	}
 }
