@@ -105,6 +105,7 @@ type Node struct {
 	issuanceRule            *delegationpolicy.Rule
 	statusRulePolicyAllowed bool
 	statusAPIMu             sync.Mutex // Keep local mutations and multi-read summaries consistent.
+	delegationAuthMu        sync.Mutex // Serialize roster installation with delegation authorization checks and commits.
 	authorityOnce           sync.Once
 	authoritySem            chan struct{} // Protect borrowed answers until copied.
 	rs                      *roster.Store
@@ -1370,7 +1371,9 @@ func (n *Node) scanIncoming() {
 }
 
 func (n *Node) installRoster(raw []byte, fetch func(uint64) ([]byte, error), source string) {
+	n.delegationAuthMu.Lock()
 	ok, err := n.rs.Install(raw, fetch)
+	n.delegationAuthMu.Unlock()
 	switch {
 	case ok && errors.Is(err, roster.ErrNotDurable):
 		// In effect, and what a restart will load, so act on it as on a

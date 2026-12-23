@@ -428,3 +428,42 @@ func TestDelegationIssueRefusals(t *testing.T) {
 	}
 	check("a", raw, 503)
 }
+
+func TestDelegationIssueRequestTimeAndRosterLock(t *testing.T) {
+	b, key, status := issueNode(t, dp.RequiredFresh, false)
+	for name, offset := range map[string]time.Duration{"stale": -time.Minute, "future": time.Minute} {
+		t.Run(name, func(t *testing.T) {
+			req, _ := signedIssue(t, b, key)
+			req.CreatedAt = ids.Format(time.Now().Add(offset).UTC())
+			body, err := dx.SignIssueRequest(req, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if w := issuePost(b, "a", body); w.Code != 400 {
+				t.Fatalf("status %d: %s", w.Code, w.Body.String())
+			}
+			if count, err := status.RecordCount(); err != nil || count != 0 {
+				t.Fatal(count, err)
+			}
+		})
+	}
+
+	_, raw := signedIssue(t, b, key)
+	b.delegationAuthMu.Lock()
+	issueDone := make(chan int, 1)
+	go func() { issueDone <- issuePost(b, "a", raw).Code }()
+	rosterDone := make(chan struct{}, 1)
+	go func() { b.installRoster([]byte("invalid"), nil, "test"); rosterDone <- struct{}{} }()
+	select {
+	case code := <-issueDone:
+		t.Fatalf("issue bypassed roster lock: %d", code)
+	case <-rosterDone:
+		t.Fatal("roster install bypassed delegation lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+	b.delegationAuthMu.Unlock()
+	if code := <-issueDone; code != 200 {
+		t.Fatal(code)
+	}
+	<-rosterDone
+}

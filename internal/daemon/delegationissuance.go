@@ -129,6 +129,8 @@ func (n *Node) handleDelegationIssueChallenge(w http.ResponseWriter, r *http.Req
 		bad()
 		return
 	}
+	n.delegationAuthMu.Lock()
+	defer n.delegationAuthMu.Unlock()
 	now := time.Now().UTC()
 	policyEnd, ok := n.validateIssueQuery(w, peerID, q, now)
 	if !ok {
@@ -210,6 +212,8 @@ func (n *Node) handleDelegationIssue(w http.ResponseWriter, r *http.Request, pee
 }
 
 func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store, peerID string, req *delegationexchange.IssueRequest, q *delegationexchange.IssueQuery, ch *delegationexchange.IssueChallenge) []byte {
+	n.delegationAuthMu.Lock()
+	defer n.delegationAuthMu.Unlock()
 	n.statusAPIMu.Lock()
 	defer n.statusAPIMu.Unlock()
 	unavailable := func() []byte { http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable); return nil }
@@ -221,6 +225,12 @@ func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store
 	start, _ := ids.Parse(ch.IssuedAt)
 	deadline, _ := ids.Parse(ch.NotAfter)
 	if now.Before(start) || !now.Before(deadline) {
+		http.Error(w, "bad_query", http.StatusBadRequest)
+		return nil
+	}
+	reqTime, err := ids.Parse(req.CreatedAt)
+	if err != nil || ids.Format(reqTime) != req.CreatedAt || now.Sub(reqTime).Abs() > 5*time.Second ||
+		reqTime.Before(start.Add(-5*time.Second)) || reqTime.After(deadline.Add(5*time.Second)) {
 		http.Error(w, "bad_query", http.StatusBadRequest)
 		return nil
 	}
