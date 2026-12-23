@@ -53,6 +53,72 @@ type Prepared struct {
 	RequiredFreshness string
 }
 
+// Inbound carries the unverified wire fields needed to construct a Request
+// without trusting the payload's rule or key claims.
+type Inbound struct {
+	Path      delegationpath.Path
+	OuterKind string
+	Selector  *delegationprotection.Selector
+	Plaintext []byte
+	PolicyRaw []byte
+	PolicyKey ed25519.PublicKey
+	Trusted   delegationclock.TrustedTime
+	Envelope  delegationpayload.EnvelopeBinding
+}
+
+// PrepareInbound parses the protected document only to locate its named rule,
+// derives caller and issuer keys from the signed policy, then runs Prepare.
+// Parsed identity fields are not trusted until Prepare authenticates them.
+func PrepareInbound(in Inbound) (*Prepared, error) {
+	parsed, err := delegationpayload.ParseProtected(in.Plaintext)
+	if err != nil {
+		return nil, err
+	}
+	policyDoc, err := delegationpolicy.Verify(in.PolicyRaw, in.PolicyKey)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrPolicy, err)
+	}
+	var rule *delegationpolicy.Rule
+	for i := range policyDoc.Rules {
+		r := &policyDoc.Rules[i]
+		if r.RuleID == parsed.Credential.RuleID && r.Issuer == parsed.Credential.Issuer {
+			rule = r
+			break
+		}
+	}
+	if rule == nil {
+		return nil, ErrRule
+	}
+	callerKey, err := identity.ParseSignKey(rule.CallerKey)
+	if err != nil {
+		return nil, fmt.Errorf("%w: caller key", ErrKey)
+	}
+	issuerKey, err := identity.ParseSignKey(rule.IssuerKey)
+	if err != nil {
+		return nil, fmt.Errorf("%w: issuer key", ErrKey)
+	}
+	return Prepare(Request{
+		Gate: delegationpath.Request{
+			Path:                in.Path,
+			ProtectedKind:       true,
+			OuterKind:           in.OuterKind,
+			Operation:           parsed.Action.Operation,
+			MessageKind:         parsed.Action.MessageKind,
+			RepresentedAgent:    parsed.Credential.RepresentedAgent,
+			DestinationAgent:    parsed.Credential.DestinationAgent,
+			WildcardDestination: parsed.Action.DestinationAgent == "*",
+			Selector:            in.Selector,
+		},
+		Plaintext: in.Plaintext,
+		CallerKey: callerKey,
+		IssuerKey: issuerKey,
+		PolicyRaw: in.PolicyRaw,
+		PolicyKey: in.PolicyKey,
+		Trusted:   in.Trusted,
+		Envelope:  in.Envelope,
+	})
+}
+
 // Prepare verifies one request without consulting or changing durable state.
 func Prepare(req Request) (*Prepared, error) {
 	d, err := delegationpath.Evaluate(req.Gate)

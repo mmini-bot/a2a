@@ -496,3 +496,75 @@ func TestLifetimeMeasuredFromIssuedAt(t *testing.T) {
 	_, err = Prepare(r)
 	expect(t, err, ErrRule)
 }
+
+func TestPrepareInbound(t *testing.T) {
+	for _, state := range []p.State{p.RequiredFresh, p.RequiredBounded} {
+		schema := "text"
+		r := fixture(t, schema, state, nil)
+		in := Inbound{
+			Path: r.Gate.Path, OuterKind: r.Gate.OuterKind, Selector: r.Gate.Selector,
+			Plaintext: r.Plaintext, PolicyRaw: r.PolicyRaw, PolicyKey: r.PolicyKey,
+			Trusted: r.Trusted, Envelope: r.Envelope,
+		}
+		got, err := PrepareInbound(in)
+		if err != nil {
+			t.Fatalf("%s: %v", state, err)
+		}
+		want, err := Prepare(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.PolicyDigest != want.PolicyDigest || got.CredentialDigest != want.CredentialDigest ||
+			got.ActionDigest != want.ActionDigest || got.RequiredFreshness != want.RequiredFreshness ||
+			got.Rule.RuleID != want.Rule.RuleID || !bytes.Equal(got.Protected.Data, want.Protected.Data) {
+			t.Fatalf("mismatch %s", state)
+		}
+	}
+
+	base := fixture(t, "text", p.RequiredFresh, nil)
+	refuse := func(name string, mutate func(*Inbound)) {
+		t.Helper()
+		in := Inbound{
+			Path: base.Gate.Path, OuterKind: base.Gate.OuterKind, Selector: base.Gate.Selector,
+			Plaintext: base.Plaintext, PolicyRaw: base.PolicyRaw, PolicyKey: base.PolicyKey,
+			Trusted: base.Trusted, Envelope: base.Envelope,
+		}
+		mutate(&in)
+		if got, err := PrepareInbound(in); got != nil || err == nil {
+			t.Fatalf("%s: got %v err %v", name, got, err)
+		}
+	}
+	refuse("malformed plaintext", func(in *Inbound) { in.Plaintext = []byte("{") })
+	refuse("wrong policy key", func(in *Inbound) {
+		pub, _, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in.PolicyKey = pub
+	})
+	refuse("wrong policy", func(in *Inbound) {
+		in.PolicyRaw = append([]byte(nil), in.PolicyRaw...)
+		in.PolicyRaw[len(in.PolicyRaw)-1] ^= 1
+	})
+
+	disabled := fixture(t, "text", p.RequiredFresh, func(doc *policy.Policy, _ *credential.CredentialV2) {
+		doc.Rules[0].Enabled = false
+	})
+	if got, err := PrepareInbound(Inbound{
+		Path: disabled.Gate.Path, OuterKind: disabled.Gate.OuterKind, Selector: disabled.Gate.Selector,
+		Plaintext: disabled.Plaintext, PolicyRaw: disabled.PolicyRaw, PolicyKey: disabled.PolicyKey,
+		Trusted: disabled.Trusted, Envelope: disabled.Envelope,
+	}); got != nil || err == nil {
+		t.Fatalf("disabled rule: %v %v", got, err)
+	}
+	missing := fixture(t, "text", p.RequiredFresh, func(doc *policy.Policy, _ *credential.CredentialV2) {
+		doc.Rules[0].RuleID = "two"
+	})
+	if got, err := PrepareInbound(Inbound{
+		Path: missing.Gate.Path, OuterKind: missing.Gate.OuterKind, Selector: missing.Gate.Selector,
+		Plaintext: missing.Plaintext, PolicyRaw: missing.PolicyRaw, PolicyKey: missing.PolicyKey,
+		Trusted: missing.Trusted, Envelope: missing.Envelope,
+	}); got != nil || !errors.Is(err, ErrRule) {
+		t.Fatalf("missing rule: %v %v", got, err)
+	}
+}
