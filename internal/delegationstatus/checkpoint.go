@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 
@@ -18,7 +19,6 @@ type checkpoint struct {
 }
 
 func (s *Store) checkpointBytes() ([]byte, error) {
-
 	f, err := os.Open(s.path)
 	if err != nil {
 		return nil, err
@@ -59,16 +59,79 @@ func (s *Store) writeCheckpoint(create bool) error {
 	if err = s.checkPaths(s.file.Name(), create); err != nil {
 		return err
 	}
+	if err = s.verifyJournal(); err != nil {
+		return err
+	}
 	write := fsutil.WriteFileAtomic
 	if create {
-		write = fsutil.CreateFileExclusive
+		write = createPrivate
 	}
 	if _, err = write(s.path, raw, 0600); err != nil {
 		return err
 	}
 	s.accepted = raw
 	s.checkpointInfo, err = privateFile(s.path)
-	return err
+	if err != nil {
+		return err
+	}
+	return s.validateStorage()
+}
+
+// CreateFileExclusive removes its temporary link after its own directory sync.
+func createPrivate(path string, data []byte, mode os.FileMode) (fsutil.Durability, error) {
+	if d, err := fsutil.CreateFileExclusive(path, data, mode); err != nil {
+		return d, err
+	}
+	return fsutil.SyncDir(filepath.Dir(path))
+}
+
+var temporaryName = regexp.MustCompile(`^\.tmp-[0-9]{1,10}$`)
+
+// Only recover a second link matching os.CreateTemp(dir, ".tmp-*") on open.
+// Recheck the target after cleanup and reject all other aliases.
+func recoverPrivate(path string) (os.FileInfo, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0600) {
+		return nil, ErrInvalid
+	}
+	switch linkCount(path, fi) {
+	case 1:
+		return fi, nil
+	case 2:
+		dir := filepath.Dir(path)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if !temporaryName.MatchString(entry.Name()) || strings.EqualFold(entry.Name(), filepath.Base(path)) {
+				continue
+			}
+			tmp := filepath.Join(dir, entry.Name())
+			other, err := os.Lstat(tmp)
+			if err != nil || !os.SameFile(fi, other) {
+				continue
+			}
+			if err = os.Remove(tmp); err != nil {
+				return nil, err
+			}
+			if _, err = fsutil.SyncDir(dir); err != nil {
+				return nil, err
+			}
+			current, err := privateFile(path)
+			if err != nil {
+				return nil, err
+			}
+			if !os.SameFile(fi, current) {
+				return nil, ErrInvalid
+			}
+			return current, nil
+		}
+	}
+	return nil, ErrInvalid
 }
 
 func privateFile(path string) (os.FileInfo, error) {
@@ -76,7 +139,7 @@ func privateFile(path string) (os.FileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !fi.Mode().IsRegular() || !singleLink(path, fi) || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0600) {
+	if !fi.Mode().IsRegular() || linkCount(path, fi) != 1 || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0600) {
 		return nil, ErrInvalid
 	}
 	return fi, nil
@@ -137,11 +200,15 @@ func (s *Store) checkPaths(name string, create bool) error {
 		}
 		return nil
 	}
-	journal, err := privateFile(name)
+	inspect := privateFile
+	if s.file == nil {
+		inspect = recoverPrivate
+	}
+	journal, err := inspect(name)
 	if err != nil {
 		return err
 	}
-	cp, err := privateFile(s.path)
+	cp, err := inspect(s.path)
 	if err != nil {
 		return err
 	}

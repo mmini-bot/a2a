@@ -15,7 +15,6 @@ import (
 	"time"
 
 	dx "github.com/mmini-bot/a2a/internal/delegationexchange"
-	"github.com/mmini-bot/a2a/internal/fsutil"
 )
 
 var (
@@ -48,7 +47,8 @@ func CreateStore(dir, checkpointPath string, priv ed25519.PrivateKey, cfg Config
 	return openStore(dir, checkpointPath, priv, cfg, true)
 }
 
-// OpenStore never creates missing storage.
+// OpenStore never creates missing storage. A malformed or truncated checkpoint
+// returns ErrCorrupt. ErrRollback indicates disagreement with a verified checkpoint.
 func OpenStore(dir, checkpointPath string, priv ed25519.PrivateKey, cfg Config) (*Store, error) {
 	return openStore(dir, checkpointPath, priv, cfg, false)
 }
@@ -92,12 +92,12 @@ func (s *Store) start(name string, create bool) error {
 		if err != nil {
 			return err
 		}
-		if _, err = fsutil.CreateFileExclusive(name, line, 0600); err != nil {
+		if _, err = createPrivate(name, line, 0600); err != nil {
 			return err
 		}
 		s.advance(line)
 	}
-	f, err := os.OpenFile(name, os.O_RDWR|os.O_APPEND, 0)
+	f, err := os.OpenFile(name, os.O_RDWR, 0)
 	if err != nil {
 		return err
 	}
@@ -154,9 +154,6 @@ func (s *Store) validateStorage() error {
 	if err := s.checkPaths(s.file.Name(), false); err != nil {
 		return err
 	}
-	if err := s.checkJournal(); err != nil {
-		return err
-	}
 	raw, err := s.checkpointBytes()
 	if err != nil {
 		return err
@@ -164,14 +161,18 @@ func (s *Store) validateStorage() error {
 	if !bytes.Equal(raw, s.accepted) {
 		return ErrCorrupt
 	}
+	return s.verifyJournal()
+}
+
+func (s *Store) verifyJournal() error {
 	h := sha256.New()
-	if _, err = io.Copy(h, io.NewSectionReader(s.file, 0, s.size)); err != nil {
+	if _, err := io.Copy(h, io.NewSectionReader(s.file, 0, s.size)); err != nil {
 		return err
 	}
 	if !bytes.Equal(h.Sum(nil), s.prefix.Sum(nil)) {
 		return ErrCorrupt
 	}
-	return nil
+	return s.checkJournal()
 }
 
 func (s *Store) mutate(fn func(*Authority) error) error {
@@ -218,6 +219,7 @@ func (s *Store) DisableAgent(agent string) error {
 	return s.mutate(func(a *Authority) error { return a.DisableAgent(agent) })
 }
 
+// SetRuleEnabled persists the rule setting and returns any validation or storage error.
 func (s *Store) SetRuleEnabled(enabled bool) error {
 	return s.mutate(func(a *Authority) error { return a.setRuleEnabled(enabled) })
 }
@@ -226,6 +228,7 @@ func (s *Store) SetHeads(h Heads) error {
 	return s.mutate(func(a *Authority) error { return a.SetHeads(h) })
 }
 
+// CopyHeads returns the current heads or an error if storage cannot be verified.
 func (s *Store) CopyHeads() (Heads, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -235,6 +238,7 @@ func (s *Store) CopyHeads() (Heads, error) {
 	return s.a.CopyHeads(), nil
 }
 
+// RevocationSequence returns the sequence or an error if storage cannot be verified.
 func (s *Store) RevocationSequence() (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

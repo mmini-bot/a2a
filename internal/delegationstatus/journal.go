@@ -101,7 +101,7 @@ func (s *Store) appendEntry(kind string, value any) error {
 		return err
 	}
 	if err = s.checkJournal(); err == nil {
-		_, err = s.file.Write(line)
+		_, err = s.file.WriteAt(line, s.size)
 	}
 	if err == nil {
 		err = fsutil.SyncFile(s.file)

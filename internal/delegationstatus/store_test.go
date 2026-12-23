@@ -305,10 +305,19 @@ func TestStoreRecovery(t *testing.T) {
 }
 
 func TestStoreSyncFailure(t *testing.T) {
+	t.Run("journal", func(t *testing.T) { testStoreSyncFailure(t, true) })
+	t.Run("checkpoint", func(t *testing.T) { testStoreSyncFailure(t, false) })
+}
+
+func testStoreSyncFailure(t *testing.T, journal bool) {
 	d := layout(t)
 	s := d.create(t)
 	old := read(t, d.path)
-	restore := fsutil.InjectFileSyncFailure(filepath.Dir(d.path), errors.New("injected"))
+	dir := filepath.Dir(d.path)
+	if journal {
+		dir = d.dir
+	}
+	restore := fsutil.InjectFileSyncFailure(dir, errors.New("injected"))
 	err := s.RevokeID(uuid(1))
 	restore()
 	check(t, err, ErrStorage)
@@ -391,4 +400,44 @@ func TestStoreLiveTamper(t *testing.T) {
 		check(t, err, ErrStorage)
 		check(t, s.RevokeID(uuid(1)), ErrClosed)
 	}
+}
+
+func TestStoreRecoverCreationLinks(t *testing.T) {
+	d := layout(t)
+	check(t, d.create(t).Close(), nil)
+	for _, path := range []string{d.journal, d.path} {
+		check(t, os.Link(path, filepath.Join(filepath.Dir(path), ".tmp-123456789")), nil)
+	}
+	s := d.open(t, nil)
+	for _, path := range []string{d.journal, d.path} {
+		_, err := os.Lstat(filepath.Join(filepath.Dir(path), ".tmp-123456789"))
+		check(t, err, os.ErrNotExist)
+	}
+	check(t, s.RevokeID(uuid(1)), nil)
+	check(t, s.Close(), nil)
+	d.open(t, nil)
+}
+
+func TestStoreReplaceDuringCommit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows denies replacement of the open journal")
+	}
+	d := layout(t)
+	s := d.create(t)
+	old := read(t, d.path)
+	replacement := filepath.Join(d.dir, "replacement")
+	write(t, replacement, read(t, d.journal))
+	appendEntry := s.a.beforeChange
+	s.a.beforeChange = func(kind string, value any) error {
+		if err := appendEntry(kind, value); err != nil {
+			return err
+		}
+		return os.Rename(replacement, d.journal)
+	}
+	check(t, s.RevokeID(uuid(1)), ErrStorage)
+	check(t, s.Close(), ErrClosed)
+	if !bytes.Equal(old, read(t, d.path)) {
+		t.Fatal("checkpoint advanced")
+	}
+	d.open(t, nil)
 }
