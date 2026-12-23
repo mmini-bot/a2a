@@ -66,13 +66,15 @@ func (n *Node) loadDelegationStatus() (*delegationstatus.Store, error) {
 		return nil, err
 	}
 	heads := delegationstatus.Heads{RosterSeq: p.RosterSeq, RosterDigest: p.RosterDigest, PolicySeq: p.Seq, PolicyDigest: digest}
-	if err = store.SetHeads(heads); err == nil {
-		err = store.SetRuleEnabled(rule.Enabled)
+	// Disabled policy persists a disable. Enabled policy preserves the operator setting.
+	if err = store.SetHeads(heads); err == nil && !rule.Enabled {
+		err = store.SetRuleEnabled(false)
 	}
 	if err != nil {
 		store.Close()
 		return nil, err
 	}
+	n.statusRulePolicyAllowed = rule.Enabled
 	return store, nil
 }
 

@@ -56,6 +56,7 @@ func (n *Node) bindLocalAPI() (net.Listener, *http.Server, error) {
 	mux.HandleFunc("POST /local/v1/credentials/revoke", n.local(n.apiCredentialRevoke))
 	mux.HandleFunc("POST /local/v1/credentials/check", n.local(n.apiCredentialCheck))
 	mux.HandleFunc("GET /local/v1/credentials", n.local(n.apiCredentialList))
+	n.registerStatusRoutes(mux)
 	mux.HandleFunc("GET /local/v1/inbox", n.local(n.apiInbox))
 	mux.HandleFunc("GET /local/v1/backlog", n.local(n.apiBacklog))
 	mux.HandleFunc("POST /local/v1/ack", n.local(n.apiAck))
@@ -1404,4 +1405,11 @@ func attachRefusal(err error) string {
 		return "the attachment is outside A2A_ATTACH_ROOT, or is not a regular single-linked file reached without a symlink or '..' component"
 	}
 	return "the attachment could not be opened under A2A_ATTACH_ROOT"
+}
+
+func (n *Node) registerStatusRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /local/v1/delegation/status/credential", n.local(n.statusOperator("register delegation credential", n.apiStatusCredential)))
+	mux.HandleFunc("POST /local/v1/delegation/status/revoke", n.local(n.statusOperator("revoke delegation", n.apiStatusRevoke)))
+	mux.HandleFunc("POST /local/v1/delegation/status/rule", n.local(n.statusOperator("change delegation rule", n.apiStatusRule)))
+	mux.HandleFunc("GET /local/v1/delegation/status", n.local(n.statusOperator("delegation status summary", n.apiStatusSummary)))
 }

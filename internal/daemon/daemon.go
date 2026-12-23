@@ -92,19 +92,21 @@ func (n *Node) armThirdPartyFault() {
 
 // Node is one running daemon.
 type Node struct {
-	dataDir          string
-	version          string
-	cfg              *config.Config
-	keys             *identity.Keys
-	protection       *delegationprotection.Selector
-	delegationPolicy *delegationpolicy.Policy
-	delegationStatus DelegationStatusAuthority
-	authorityOnce    sync.Once
-	authoritySem     chan struct{} // Protect borrowed answers until copied.
-	rs               *roster.Store
-	st               *store.Store
-	log              *slog.Logger
-	verifier         *auth.Verifier
+	dataDir                 string
+	version                 string
+	cfg                     *config.Config
+	keys                    *identity.Keys
+	protection              *delegationprotection.Selector
+	delegationPolicy        *delegationpolicy.Policy
+	delegationStatus        DelegationStatusAuthority
+	statusRulePolicyAllowed bool
+	statusAPIMu             sync.Mutex // Keep local mutations and multi-read summaries consistent.
+	authorityOnce           sync.Once
+	authoritySem            chan struct{} // Protect borrowed answers until copied.
+	rs                      *roster.Store
+	st                      *store.Store
+	log                     *slog.Logger
+	verifier                *auth.Verifier
 	// agents holds the local API's bearer tokens, each scoped to one agent
 	// (step one of the host-signature work; see internal/agenttok).
 	agents *agenttok.Store

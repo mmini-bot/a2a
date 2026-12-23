@@ -395,3 +395,21 @@ func (s *Store) SnapshotResponse(ctx context.Context, q *dx.SnapshotQuery, now t
 	}
 	return s.a.SnapshotResponse(ctx, q, now)
 }
+
+func (s *Store) RuleEnabled() (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkCurrent(); err != nil {
+		return false, err
+	}
+	return s.a.RuleEnabled(), nil
+}
+
+func (s *Store) RecordCount() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkCurrent(); err != nil {
+		return 0, err
+	}
+	return s.a.RecordCount(), nil
+}
