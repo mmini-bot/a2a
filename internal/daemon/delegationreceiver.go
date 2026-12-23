@@ -116,7 +116,9 @@ func (n *Node) receiverCurrent(p *receiver.Prepared) error {
 		c.Operation != a.Operation || c.MessageKind != a.MessageKind || c.RequestID != a.RequestID ||
 		proof.RequestID != a.RequestID || proof.CallerKID != c.CallerKID || proof.CredentialDigest != p.CredentialDigest ||
 		proof.ActionDigest != p.ActionDigest || proof.SubjectNode != a.SubjectNode || proof.SubjectAgent != a.SubjectAgent ||
-		proof.RepresentedAgent != a.RepresentedAgent || proof.AudienceNode != a.AudienceNode {
+		proof.RepresentedAgent != a.RepresentedAgent || proof.AudienceNode != a.AudienceNode ||
+		proof.Domain != c.Domain || c.ActionDigest != p.ActionDigest || a.RequestID != a.IdempotencyKey ||
+		proof.IdempotencyKey != a.IdempotencyKey {
 		return errors.New("receiver credential or proof binding mismatch")
 	}
 	if uint64(local.RosterSeq) != c.RosterSeq || uint64(local.Seq) != c.PolicySeq ||
@@ -177,8 +179,14 @@ func (n *Node) admitDelegationProtected(p *receiver.Prepared, fresh *receiver.Fr
 	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || e6 != nil ||
 		ids.Format(nb) != c.NotBefore || ids.Format(na) != c.NotAfter || ids.Format(pe) != p.Policy.NotAfter ||
 		now.Before(nb) || !now.Before(na) || !now.Before(pe) || now.Before(fi) || fi.After(fn) ||
-		fv.Before(fn) || !now.Before(fv) || !now.Before(fn) {
+		!now.Before(fv) || !now.Before(fn) {
 		return nil, errors.New("stale credential or freshness result")
+	}
+	pc, e7 := ids.Parse(p.Protected.Proof.CreatedAt)
+	pd, e8 := ids.Parse(p.Protected.Proof.Deadline)
+	if e7 != nil || e8 != nil || ids.Format(pc) != p.Protected.Proof.CreatedAt || ids.Format(pd) != p.Protected.Proof.Deadline ||
+		now.Before(pc) || !now.Before(pd) {
+		return nil, errors.New("stale proof deadline")
 	}
 	receipt, err := n.makeProtectedReceipt(peerID, msgID, envelopeDigest, now)
 	if err != nil {

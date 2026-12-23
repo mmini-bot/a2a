@@ -176,6 +176,36 @@ func TestProtectedAdmissionRefusals(t *testing.T) {
 		*peer = "c"
 	})
 
+	check("peer not subject", func(_ *receiver.Prepared, _ *receiver.FreshnessResult, peer, _ *string, _ *string, _ *time.Time) {
+		*peer = "b"
+	})
+	check("msg not proof", func(_ *receiver.Prepared, _ *receiver.FreshnessResult, _ *string, mid, _ *string, _ *time.Time) {
+		*mid = ids.UUIDv7()
+	})
+	check("rule freshness", func(pr *receiver.Prepared, _ *receiver.FreshnessResult, _ *string, _ *string, _ *string, _ *time.Time) {
+		copyRule := *pr.Rule
+		copyRule.Freshness = "bounded"
+		pr.Rule = &copyRule
+	})
+	check("proof binding", func(pr *receiver.Prepared, _ *receiver.FreshnessResult, _ *string, _ *string, _ *string, _ *time.Time) {
+		copyProof := *pr.Protected.Proof
+		copyProof.CredentialDigest = "sha256:" + strings.Repeat("00", 32)
+		pr.Protected.Proof = &copyProof
+	})
+	check("proof domain", func(pr *receiver.Prepared, _ *receiver.FreshnessResult, _ *string, _ *string, _ *string, _ *time.Time) {
+		copyProof := *pr.Protected.Proof
+		copyProof.Domain = "other"
+		pr.Protected.Proof = &copyProof
+	})
+	check("action digest", func(pr *receiver.Prepared, _ *receiver.FreshnessResult, _ *string, _ *string, _ *string, _ *time.Time) {
+		pr.ActionDigest = "sha256:" + strings.Repeat("00", 32)
+	})
+	check("proof expired", func(pr *receiver.Prepared, _ *receiver.FreshnessResult, _ *string, _ *string, _ *string, _ *time.Time) {
+		copyProof := *pr.Protected.Proof
+		copyProof.Deadline = ids.Format(time.Now().Add(-time.Second))
+		pr.Protected.Proof = &copyProof
+	})
+
 	if rec, ok, err := b.delegationAdmission.Lookup(prepared.Policy.Domain, prepared.Protected.Credential.SubjectNode, prepared.Protected.Credential.RequestID); err != nil || ok || rec != nil {
 		t.Fatal("refused admission persisted", ok, err)
 	}
