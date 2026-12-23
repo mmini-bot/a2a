@@ -131,6 +131,9 @@ func TestProtectedAdmissionCommitAndRetry(t *testing.T) {
 	if b.storedReceipt("a", msgID, first.Receipt) == nil {
 		t.Fatal("receipt does not verify")
 	}
+	if _, err := b.admitDelegationProtected(prepared, fresh, "a", msgID, "sha256:"+strings.Repeat("ff", 32), now); !errors.Is(err, delegationadmission.ErrRequestConflict) {
+		t.Fatalf("mismatched retry: %v", err)
+	}
 	late, err := b.admitDelegationProtected(prepared, fresh, "a", msgID, digest, now.Add(2*time.Hour))
 	if err != nil || late.Created || !bytes.Equal(late.Receipt, first.Receipt) || late.Record.Seq != first.Record.Seq {
 		t.Fatalf("expired exact retry: %+v, %v", late, err)

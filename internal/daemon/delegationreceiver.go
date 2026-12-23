@@ -177,7 +177,12 @@ func (n *Node) admitDelegationProtected(p *receiver.Prepared, fresh *receiver.Fr
 			existing.CredentialID != c.ID || existing.CredentialDigest != p.CredentialDigest || existing.ActionDigest != p.ActionDigest {
 			return nil, delegationadmission.ErrRequestConflict
 		}
-		return &ProtectedAdmission{Record: existing, Receipt: existing.Receipt, Created: false}, nil
+		// Admit performs the exact-retry repair (pending audit and checkpoint).
+		repaired, _, err := n.delegationAdmission.Admit(*existing, now)
+		if err != nil {
+			return nil, err
+		}
+		return &ProtectedAdmission{Record: repaired, Receipt: repaired.Receipt, Created: false}, nil
 	}
 	if fresh.FreshnessClass != p.RequiredFreshness {
 		return nil, errors.New("stale freshness")
