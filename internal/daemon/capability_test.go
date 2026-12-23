@@ -103,7 +103,11 @@ func TestCapabilityLoadPolicy(t *testing.T) {
 
 func capabilityPair(t *testing.T, setup func(*reachNode, *http.Server)) (*reachNode, *reachNode) {
 	t.Helper()
-	rs := newRosterSigner(t)
+	return capabilityPairWithSigner(t, newRosterSigner(t), setup)
+}
+
+func capabilityPairWithSigner(t *testing.T, rs *rosterSigner, setup func(*reachNode, *http.Server)) (*reachNode, *reachNode) {
+	t.Helper()
 	a := newReachNodeWith(t, "a", rs.pub, false)
 	b := newReachNodeWith(t, "b", rs.pub, false)
 	rs.publish([]roster.Node{a.pub, withListen(b.pub, "https://127.0.0.1:8443")}, a, b)

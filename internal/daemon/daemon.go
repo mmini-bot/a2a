@@ -29,6 +29,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegation"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	"github.com/mmini-bot/a2a/internal/delegationprotection"
+	"github.com/mmini-bot/a2a/internal/delegationstatus"
 	"github.com/mmini-bot/a2a/internal/enckeys"
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/exchange"
@@ -98,7 +99,8 @@ type Node struct {
 	protection       *delegationprotection.Selector
 	delegationPolicy *delegationpolicy.Policy
 	delegationStatus DelegationStatusAuthority
-	authorityMu      sync.Mutex // Protect borrowed answers until copied.
+	authorityOnce    sync.Once
+	authoritySem     chan struct{} // Protect borrowed answers until copied.
 	rs               *roster.Store
 	st               *store.Store
 	log              *slog.Logger
@@ -411,14 +413,6 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 		l3:     nodeL3Policy(logger),
 		attach: nodeAttachPolicy(logger),
 	}
-	status, err := n.loadDelegationStatus()
-	if err != nil {
-		return cfgErr(fmt.Errorf("delegation status: %w", err))
-	}
-	if status != nil {
-		defer status.Close()
-		n.delegationStatus = status
-	}
 	n.conns.log = logger
 	cs, err := credential.Open(filepath.Join(dataDir, "state", "credentials"))
 	if err != nil {
@@ -462,28 +456,13 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 		n.faultDrop.Store(int64(v))
 		logger.Warn("test fault armed", "fault", "drop_sync_response_after_commit", "count", v)
 	}
-	n.scanIncoming()
-	if partials, tmps := n.cleanupStaleBlobs(time.Now(), true); partials > 0 || tmps > 0 {
-		logger.Info("blob cleanup at startup", "partials_removed", partials, "tmp_removed", tmps)
+	r, status, err := n.startupRosterAndStatus()
+	if err != nil {
+		return err
 	}
-	r, _ := rs.Current()
-	if r == nil {
-		return cfgErr(errors.New("no roster installed (a2a roster install <file>)"))
-	}
-	if _, ok := r.Lookup(cfg.NodeID); !ok {
-		return cfgErr(fmt.Errorf("node %q is not in roster seq %d", cfg.NodeID, r.Seq))
-	}
-	// The loaded signing key, TLS pin, encryption key and bearer scopes must be
-	// what the signed roster says about this node. A disagreement is a refused
-	// start: running in a state no signed document describes is worse than not
-	// starting.
-	if problems := n.identityProblems(r); len(problems) > 0 {
-		logger.Error("refusing to start: loaded identity does not match the current roster", "node", cfg.NodeID, "roster_seq", r.Seq)
-		for _, p := range problems {
-			logger.Error("identity mismatch", "problem", p)
-		}
-		return cfgErr(fmt.Errorf("this node's loaded identity does not match roster seq %d:\n  %s",
-			r.Seq, strings.Join(problems, "\n  ")))
+	if status != nil {
+		defer status.Close()
+		n.delegationStatus = status
 	}
 	ledger, err := delegation.Open(dataDir, n.rosterSignKey, func(ev map[string]any) error {
 		n.audit(ev)
@@ -1323,6 +1302,38 @@ func (n *Node) housekeeping(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func (n *Node) startupRosterAndStatus() (*roster.Roster, *delegationstatus.Store, error) {
+	cfg, logger, rs := n.cfg, n.log, n.rs
+	n.scanIncoming()
+	if partials, tmps := n.cleanupStaleBlobs(time.Now(), true); partials > 0 || tmps > 0 {
+		logger.Info("blob cleanup at startup", "partials_removed", partials, "tmp_removed", tmps)
+	}
+	r, _ := rs.Current()
+	if r == nil {
+		return nil, nil, cfgErr(errors.New("no roster installed (a2a roster install <file>)"))
+	}
+	if _, ok := r.Lookup(cfg.NodeID); !ok {
+		return nil, nil, cfgErr(fmt.Errorf("node %q is not in roster seq %d", cfg.NodeID, r.Seq))
+	}
+	// The loaded signing key, TLS pin, encryption key and bearer scopes must be
+	// what the signed roster says about this node. A disagreement is a refused
+	// start: running in a state no signed document describes is worse than not
+	// starting.
+	if problems := n.identityProblems(r); len(problems) > 0 {
+		logger.Error("refusing to start: loaded identity does not match the current roster", "node", cfg.NodeID, "roster_seq", r.Seq)
+		for _, p := range problems {
+			logger.Error("identity mismatch", "problem", p)
+		}
+		return nil, nil, cfgErr(fmt.Errorf("this node's loaded identity does not match roster seq %d:\n  %s",
+			r.Seq, strings.Join(problems, "\n  ")))
+	}
+	status, err := n.loadDelegationStatus()
+	if err != nil {
+		return nil, nil, cfgErr(fmt.Errorf("delegation status: %w", err))
+	}
+	return r, status, nil
 }
 
 // scanIncoming installs carried roster files from roster/incoming/.

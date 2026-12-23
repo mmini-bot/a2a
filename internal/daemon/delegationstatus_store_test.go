@@ -2,11 +2,14 @@ package daemon
 
 import (
 	"crypto/ed25519"
+	"encoding/json"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/mmini-bot/a2a/internal/auth"
 	"github.com/mmini-bot/a2a/internal/credential"
 	dx "github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
@@ -14,10 +17,12 @@ import (
 	ds "github.com/mmini-bot/a2a/internal/delegationstatus"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 func TestDelegationStatusStartup(t *testing.T) {
-	a, b := capabilityPair(t, nil)
+	signer := newRosterSigner(t)
+	a, b := capabilityPairWithSigner(t, signer, nil)
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -36,7 +41,18 @@ func TestDelegationStatusStartup(t *testing.T) {
 	fail()
 	pub, key, err := ed25519.GenerateKey(nil)
 	must(err)
+	nodes := []roster.Node{a.pub, withListen(b.pub, "https://127.0.0.1:8443")}
+	incoming := func() {
+		signer.publish(nodes)
+		must(os.MkdirAll(b.rs.IncomingDir(), 0700))
+		must(os.WriteFile(filepath.Join(b.rs.IncomingDir(), "next.json"), signer.prev, 0600))
+	}
+	incoming()
+	nextDigest, err := roster.Hash(signer.prev)
+	must(err)
 	installCapabilityPolicy(t, b, func(p *delegationpolicy.Policy) {
+		p.RosterSeq++
+		p.RosterDigest = nextDigest
 		r := &p.Rules[0]
 		r.StatusNode, r.StatusKey = "b", b.pub.SignKey
 		r.IssuerKey = identity.SignKeyString(pub)
@@ -51,9 +67,6 @@ func TestDelegationStatusStartup(t *testing.T) {
 	path := filepath.Join(b.dataDir, "protected", "delegation-status.head")
 	cfg := ds.Config{Domain: p.Domain, Issuer: rule.Issuer, RuleID: rule.RuleID, StatusNode: "b", StatusKID: b.keys.KeyID()}
 	fail() // Missing store must not bootstrap.
-	_, nerr := ds.New(cfg)
-	t.Logf("NEW %v", nerr)
-	t.Logf("perms data=%o protected=%o state=%o", mustMode(t, b.dataDir), mustMode(t, filepath.Join(b.dataDir, "protected")), mustMode(t, filepath.Join(b.dataDir, "state")))
 	offline, err := ds.CreateStore(dir, path, b.keys.Sign, cfg)
 	must(err)
 	must(offline.SetRuleEnabled(false))
@@ -73,6 +86,17 @@ func TestDelegationStatusStartup(t *testing.T) {
 	rec, err := offline.RegisterCredential(raw)
 	must(err)
 	must(offline.Close())
+	current, initial, err := b.startupRosterAndStatus()
+	must(err)
+	if current.Seq != uint64(h.RosterSeq) || initial == nil {
+		t.Fatal("incoming roster not used at startup")
+	}
+	gotHeads, err := initial.CopyHeads()
+	must(err)
+	if gotHeads != h {
+		t.Fatal(gotHeads)
+	}
+	must(initial.Close())
 	protection := b.protection
 	b.protection = nil
 	fail()
@@ -120,6 +144,28 @@ func TestDelegationStatusStartup(t *testing.T) {
 	if !result.RuleEnabled || len(result.ActiveCredentials) != 1 || result.ActiveCredentials[0].ID != rec.ID {
 		t.Fatal(result)
 	}
+	checkUnavailable := func() {
+		t.Helper()
+		for _, snapshot := range []bool{false, true} {
+			var query any = q
+			handler, path := b.handleDelegationStatus, delegationStatusPath
+			if snapshot {
+				query, handler, path = snap, b.handleDelegationSnapshot, delegationSnapshotPath
+			}
+			body, err := json.Marshal(query)
+			must(err)
+			w := httptest.NewRecorder()
+			handler(w, httptest.NewRequest("POST", path, nil), "a", body, &auth.Fields{})
+			if w.Code != 503 || w.Body.String() != "delegation_unavailable\n" {
+				t.Fatal(w.Code, w.Body.String())
+			}
+		}
+	}
+	changed := *p
+	changed.Seq++
+	b.delegationPolicy = &changed
+	checkUnavailable()
+	b.delegationPolicy = p
 	must(store.Close())
 	reopened, err := ds.OpenStore(dir, path, b.keys.Sign, cfg)
 	must(err)
@@ -143,18 +189,20 @@ func TestDelegationStatusStartup(t *testing.T) {
 	must(os.WriteFile(path, checkpoint, 0600))
 	reopened, err = ds.OpenStore(dir, path, b.keys.Sign, cfg)
 	must(err)
+	b.delegationStatus = reopened
+	// Keep a copy of the matching roster for the rollback check below.
+	if ok, err := a.rs.Install(signer.prev, nil); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	incoming()
+	b.scanIncoming()
+	if b.rs.Seq() != current.Seq+1 {
+		t.Fatal("runtime roster did not advance")
+	}
+	checkUnavailable()
+	b.rs = a.rs
 	heads.PolicySeq++
 	must(reopened.SetHeads(heads))
 	must(reopened.Close())
 	fail()
-}
-
-func mustMode(t *testing.T, p string) os.FileMode {
-	t.Helper()
-	fi, err := os.Stat(p)
-	if err != nil {
-		t.Log(err)
-		return 0
-	}
-	return fi.Mode().Perm()
 }

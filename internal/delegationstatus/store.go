@@ -356,8 +356,14 @@ func (s *Store) RevocationSequence() (int64, error) {
 }
 
 func (s *Store) StatusResponse(ctx context.Context, q *dx.StatusQuery, now time.Time) (*dx.StatusResponse, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if err := s.checkCurrent(); err != nil {
 		return nil, err
 	}
@@ -365,8 +371,14 @@ func (s *Store) StatusResponse(ctx context.Context, q *dx.StatusQuery, now time.
 }
 
 func (s *Store) SnapshotResponse(ctx context.Context, q *dx.SnapshotQuery, now time.Time) (*dx.SnapshotResponse, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if err := s.checkCurrent(); err != nil {
 		return nil, err
 	}

@@ -388,3 +388,63 @@ func TestDelegationStatusTimeout(t *testing.T) {
 		})
 	}
 }
+
+type blockedStatusAuthority struct {
+	fakeStatusAuthority
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (a *blockedStatusAuthority) StatusResponse(ctx context.Context, q *dx.StatusQuery, now time.Time) (*dx.StatusResponse, error) {
+	close(a.entered)
+	select {
+	case <-a.release:
+	case <-ctx.Done():
+	}
+	return nil, errors.New("unavailable")
+}
+
+func TestDelegationStatusCanceledWaiter(t *testing.T) {
+	_, b := capabilityPair(t, nil)
+	installProtection(t, b, dp.RequiredFresh)
+	f := &blockedStatusAuthority{entered: make(chan struct{}), release: make(chan struct{})}
+	b.delegationStatus = f
+	q, s := authorityQueries()
+	body, err := json.Marshal(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(ctx context.Context) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		b.handleDelegationSnapshot(w, httptest.NewRequestWithContext(ctx, "POST", delegationSnapshotPath, nil), "a", snap, &auth.Fields{})
+		if w.Code != 503 || w.Body.String() != "delegation_unavailable\n" || f.snapshot != nil {
+			t.Fatal("canceled request reached authority or returned wrong response", w.Code, w.Body.String())
+		}
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	check(canceled)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.handleDelegationStatus(httptest.NewRecorder(), httptest.NewRequest("POST", delegationStatusPath, nil), "a", body, &auth.Fields{})
+	}()
+	defer func() { close(f.release); <-done }()
+	select {
+	case <-f.entered:
+	case <-done:
+		t.Fatal("first request skipped authority")
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer stop()
+	start := time.Now()
+	check(ctx)
+	if ctx.Err() == nil || time.Since(start) > time.Second {
+		t.Fatal("waiter did not return promptly on timeout")
+	}
+}

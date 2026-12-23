@@ -76,6 +76,37 @@ func (n *Node) loadDelegationStatus() (*delegationstatus.Store, error) {
 	return store, nil
 }
 
+func (n *Node) acquireAuthority(ctx context.Context) bool {
+	n.authorityOnce.Do(func() { n.authoritySem = make(chan struct{}, 1) })
+	select {
+	case <-ctx.Done():
+		return false
+	case n.authoritySem <- struct{}{}:
+		// Both cases may be ready for an already canceled request.
+		if ctx.Err() != nil {
+			n.releaseAuthority()
+			return false
+		}
+		return true
+	}
+}
+
+func (n *Node) releaseAuthority() { <-n.authoritySem }
+
+// The store checks the query against its heads under lock. Compare the
+// bound answer with the daemon's current policy and roster before sending.
+func (n *Node) authorityCurrent(h delegationstatus.Heads) bool {
+	if _, stored := n.delegationStatus.(*delegationstatus.Store); !stored && !n.cfg.DelegationStatusEnabled {
+		return true
+	}
+	p := n.delegationPolicy
+	if p == nil {
+		return false
+	}
+	digest, err := p.Digest()
+	return err == nil && h == (delegationstatus.Heads{RosterSeq: p.RosterSeq, RosterDigest: p.RosterDigest, PolicySeq: p.Seq, PolicyDigest: digest}) && n.policyRosterCurrent()
+}
+
 func fetchAuthorityResponse[
 	Q interface{ Digest() (string, error) },
 	R interface{ CheckBindings(Q) error },
@@ -126,15 +157,18 @@ func (n *Node) handleDelegationStatus(w http.ResponseWriter, r *http.Request, pe
 	query := *q
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	n.authorityMu.Lock()
+	if !n.acquireAuthority(ctx) {
+		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	answer, err := n.delegationStatus.StatusResponse(ctx, &query, time.Now().UTC())
 	if err != nil || answer == nil || ctx.Err() != nil {
-		n.authorityMu.Unlock()
+		n.releaseAuthority()
 		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	resp := *answer
-	n.authorityMu.Unlock()
+	n.releaseAuthority()
 	invalid := func() { http.Error(w, "authority_invalid", http.StatusServiceUnavailable) }
 	if resp.StatusNode != n.cfg.NodeID || resp.ReceiverNode != peerID || resp.Domain != q.Domain || resp.StatusKID != n.keys.KeyID() {
 		invalid()
@@ -148,6 +182,11 @@ func (n *Node) handleDelegationStatus(w http.ResponseWriter, r *http.Request, pe
 	signed, err := dx.ParseStatusResponse(raw)
 	if err != nil || signed.CheckBindings(q) != nil {
 		invalid()
+		return
+	}
+	heads := delegationstatus.Heads{RosterSeq: signed.RosterSeq, RosterDigest: signed.RosterDigest, PolicySeq: signed.PolicySeq, PolicyDigest: signed.PolicyDigest}
+	if !n.authorityCurrent(heads) || ctx.Err() != nil {
+		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	n.writeSigned(w, r, peerID, f.Nonce, raw)
@@ -174,10 +213,13 @@ func (n *Node) handleDelegationSnapshot(w http.ResponseWriter, r *http.Request, 
 	query := *q
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	n.authorityMu.Lock()
+	if !n.acquireAuthority(ctx) {
+		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	answer, err := n.delegationStatus.SnapshotResponse(ctx, &query, time.Now().UTC())
 	if err != nil || answer == nil || ctx.Err() != nil {
-		n.authorityMu.Unlock()
+		n.releaseAuthority()
 		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -186,7 +228,7 @@ func (n *Node) handleDelegationSnapshot(w http.ResponseWriter, r *http.Request, 
 	resp.RevokedIDs = slices.Clone(answer.RevokedIDs)
 	resp.RevokedKIDs = slices.Clone(answer.RevokedKIDs)
 	resp.DisabledAgents = slices.Clone(answer.DisabledAgents)
-	n.authorityMu.Unlock()
+	n.releaseAuthority()
 	invalid := func() { http.Error(w, "authority_invalid", http.StatusServiceUnavailable) }
 	if resp.StatusNode != n.cfg.NodeID || resp.ReceiverNode != peerID || resp.Domain != q.Domain || resp.StatusKID != n.keys.KeyID() {
 		invalid()
@@ -200,6 +242,11 @@ func (n *Node) handleDelegationSnapshot(w http.ResponseWriter, r *http.Request, 
 	signed, err := dx.ParseSnapshotResponse(raw)
 	if err != nil || signed.CheckBindings(q) != nil {
 		invalid()
+		return
+	}
+	heads := delegationstatus.Heads{RosterSeq: signed.RosterSeq, RosterDigest: signed.RosterDigest, PolicySeq: signed.PolicySeq, PolicyDigest: signed.PolicyDigest}
+	if !n.authorityCurrent(heads) || ctx.Err() != nil {
+		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	n.writeSigned(w, r, peerID, f.Nonce, raw)
