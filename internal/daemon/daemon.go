@@ -97,6 +97,7 @@ type Node struct {
 	keys             *identity.Keys
 	protection       *delegationprotection.Selector
 	delegationPolicy *delegationpolicy.Policy
+	delegationStatus DelegationStatusAuthority
 	rs               *roster.Store
 	st               *store.Store
 	log              *slog.Logger
