@@ -10,6 +10,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationadmission"
 	"github.com/mmini-bot/a2a/internal/delegationaudit"
 	"github.com/mmini-bot/a2a/internal/delegationavailability"
+	"github.com/mmini-bot/a2a/internal/delegationclock"
 	receiver "github.com/mmini-bot/a2a/internal/delegationreceiver"
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/identity"
@@ -166,10 +167,21 @@ func (n *Node) admitDelegationProtected(p *receiver.Prepared, fresh *receiver.Fr
 	if err := n.receiverCurrent(p); err != nil {
 		return nil, err
 	}
+	c := p.Protected.Credential
+	existing, found, err := n.delegationAdmission.Lookup(c.Domain, c.SubjectNode, c.RequestID)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		if existing.EnvelopeDigest != envelopeDigest || existing.MsgID != msgID || existing.From != peerID ||
+			existing.CredentialID != c.ID || existing.CredentialDigest != p.CredentialDigest || existing.ActionDigest != p.ActionDigest {
+			return nil, delegationadmission.ErrRequestConflict
+		}
+		return &ProtectedAdmission{Record: existing, Receipt: existing.Receipt, Created: false}, nil
+	}
 	if fresh.FreshnessClass != p.RequiredFreshness {
 		return nil, errors.New("stale freshness")
 	}
-	c := p.Protected.Credential
 	nb, e1 := ids.Parse(c.NotBefore)
 	na, e2 := ids.Parse(c.NotAfter)
 	pe, e3 := ids.Parse(p.Policy.NotAfter)
@@ -185,8 +197,15 @@ func (n *Node) admitDelegationProtected(p *receiver.Prepared, fresh *receiver.Fr
 	pc, e7 := ids.Parse(p.Protected.Proof.CreatedAt)
 	pd, e8 := ids.Parse(p.Protected.Proof.Deadline)
 	if e7 != nil || e8 != nil || ids.Format(pc) != p.Protected.Proof.CreatedAt || ids.Format(pd) != p.Protected.Proof.Deadline ||
-		now.Before(pc) || !now.Before(pd) {
+		now.Before(pc) || !now.Before(pd) || now.Sub(pc) > delegationclock.MaxProofAge || pd.After(na) {
 		return nil, errors.New("stale proof deadline")
+	}
+	highWater, err := n.delegationAvailability.HighWater(p.Policy.Domain, p.Rule.Issuer)
+	if err != nil {
+		return nil, err
+	}
+	if fresh.RevocationSequence < highWater {
+		return nil, errors.New("stale revocation sequence")
 	}
 	receipt, err := n.makeProtectedReceipt(peerID, msgID, envelopeDigest, now)
 	if err != nil {

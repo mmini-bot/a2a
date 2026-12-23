@@ -131,6 +131,10 @@ func TestProtectedAdmissionCommitAndRetry(t *testing.T) {
 	if b.storedReceipt("a", msgID, first.Receipt) == nil {
 		t.Fatal("receipt does not verify")
 	}
+	late, err := b.admitDelegationProtected(prepared, fresh, "a", msgID, digest, now.Add(2*time.Hour))
+	if err != nil || late.Created || !bytes.Equal(late.Receipt, first.Receipt) || late.Record.Seq != first.Record.Seq {
+		t.Fatalf("expired exact retry: %+v, %v", late, err)
+	}
 }
 
 func TestProtectedAdmissionRefusals(t *testing.T) {
@@ -205,6 +209,17 @@ func TestProtectedAdmissionRefusals(t *testing.T) {
 		copyProof.Deadline = ids.Format(time.Now().Add(-time.Second))
 		pr.Protected.Proof = &copyProof
 	})
+	check("proof too old", func(pr *receiver.Prepared, _ *receiver.FreshnessResult, _ *string, _ *string, _ *string, _ *time.Time) {
+		copyProof := *pr.Protected.Proof
+		copyProof.CreatedAt = ids.Format(now.Add(-31 * time.Second))
+		pr.Protected.Proof = &copyProof
+	})
+	check("proof past credential", func(pr *receiver.Prepared, _ *receiver.FreshnessResult, _ *string, _ *string, _ *string, _ *time.Time) {
+		copyProof := *pr.Protected.Proof
+		na, _ := ids.Parse(pr.Protected.Credential.NotAfter)
+		copyProof.Deadline = ids.Format(na.Add(time.Second))
+		pr.Protected.Proof = &copyProof
+	})
 
 	if rec, ok, err := b.delegationAdmission.Lookup(prepared.Policy.Domain, prepared.Protected.Credential.SubjectNode, prepared.Protected.Credential.RequestID); err != nil || ok || rec != nil {
 		t.Fatal("refused admission persisted", ok, err)
@@ -212,5 +227,16 @@ func TestProtectedAdmissionRefusals(t *testing.T) {
 	b.delegationAdmission = nil
 	if _, err := b.admitDelegationProtected(prepared, fresh, "a", msgID, digest, now); !errors.Is(err, ErrDelegationReceiverUnavailable) {
 		t.Fatal("missing store accepted", err)
+	}
+}
+
+func TestProtectedAdmissionStaleRevocation(t *testing.T) {
+	_, b, _, prepared, fresh, msgID, digest := receiverFixture(t)
+	now := time.Now().UTC()
+	if err := b.delegationAvailability.Advance(prepared.Policy.Domain, prepared.Rule.Issuer, fresh.RevocationSequence+1, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.admitDelegationProtected(prepared, fresh, "a", msgID, digest, now); err == nil {
+		t.Fatal("stale revocation accepted")
 	}
 }
