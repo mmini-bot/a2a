@@ -27,6 +27,9 @@ import (
 	"github.com/mmini-bot/a2a/internal/config"
 	"github.com/mmini-bot/a2a/internal/credential"
 	"github.com/mmini-bot/a2a/internal/delegation"
+	"github.com/mmini-bot/a2a/internal/delegationadmission"
+	"github.com/mmini-bot/a2a/internal/delegationaudit"
+	"github.com/mmini-bot/a2a/internal/delegationavailability"
 	"github.com/mmini-bot/a2a/internal/delegationissuance"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	"github.com/mmini-bot/a2a/internal/delegationprotection"
@@ -103,6 +106,9 @@ type Node struct {
 	statusSigningKey        ed25519.PrivateKey
 	delegationIssuance      *delegationissuance.Store
 	issuanceRule            *delegationpolicy.Rule
+	delegationAudit         *delegationaudit.Stream
+	delegationAvailability  *delegationavailability.Store
+	delegationAdmission     *delegationadmission.Store
 	statusRulePolicyAllowed bool
 	statusAPIMu             sync.Mutex // Keep local mutations and multi-read summaries consistent.
 	delegationAuthMu        sync.Mutex // Serialize roster installation with delegation authorization checks and commits.
@@ -479,6 +485,18 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 		defer issuanceStore.Close()
 		n.delegationIssuance = issuanceStore
 		n.issuanceRule = rule
+	}
+	if err := n.loadDelegationReceiver(); err != nil {
+		return cfgErr(fmt.Errorf("delegation receiver: %w", err))
+	}
+	if n.delegationAudit != nil {
+		defer n.delegationAudit.Close()
+	}
+	if n.delegationAvailability != nil {
+		defer n.delegationAvailability.Close()
+	}
+	if n.delegationAdmission != nil {
+		defer n.delegationAdmission.Close()
 	}
 	ledger, err := delegation.Open(dataDir, n.rosterSignKey, func(ev map[string]any) error {
 		n.audit(ev)

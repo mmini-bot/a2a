@@ -95,3 +95,26 @@ func TestConfigDelegationStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigDelegationReceiver(t *testing.T) {
+	dir := t.TempDir()
+	key := "ed25519:" + strings.Repeat("ab", 32)
+	for _, tc := range []struct {
+		raw   string
+		valid bool
+	}{
+		{`{}`, true},
+		{`{"delegation_receiver_enabled":true}`, false},
+		{`{"delegation_receiver_enabled":true,"protection_enabled":true}`, false},
+		{`{"delegation_receiver_enabled":true,"delegation_policy_enabled":true,"delegation_policy_key":"` + key + `"}`, false},
+		{`{"delegation_receiver_enabled":true,"protection_enabled":true,"delegation_policy_enabled":true,"delegation_policy_key":"` + key + `"}`, true},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, configFile), []byte(tc.raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Load(dir)
+		if (err == nil) != tc.valid {
+			t.Errorf("%s: err=%v valid=%v", tc.raw, err, tc.valid)
+		}
+	}
+}
