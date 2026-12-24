@@ -1,9 +1,11 @@
 package delegationpayload
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/mmini-bot/a2a/internal/credential"
 	"github.com/mmini-bot/a2a/internal/delegationexchange"
@@ -46,7 +48,7 @@ func ParseProtected(raw []byte) (*Protected, error) {
 		return nil, ErrInvalid
 	}
 	b, ok := decode64(data)
-	if !ok || len(b) > MaxDataBytes {
+	if !ok || len(b) == 0 || len(b) > MaxDataBytes || !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
 		return nil, fmt.Errorf("%w: data", ErrInvalid)
 	}
 	if len(fields["action"])+len(fields["credential"])+len(fields["proof"]) > MaxAuthMetadataBytes {
