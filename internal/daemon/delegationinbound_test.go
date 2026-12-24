@@ -2,12 +2,17 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/delegationclock"
+	"github.com/mmini-bot/a2a/internal/delegationpayload"
 	receiver "github.com/mmini-bot/a2a/internal/delegationreceiver"
+	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/jcs"
 )
 
 func TestPrepareDelegationInboundUnavailable(t *testing.T) {
@@ -28,26 +33,61 @@ func TestPrepareDelegationInboundUnavailable(t *testing.T) {
 	b.delegationPolicy = policy
 }
 
-func TestDelegationEnvelopeDigest(t *testing.T) {
-	a, err := delegationEnvelopeDigest([]byte(`{"b":1,"a":2}`))
+func protectedOuterFixture(t *testing.T) ([]byte, receiver.Inbound, envelope.Envelope) {
+	t.Helper()
+	plain := []byte(`{"v":1}`)
+	now := time.Now().UTC()
+	e := envelope.Envelope{
+		V: envelope.Version, Kind: envelope.KindProtected, From: "a", FromAgent: "sender", To: "b", ToAgent: "inbox",
+		MsgID: ids.UUIDv7(), IdempotencyKey: ids.UUIDv7(), CreatedAt: ids.Format(now), Deadline: ids.Format(now.Add(10 * time.Second)),
+		RosterSeq: 1, PayloadHash: envelope.PayloadHash(plain),
+		Payload: &envelope.Payload{Enc: envelope.EncScheme, RcptKey: "b", CT: "opaque", Size: 4, ContentType: "application/vnd.a2a.delegation.v1+json"},
+		KeyID:   "k1", Sig: "opaque",
+	}
+	raw, err := json.Marshal(e)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := delegationEnvelopeDigest([]byte(`{"a":2,"b":1}`))
-	if err != nil || a != b {
-		t.Fatalf("not canonical: %q %q %v", a, b, err)
-	}
-	if len(a) != len("sha256:")+64 || a[:7] != "sha256:" {
-		t.Fatalf("bad digest %q", a)
-	}
-	if _, err := delegationEnvelopeDigest([]byte(`{"a":1,"a":2}`)); err == nil {
-		t.Fatal("duplicate keys accepted")
-	}
-	if _, err := delegationEnvelopeDigest([]byte(`{`)); err == nil {
-		t.Fatal("malformed accepted")
-	}
+	in := receiver.Inbound{Plaintext: plain, Envelope: delegationpayload.EnvelopeBinding{
+		MsgID: e.MsgID, From: e.From, FromAgent: e.FromAgent, To: e.To, ToAgent: e.ToAgent,
+		IdempotencyKey: e.IdempotencyKey, CreatedAt: e.CreatedAt, Deadline: e.Deadline, RosterSeq: e.RosterSeq,
+	}}
+	return raw, in, e
 }
 
+func TestDelegationEnvelopeDigest(t *testing.T) {
+	raw, in, e := protectedOuterFixture(t)
+	a, err := delegationEnvelopeDigest(raw, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := jcs.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := delegationEnvelopeDigest(j, in)
+	if err != nil || a != b || len(a) != len("sha256:")+64 || a[:7] != "sha256:" {
+		t.Fatalf("not canonical: %q %q %v", a, b, err)
+	}
+	for name, bad := range map[string][]byte{
+		"empty": []byte(`{}`), "array": []byte(`[]`), "string": []byte(`"x"`),
+		"wrapper": json.RawMessage(`{"attempt":1,"sent_at":"x","envelope":` + string(raw) + `}`),
+	} {
+		if _, err := delegationEnvelopeDigest(bad, in); err == nil {
+			t.Fatalf("%s accepted", name)
+		}
+	}
+	bad := in
+	bad.Envelope.MsgID = ids.UUIDv7()
+	if _, err := delegationEnvelopeDigest(raw, bad); err == nil {
+		t.Fatal("mismatched binding accepted")
+	}
+	bad = in
+	bad.Plaintext = []byte("other")
+	if _, err := delegationEnvelopeDigest(raw, bad); err == nil {
+		t.Fatal("wrong payload hash accepted")
+	}
+}
 func TestAdmitDelegationInboundUnavailable(t *testing.T) {
 	_, b, _, _, _, _, _ := receiverFixture(t)
 	if _, _, err := b.admitDelegationInbound(nil, receiver.Inbound{}, nil, delegationclock.TrustedTime{}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {

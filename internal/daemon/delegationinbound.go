@@ -8,6 +8,7 @@ import (
 
 	"github.com/mmini-bot/a2a/internal/delegationclock"
 	"github.com/mmini-bot/a2a/internal/delegationreceiver"
+	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/jcs"
 )
@@ -34,9 +35,26 @@ func (n *Node) prepareDelegationInbound(in delegationreceiver.Inbound) (*delegat
 	return delegationreceiver.PrepareInbound(in)
 }
 
-// delegationEnvelopeDigest returns the Section 3.2 digest of the complete
-// signed outer envelope (JCS including sig).
-func delegationEnvelopeDigest(raw []byte) (string, error) {
+// delegationEnvelopeDigest validates that raw is the complete protected outer
+// envelope for this prepared request and returns its Section 3.2 digest.
+func delegationEnvelopeDigest(raw []byte, in delegationreceiver.Inbound) (string, error) {
+	if err := envelope.ValidateProtectedOuter(raw); err != nil {
+		return "", err
+	}
+	e, err := envelope.Parse(raw)
+	if err != nil {
+		return "", err
+	}
+	env := in.Envelope
+	if e.MsgID != env.MsgID || e.From != env.From || e.FromAgent != env.FromAgent ||
+		e.To != env.To || e.ToAgent != env.ToAgent || e.IdempotencyKey != env.IdempotencyKey ||
+		e.CreatedAt != env.CreatedAt || e.Deadline != env.Deadline || e.RosterSeq != env.RosterSeq ||
+		!sameOptional(env.InReplyTo, e.InReplyTo) || !sameOptional(env.CorrelationID, e.CorrelationID) {
+		return "", errors.New("outer envelope does not match protected binding")
+	}
+	if e.PayloadHash != envelope.PayloadHash(in.Plaintext) {
+		return "", errors.New("outer payload hash does not match protected plaintext")
+	}
 	doc, err := jcs.Decode(raw)
 	if err != nil {
 		return "", err
@@ -49,6 +67,13 @@ func delegationEnvelopeDigest(raw []byte) (string, error) {
 	return "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
+func sameOptional(want *string, got string) bool {
+	if want == nil {
+		return got == ""
+	}
+	return *want == got
+}
+
 // admitDelegationInbound prepares, obtains freshness, then commits one protected
 // inbound request. It does not deliver or dispatch the message.
 func (n *Node) admitDelegationInbound(ctx context.Context, in delegationreceiver.Inbound, rawEnvelope []byte,
@@ -57,12 +82,17 @@ func (n *Node) admitDelegationInbound(ctx context.Context, in delegationreceiver
 		n.delegationChallenges == nil || n.delegationAdmission == nil || n.delegationAvailability == nil {
 		return nil, nil, ErrDelegationReceiverUnavailable
 	}
+	if trusted.Now.IsZero() {
+		return nil, nil, errors.New("missing trusted time")
+	}
+	in.Trusted = trusted
 	ready, err := n.prepareDelegationInbound(in)
 	if err != nil {
 		return nil, nil, err
 	}
-	if trusted.Now.IsZero() {
-		return nil, nil, errors.New("missing trusted time")
+	digest, err := delegationEnvelopeDigest(rawEnvelope, in)
+	if err != nil {
+		return nil, nil, err
 	}
 	statusKey, err := identity.ParseSignKey(ready.Rule.StatusKey)
 	if err != nil {
@@ -73,10 +103,6 @@ func (n *Node) admitDelegationInbound(ctx context.Context, in delegationreceiver
 		Trusted: trusted, StatusKey: statusKey, Online: online, LocalRevoked: localRevoked,
 		RevokedKIDs: revokedKIDs, DisabledAgents: disabledAgents,
 	})
-	if err != nil {
-		return nil, nil, err
-	}
-	digest, err := delegationEnvelopeDigest(rawEnvelope)
 	if err != nil {
 		return nil, nil, err
 	}
