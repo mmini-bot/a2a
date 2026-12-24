@@ -19,6 +19,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	dp "github.com/mmini-bot/a2a/internal/delegationprotection"
 	receiver "github.com/mmini-bot/a2a/internal/delegationreceiver"
+	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
 )
@@ -109,7 +110,7 @@ func receiverFixture(t *testing.T) (*reachNode, *reachNode, *delegationpolicy.Po
 }
 
 func TestProtectedAdmissionCommitAndRetry(t *testing.T) {
-	_, b, _, prepared, fresh, msgID, digest := receiverFixture(t)
+	a, b, _, prepared, fresh, msgID, digest := receiverFixture(t)
 	now := time.Now().UTC()
 	first, err := b.admitDelegationProtected(prepared, fresh, "a", msgID, digest, now)
 	if err != nil {
@@ -128,8 +129,24 @@ func TestProtectedAdmissionCommitAndRetry(t *testing.T) {
 	if second.Created || !bytes.Equal(second.Receipt, first.Receipt) || second.Record.Seq != first.Record.Seq {
 		t.Fatalf("retry changed admission: %+v", second.Record)
 	}
-	if b.storedReceipt("a", msgID, first.Receipt) == nil {
+	rcEnvelope := b.storedReceipt("a", msgID, first.Receipt)
+	if rcEnvelope == nil {
 		t.Fatal("receipt does not verify")
+	}
+	key, _, ok := a.encryptionKey(rcEnvelope.Payload.RcptKey)
+	if !ok {
+		t.Fatal("receipt key missing")
+	}
+	plain, err := envelope.Open(rcEnvelope.Payload, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rc envelope.Receipt
+	if err := json.Unmarshal(plain, &rc); err != nil {
+		t.Fatal(err)
+	}
+	if rc.For != msgID || rc.Stage != envelope.StageAccepted || rc.Detail != "delegation.v1 "+digest || rc.At == "" {
+		t.Fatalf("receipt binding: %+v", rc)
 	}
 	if _, err := b.admitDelegationProtected(prepared, fresh, "a", msgID, "sha256:"+strings.Repeat("ff", 32), now); !errors.Is(err, delegationadmission.ErrRequestConflict) {
 		t.Fatalf("mismatched retry: %v", err)

@@ -293,3 +293,16 @@ func TestAdmitProtectedEnvelopeEntryHardening(t *testing.T) {
 		t.Fatalf("ordinary kind: %v", err)
 	}
 }
+
+func TestNilNodeProtectedEntries(t *testing.T) {
+	var n *Node
+	if _, err := n.prepareDelegationInbound(receiver.Inbound{}); !errors.Is(err, ErrDelegationReceiverUnavailable) {
+		t.Fatalf("prepare: %v", err)
+	}
+	if _, _, err := n.admitDelegationInbound(context.Background(), receiver.Inbound{}, nil, delegationclock.TrustedTime{Now: time.Now()}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
+		t.Fatalf("admit: %v", err)
+	}
+	if _, _, err := n.admitProtectedEnvelope(context.Background(), nil, delegationpath.SyncRequest, nil, delegationclock.TrustedTime{Now: time.Now()}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
+		t.Fatalf("entry: %v", err)
+	}
+}
