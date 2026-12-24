@@ -185,6 +185,30 @@ func protectedInboundForEnvelope(e *envelope.Envelope, p delegationpath.Path, pl
 	return in
 }
 
+// admitProtectedEnvelope is the Node entry for one protected envelope whose
+// payload plaintext was opened by a transport-specific caller. It builds the
+// receiver binding from the authenticated outer envelope and delegates to the
+// normal protected admission sequence; callers must not treat the returned
+// receipt as delivery.
+func (n *Node) admitProtectedEnvelope(ctx context.Context, rawEnvelope []byte, p delegationpath.Path, plaintext []byte,
+	trusted delegationclock.TrustedTime, online, localRevoked bool, revokedKIDs, disabledAgents []string) (*ProtectedAdmission, *delegationreceiver.Prepared, error) {
+	if n == nil || n.cfg == nil || !n.cfg.DelegationReceiverEnabled || n.delegationChallenges == nil ||
+		n.delegationAdmission == nil || n.delegationAvailability == nil {
+		return nil, nil, ErrDelegationReceiverUnavailable
+	}
+	if trusted.Now.IsZero() {
+		return nil, nil, errors.New("missing trusted time")
+	}
+	e, err := envelope.Parse(rawEnvelope)
+	if err != nil {
+		return nil, nil, err
+	}
+	if e.Kind != envelope.KindProtected {
+		return nil, nil, errors.New("not a protected envelope")
+	}
+	return n.admitDelegationInbound(ctx, protectedInboundForEnvelope(e, p, plaintext), rawEnvelope, trusted, online, localRevoked, revokedKIDs, disabledAgents)
+}
+
 // admitDelegationInbound prepares, obtains freshness, then commits one protected
 // inbound request. It does not deliver or dispatch the message.
 func (n *Node) admitDelegationInbound(ctx context.Context, in delegationreceiver.Inbound, rawEnvelope []byte,

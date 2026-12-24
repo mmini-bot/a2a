@@ -247,3 +247,18 @@ func TestProtectedInboundForEnvelope(t *testing.T) {
 		t.Fatalf("nil envelope: %+v", in2)
 	}
 }
+
+func TestAdmitProtectedEnvelopeEntry(t *testing.T) {
+	_, b, _, _, _, _, _ := receiverFixture(t)
+	if _, _, err := b.admitProtectedEnvelope(context.Background(), nil, delegationpath.SyncRequest, nil, delegationclock.TrustedTime{Now: time.Now()}, true, false, nil, nil); err == nil || errors.Is(err, ErrDelegationReceiverUnavailable) {
+		t.Fatalf("malformed should fail at parse: %v", err)
+	}
+	if _, _, err := b.admitProtectedEnvelope(context.Background(), nil, delegationpath.SyncRequest, nil, delegationclock.TrustedTime{}, true, false, nil, nil); err == nil || err.Error() != "missing trusted time" {
+		t.Fatalf("want missing trusted time: %v", err)
+	}
+	_, c, _, _, _, _, _ := receiverFixture(t)
+	c.cfg.DelegationReceiverEnabled = false
+	if _, _, err := c.admitProtectedEnvelope(context.Background(), nil, delegationpath.SyncRequest, nil, delegationclock.TrustedTime{Now: time.Now()}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
+		t.Fatalf("want unavailable: %v", err)
+	}
+}
