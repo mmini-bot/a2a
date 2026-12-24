@@ -588,6 +588,12 @@ func TestApplication(t *testing.T) {
 			app.RepresentedAgent != "sender" || app.DestinationAgent != "inbox" || app.DestinationNode != "receiver" {
 			t.Fatalf("%s: %+v", schema, app)
 		}
+		if schema == "reply" && (app.InReplyTo != "0192f1a0-0001-7000-8000-000000000005" || app.CorrelationID != "") {
+			t.Fatalf("reply metadata: %+v", app)
+		}
+		if schema != "reply" && (app.InReplyTo != "" || app.CorrelationID != "") {
+			t.Fatalf("unexpected reply metadata: %+v", app)
+		}
 		app.Data[0] = 'z'
 		if string(prepared.Protected.Data) != "a" {
 			t.Fatal("application data aliases protected data")
@@ -600,5 +606,27 @@ func TestApplication(t *testing.T) {
 	notEnforced := &Prepared{Protected: &payload.Protected{}, Decision: path.Decision{Enforced: false}}
 	if _, err := notEnforced.Application(); !errors.Is(err, ErrNotProtected) {
 		t.Fatalf("not enforced: %v", err)
+	}
+	r := fixture(t, "text", p.RequiredFresh, nil)
+	prepared, err := Prepare(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*Prepared){
+		func(x *Prepared) { x.Rule = nil },
+		func(x *Prepared) { x.Policy = nil },
+		func(x *Prepared) { x.Protected.Data = nil },
+		func(x *Prepared) { x.Protected.Data = []byte("a\x00b") },
+		func(x *Prepared) { x.Protected.Data = []byte{0xff} },
+	} {
+		x := *prepared
+		cp := x.Protected
+		protectedCopy := *cp
+		protectedCopy.Data = bytes.Clone(cp.Data)
+		x.Protected = &protectedCopy
+		mutate(&x)
+		if _, err := x.Application(); err == nil {
+			t.Fatal("invalid application snapshot accepted")
+		}
 	}
 }
