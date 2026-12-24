@@ -10,6 +10,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationadmission"
 	"github.com/mmini-bot/a2a/internal/delegationaudit"
 	"github.com/mmini-bot/a2a/internal/delegationavailability"
+	"github.com/mmini-bot/a2a/internal/delegationchallenge"
 	"github.com/mmini-bot/a2a/internal/delegationclock"
 	receiver "github.com/mmini-bot/a2a/internal/delegationreceiver"
 	"github.com/mmini-bot/a2a/internal/envelope"
@@ -35,6 +36,7 @@ func (n *Node) loadDelegationReceiver() error {
 	if !n.policyRosterCurrent() {
 		return errors.New("stale policy or roster heads")
 	}
+	n.delegationChallenges = delegationchallenge.New()
 	if _, err := n.delegationPolicy.Digest(); err != nil {
 		return err
 	}
