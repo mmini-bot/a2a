@@ -8,6 +8,8 @@ import (
 	"errors"
 
 	"github.com/mmini-bot/a2a/internal/delegationclock"
+	"github.com/mmini-bot/a2a/internal/delegationpath"
+	"github.com/mmini-bot/a2a/internal/delegationpayload"
 	"github.com/mmini-bot/a2a/internal/delegationreceiver"
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/identity"
@@ -148,6 +150,39 @@ func sameOptional(want *string, got string) bool {
 		return got == ""
 	}
 	return *want == got
+}
+
+// protectedEnvelopeBinding copies the authenticated outer transport fields into
+// the binding shape checked by protected payload verification.
+func protectedEnvelopeBinding(e *envelope.Envelope) delegationpayload.EnvelopeBinding {
+	if e == nil {
+		return delegationpayload.EnvelopeBinding{}
+	}
+	b := delegationpayload.EnvelopeBinding{
+		MsgID: e.MsgID, From: e.From, FromAgent: e.FromAgent, To: e.To, ToAgent: e.ToAgent,
+		IdempotencyKey: e.IdempotencyKey, CreatedAt: e.CreatedAt, Deadline: e.Deadline,
+		RosterSeq: e.RosterSeq,
+	}
+	if e.InReplyTo != "" {
+		v := e.InReplyTo
+		b.InReplyTo = &v
+	}
+	if e.CorrelationID != "" {
+		v := e.CorrelationID
+		b.CorrelationID = &v
+	}
+	return b
+}
+
+// protectedInboundForEnvelope builds the receiver input for one protected
+// envelope whose plaintext has already been opened. Admission still
+// authenticates the outer signature and payload bindings.
+func protectedInboundForEnvelope(e *envelope.Envelope, p delegationpath.Path, plaintext []byte) delegationreceiver.Inbound {
+	in := delegationreceiver.Inbound{Path: p, Plaintext: plaintext, Envelope: protectedEnvelopeBinding(e)}
+	if e != nil {
+		in.OuterKind = string(e.Kind)
+	}
+	return in
 }
 
 // admitDelegationInbound prepares, obtains freshness, then commits one protected

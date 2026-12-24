@@ -11,6 +11,7 @@ import (
 
 	"github.com/mmini-bot/a2a/internal/agenttok"
 	"github.com/mmini-bot/a2a/internal/delegationclock"
+	"github.com/mmini-bot/a2a/internal/delegationpath"
 	"github.com/mmini-bot/a2a/internal/delegationpayload"
 	receiver "github.com/mmini-bot/a2a/internal/delegationreceiver"
 	"github.com/mmini-bot/a2a/internal/envelope"
@@ -224,4 +225,25 @@ func TestAdmitDelegationInboundFailsClosedWhenComponentsUnavailable(t *testing.T
 			t.Fatalf("want missing trusted time: %v", err)
 		}
 	})
+}
+
+func TestProtectedInboundForEnvelope(t *testing.T) {
+	reply := "0192f1a0-0001-7000-8000-000000000005"
+	corr := "c"
+	e := &envelope.Envelope{Kind: envelope.KindProtected, MsgID: "msg", From: "origin", FromAgent: "sender", To: "receiver", ToAgent: "inbox",
+		IdempotencyKey: "idem", CreatedAt: "t0", Deadline: "t1", RosterSeq: 9, InReplyTo: reply, CorrelationID: corr}
+	in := protectedInboundForEnvelope(e, delegationpath.SyncRequest, []byte("data"))
+	if in.OuterKind != "delegation.protected" || in.Path != delegationpath.SyncRequest || in.NodeID != "" || in.Selector != nil ||
+		in.PolicyRaw != nil || in.PolicyKey != nil || !in.Trusted.Now.IsZero() || string(in.Plaintext) != "data" {
+		t.Fatalf("bad inbound: %+v", in)
+	}
+	b := in.Envelope
+	if b.MsgID != "msg" || b.From != "origin" || b.FromAgent != "sender" || b.To != "receiver" || b.ToAgent != "inbox" ||
+		b.IdempotencyKey != "idem" || b.CreatedAt != "t0" || b.Deadline != "t1" || b.RosterSeq != 9 ||
+		b.InReplyTo == nil || *b.InReplyTo != reply || b.CorrelationID == nil || *b.CorrelationID != corr {
+		t.Fatalf("bad binding: %+v", b)
+	}
+	if in2 := protectedInboundForEnvelope(nil, delegationpath.SyncRequest, nil); in2.OuterKind != "" || in2.Envelope.InReplyTo != nil {
+		t.Fatalf("nil envelope: %+v", in2)
+	}
 }
