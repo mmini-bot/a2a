@@ -262,3 +262,34 @@ func TestAdmitProtectedEnvelopeEntry(t *testing.T) {
 		t.Fatalf("want unavailable: %v", err)
 	}
 }
+
+func TestAdmitProtectedEnvelopeEntryHardening(t *testing.T) {
+	_, b, _, _, _, _, _ := receiverFixture(t)
+	now := time.Now().UTC()
+	if _, _, err := b.admitProtectedEnvelope(nil, nil, delegationpath.SyncRequest, nil, delegationclock.TrustedTime{Now: now}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
+		t.Fatalf("nil ctx: %v", err)
+	}
+	for _, kill := range []func(*Node){
+		func(n *Node) { n.delegationChallenges = nil },
+		func(n *Node) { n.delegationAdmission = nil },
+		func(n *Node) { n.delegationAvailability = nil },
+	} {
+		_, n, _, _, _, _, _ := receiverFixture(t)
+		kill(n.Node)
+		if _, _, err := n.admitProtectedEnvelope(context.Background(), nil, delegationpath.SyncRequest, nil, delegationclock.TrustedTime{Now: now}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
+			t.Fatalf("missing component: %v", err)
+		}
+	}
+	_, c, _, _, _, _, _ := receiverFixture(t)
+	outer := envelope.Envelope{V: envelope.Version, Kind: envelope.KindText, From: c.cfg.NodeID, FromAgent: agenttok.OperatorAgent,
+		To: c.cfg.NodeID, ToAgent: "inbox", MsgID: ids.UUIDv7(), IdempotencyKey: ids.UUIDv7(),
+		CreatedAt: ids.Format(now), Deadline: ids.Format(now.Add(10 * time.Second)), RosterSeq: 1,
+		PayloadHash: envelope.PayloadHash([]byte("x")), Payload: &envelope.Payload{Enc: envelope.EncScheme, RcptKey: c.cfg.NodeID, CT: "opaque", Size: 1, ContentType: "text/plain"}}
+	raw, err := json.Marshal(outer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.admitProtectedEnvelope(context.Background(), raw, delegationpath.SyncRequest, []byte("x"), delegationclock.TrustedTime{Now: now}, true, false, nil, nil); err == nil || err.Error() != "not a protected envelope" {
+		t.Fatalf("ordinary kind: %v", err)
+	}
+}
