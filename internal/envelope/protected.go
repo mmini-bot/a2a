@@ -1,6 +1,8 @@
 package envelope
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -66,6 +68,31 @@ func ValidateProtectedOuter(raw []byte) error {
 	}
 	if e.KeyID == "" || e.Sig == "" {
 		return errors.New("protected envelope requires key_id and sig")
+	}
+	return nil
+}
+
+// VerifySignature verifies an envelope signature over its canonical bytes
+// without applying ordinary-kind restrictions. The caller must authenticate
+// the public key and check the protected outer structure first.
+func VerifySignature(raw []byte, pub ed25519.PublicKey) error {
+	e, err := Parse(raw)
+	if err != nil {
+		return err
+	}
+	if len(pub) != ed25519.PublicKeySize {
+		return errors.New("invalid verification key")
+	}
+	sig, err := base64.StdEncoding.DecodeString(e.Sig)
+	if err != nil {
+		return errors.New("bad signature encoding")
+	}
+	canonical, err := CanonicalRaw(raw)
+	if err != nil {
+		return err
+	}
+	if !ed25519.Verify(pub, canonical, sig) {
+		return errors.New("signature does not verify")
 	}
 	return nil
 }

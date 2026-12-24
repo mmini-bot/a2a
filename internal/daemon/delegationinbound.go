@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/jcs"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 // prepareDelegationInbound authenticates one protected inbound document using
@@ -33,6 +35,80 @@ func (n *Node) prepareDelegationInbound(in delegationreceiver.Inbound) (*delegat
 	in.PolicyRaw = raw
 	in.PolicyKey = key
 	return delegationreceiver.PrepareInbound(in)
+}
+
+// verifyProtectedEnvelopeSignature authenticates the outer protected envelope
+// against the local roster and keys using the same principal rules as ordinary
+// inbound envelopes.
+func (n *Node) verifyProtectedEnvelopeSignature(e *envelope.Envelope, raw []byte) error {
+	host, err := n.signKey(e.From)
+	if err != nil {
+		return errors.New("unknown_sender")
+	}
+	var key ed25519.PublicKey
+	if e.KeyID == identity.Fingerprint(host) {
+		if h, human := n.rosterHuman(e.FromAgent); human {
+			if h.SignKey != "" {
+				return errors.New("host_key_not_sufficient_for_human")
+			}
+			if rn, found := n.rosterNode(e.From); found && rn.HasAgent(h.ID) {
+				if _, pinned := rn.AgentKey(h.ID); pinned {
+					return errors.New("ambiguous_principal")
+				}
+			}
+		} else if !isHostIdentity(e.FromAgent) {
+			rn, found := n.rosterNode(e.From)
+			if !found {
+				return errors.New("unknown_sender")
+			}
+			if !rn.HasAgent(e.FromAgent) {
+				return errors.New("unknown_agent")
+			}
+			if _, pinned := rn.AgentKey(e.FromAgent); pinned {
+				return errors.New("host_key_not_sufficient_for_agent")
+			}
+		}
+		key = host
+	} else if h, human := n.rosterHuman(e.FromAgent); human {
+		if h.SignKey == "" {
+			return errors.New("human_key_not_enrolled")
+		}
+		pub, err := roster.ParseHumanSignKey(h.SignKey)
+		if err != nil {
+			return errors.New("human_key_unreadable")
+		}
+		if e.KeyID != identity.Fingerprint(pub) {
+			return errors.New("unknown_key_id")
+		}
+		key = pub
+	} else {
+		if isHostIdentity(e.FromAgent) {
+			return errors.New("unknown_key_id")
+		}
+		rn, found := n.rosterNode(e.From)
+		if !found {
+			return errors.New("unknown_sender")
+		}
+		if !rn.HasAgent(e.FromAgent) {
+			return errors.New("unknown_agent")
+		}
+		pinned, has := rn.AgentKey(e.FromAgent)
+		if !has || pinned == "" {
+			return errors.New("agent_key_not_in_roster")
+		}
+		pub, err := identity.ParseSignKey(pinned)
+		if err != nil {
+			return errors.New("agent_key_unreadable")
+		}
+		if e.KeyID != identity.Fingerprint(pub) {
+			return errors.New("unknown_key_id")
+		}
+		key = pub
+	}
+	if err := envelope.VerifySignature(raw, key); err != nil {
+		return errors.New("bad_signature")
+	}
+	return nil
 }
 
 // delegationEnvelopeDigest validates that raw is the complete protected outer
@@ -88,6 +164,13 @@ func (n *Node) admitDelegationInbound(ctx context.Context, in delegationreceiver
 	in.Trusted = trusted
 	ready, err := n.prepareDelegationInbound(in)
 	if err != nil {
+		return nil, nil, err
+	}
+	outer, err := envelope.Parse(rawEnvelope)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := n.verifyProtectedEnvelopeSignature(outer, rawEnvelope); err != nil {
 		return nil, nil, err
 	}
 	digest, err := delegationEnvelopeDigest(rawEnvelope, in)
