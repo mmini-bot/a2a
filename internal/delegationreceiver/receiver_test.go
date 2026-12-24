@@ -571,3 +571,34 @@ func TestPrepareInbound(t *testing.T) {
 		t.Fatalf("missing rule: %v %v", got, err)
 	}
 }
+
+func TestApplication(t *testing.T) {
+	for _, schema := range []string{"text", "task", "reply"} {
+		r := fixture(t, schema, p.RequiredFresh, nil)
+		prepared, err := Prepare(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		app, err := prepared.Application()
+		if err != nil {
+			t.Fatalf("%s: %v", schema, err)
+		}
+		if app.Operation != "send."+schema || app.MessageKind != "msg."+schema || app.Schema != schema ||
+			app.ContentType != "text/plain; charset=utf-8" || string(app.Data) != "a" ||
+			app.RepresentedAgent != "sender" || app.DestinationAgent != "inbox" || app.DestinationNode != "receiver" {
+			t.Fatalf("%s: %+v", schema, app)
+		}
+		app.Data[0] = 'z'
+		if string(prepared.Protected.Data) != "a" {
+			t.Fatal("application data aliases protected data")
+		}
+	}
+	var nilPrepared *Prepared
+	if _, err := nilPrepared.Application(); !errors.Is(err, ErrNotProtected) {
+		t.Fatalf("nil: %v", err)
+	}
+	notEnforced := &Prepared{Protected: &payload.Protected{}, Decision: path.Decision{Enforced: false}}
+	if _, err := notEnforced.Application(); !errors.Is(err, ErrNotProtected) {
+		t.Fatalf("not enforced: %v", err)
+	}
+}
