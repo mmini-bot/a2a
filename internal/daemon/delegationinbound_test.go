@@ -167,3 +167,34 @@ func TestAdmitDelegationInboundRejectsBadOuterSignatureBeforePrepare(t *testing.
 		t.Fatalf("want bad_signature before prepare: %v", err)
 	}
 }
+
+func TestAdmitDelegationInboundValidOuterReachesPrepare(t *testing.T) {
+	a, b, _, _, _, _, _ := receiverFixture(t)
+	plain := []byte("{")
+	now := time.Now().UTC()
+	e := envelope.Envelope{
+		V: envelope.Version, Kind: envelope.KindProtected, From: a.cfg.NodeID, FromAgent: agenttok.OperatorAgent,
+		To: b.cfg.NodeID, ToAgent: "inbox", MsgID: ids.UUIDv7(), IdempotencyKey: ids.UUIDv7(),
+		CreatedAt: ids.Format(now), Deadline: ids.Format(now.Add(10 * time.Second)), RosterSeq: 1,
+		PayloadHash: envelope.PayloadHash(plain),
+		Payload:     &envelope.Payload{Enc: envelope.EncScheme, RcptKey: b.cfg.NodeID, CT: "opaque", Size: 1, ContentType: "application/vnd.a2a.delegation.v1+json"},
+		KeyID:       a.keys.KeyID(),
+	}
+	raw, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := envelope.CanonicalRaw(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(a.keys.Sign, canonical))
+	raw, _ = json.Marshal(e)
+	in := receiver.Inbound{Plaintext: plain, Envelope: delegationpayload.EnvelopeBinding{
+		MsgID: e.MsgID, From: e.From, FromAgent: e.FromAgent, To: e.To, ToAgent: e.ToAgent,
+		IdempotencyKey: e.IdempotencyKey, CreatedAt: e.CreatedAt, Deadline: e.Deadline, RosterSeq: e.RosterSeq,
+	}}
+	if _, _, err := b.admitDelegationInbound(context.Background(), in, raw, delegationclock.TrustedTime{Now: now}, true, false, nil, nil); err == nil || err.Error() == "bad_signature" {
+		t.Fatalf("valid outer should reach prepare: %v", err)
+	}
+}
