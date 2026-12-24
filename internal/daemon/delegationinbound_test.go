@@ -198,3 +198,30 @@ func TestAdmitDelegationInboundValidOuterReachesPrepare(t *testing.T) {
 		t.Fatalf("valid outer should reach prepare: %v", err)
 	}
 }
+
+func TestAdmitDelegationInboundFailsClosedWhenComponentsUnavailable(t *testing.T) {
+	cases := []struct {
+		name string
+		kill func(*Node)
+	}{
+		{"receiver disabled", func(n *Node) { n.cfg.DelegationReceiverEnabled = false }},
+		{"challenges unavailable", func(n *Node) { n.delegationChallenges = nil }},
+		{"admission unavailable", func(n *Node) { n.delegationAdmission = nil }},
+		{"availability unavailable", func(n *Node) { n.delegationAvailability = nil }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, b, _, _, _, _, _ := receiverFixture(t)
+			tc.kill(b.Node)
+			if _, _, err := b.admitDelegationInbound(context.Background(), receiver.Inbound{}, nil, delegationclock.TrustedTime{Now: time.Now()}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
+				t.Fatalf("want unavailable: %v", err)
+			}
+		})
+	}
+	t.Run("missing trusted time", func(t *testing.T) {
+		_, b, _, _, _, _, _ := receiverFixture(t)
+		if _, _, err := b.admitDelegationInbound(context.Background(), receiver.Inbound{}, nil, delegationclock.TrustedTime{}, true, false, nil, nil); err == nil || err.Error() != "missing trusted time" {
+			t.Fatalf("want missing trusted time: %v", err)
+		}
+	})
+}
