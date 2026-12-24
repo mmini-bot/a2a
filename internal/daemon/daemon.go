@@ -30,6 +30,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationadmission"
 	"github.com/mmini-bot/a2a/internal/delegationaudit"
 	"github.com/mmini-bot/a2a/internal/delegationavailability"
+	"github.com/mmini-bot/a2a/internal/delegationchallenge"
 	"github.com/mmini-bot/a2a/internal/delegationissuance"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	"github.com/mmini-bot/a2a/internal/delegationprotection"
@@ -109,6 +110,7 @@ type Node struct {
 	delegationAudit         *delegationaudit.Stream
 	delegationAvailability  *delegationavailability.Store
 	delegationAdmission     *delegationadmission.Store
+	delegationChallenges    *delegationchallenge.Manager
 	statusRulePolicyAllowed bool
 	statusAPIMu             sync.Mutex // Keep local mutations and multi-read summaries consistent.
 	delegationAuthMu        sync.Mutex // Serialize roster installation with delegation authorization checks and commits.
