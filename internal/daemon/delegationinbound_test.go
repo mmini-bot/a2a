@@ -2,11 +2,14 @@ package daemon
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"testing"
 	"time"
 
+	"github.com/mmini-bot/a2a/internal/agenttok"
 	"github.com/mmini-bot/a2a/internal/delegationclock"
 	"github.com/mmini-bot/a2a/internal/delegationpayload"
 	receiver "github.com/mmini-bot/a2a/internal/delegationreceiver"
@@ -95,5 +98,47 @@ func TestAdmitDelegationInboundUnavailable(t *testing.T) {
 	}
 	if _, _, err := b.admitDelegationInbound(context.Background(), receiver.Inbound{Plaintext: []byte("{")}, nil, delegationclock.TrustedTime{Now: time.Now()}, true, false, nil, nil); err == nil || errors.Is(err, ErrDelegationReceiverUnavailable) {
 		t.Fatalf("malformed should reach parser: %v", err)
+	}
+}
+
+func TestVerifyProtectedEnvelopeSignature(t *testing.T) {
+	a, b, _, _, _, _, _ := receiverFixture(t)
+	plain := []byte(`{"v":1}`)
+	now := time.Now().UTC()
+	e := envelope.Envelope{
+		V: envelope.Version, Kind: envelope.KindProtected, From: a.cfg.NodeID, FromAgent: agenttok.OperatorAgent,
+		To: b.cfg.NodeID, ToAgent: "inbox", MsgID: ids.UUIDv7(), IdempotencyKey: ids.UUIDv7(),
+		CreatedAt: ids.Format(now), Deadline: ids.Format(now.Add(10 * time.Second)), RosterSeq: 1,
+		PayloadHash: envelope.PayloadHash(plain),
+		Payload:     &envelope.Payload{Enc: envelope.EncScheme, RcptKey: b.cfg.NodeID, CT: "opaque", Size: 4, ContentType: "application/vnd.a2a.delegation.v1+json"},
+		KeyID:       a.keys.KeyID(),
+	}
+	raw, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := envelope.CanonicalRaw(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(a.keys.Sign, canonical))
+	raw, err = json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.verifyProtectedEnvelopeSignature(&e, raw); err != nil {
+		t.Fatalf("valid signature rejected: %v", err)
+	}
+	bad := e
+	bad.Sig = base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
+	badRaw, _ := json.Marshal(bad)
+	if err := b.verifyProtectedEnvelopeSignature(&bad, badRaw); err == nil {
+		t.Fatal("zero signature accepted")
+	}
+	bad = e
+	bad.KeyID = b.keys.KeyID()
+	badRaw, _ = json.Marshal(bad)
+	if err := b.verifyProtectedEnvelopeSignature(&bad, badRaw); err == nil {
+		t.Fatal("wrong key id accepted")
 	}
 }
