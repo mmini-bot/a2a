@@ -161,16 +161,16 @@ func (n *Node) admitDelegationInbound(ctx context.Context, in delegationreceiver
 	if trusted.Now.IsZero() {
 		return nil, nil, errors.New("missing trusted time")
 	}
-	in.Trusted = trusted
-	ready, err := n.prepareDelegationInbound(in)
-	if err != nil {
-		return nil, nil, err
-	}
 	outer, err := envelope.Parse(rawEnvelope)
 	if err != nil {
 		return nil, nil, err
 	}
 	if err := n.verifyProtectedEnvelopeSignature(outer, rawEnvelope); err != nil {
+		return nil, nil, err
+	}
+	in.Trusted = trusted
+	ready, err := n.prepareDelegationInbound(in)
+	if err != nil {
 		return nil, nil, err
 	}
 	digest, err := delegationEnvelopeDigest(rawEnvelope, in)
