@@ -187,12 +187,12 @@ func protectedInboundForEnvelope(e *envelope.Envelope, p delegationpath.Path, pl
 
 // admitProtectedEnvelope is the Node entry for one protected envelope whose
 // payload plaintext was opened by a transport-specific caller. It builds the
-// receiver binding from the authenticated outer envelope and delegates to the
+// receiver binding from the parsed outer envelope and delegates to the
 // normal protected admission sequence; callers must not treat the returned
 // receipt as delivery.
 func (n *Node) admitProtectedEnvelope(ctx context.Context, rawEnvelope []byte, p delegationpath.Path, plaintext []byte,
 	trusted delegationclock.TrustedTime, online, localRevoked bool, revokedKIDs, disabledAgents []string) (*ProtectedAdmission, *delegationreceiver.Prepared, error) {
-	if n == nil || n.cfg == nil || !n.cfg.DelegationReceiverEnabled || n.delegationChallenges == nil ||
+	if ctx == nil || n == nil || n.cfg == nil || !n.cfg.DelegationReceiverEnabled || n.delegationChallenges == nil ||
 		n.delegationAdmission == nil || n.delegationAvailability == nil {
 		return nil, nil, ErrDelegationReceiverUnavailable
 	}
