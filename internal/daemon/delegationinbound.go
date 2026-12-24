@@ -168,6 +168,9 @@ func (n *Node) admitDelegationInbound(ctx context.Context, in delegationreceiver
 	if err := n.verifyProtectedEnvelopeSignature(outer, rawEnvelope); err != nil {
 		return nil, nil, err
 	}
+	if err := envelope.ValidateProtectedOuter(rawEnvelope); err != nil {
+		return nil, nil, err
+	}
 	in.Trusted = trusted
 	ready, err := n.prepareDelegationInbound(in)
 	if err != nil {
