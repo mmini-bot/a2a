@@ -567,3 +567,29 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 		t.Fatalf("unknown payload key: %v", err)
 	}
 }
+
+func TestLoadDelegationClock(t *testing.T) {
+	_, a := capabilityPair(t, nil)
+	a.cfg.DelegationReceiverEnabled = false
+	if err := a.loadDelegationClock(); err != nil || a.delegationClock != nil {
+		t.Fatalf("disabled receiver clock: %v", err)
+	}
+	a.cfg.DelegationReceiverEnabled = true
+	if err := a.loadDelegationClock(); err != nil || a.delegationClock != nil {
+		t.Fatalf("missing clock storage: %v", err)
+	}
+	m, err := delegationclock.Create(filepath.Join(a.dataDir, "state", "delegation-clock"),
+		filepath.Join(a.dataDir, "protected", "delegation-clock.head"), a.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.loadDelegationClock(); err != nil || a.delegationClock == nil {
+		t.Fatalf("existing clock storage: %v", err)
+	}
+	if err := a.delegationClock.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

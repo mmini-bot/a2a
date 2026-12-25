@@ -493,6 +493,12 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	if err := n.loadDelegationReceiver(); err != nil {
 		return cfgErr(fmt.Errorf("delegation receiver: %w", err))
 	}
+	if err := n.loadDelegationClock(); err != nil {
+		return cfgErr(fmt.Errorf("delegation clock: %w", err))
+	}
+	if n.delegationClock != nil {
+		defer n.delegationClock.Close()
+	}
 	if n.delegationAudit != nil {
 		defer n.delegationAudit.Close()
 	}
