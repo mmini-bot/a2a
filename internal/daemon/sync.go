@@ -670,6 +670,12 @@ func (n *Node) acceptProtectedInbound(peerID string, e *envelope.Envelope, raw [
 	ans := store.Answer{MsgID: e.MsgID}
 	reject := func(reason string) store.Answer {
 		ans.Status, ans.Reason = store.AnswerRejected, reason
+		if e.From == peerID {
+			rec := &store.InRecord{From: peerID, MsgID: e.MsgID, Kind: e.Kind, FromAgent: e.FromAgent, ToAgent: e.ToAgent}
+			if raw, err := n.makeReceiptFor(rec, envelope.StageRejected, "", reason); err == nil {
+				ans.Receipt = raw
+			}
+		}
 		n.audit(map[string]any{"side": "receiver", "event": "rejected", "msg_id": e.MsgID, "peer": peerID,
 			"reason": reason, "kind": string(e.Kind)})
 		return ans

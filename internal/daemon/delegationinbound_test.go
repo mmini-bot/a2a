@@ -494,8 +494,12 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	if _, err := status.RegisterCredential(credRaw); err != nil {
 		t.Fatal(err)
 	}
-	if ans := a.acceptInbound("b", envelope.Wrapper{Attempt: 1, SentAt: ids.Now(), Envelope: outerRaw}, pathPushedByPeer); ans.Status != store.AnswerRejected || ans.Reason != "protected_unavailable" {
-		t.Fatalf("missing clock answer: %+v", ans)
+	missing := a.acceptInbound("b", envelope.Wrapper{Attempt: 1, SentAt: ids.Now(), Envelope: outerRaw}, pathPushedByPeer)
+	if missing.Status != store.AnswerRejected || missing.Reason != "protected_unavailable" || len(missing.Receipt) == 0 {
+		t.Fatalf("missing clock answer: %+v", missing)
+	}
+	if rc := a.storedReceipt("b", msgID, missing.Receipt); rc == nil || rc.CorrelationID != envelope.StageRejected {
+		t.Fatalf("missing clock rejection receipt: %+v", rc)
 	}
 	mon, err := delegationclock.Create(filepath.Join(a.dataDir, "state", "delegation-clock"),
 		filepath.Join(a.dataDir, "protected", "delegation-clock.head"), a.keys.Sign)
