@@ -301,6 +301,7 @@ func TestQualificationNarrowObservationAcrossEntryPoints(t *testing.T) {
 				from, to string
 			}{
 				{"other operation", envelope.KindTask, "operator", "worker"},
+				{"other represented agent", envelope.KindText, "sender", "worker"},
 				{"other destination", envelope.KindText, "operator", "carol"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
@@ -332,13 +333,28 @@ func TestQualificationNarrowObservationAcrossEntryPoints(t *testing.T) {
 				if err != nil || len(left) != 1 {
 					t.Fatalf("hub retained %d protected envelopes, err=%v", len(left), err)
 				}
-				// The hub withholds protected kinds from fetch, so the receiver
-				// neither acknowledges nor stores them.
+				// The hub withholds protected kinds from fetch, so a pull never
+				// reaches the receiver's own refusal guard. Offer the same
+				// bytes directly to the pickup guard to exercise it: the
+				// receiver must refuse, acknowledge nothing, and change no
+				// state.
+				if refs := b.acceptHubPage([]json.RawMessage{offer.Envelope}); len(refs) != 0 {
+					t.Fatalf("hub pickup acknowledged protected envelope: %+v", refs)
+				}
 				if len(b.st.ListIn(nil)) != inboxBefore || len(b.st.ListOut(nil)) != outboxBefore {
 					t.Fatal("protected hub offer changed receiver state")
 				}
-				if strings.Contains(logs.String(), "protected observation") || strings.Contains(logs.String(), "enforced") {
-					t.Fatalf("protected hub offer logged observation/enforcement: %s", logs.String())
+				refusal := logs.String()
+				for _, field := range []string{
+					"hub pickup refused", "msg_id=" + protected.MsgID, "kind=delegation.protected",
+					"reason=protected_not_enabled",
+				} {
+					if !strings.Contains(refusal, field) {
+						t.Errorf("missing hub refusal field %q in %s", field, refusal)
+					}
+				}
+				if strings.Contains(refusal, "protected observation") || strings.Contains(refusal, "enforced") {
+					t.Fatalf("protected hub refusal logged observation/enforcement: %s", refusal)
 				}
 				return
 			}
@@ -444,42 +460,90 @@ func TestQualificationProtectedKindRefusedOnLocalAndBroadcastAcrossStates(t *tes
 }
 
 func TestQualificationRequiredFreshRefusalDoesNotRetryAsOrdinary(t *testing.T) {
-	a, b, _ := qualificationPeers(t)
-	installProtectionState(t, b, dp.Disabled, dp.Rule{
-		Operation: "send.text", MessageKind: "msg.text",
-		RepresentedAgent: "operator", DestinationAgent: "worker", State: dp.RequiredFresh,
-	})
-	e, w := qualificationMessage(t, a, b, envelope.KindText, "operator", "worker", "private-secret")
-	out := &store.OutRecord{MsgID: e.MsgID, Peer: "b", Kind: e.Kind, FromAgent: e.FromAgent, ToAgent: e.ToAgent,
-		IdempotencyKey: e.IdempotencyKey, PayloadHash: e.PayloadHash, CreatedAt: e.CreatedAt,
-		Deadline: time.Now().Add(time.Hour), Envelope: w.Envelope}
-	out.SetState(envelope.Queued, "queued by the test")
-	if err := a.st.PutOut(out); err != nil {
-		t.Fatal(err)
-	}
-	id := e.MsgID
-	row, ok := a.st.GetOut(id)
-	if !ok {
-		t.Fatal("queued send left no outbox row")
-	}
-	original := append([]byte(nil), row.Envelope...)
-	p, _ := a.peer("b")
-	client := a.httpClient(p, b.pub.TLSSPKI)
-	client.Transport = relayTransport(b.admit(b.handleSync))
-	if err := a.syncOnce(t.Context(), p); err != nil {
-		t.Fatal(err)
-	}
-	after, ok := a.st.GetOut(id)
-	if !ok || after.State != envelope.Rejected || after.Reason != "protected_required" {
-		t.Fatalf("sender outbox after refusal: %+v", after)
-	}
-	if !bytes.Equal(after.Envelope, original) {
-		t.Fatal("sender changed the refused envelope")
-	}
-	if pending := a.pendingFor("b", true); len(pending) != 0 {
-		t.Fatalf("refused envelope was retried as ordinary: %d pending", len(pending))
-	}
-	if _, ok := b.st.GetIn("a", id); ok || agentVisible(t, b) != 0 {
-		t.Fatal("refused sender envelope became visible at the receiver")
+	for _, entry := range []struct {
+		name    string
+		deliver func(t *testing.T, a, b, h *reachNode)
+	}{
+		{"sync-request", func(t *testing.T, a, b, _ *reachNode) {
+			p, _ := a.peer("b")
+			client := a.httpClient(p, b.pub.TLSSPKI)
+			client.Transport = relayTransport(b.admit(b.handleSync))
+			if err := a.syncOnce(t.Context(), p); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"sync-response", func(t *testing.T, a, b, _ *reachNode) {
+			p, ok := b.peer("a")
+			if !ok {
+				t.Fatal("receiver has no peer a")
+			}
+			client := b.httpClient(p, a.pub.TLSSPKI)
+			client.Transport = relayTransport(a.admit(a.handleSync))
+			// The first round pulls a's outbox row in the response and queues
+			// the signed refusal; the next round carries it back to a.
+			for round := 0; round < 2; round++ {
+				if err := b.syncOnce(t.Context(), p); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}},
+		{"relay-retrieval", func(t *testing.T, a, b, h *reachNode) {
+			a.hubDepositWaiting(t.Context())
+			if got, err := h.hub.List("b", time.Now()); err != nil || len(got) != 1 {
+				t.Fatalf("hub deposits for b = %d, err=%v", len(got), err)
+			}
+			p, ok := b.peer("a")
+			if !ok {
+				t.Fatal("receiver has no peer a")
+			}
+			// With no direct path the refusal returns through the hub.
+			b.dialFailed(p, errors.New("direct path unavailable"))
+			b.hubPull(t.Context())
+			b.hubDepositWaiting(t.Context())
+			a.hubPull(t.Context())
+		}},
+	} {
+		t.Run(entry.name, func(t *testing.T) {
+			a, b, h := qualificationPeers(t)
+			installProtectionState(t, b, dp.Disabled, dp.Rule{
+				Operation: "send.text", MessageKind: "msg.text",
+				RepresentedAgent: "operator", DestinationAgent: "worker", State: dp.RequiredFresh,
+			})
+			e, w := qualificationMessage(t, a, b, envelope.KindText, "operator", "worker", "private-secret")
+			out := &store.OutRecord{MsgID: e.MsgID, Peer: "b", Kind: e.Kind, FromAgent: e.FromAgent, ToAgent: e.ToAgent,
+				IdempotencyKey: e.IdempotencyKey, PayloadHash: e.PayloadHash, CreatedAt: e.CreatedAt,
+				Deadline: time.Now().Add(time.Hour), Envelope: w.Envelope}
+			state := envelope.Queued
+			if entry.name == "relay-retrieval" {
+				state = envelope.WaitingPath
+			}
+			out.SetState(state, "queued by the test")
+			if err := a.st.PutOut(out); err != nil {
+				t.Fatal(err)
+			}
+			id := e.MsgID
+			row, ok := a.st.GetOut(id)
+			if !ok {
+				t.Fatal("queued send left no outbox row")
+			}
+			original := append([]byte(nil), row.Envelope...)
+			entry.deliver(t, a, b, h)
+			after, ok := a.st.GetOut(id)
+			if !ok || after.State != envelope.Rejected || after.Reason != "protected_required" {
+				t.Fatalf("sender outbox after refusal: %+v", after)
+			}
+			if !bytes.Equal(after.Envelope, original) {
+				t.Fatal("sender changed the refused envelope")
+			}
+			if pending := a.pendingFor("b", true); len(pending) != 0 {
+				t.Fatalf("refused envelope was retried as ordinary: %d pending", len(pending))
+			}
+			if _, ok := b.st.GetIn("a", id); ok || agentVisible(t, b) != 0 {
+				t.Fatal("refused sender envelope became visible at the receiver")
+			}
+			if rows := b.st.ListOut(func(o *store.OutRecord) bool { return !o.IsReceipt }); len(rows) != 0 {
+				t.Fatalf("receiver queued %d application rows for a refused envelope", len(rows))
+			}
+		})
 	}
 }
