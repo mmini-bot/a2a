@@ -476,4 +476,13 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	if err != nil || retry == nil || retry.Created || string(retry.Receipt) != string(admitted.Receipt) {
 		t.Fatalf("retry: %+v, %v", retry, err)
 	}
+	bad := outer
+	bad.Sig = base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
+	badRaw, err := json.Marshal(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := b.admitProtectedEnvelope(context.Background(), badRaw, delegationpath.SyncRequest, plain, trusted, true, false, nil, nil); err == nil || err.Error() != "bad_signature" {
+		t.Fatalf("tampered outer signature: %v", err)
+	}
 }
