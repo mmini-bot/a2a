@@ -26,6 +26,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/jcs"
 	"github.com/mmini-bot/a2a/internal/quota"
+	"github.com/mmini-bot/a2a/internal/recoverystate"
 )
 
 // ErrFork is the hard stop: two rosters with the same seq and different content.
@@ -1296,6 +1297,7 @@ type Store struct {
 	bootstrap    *BootstrapRoot // the version this node started from, once it holds one
 	bootstrapSeq uint64         // the sequence a node with no roster names before its first install
 	rotated      []RotationRecord
+	recovery     *recoverystate.State
 }
 
 // keyText is how a public key is written in a rotation record: the same
@@ -2422,15 +2424,26 @@ func (s *Store) publishResolutionLocked(cand *Roster, raw []byte) error {
 		}
 		s.adoptLocked(cand, raw)
 		s.applyRotationsLocked(recs)
+		cpErr := s.advanceRecoveryLocked()
 		if rerr := s.clearForkMarkerLocked(marker); rerr != nil {
-			return fmt.Errorf("%w: %w", ErrNotDurable, rerr)
+			return errors.Join(fmt.Errorf("%w: %w", ErrNotDurable, rerr), cpErr)
+		}
+		if cpErr != nil {
+			return cpErr
 		}
 		return fmt.Errorf("%w: %w", ErrNotDurable, err)
 	}
 	s.adoptLocked(cand, raw)
 	s.applyRotationsLocked(recs)
+	cpErr := s.advanceRecoveryLocked()
 	if err := s.clearForkMarkerLocked(marker); err != nil {
+		if cpErr != nil {
+			return errors.Join(fmt.Errorf("%w: %w", ErrNotDurable, err), cpErr)
+		}
 		return fmt.Errorf("%w: %w", ErrNotDurable, err)
+	}
+	if cpErr != nil {
+		return cpErr
 	}
 	return nil
 }
@@ -2563,6 +2576,9 @@ func (s *Store) commit(cand *Roster, raw []byte, p installPlan, fetched map[uint
 	if err := candidateSignerProblem(cand, s.kr); err != nil {
 		return false, err
 	}
+	if err := s.verifyRecoveryBeforeWriteLocked(); err != nil {
+		return false, err
+	}
 	if p.resolving {
 		if err := s.publishResolutionLocked(cand, raw); err != nil {
 			return false, err
@@ -2685,6 +2701,9 @@ func (s *Store) publishLocked(chain [][]byte, cand *Roster, raw []byte) error {
 			s.bootstrap, s.bootstrapSeq = boot, boot.Seq
 		}
 		s.applyRotationsLocked(recs)
+		if cpErr := s.advanceRecoveryLocked(); cpErr != nil {
+			return errors.Join(fmt.Errorf("%w: %w", ErrNotDurable, err), cpErr)
+		}
 		return fmt.Errorf("%w: %w", ErrNotDurable, err)
 	}
 	s.adoptLocked(cand, raw)
@@ -2692,7 +2711,7 @@ func (s *Store) publishLocked(chain [][]byte, cand *Roster, raw []byte) error {
 		s.bootstrap, s.bootstrapSeq = boot, boot.Seq
 	}
 	s.applyRotationsLocked(recs)
-	return nil
+	return s.advanceRecoveryLocked()
 }
 
 // adoptLocked makes cand (whose bytes are raw) the current roster in memory.
@@ -2724,6 +2743,9 @@ func (s *Store) InstallSegment(versions [][]byte) (int, error) {
 	defer s.mu.Unlock()
 	if s.cur == nil {
 		return 0, errors.New("roster segment: no base roster")
+	}
+	if err := s.verifyRecoveryBeforeWriteLocked(); err != nil {
+		return 0, err
 	}
 	var fresh [][]byte
 	for _, b := range versions {
@@ -2852,6 +2874,11 @@ func (s *Store) Install(raw []byte, fetch func(seq uint64) ([]byte, error)) (boo
 	for attempt := 1; attempt <= maxInstallAttempts; attempt++ {
 		p := s.plan(cand, raw, h)
 		if p.done {
+			if p.ok && p.err == nil {
+				if err := s.syncRecovery(); err != nil {
+					return false, err
+				}
+			}
 			return p.ok, p.err
 		}
 		if p.base != nil {
