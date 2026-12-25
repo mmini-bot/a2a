@@ -45,7 +45,12 @@ func (n *Node) handleDelegationAdmission(w http.ResponseWriter, r *http.Request,
 		}
 		rawReceipt = json.RawMessage(bytes.Clone(receipt))
 	}
-	issued, err := ids.Parse(ids.Format(time.Now().UTC()))
+	now := time.Now().UTC()
+	if err := n.recordDelegationRecovery(q, decision, now); err != nil {
+		unavailable()
+		return
+	}
+	issued, err := ids.Parse(ids.Format(now))
 	if err != nil {
 		unavailable()
 		return

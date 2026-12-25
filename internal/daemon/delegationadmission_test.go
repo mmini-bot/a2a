@@ -86,6 +86,11 @@ func TestDelegationAdmissionQueryDecisions(t *testing.T) {
 	if resp.Decision != dx.DecisionAdmitted || !sameJSONDocument(t, resp.Receipt, first.Receipt) {
 		t.Fatalf("admitted: decision=%s receipt=%s", resp.Decision, resp.Receipt)
 	}
+	head, ok, err := b.delegationAudit.Head()
+	if err != nil || !ok || head.Event.Decision != "recovery" || head.Event.Reason != "historical_recovery" ||
+		head.Event.VerificationStage != "receipt" || head.Event.RequestID != q.RequestID || head.Event.MsgID != q.MsgID {
+		t.Fatalf("recovery audit head: %+v, %v, %v", head, ok, err)
+	}
 	if w := callDelegationAdmission(t, b.Node, "a", q); w.Header().Get(auth.HeaderName) == "" {
 		t.Fatal("signed response header missing")
 	}
