@@ -209,6 +209,34 @@ func (n *Node) admitProtectedEnvelope(ctx context.Context, rawEnvelope []byte, p
 	return n.admitDelegationInbound(ctx, protectedInboundForEnvelope(e, p, plaintext), rawEnvelope, trusted, online, localRevoked, revokedKIDs, disabledAgents)
 }
 
+// admitProtectedInbound opens a sealed protected envelope, verifies its outer
+// signature and payload binding, then admits it.
+func (n *Node) admitProtectedInbound(ctx context.Context, e *envelope.Envelope, raw []byte, path delegationpath.Path,
+	trusted delegationclock.TrustedTime, online, localRevoked bool, revokedKIDs, disabledAgents []string) (*ProtectedAdmission, error) {
+	if n == nil || e == nil || !envelope.IsProtectedKind(e.Kind) {
+		return nil, errors.New("not a protected envelope")
+	}
+	if err := n.verifyProtectedEnvelopeSignature(e, raw); err != nil {
+		return nil, err
+	}
+	if e.Payload == nil {
+		return nil, errors.New("missing payload")
+	}
+	key, _, ok := n.encryptionKey(e.Payload.RcptKey)
+	if !ok {
+		return nil, errors.New("payload key unavailable")
+	}
+	plain, err := envelope.Open(e.Payload, key)
+	if err != nil {
+		return nil, err
+	}
+	if envelope.PayloadHash(plain) != e.PayloadHash || len(plain) > envelope.MaxInlinePayload {
+		return nil, errors.New("payload binding mismatch")
+	}
+	admitted, _, err := n.admitProtectedEnvelope(ctx, raw, path, plain, trusted, online, localRevoked, revokedKIDs, disabledAgents)
+	return admitted, err
+}
+
 // admitDelegationInbound prepares, obtains freshness, then commits one protected
 // inbound request. It does not deliver or dispatch the message.
 func (n *Node) admitDelegationInbound(ctx context.Context, in delegationreceiver.Inbound, rawEnvelope []byte,

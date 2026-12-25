@@ -424,23 +424,23 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 		app.Operation != "send.text" || app.Schema != "text" || app.DestinationNode != r.AudienceNode {
 		t.Fatalf("application view: %+v, %v", app, err)
 	}
+	target, ok := b.rosterNode("a")
+	if !ok {
+		t.Fatal("receiver missing from sender roster")
+	}
+	encPub, err := identity.ParseEncKey(target.EncKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := envelope.Seal(plain, "application/vnd.a2a.delegation.v1+json", encPub, identity.Fingerprint(encPub.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
 	outer := envelope.Envelope{V: envelope.Version, Kind: envelope.KindProtected,
 		From: r.SubjectNode, FromAgent: r.RepresentedAgent, To: r.AudienceNode, ToAgent: r.DestinationAgent,
 		MsgID: msgID, IdempotencyKey: requestID, CreatedAt: created, Deadline: deadline, RosterSeq: uint64(p.RosterSeq),
-		PayloadHash: envelope.PayloadHash(plain),
-		Payload: &envelope.Payload{Enc: envelope.EncScheme, RcptKey: a.cfg.NodeID, CT: "opaque", Size: int64(len(plain)),
-			ContentType: "application/vnd.a2a.delegation.v1+json"},
-		KeyID: b.keys.KeyID()}
-	outerRaw, err := json.Marshal(outer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	canonical, err := envelope.CanonicalRaw(outerRaw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	outer.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(b.keys.Sign, canonical))
-	outerRaw, err = json.Marshal(outer)
+		PayloadHash: envelope.PayloadHash(plain), Payload: sealed, KeyID: b.keys.KeyID()}
+	outerRaw, err := envelope.Sign(&outer, b.keys.Sign)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -486,13 +486,13 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 		}
 	})
 	trusted := delegationclock.TrustedTime{Now: now, Uncertainty: time.Second}
-	if _, _, err := a.admitProtectedEnvelope(context.Background(), outerRaw, delegationpath.SyncRequest, plain, trusted, true, false, nil, nil); err == nil {
+	if _, err := a.admitProtectedInbound(context.Background(), &outer, outerRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil); err == nil {
 		t.Fatal("unknown credential admitted protected envelope")
 	}
 	if _, err := status.RegisterCredential(credRaw); err != nil {
 		t.Fatal(err)
 	}
-	admitted, _, err := a.admitProtectedEnvelope(context.Background(), outerRaw, delegationpath.SyncRequest, plain, trusted, true, false, nil, nil)
+	admitted, err := a.admitProtectedInbound(context.Background(), &outer, outerRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -518,7 +518,7 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	if rc.For != msgID || rc.Stage != envelope.StageAccepted || rc.Detail != "delegation.v1 "+digest || rc.At != ids.Format(now.UTC()) {
 		t.Fatalf("receipt binding: %+v", rc)
 	}
-	retry, _, err := a.admitProtectedEnvelope(context.Background(), outerRaw, delegationpath.SyncRequest, plain, trusted, true, false, nil, nil)
+	retry, err := a.admitProtectedInbound(context.Background(), &outer, outerRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil)
 	if err != nil || retry == nil || retry.Created || string(retry.Receipt) != string(admitted.Receipt) {
 		t.Fatalf("retry: %+v, %v", retry, err)
 	}
@@ -528,7 +528,7 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := a.admitProtectedEnvelope(context.Background(), badRaw, delegationpath.SyncRequest, plain, trusted, true, false, nil, nil); err == nil || err.Error() != "bad_signature" {
+	if _, err := a.admitProtectedInbound(context.Background(), &bad, badRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil); err == nil || err.Error() != "bad_signature" {
 		t.Fatalf("tampered outer signature: %v", err)
 	}
 }
