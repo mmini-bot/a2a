@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -50,6 +51,15 @@ func issueChallengeQuery(t *testing.T, p *delegationpolicy.Policy) dx.IssueQuery
 		ClientNonce: strings.Repeat("ab", 32), CreatedAt: ids.Format(time.Now().UTC())}
 }
 
+func issueSigningKey(t *testing.T, b *reachNode) ed25519.PrivateKey {
+	t.Helper()
+	key, err := identity.LoadEd25519(filepath.Join(b.dataDir, "keys", "delegation-issuer.ed25519"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
 func issueNode(t *testing.T, state dp.State, capPolicy bool) (*reachNode, ed25519.PrivateKey, *ds.Store) {
 	t.Helper()
 	_, b, caller, status := issuePair(t, state, capPolicy)
@@ -72,6 +82,10 @@ func issuePair(t *testing.T, state dp.State, capPolicy bool) (*reachNode, *reach
 	if err != nil {
 		t.Fatal(err)
 	}
+	issuerPub, err := identity.GenerateCoordinatorKey(filepath.Join(b.dataDir, "keys", "delegation-issuer.ed25519"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	p := installCapabilityPolicy(t, b, func(p *delegationpolicy.Policy) {
 		p.Rules[0].CallerKey = identity.SignKeyString(pub)
 		p.Rules[0].StatusNode, p.Rules[0].StatusKey = "b", statusKey
@@ -79,7 +93,7 @@ func issuePair(t *testing.T, state dp.State, capPolicy bool) (*reachNode, *reach
 			p.NotAfter = ids.Format(time.Now().Add(20 * time.Second))
 		}
 		p.Rules[0].Issuer = "b"
-		p.Rules[0].IssuerKey = b.pub.SignKey
+		p.Rules[0].IssuerKey = issuerPub
 	})
 	store, err := delegationissuance.CreateStore(filepath.Join(b.dataDir, "state", "delegation-issuance"),
 		filepath.Join(b.dataDir, "protected", "delegation-issuance.head"), b.keys.Sign)
@@ -133,15 +147,23 @@ func TestDelegationIssueChallenge(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", w.Code, w.Body.String())
 	}
-	ch, err := dx.VerifyIssueChallenge(w.Body.Bytes(), b.keys.Sign.Public().(ed25519.PublicKey))
+	issuerSigner := issueSigningKey(t, b)
+	issuerPub := issuerSigner.Public().(ed25519.PublicKey)
+	ch, err := dx.VerifyIssueChallenge(w.Body.Bytes(), issuerPub)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := ch.CheckQueryBindings(&q); err != nil {
 		t.Fatalf("bindings: %v", err)
 	}
-	if len(ch.Challenge) != 64 || ch.IssuerKID != b.keys.KeyID() {
+	if len(ch.Challenge) != 64 || ch.IssuerKID != identity.Fingerprint(issuerPub) {
 		t.Fatalf("challenge: %+v", ch)
+	}
+	if issuerPub.Equal(b.keys.Sign.Public().(ed25519.PublicKey)) {
+		t.Fatal("issuer key must differ from node key")
+	}
+	if _, err := dx.VerifyIssueChallenge(w.Body.Bytes(), b.keys.Sign.Public().(ed25519.PublicKey)); err == nil {
+		t.Fatal("challenge verified with node key")
 	}
 
 	badCases := map[string]func(*dx.IssueQuery){
@@ -204,6 +226,98 @@ func TestDelegationIssueChallengeDisabledRule(t *testing.T) {
 	}
 }
 
+func TestDelegationIssuanceDedicatedKey(t *testing.T) {
+	newIssuer := func(t *testing.T) *reachNode {
+		t.Helper()
+		_, b := capabilityPair(t, nil)
+		installProtection(t, b, dp.RequiredFresh)
+		store, err := delegationissuance.CreateStore(filepath.Join(b.dataDir, "state", "delegation-issuance"),
+			filepath.Join(b.dataDir, "protected", "delegation-issuance.head"), b.keys.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		b.cfg.DelegationIssuerEnabled = true
+		b.cfg.DelegationIssuerRuleID = "text"
+		return b
+	}
+	authorize := func(t *testing.T, b *reachNode, issuerKey string) {
+		t.Helper()
+		installCapabilityPolicy(t, b, func(p *delegationpolicy.Policy) {
+			p.Rules[0].Issuer = "b"
+			p.Rules[0].IssuerKey = issuerKey
+		})
+	}
+	freshKey := func(t *testing.T) string {
+		t.Helper()
+		pub, _, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return identity.SignKeyString(pub)
+	}
+	refuse := func(t *testing.T, b *reachNode) {
+		t.Helper()
+		if s, r, err := b.loadDelegationIssuance(); err == nil || s != nil || r != nil {
+			t.Fatalf("accepted issuer key: %v %v %v", s, r, err)
+		}
+		if b.issuerSigningKey != nil {
+			t.Fatal("refused issuer key was stored")
+		}
+	}
+	keyPath := func(b *reachNode) string {
+		return filepath.Join(b.dataDir, "keys", "delegation-issuer.ed25519")
+	}
+
+	t.Run("missing key", func(t *testing.T) {
+		b := newIssuer(t)
+		authorize(t, b, freshKey(t))
+		refuse(t, b)
+	})
+	t.Run("policy mismatch", func(t *testing.T) {
+		b := newIssuer(t)
+		authorize(t, b, freshKey(t))
+		if _, err := identity.GenerateCoordinatorKey(keyPath(b)); err != nil {
+			t.Fatal(err)
+		}
+		refuse(t, b)
+	})
+	t.Run("node key", func(t *testing.T) {
+		b := newIssuer(t)
+		authorize(t, b, b.pub.SignKey)
+		nodeKey, err := os.ReadFile(filepath.Join(b.dataDir, "keys", "node.ed25519"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(keyPath(b), nodeKey, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		refuse(t, b)
+	})
+	t.Run("valid", func(t *testing.T) {
+		b := newIssuer(t)
+		issuerPub, err := identity.GenerateCoordinatorKey(keyPath(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		authorize(t, b, issuerPub)
+		store, rule, err := b.loadDelegationIssuance()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		if rule == nil || rule.IssuerKey != issuerPub || b.issuerSigningKey == nil {
+			t.Fatalf("issuer key not loaded: %v", rule)
+		}
+		pub := b.issuerSigningKey.Public().(ed25519.PublicKey)
+		if identity.SignKeyString(pub) != issuerPub || pub.Equal(b.keys.Sign.Public().(ed25519.PublicKey)) {
+			t.Fatal("unexpected issuer key")
+		}
+	})
+}
+
 func issuePost(b *reachNode, peer string, body []byte) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
 	b.handleDelegationIssue(w, httptest.NewRequest("POST", delegationIssuePath, nil), peer, body, &auth.Fields{})
@@ -237,14 +351,14 @@ func TestDelegationIssueRetries(t *testing.T) {
 			for i := 0; i < cap(results); i++ {
 				go func() { results <- issuePost(b, "a", body) }()
 			}
-			pub := b.keys.Sign.Public().(ed25519.PublicKey)
+			issuerPub := issueSigningKey(t, b).Public().(ed25519.PublicKey)
 			var signed []byte
 			for i := 0; i < cap(results); i++ {
 				w := <-results
 				if w.Code != 200 {
 					t.Fatal(w.Code, w.Body.String())
 				}
-				resp, err := dx.VerifyIssueResponse(w.Body.Bytes(), pub)
+				resp, err := dx.VerifyIssueResponse(w.Body.Bytes(), issuerPub)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -256,9 +370,12 @@ func TestDelegationIssueRetries(t *testing.T) {
 				}
 				signed = resp.Credential
 			}
-			c, err := credential.VerifyV2(signed, pub)
+			c, err := credential.VerifyV2(signed, issuerPub)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if c.IssuerKID != identity.Fingerprint(issuerPub) {
+				t.Fatal("credential issuer kid", c.IssuerKID)
 			}
 			start, _ := ids.Parse(c.IssuedAt)
 			want := ids.Format(start.Add(time.Minute))
@@ -289,7 +406,7 @@ func TestDelegationIssueRetries(t *testing.T) {
 				t.Fatal(snap, err)
 			}
 			statusPub, err := b.statusVerificationKey("b", q.Domain, q.Issuer, q.RuleID)
-			if err != nil || statusPub.Equal(pub) {
+			if err != nil || statusPub.Equal(issuerPub) {
 				t.Fatal("expected separate status key", err)
 			}
 			for _, path := range []string{delegationStatusPath, delegationSnapshotPath} {
@@ -323,6 +440,7 @@ func TestDelegationIssueRetries(t *testing.T) {
 
 func TestDelegationIssueRefusals(t *testing.T) {
 	b, key, status := issueNode(t, dp.RequiredFresh, false)
+	issuerSigner := issueSigningKey(t, b)
 	req, raw := signedIssue(t, b, key)
 	check := func(peer string, body []byte, code int) {
 		t.Helper()
@@ -374,7 +492,7 @@ func TestDelegationIssueRefusals(t *testing.T) {
 			ch.RequestDigest, _ = q.Digest()
 			bad.Query, _ = json.Marshal(q)
 			var err error
-			bad.Challenge, err = dx.SignIssueChallenge(ch, b.keys.Sign)
+			bad.Challenge, err = dx.SignIssueChallenge(ch, issuerSigner)
 			if err != nil {
 				t.Fatal(err)
 			}

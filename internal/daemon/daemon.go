@@ -106,6 +106,7 @@ type Node struct {
 	delegationPolicy        *delegationpolicy.Policy
 	delegationStatus        DelegationStatusAuthority
 	statusSigningKey        ed25519.PrivateKey
+	issuerSigningKey        ed25519.PrivateKey
 	delegationIssuance      *delegationissuance.Store
 	issuanceRule            *delegationpolicy.Rule
 	delegationAudit         *delegationaudit.Stream

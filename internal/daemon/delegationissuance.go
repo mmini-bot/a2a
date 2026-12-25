@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -49,9 +50,19 @@ func (n *Node) loadDelegationIssuance() (*delegationissuance.Store, *delegationp
 	if !rule.Enabled {
 		return nil, nil, errors.New("issuance rule is disabled")
 	}
-	pub := n.keys.Sign.Public().(ed25519.PublicKey)
+	// A local issuer is co-located with the transport role, so it signs with a
+	// dedicated issuer key rather than the node signing key. The node key still
+	// authenticates transport and the local storage checkpoint.
+	key, err := identity.LoadEd25519(filepath.Join(n.dataDir, "keys", "delegation-issuer.ed25519"))
+	if err != nil {
+		return nil, nil, fmt.Errorf("load delegation issuer key: %w", err)
+	}
+	pub := key.Public().(ed25519.PublicKey)
 	if rule.Issuer != n.cfg.NodeID || rule.IssuerKey != identity.SignKeyString(pub) {
 		return nil, nil, errors.New("issuance rule does not authorize local node and key")
+	}
+	if pub.Equal(n.keys.Sign.Public().(ed25519.PublicKey)) {
+		return nil, nil, errors.New("issuer key must differ from node signing key")
 	}
 	if p.Seq < 1 || p.Seq > 1<<53-1 || !n.policyRosterCurrent() {
 		return nil, nil, errors.New("invalid or stale delegation heads")
@@ -64,12 +75,17 @@ func (n *Node) loadDelegationIssuance() (*delegationissuance.Store, *delegationp
 	if err != nil {
 		return nil, nil, err
 	}
+	n.issuerSigningKey = key
 	return store, &rule, nil
 }
 
 func (n *Node) issuanceReady() bool {
 	r, p := n.issuanceRule, n.delegationPolicy
-	return n.protection != nil && n.delegationIssuance != nil && p != nil && r != nil && r.Enabled && r.MaxLifetimeSeconds > 0 && slices.Contains(p.Rules, *r)
+	return n.protection != nil && n.delegationIssuance != nil && n.issuerSigningKey != nil && p != nil && r != nil && r.Enabled && r.MaxLifetimeSeconds > 0 && slices.Contains(p.Rules, *r)
+}
+
+func (n *Node) issuanceKeyID() string {
+	return identity.Fingerprint(n.issuerSigningKey.Public().(ed25519.PublicKey))
 }
 
 func (n *Node) validateIssueQuery(w http.ResponseWriter, peerID string, q *delegationexchange.IssueQuery, now time.Time) (time.Time, bool) {
@@ -167,14 +183,14 @@ func (n *Node) handleDelegationIssueChallenge(w http.ResponseWriter, r *http.Req
 	}
 	ch := &delegationexchange.IssueChallenge{
 		V: delegationexchange.Version, Type: delegationexchange.IssueChallengeType,
-		Domain: q.Domain, Issuer: q.Issuer, IssuerKID: n.keys.KeyID(),
+		Domain: q.Domain, Issuer: q.Issuer, IssuerKID: n.issuanceKeyID(),
 		SubjectNode: a.SubjectNode, SubjectAgent: a.SubjectAgent, CallerKID: q.CallerKID, RuleID: q.RuleID,
 		RequestDigest: qd, RequestID: a.RequestID, ActionDigest: actionDigest,
 		RosterSeq: q.RosterSeq, RosterDigest: q.RosterDigest, PolicySeq: q.PolicySeq, PolicyDigest: q.PolicyDigest,
 		ClientNonce: q.ClientNonce, Challenge: hex.EncodeToString(rawChallenge[:]),
 		IssuedAt: ids.Format(issued), NotAfter: ids.Format(notAfter),
 	}
-	signed, err := delegationexchange.SignIssueChallenge(ch, n.keys.Sign)
+	signed, err := delegationexchange.SignIssueChallenge(ch, n.issuerSigningKey)
 	if err != nil {
 		unavailable()
 		return
@@ -197,7 +213,7 @@ func (n *Node) handleDelegationIssue(w http.ResponseWriter, r *http.Request, pee
 		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	req, err := delegationexchange.VerifyIssueRequest(body, caller, n.keys.Sign.Public().(ed25519.PublicKey))
+	req, err := delegationexchange.VerifyIssueRequest(body, caller, n.issuerSigningKey.Public().(ed25519.PublicKey))
 	if err != nil {
 		http.Error(w, "bad_query", http.StatusBadRequest)
 		return
@@ -245,7 +261,7 @@ func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store
 			return unavailable()
 		}
 		c := n.issueCredential(q, ch, now, end)
-		signed, err = credential.SignV2(c, n.keys.Sign)
+		signed, err = credential.SignV2(c, n.issuerSigningKey)
 		if err != nil || status.CheckIssuance(c, now) != nil {
 			return unavailable()
 		}
@@ -276,19 +292,19 @@ func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store
 		if err != nil {
 			return unavailable()
 		}
-		c, err := credential.VerifyV2(signed, n.keys.Sign.Public().(ed25519.PublicKey))
+		c, err := credential.VerifyV2(signed, n.issuerSigningKey.Public().(ed25519.PublicKey))
 		if err != nil || status.CheckIssuance(c, now) != nil {
 			return unavailable()
 		}
 	}
 	resp := &delegationexchange.IssueResponse{
-		V: delegationexchange.Version, Type: delegationexchange.IssueResponseType, Domain: q.Domain, Issuer: q.Issuer, IssuerKID: n.keys.KeyID(),
+		V: delegationexchange.Version, Type: delegationexchange.IssueResponseType, Domain: q.Domain, Issuer: q.Issuer, IssuerKID: n.issuanceKeyID(),
 		RequestDigest: rec.RequestDigest, Challenge: ch.Challenge, Credential: signed, IssuedAt: ids.Format(now),
 	}
 	if resp.CheckBindings(req) != nil {
 		return unavailable()
 	}
-	raw, err := delegationexchange.SignIssueResponse(resp, n.keys.Sign)
+	raw, err := delegationexchange.SignIssueResponse(resp, n.issuerSigningKey)
 	if err != nil {
 		return unavailable()
 	}
@@ -303,7 +319,7 @@ func (n *Node) issueCredential(q *delegationexchange.IssueQuery, ch *delegatione
 	}
 	a := q.Action
 	return &credential.CredentialV2{
-		V: 2, Type: "delegation.credential", ID: ids.UUIDv7(), Issuer: q.Issuer, IssuerKID: n.keys.KeyID(), Domain: q.Domain, RuleID: q.RuleID,
+		V: 2, Type: "delegation.credential", ID: ids.UUIDv7(), Issuer: q.Issuer, IssuerKID: n.issuanceKeyID(), Domain: q.Domain, RuleID: q.RuleID,
 		RosterSeq: uint64(q.RosterSeq), RosterDigest: q.RosterDigest, PolicySeq: uint64(q.PolicySeq), PolicyDigest: q.PolicyDigest,
 		SubjectNode: a.SubjectNode, SubjectAgent: a.SubjectAgent, CallerKID: q.CallerKID, RepresentedAgent: a.RepresentedAgent,
 		AudienceNode: a.AudienceNode, DestinationNode: a.DestinationNode, DestinationAgent: a.DestinationAgent,
