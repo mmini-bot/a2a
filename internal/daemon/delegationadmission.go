@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/auth"
+	"github.com/mmini-bot/a2a/internal/delegationclock"
 	dx "github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/jcs"
 )
 
 const delegationAdmissionPath = "/v1/delegation/admission"
@@ -83,8 +85,15 @@ func (n *Node) handleDelegationAdmission(w http.ResponseWriter, r *http.Request,
 }
 
 // fetchDelegationAdmission sends one admission-recovery query to peerID and
-// verifies the signed response and every request binding against q.
+// verifies the signed response, every request binding against q, and the
+// response validity interval against a time sampled after the response arrives.
 func (n *Node) fetchDelegationAdmission(ctx context.Context, peerID string, q *dx.AdmissionQuery) ([]byte, *dx.AdmissionResponse, error) {
+	return n.fetchDelegationAdmissionAt(ctx, peerID, q, nil)
+}
+
+// fetchDelegationAdmissionAt is fetchDelegationAdmission with an optional
+// trusted time. A nil clock samples local time after the response is verified.
+func (n *Node) fetchDelegationAdmissionAt(ctx context.Context, peerID string, q *dx.AdmissionQuery, clock *delegationclock.TrustedTime) ([]byte, *dx.AdmissionResponse, error) {
 	p, ok := n.peer(peerID)
 	if !ok {
 		return nil, nil, fmt.Errorf("unknown peer %q", peerID)
@@ -95,7 +104,7 @@ func (n *Node) fetchDelegationAdmission(ctx context.Context, peerID string, q *d
 	if _, err := q.Digest(); err != nil {
 		return nil, nil, err
 	}
-	body, err := json.Marshal(q)
+	body, err := jcs.Marshal(q)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -114,5 +123,59 @@ func (n *Node) fetchDelegationAdmission(ctx context.Context, peerID string, q *d
 	if err := resp.CheckBindings(q); err != nil {
 		return nil, nil, err
 	}
+	var trusted delegationclock.TrustedTime
+	if clock != nil {
+		trusted = *clock
+	} else {
+		var err error
+		trusted, err = n.admissionQueryTime()
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := checkAdmissionResponseValidity(resp, trusted); err != nil {
+		return nil, nil, err
+	}
 	return raw, resp, nil
+}
+
+// admissionQueryTime samples the time used to judge a fetched admission
+// response. When the delegation clock is enabled, a fresh observation is
+// required and a failed or missing reading fails closed. Otherwise the local
+// UTC wall clock is used with zero uncertainty.
+func (n *Node) admissionQueryTime() (delegationclock.TrustedTime, error) {
+	if n != nil && n.cfg != nil && n.cfg.DelegationClockEnabled {
+		return n.trustedDelegationTime()
+	}
+	if n == nil {
+		return delegationclock.TrustedTime{}, errors.New("missing node")
+	}
+	return delegationclock.NewTrusted(time.Now().UTC(), 0)
+}
+
+// checkAdmissionResponseValidity applies the bounded response window used for
+// signed status and snapshot answers (sections 4.3 and 4.9): the interval is
+// positive and at most 30 seconds, issued_at is not implausibly future
+// (issued_at <= T + U + 2s), and the response is unexpired (T + U < not_after).
+// There is no expiry grace period.
+func checkAdmissionResponseValidity(resp *dx.AdmissionResponse, trusted delegationclock.TrustedTime) error {
+	if resp == nil {
+		return errors.New("missing admission response")
+	}
+	issued, err1 := ids.Parse(resp.IssuedAt)
+	end, err2 := ids.Parse(resp.NotAfter)
+	if err1 != nil || err2 != nil || ids.Format(issued) != resp.IssuedAt || ids.Format(end) != resp.NotAfter ||
+		!issued.Before(end) || end.Sub(issued) > dx.MaxAdmissionLifetime {
+		return errors.New("invalid admission response validity interval")
+	}
+	if trusted.Now.IsZero() || trusted.Uncertainty < 0 || trusted.Uncertainty > delegationclock.MaxUncertainty {
+		return errors.New("invalid admission response time")
+	}
+	if err := trusted.CheckIssuancePlausible(issued); err != nil {
+		return fmt.Errorf("admission response issued_at: %w", err)
+	}
+	if !trusted.Now.UTC().Add(trusted.Uncertainty).Before(end) {
+		return errors.New("admission response expired")
+	}
+	return nil
 }
