@@ -485,10 +485,13 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 			_ = a.delegationAudit.Close()
 		}
 	})
+	trusted := delegationclock.TrustedTime{Now: now, Uncertainty: time.Second}
+	if _, _, err := a.admitProtectedEnvelope(context.Background(), outerRaw, delegationpath.SyncRequest, plain, trusted, true, false, nil, nil); err == nil {
+		t.Fatal("unknown credential admitted protected envelope")
+	}
 	if _, err := status.RegisterCredential(credRaw); err != nil {
 		t.Fatal(err)
 	}
-	trusted := delegationclock.TrustedTime{Now: now, Uncertainty: time.Second}
 	admitted, _, err := a.admitProtectedEnvelope(context.Background(), outerRaw, delegationpath.SyncRequest, plain, trusted, true, false, nil, nil)
 	if err != nil {
 		t.Fatal(err)
