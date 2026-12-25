@@ -99,6 +99,11 @@ func parseSummary(raw []byte) (Summary, error) {
 // ListAll returns both versions in ID order. Any document or revocation
 // lookup error fails the entire listing.
 func (s *Store) ListAll() ([]Summary, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.verifyRecoveryLocked(); err != nil {
+		return nil, err
+	}
 	ents, err := os.ReadDir(s.dir)
 	if err != nil {
 		return nil, err
@@ -120,7 +125,7 @@ func (s *Store) ListAll() ([]Summary, error) {
 		if name != c.ID+".json" {
 			return nil, fmt.Errorf("%w: credential id does not match %s", ErrInvalid, name)
 		}
-		c.Revoked, err = s.RevocationState(c.ID)
+		c.Revoked, err = s.revocationStateLocked(c.ID)
 		if err != nil {
 			return nil, err
 		}
