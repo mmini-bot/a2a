@@ -156,11 +156,15 @@ func (n *Node) makeProtectedReceipt(peerID, msgID, envelopeDigest string, at tim
 // receiver without clock storage keeps admission fail-closed until a reading is
 // available; missing files are not a startup failure.
 func (n *Node) loadDelegationClock() error {
-	if !n.cfg.DelegationReceiverEnabled {
+	if !n.cfg.DelegationReceiverEnabled && !n.cfg.DelegationClockEnabled {
 		return nil
 	}
 	m, err := delegationclock.Open(filepath.Join(n.dataDir, "state", "delegation-clock"),
 		filepath.Join(n.dataDir, "protected", "delegation-clock.head"), n.keys.Sign)
+	if errors.Is(err, delegationclock.ErrMissing) && n.cfg.DelegationClockEnabled {
+		m, err = delegationclock.Create(filepath.Join(n.dataDir, "state", "delegation-clock"),
+			filepath.Join(n.dataDir, "protected", "delegation-clock.head"), n.keys.Sign)
+	}
 	if errors.Is(err, delegationclock.ErrMissing) {
 		return nil
 	}
@@ -168,6 +172,45 @@ func (n *Node) loadDelegationClock() error {
 		return err
 	}
 	n.delegationClock = m
+	if !n.cfg.DelegationClockEnabled {
+		return nil
+	}
+	n.delegationClockUncertainty = time.Duration(n.cfg.DelegationClockUncertaintyMS) * time.Millisecond
+	n.delegationClockOrigin = time.Now()
+	s, ok := n.delegationClockSample()
+	if ok {
+		if _, err := n.delegationClock.Observe(s); err != nil && !errors.Is(err, delegationclock.ErrClockJump) {
+			_ = m.Close()
+			n.delegationClock = nil
+			return err
+		}
+	}
+	return nil
+}
+
+func (n *Node) delegationClockSample() (delegationclock.Sample, bool) {
+	if n == nil || n.cfg == nil || !n.cfg.DelegationClockEnabled || n.delegationClock == nil || n.delegationClockUncertainty <= 0 {
+		return delegationclock.Sample{}, false
+	}
+	return delegationclock.Sample{Wall: time.Now().UTC(), Monotonic: time.Since(n.delegationClockOrigin),
+		Uncertainty: n.delegationClockUncertainty, Synchronized: true}, true
+}
+
+func (n *Node) trustedDelegationTime() (delegationclock.TrustedTime, error) {
+	if s, ok := n.delegationClockSample(); ok {
+		return n.delegationClock.Observe(s)
+	}
+	if n == nil || n.delegationClock == nil {
+		return delegationclock.TrustedTime{}, delegationclock.ErrNoReading
+	}
+	return n.delegationClock.Current()
+}
+
+func (n *Node) recheckDelegationTime() error {
+	if s, ok := n.delegationClockSample(); ok {
+		_, err := n.delegationClock.Recheck(s)
+		return err
+	}
 	return nil
 }
 

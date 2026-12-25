@@ -76,15 +76,17 @@ type GoogleA2AConfig struct {
 
 // Config is dataDir/config.json, written once by `a2a init`.
 type Config struct {
-	NodeID                    string `json:"node_id"`
-	DelegationPolicyEnabled   bool   `json:"delegation_policy_enabled,omitempty"`
-	DelegationPolicyKey       string `json:"delegation_policy_key,omitempty"`
-	DelegationStatusEnabled   bool   `json:"delegation_status_enabled,omitempty"`
-	DelegationStatusRuleID    string `json:"delegation_status_rule_id,omitempty"`
-	DelegationIssuerEnabled   bool   `json:"delegation_issuer_enabled,omitempty"`
-	DelegationIssuerRuleID    string `json:"delegation_issuer_rule_id,omitempty"`
-	DelegationReceiverEnabled bool   `json:"delegation_receiver_enabled,omitempty"`
-	ProtectionEnabled         bool   `json:"protection_enabled,omitempty"`
+	NodeID                       string `json:"node_id"`
+	DelegationPolicyEnabled      bool   `json:"delegation_policy_enabled,omitempty"`
+	DelegationPolicyKey          string `json:"delegation_policy_key,omitempty"`
+	DelegationStatusEnabled      bool   `json:"delegation_status_enabled,omitempty"`
+	DelegationStatusRuleID       string `json:"delegation_status_rule_id,omitempty"`
+	DelegationIssuerEnabled      bool   `json:"delegation_issuer_enabled,omitempty"`
+	DelegationIssuerRuleID       string `json:"delegation_issuer_rule_id,omitempty"`
+	DelegationReceiverEnabled    bool   `json:"delegation_receiver_enabled,omitempty"`
+	DelegationClockEnabled       bool   `json:"delegation_clock_enabled,omitempty"`
+	DelegationClockUncertaintyMS int    `json:"delegation_clock_uncertainty_ms,omitempty"`
+	ProtectionEnabled            bool   `json:"protection_enabled,omitempty"`
 	// Listen is the peer listener bind address; empty means no listener.
 	Listen string `json:"listen"`
 	// Advertise is the URL put in the roster for this node (empty: none).
@@ -256,6 +258,9 @@ func Load(dataDir string) (*Config, error) {
 	}
 	if c.DelegationReceiverEnabled && (!c.ProtectionEnabled || !c.DelegationPolicyEnabled) {
 		return nil, errors.New("delegation_receiver_enabled requires protection_enabled and delegation_policy_enabled")
+	}
+	if c.DelegationClockEnabled && (c.DelegationClockUncertaintyMS < 1 || c.DelegationClockUncertaintyMS > 2000) {
+		return nil, errors.New("delegation_clock_uncertainty_ms must be 1..2000 when delegation_clock_enabled is set")
 	}
 	if c.BackoffCapSec < 0 || c.BackoffCapSec > 300 {
 		return nil, fmt.Errorf("backoff_cap_sec %d is outside 1..300", c.BackoffCapSec)

@@ -597,3 +597,25 @@ func TestLoadDelegationClock(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDelegationClockSampling(t *testing.T) {
+	_, a := capabilityPair(t, nil)
+	a.cfg.DelegationReceiverEnabled = true
+	a.cfg.DelegationClockEnabled = true
+	a.cfg.DelegationClockUncertaintyMS = 1000
+	if err := a.loadDelegationClock(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if a.delegationClock != nil {
+			_ = a.delegationClock.Close()
+		}
+	})
+	trusted, err := a.trustedDelegationTime()
+	if err != nil || trusted.Now.IsZero() || trusted.Uncertainty != time.Second {
+		t.Fatalf("trusted time: %+v, %v", trusted, err)
+	}
+	if err := a.recheckDelegationTime(); err != nil {
+		t.Fatal(err)
+	}
+}
