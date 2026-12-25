@@ -253,6 +253,9 @@ func (n *Node) admitDelegationProtectedTrusted(p *receiver.Prepared, fresh *rece
 		if err != nil {
 			return nil, err
 		}
+		if err := n.recordDelegationRedelivery(repaired, now); err != nil {
+			return nil, err
+		}
 		return &ProtectedAdmission{Record: repaired, Receipt: repaired.Receipt, Created: false}, nil
 	}
 	if fresh.FreshnessClass != p.RequiredFreshness {

@@ -155,6 +155,7 @@ type Store struct {
 	lockPath string
 	journalState
 	rejections            rejectionStore
+	outcomes              outcomeStore
 	head                  *Record
 	audit                 *delegationaudit.Stream
 	pending               []*delegationaudit.Event
@@ -248,7 +249,8 @@ func openStore(dir, path string, priv ed25519.PrivateKey, audit *delegationaudit
 	}
 	journal := filepath.Join(dir, "admission.journal")
 	rejectionPath := filepath.Join(dir, rejectionFileName)
-	files := []string{journal, rejectionPath, path, path + ".rejections"}
+	outcomePath := filepath.Join(dir, outcomeFileName)
+	files := []string{journal, rejectionPath, outcomePath, path, path + ".rejections", path + ".outcomes"}
 	if !create {
 		// Avoid creating even the lock file when storage is missing.
 		for _, name := range files {
@@ -274,6 +276,10 @@ func openStore(dir, path string, priv ed25519.PrivateKey, audit *delegationaudit
 			requests:     make(map[requestKey]*Rejection),
 			messages:     make(map[[2]string]bool),
 		},
+		outcomes: outcomeStore{
+			journalState: newJournal("outcome", path+".outcomes", priv),
+			events:       make(map[string]*Outcome),
+		},
 		lockPath:    filepath.Join(dir, ".lock"),
 		requests:    make(map[requestKey]*Record),
 		credentials: make(map[[3]string]bool),
@@ -283,6 +289,7 @@ func openStore(dir, path string, priv ed25519.PrivateKey, audit *delegationaudit
 		idempotency: make(map[[2]string]bool),
 	}
 	s.rejections.owner = s
+	s.outcomes.owner = s
 	if create {
 		// Let fsutil durably create any missing journal directory ancestors.
 		if _, err = fsutil.CreateFileExclusive(s.lockPath, nil, 0600); err != nil && !errors.Is(err, os.ErrExist) {
@@ -325,7 +332,7 @@ func openStore(dir, path string, priv ed25519.PrivateKey, audit *delegationaudit
 				return nil, err
 			}
 		}
-		if err := s.createJournals(dir, journal, rejectionPath); err != nil {
+		if err := s.createJournals(dir, journal, rejectionPath, outcomePath); err != nil {
 			return nil, err
 		}
 	}
@@ -341,19 +348,25 @@ func openStore(dir, path string, priv ed25519.PrivateKey, audit *delegationaudit
 		s.file.Close()
 		return nil, err
 	}
+	if err := s.outcomes.open(outcomePath); err != nil {
+		s.file.Close()
+		s.rejections.file.Close()
+		return nil, err
+	}
 	if err := s.replay(); err != nil {
 		s.file.Close()
 		s.rejections.file.Close()
+		s.outcomes.file.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *Store) createJournals(dir, admission, rejection string) (err error) {
+func (s *Store) createJournals(dir, admission, rejection, outcome string) (err error) {
 	// Exclusive creation can fail after publication during directory sync.
 	// Preserve each published checkpoint and its corresponding journal.
 	for _, pair := range []struct{ journal, checkpoint string }{
-		{admission, s.checkpointPath}, {rejection, s.rejections.checkpointPath},
+		{admission, s.checkpointPath}, {rejection, s.rejections.checkpointPath}, {outcome, s.outcomes.checkpointPath},
 	} {
 		_, err = fsutil.CreateFileExclusive(pair.journal, nil, 0600)
 		if errors.Is(err, os.ErrExist) {
@@ -374,10 +387,16 @@ func (s *Store) createJournals(dir, admission, rejection string) (err error) {
 			return err
 		}
 	}
-	if err = s.writeCheckpoint(true); err != nil {
-		return err
+	for _, j := range s.allJournals() {
+		if err = j.writeCheckpoint(true); err != nil {
+			return err
+		}
 	}
-	return s.rejections.writeCheckpoint(true)
+	return nil
+}
+
+func (s *Store) allJournals() []*journalState {
+	return []*journalState{&s.journalState, &s.rejections.journalState, &s.outcomes.journalState}
 }
 
 func (s *journalState) open(path string) error {
@@ -459,12 +478,15 @@ func (s *Store) replay() error {
 	if err := s.rejections.replay(); err != nil {
 		return err
 	}
+	if err := s.outcomes.replay(); err != nil {
+		return err
+	}
 	for key := range s.messages {
 		if s.rejections.messages[key] {
 			return fmt.Errorf("%w: message exists in both journals", ErrCorrupt)
 		}
 	}
-	for _, j := range []*journalState{&s.journalState, &s.rejections.journalState} {
+	for _, j := range s.allJournals() {
 		// A visible suffix may still be in the page cache.
 		if j.seq > j.cpSeq {
 			if err := fsutil.SyncFile(j.file); err != nil {
@@ -478,10 +500,12 @@ func (s *Store) replay() error {
 	if err := s.syncPending(); err != nil {
 		return err
 	}
-	if err := s.settle(); err != nil {
-		return err
+	for _, j := range s.allJournals() {
+		if err := j.settle(); err != nil {
+			return err
+		}
 	}
-	return s.rejections.settle()
+	return nil
 }
 
 func (s *journalState) scan(limit int, accept func([]byte, uint64) bool) error {
@@ -569,16 +593,16 @@ func (s *journalState) normalizeTail() error {
 	return fsutil.SyncFile(s.file)
 }
 
-// Close releases both journal handles.
+// Close releases all journal handles.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	unlock, err := lockStore(s.lockPath)
 	if err != nil {
-		return errors.Join(err, s.file.Close(), s.rejections.file.Close())
+		return errors.Join(err, s.file.Close(), s.rejections.file.Close(), s.outcomes.file.Close())
 	}
 	defer unlock()
-	return errors.Join(s.file.Close(), s.rejections.file.Close())
+	return errors.Join(s.file.Close(), s.rejections.file.Close(), s.outcomes.file.Close())
 }
 
 func (s *Store) lock() (func(), error) {
@@ -586,7 +610,7 @@ func (s *Store) lock() (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, j := range []*journalState{&s.journalState, &s.rejections.journalState} {
+	for _, j := range s.allJournals() {
 		if err := j.checkCurrent(); err != nil {
 			unlock()
 			return nil, err

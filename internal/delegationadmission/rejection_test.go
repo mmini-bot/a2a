@@ -327,7 +327,7 @@ func TestConcurrentReject(t *testing.T) {
 }
 
 func TestCreateRefusesSingleExistingFile(t *testing.T) {
-	for _, name := range []string{"admission.journal", rejectionFileName, "protected/checkpoint", "protected/checkpoint.rejections"} {
+	for _, name := range []string{"admission.journal", rejectionFileName, outcomeFileName, "protected/checkpoint", "protected/checkpoint.rejections", "protected/checkpoint.outcomes"} {
 		t.Run(name, func(t *testing.T) {
 			dir := privateTempDir(t)
 			path := filepath.Join(dir, name)
