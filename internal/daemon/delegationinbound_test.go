@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -530,5 +531,25 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	}
 	if _, err := a.admitProtectedInbound(context.Background(), &bad, badRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil); err == nil || err.Error() != "bad_signature" {
 		t.Fatalf("tampered outer signature: %v", err)
+	}
+	badHash := outer
+	badHash.PayloadHash = envelope.PayloadHash([]byte("different"))
+	badHashRaw, err := envelope.Sign(&badHash, b.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.admitProtectedInbound(context.Background(), &badHash, badHashRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil); err == nil || err.Error() != "payload binding mismatch" {
+		t.Fatalf("mismatched payload hash: %v", err)
+	}
+	noKey := outer
+	payloadCopy := *sealed
+	payloadCopy.RcptKey = "sha256:" + strings.Repeat("00", 32)
+	noKey.Payload = &payloadCopy
+	noKeyRaw, err := envelope.Sign(&noKey, b.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.admitProtectedInbound(context.Background(), &noKey, noKeyRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil); err == nil || err.Error() != "payload key unavailable" {
+		t.Fatalf("unknown payload key: %v", err)
 	}
 }
