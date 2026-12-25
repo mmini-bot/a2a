@@ -246,6 +246,13 @@ func (n *Node) admitDelegationProtectedTrusted(p *receiver.Prepared, fresh *rece
 	if found {
 		if existing.EnvelopeDigest != envelopeDigest || existing.MsgID != msgID || existing.From != peerID ||
 			existing.CredentialID != c.ID || existing.CredentialDigest != p.CredentialDigest || existing.ActionDigest != p.ActionDigest {
+			// A consumed credential presented in a new envelope, including one
+			// carrying a newly generated proof, is a replay. A repeated message
+			// identifier with different bytes remains a request conflict.
+			if existing.From == peerID && existing.MsgID != msgID && existing.CredentialID == c.ID &&
+				existing.CredentialDigest == p.CredentialDigest && existing.ActionDigest == p.ActionDigest {
+				return nil, delegationadmission.ErrReplay
+			}
 			return nil, delegationadmission.ErrRequestConflict
 		}
 		// Admit performs the exact-retry repair (pending audit and checkpoint).
