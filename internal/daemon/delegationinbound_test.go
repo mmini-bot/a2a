@@ -618,4 +618,10 @@ func TestDelegationClockSampling(t *testing.T) {
 	if err := a.recheckDelegationTime(); err != nil {
 		t.Fatal(err)
 	}
+	if err := a.delegationClock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.recheckDelegationTime(); err == nil {
+		t.Fatal("closed clock monitor recheck succeeded")
+	}
 }
