@@ -455,16 +455,19 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	})
 	fresh := &receiver.FreshnessResult{FreshnessClass: "fresh", RevocationSequence: 1,
 		IssuedAt: now, NotAfter: now.Add(time.Minute), ValidUntil: now.Add(time.Minute)}
-	at := now.Add(time.Second)
-	admitted, err := b.admitDelegationProtected(prepared, fresh, r.SubjectNode, msgID, digest, at)
+	b.delegationFreshness = func(context.Context, receiver.ExchangeRequest) (*receiver.FreshnessResult, error) {
+		return fresh, nil
+	}
+	trusted := delegationclock.TrustedTime{Now: now.Add(time.Second), Uncertainty: time.Second}
+	admitted, _, err := b.admitProtectedEnvelope(context.Background(), outerRaw, delegationpath.SyncRequest, plain, trusted, true, false, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !admitted.Created || admitted.Record.Seq != 1 || len(admitted.Receipt) == 0 {
+	if admitted == nil || !admitted.Created || admitted.Record.Seq != 1 || len(admitted.Receipt) == 0 {
 		t.Fatalf("admission: %+v", admitted)
 	}
-	retry, err := b.admitDelegationProtected(prepared, fresh, r.SubjectNode, msgID, digest, at)
-	if err != nil || retry.Created || string(retry.Receipt) != string(admitted.Receipt) {
+	retry, _, err := b.admitProtectedEnvelope(context.Background(), outerRaw, delegationpath.SyncRequest, plain, trusted, true, false, nil, nil)
+	if err != nil || retry == nil || retry.Created || string(retry.Receipt) != string(admitted.Receipt) {
 		t.Fatalf("retry: %+v, %v", retry, err)
 	}
 }
