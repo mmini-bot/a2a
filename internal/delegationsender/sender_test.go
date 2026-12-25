@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -36,6 +37,7 @@ var (
 	otherKey  = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{5}, 32))
 	now       = time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 	rcptPriv  *ecdh.PrivateKey
+	lowRcpt   *ecdh.PublicKey
 )
 
 func init() {
@@ -44,6 +46,11 @@ func init() {
 		panic(err)
 	}
 	rcptPriv = k
+	z, err := ecdh.X25519().NewPublicKey(make([]byte, 32))
+	if err != nil {
+		panic(err)
+	}
+	lowRcpt = z
 }
 
 func at(ms int) string { return ids.Format(now.Add(time.Duration(ms) * time.Millisecond)) }
@@ -264,6 +271,8 @@ func TestPrepareRejections(t *testing.T) {
 		want error
 	}{
 		{"local node", func(f *fixture) { f.req.LocalNode = "elsewhere" }, ErrBinding},
+		{"invalid local node uppercase", func(f *fixture) { f.req.LocalNode = "ORIGIN" }, ErrInvalid},
+		{"invalid local node space", func(f *fixture) { f.req.LocalNode = "bad node" }, ErrInvalid},
 		{"payload changed", func(f *fixture) { f.req.Data = []byte("other") }, ErrBinding},
 		{"empty payload", func(f *fixture) { f.req.Data = nil }, ErrInvalid},
 		{"zero byte payload", func(f *fixture) { f.req.Data = []byte{'a', 0} }, ErrInvalid},
@@ -280,6 +289,8 @@ func TestPrepareRejections(t *testing.T) {
 		{"deadline before creation", func(f *fixture) { f.req.Deadline = at(-1) }, ErrTime},
 		{"stale proof", func(f *fixture) { f.req.CreatedAt = at(-31000) }, ErrTime},
 		{"noncanonical time", func(f *fixture) { f.req.CreatedAt = "2026-12-12T12:00:00Z" }, ErrTime},
+		{"malformed created time", func(f *fixture) { f.req.CreatedAt = "not-a-time" }, ErrTime},
+		{"malformed deadline", func(f *fixture) { f.req.Deadline = "not-a-time" }, ErrTime},
 		{"expired credential", func(f *fixture) { f.req.Trusted.Now = now.Add(25 * time.Second) }, ErrTime},
 		{"zero trusted time", func(f *fixture) { f.req.Trusted = delegationclock.TrustedTime{} }, ErrTime},
 		{"action domain", func(f *fixture) { f.req.Action.Domain = "other" }, ErrBinding},
@@ -289,9 +300,12 @@ func TestPrepareRejections(t *testing.T) {
 			f.req.Action.IdempotencyKey = proofID
 		}, ErrBinding},
 		{"bad policy key", func(f *fixture) { f.req.PolicyKey = otherKey.Public().(ed25519.PublicKey) }, ErrPolicy},
+		{"unparseable credential", func(f *fixture) { f.req.CredentialRaw = []byte("{") }, ErrInvalid},
+		{"structurally invalid credential", func(f *fixture) { f.req.CredentialRaw = []byte(`{"v":2,"type":"x"}`) }, ErrInvalid},
+		{"low order recipient key", func(f *fixture) { f.req.RecipientKey = lowRcpt }, ErrInvalid},
 		{"tampered credential", func(f *fixture) {
 			f.req.CredentialRaw = bytes.Replace(f.req.CredentialRaw, []byte(`"rule_id":"one"`), []byte(`"rule_id":"two"`), 1)
-		}, nil},
+		}, ErrRule},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -397,5 +411,84 @@ func TestPayloadLimitBoundaryAccepted(t *testing.T) {
 	f.req.CredentialRaw = raw
 	if _, err := Prepare(f.req); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// signPolicyRaw signs a policy body without the policy package's structural
+// checks. It lets Prepare show which gate rejects a malformed policy.
+func signPolicyRaw(t *testing.T, p *delegationpolicy.Policy, priv ed25519.PrivateKey) []byte {
+	t.Helper()
+	unsigned := *p
+	unsigned.Sig = ""
+	body, err := jcs.Marshal(unsigned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, body))
+	raw, err := jcs.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestPolicyGuardsRejectBeforeMatchRule(t *testing.T) {
+	cases := []struct {
+		name   string
+		schema string
+		edit   func(*delegationpolicy.Policy)
+	}{
+		{"bounded freshness on reply", "reply", func(p *delegationpolicy.Policy) { p.Rules[0].Freshness = "bounded" }},
+		{"invalid freshness", "text", func(p *delegationpolicy.Policy) { p.Rules[0].Freshness = "loose" }},
+		{"malformed caller key", "text", func(p *delegationpolicy.Policy) { p.Rules[0].CallerKey = "ed25519:nothex" }},
+		{"malformed issuer key", "text", func(p *delegationpolicy.Policy) { p.Rules[0].IssuerKey = "not-a-key" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, tc.schema, nil, nil)
+			p, err := delegationpolicy.Parse(f.req.PolicyRaw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.edit(p)
+			if _, err := delegationpolicy.Sign(p, policyKey); !errors.Is(err, delegationpolicy.ErrInvalid) {
+				t.Fatalf("policy sign accepted malformed policy: %v", err)
+			}
+			f.req.PolicyRaw = signPolicyRaw(t, p, policyKey)
+			out, err := Prepare(f.req)
+			if err == nil || out != nil {
+				t.Fatal("accepted")
+			}
+			expect(t, err, ErrPolicy)
+		})
+	}
+}
+
+func TestMatchRuleRejections(t *testing.T) {
+	rule := func(operation, kind, freshness string) *delegationpolicy.Policy {
+		return &delegationpolicy.Policy{Rules: []delegationpolicy.Rule{{RuleID: "one", Enabled: true, Issuer: "issuer",
+			SubjectNode: "origin", SubjectAgent: "caller", RepresentedAgent: "sender",
+			AudienceNode: "receiver", DestinationAgent: "inbox",
+			Operation: operation, MessageKind: kind, Freshness: freshness}}}
+	}
+	cred := &credential.CredentialV2{RuleID: "one", Issuer: "issuer"}
+	cases := []struct {
+		name      string
+		operation string
+		kind      string
+		freshness string
+		want      error
+	}{
+		{"bounded freshness on reply", "send.reply", "msg.reply", "bounded", ErrRule},
+		{"invalid freshness", "send.text", "msg.text", "loose", ErrRule},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &delegationexchange.Action{SubjectNode: "origin", SubjectAgent: "caller",
+				RepresentedAgent: "sender", AudienceNode: "receiver", DestinationAgent: "inbox",
+				Operation: tc.operation, MessageKind: tc.kind}
+			_, err := matchRule(rule(tc.operation, tc.kind, tc.freshness), cred, a)
+			expect(t, err, tc.want)
+		})
 	}
 }
