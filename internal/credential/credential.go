@@ -14,11 +14,13 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/jcs"
+	"github.com/mmini-bot/a2a/internal/recoverystate"
 )
 
 // MaxLifetime is the longest window a credential may cover.
@@ -229,7 +231,9 @@ func validID(id string) bool {
 // The directory is state/credentials under the data directory. It is not
 // state/grants, and this type never writes a grant file.
 type Store struct {
-	dir string
+	dir      string
+	mu       sync.Mutex
+	recovery *recoverystate.State
 }
 
 // Open creates the credential directory.
@@ -242,11 +246,16 @@ func Open(dir string) (*Store, error) {
 
 // Put stores a signed credential. A revoked id cannot be stored again.
 func (s *Store) Put(raw []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.verifyRecoveryLocked(); err != nil {
+		return err
+	}
 	c, err := parseSummary(raw)
 	if err != nil {
 		return err
 	}
-	revoked, err := s.RevocationState(c.ID)
+	revoked, err := s.revocationStateLocked(c.ID)
 	if err != nil {
 		return err
 	}
@@ -255,17 +264,25 @@ func (s *Store) Put(raw []byte) error {
 	}
 
 	path := s.path(c.ID)
-	existing, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
+	old, oldErr := os.ReadFile(path)
+	oldExists := oldErr == nil
+	existing := old
+	existingErr := oldErr
+	if os.IsNotExist(existingErr) {
 		// Claim a new id atomically. If another writer got there first,
 		// check its version before attempting a replacement.
 		if _, err := fsutil.CreateFileExclusive(path, raw, 0o600); !errors.Is(err, os.ErrExist) {
-			return err
+			if err != nil {
+				return err
+			}
+			existing = raw
+			existingErr = nil
+		} else {
+			existing, existingErr = os.ReadFile(path)
 		}
-		existing, err = os.ReadFile(path)
 	}
-	if err != nil {
-		return err
+	if existingErr != nil {
+		return existingErr
 	}
 	v, err := documentVersion(existing)
 	if err != nil {
@@ -274,17 +291,32 @@ func (s *Store) Put(raw []byte) error {
 	if v != c.V {
 		return fmt.Errorf("%w: %s already stores version %d", ErrInvalid, c.ID, v)
 	}
-	_, err = fsutil.WriteFileAtomic(path, raw, 0o600)
-	return err
+	if _, err = fsutil.WriteFileAtomic(path, raw, 0o600); err != nil {
+		return err
+	}
+	if err := s.advanceRecoveryLocked(); err != nil {
+		if oldExists {
+			_, _ = fsutil.WriteFileAtomic(path, old, 0o600)
+		} else {
+			_ = os.Remove(path)
+		}
+		return err
+	}
+	return nil
 }
 
 // Revoke writes the revocation marker. Revoking an id twice is a success.
 // The marker is a separate file so the signed document is not rewritten.
 func (s *Store) Revoke(id string, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.verifyRecoveryLocked(); err != nil {
+		return err
+	}
 	if !validID(id) {
 		return fmt.Errorf("%w: id", ErrInvalid)
 	}
-	revoked, err := s.RevocationState(id)
+	revoked, err := s.revocationStateLocked(id)
 	if err != nil {
 		return err
 	}
@@ -295,8 +327,15 @@ func (s *Store) Revoke(id string, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	_, err = fsutil.WriteFileAtomic(s.path(id)+".revoked", body, 0o600)
-	return err
+	path := s.path(id) + ".revoked"
+	if _, err = fsutil.WriteFileAtomic(path, body, 0o600); err != nil {
+		return err
+	}
+	if err := s.advanceRecoveryLocked(); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	return nil
 }
 
 // A symlink is itself a revocation marker, even if its target is missing.
@@ -312,6 +351,18 @@ func (s *Store) Revoked(id string) bool {
 // RevocationState reports whether either version is revoked for id.
 // Only a missing marker establishes that the id is unrevoked.
 func (s *Store) RevocationState(id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.verifyRecoveryLocked(); err != nil {
+		return false, err
+	}
+	if !validID(id) {
+		return false, fmt.Errorf("%w: id", ErrInvalid)
+	}
+	return s.revocationStateLocked(id)
+}
+
+func (s *Store) revocationStateLocked(id string) (bool, error) {
 	if !validID(id) {
 		return false, fmt.Errorf("%w: id", ErrInvalid)
 	}
@@ -324,6 +375,15 @@ func (s *Store) RevocationState(id string) (bool, error) {
 
 // Get reads the signed document this issuer stored.
 func (s *Store) Get(id string) ([]byte, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.verifyRecoveryLocked(); err != nil {
+		return nil, false
+	}
+	return s.getLocked(id)
+}
+
+func (s *Store) getLocked(id string) ([]byte, bool) {
 	if !validID(id) {
 		return nil, false
 	}
@@ -338,14 +398,19 @@ func (s *Store) Get(id string) ([]byte, bool) {
 // and applies window, revocation, subject, and scope. now is the check clock.
 // requested must be a non-empty subset of the credential's scope.
 func (s *Store) Check(id, issuer, subjectNode, subjectAgent string, requested []string, pub ed25519.PublicKey, now time.Time) Decision {
-	revoked, err := s.RevocationState(id)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.verifyRecoveryLocked(); err != nil {
+		return Decision{Code: CodeUnavailable, Detail: "the recovery state could not be read"}
+	}
+	revoked, err := s.revocationStateLocked(id)
 	if err != nil {
 		return Decision{Code: CodeUnavailable, Detail: "the revocation state could not be read"}
 	}
 	if revoked {
 		return Decision{Code: CodeRevoked, Detail: "the credential was revoked"}
 	}
-	raw, ok := s.Get(id)
+	raw, ok := s.getLocked(id)
 	if !ok {
 		return Decision{Code: CodeUnknown, Detail: "this issuer has no credential with that id"}
 	}
@@ -396,6 +461,11 @@ func (s *Store) Check(id, issuer, subjectNode, subjectAgent string, requested []
 // List returns version 1 credentials without signatures, including revoked
 // ids. Use ListAll for both versions and their revocation states.
 func (s *Store) List() ([]Credential, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.verifyRecoveryLocked(); err != nil {
+		return nil, err
+	}
 	ents, err := os.ReadDir(s.dir)
 	if err != nil {
 		return nil, err
