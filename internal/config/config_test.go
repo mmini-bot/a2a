@@ -96,6 +96,30 @@ func TestConfigDelegationStatus(t *testing.T) {
 	}
 }
 
+func TestConfigDelegationClock(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		raw   string
+		valid bool
+	}{
+		{`{}`, true},
+		{`{"delegation_clock_enabled":true}`, false},
+		{`{"delegation_clock_enabled":true,"delegation_clock_uncertainty_ms":0}`, false},
+		{`{"delegation_clock_enabled":true,"delegation_clock_uncertainty_ms":-1}`, false},
+		{`{"delegation_clock_enabled":true,"delegation_clock_uncertainty_ms":2001}`, false},
+		{`{"delegation_clock_enabled":true,"delegation_clock_uncertainty_ms":1}`, true},
+		{`{"delegation_clock_enabled":true,"delegation_clock_uncertainty_ms":2000}`, true},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, configFile), []byte(tc.raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Load(dir)
+		if (err == nil) != tc.valid {
+			t.Errorf("%s: err=%v valid=%v", tc.raw, err, tc.valid)
+		}
+	}
+}
+
 func TestConfigDelegationReceiver(t *testing.T) {
 	dir := t.TempDir()
 	key := "ed25519:" + strings.Repeat("ab", 32)

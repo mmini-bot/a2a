@@ -689,7 +689,7 @@ func (n *Node) acceptProtectedInbound(peerID string, e *envelope.Envelope, raw [
 	if n.delegationClock == nil {
 		return reject("protected_unavailable")
 	}
-	trusted, err := n.delegationClock.Current()
+	trusted, err := n.trustedDelegationTime()
 	if err != nil {
 		return reject("protected_unavailable")
 	}

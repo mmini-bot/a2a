@@ -306,3 +306,34 @@ func TestProtectedAdmissionReceiptImmutability(t *testing.T) {
 		t.Fatal("mutating returned receipt changed stored admission")
 	}
 }
+
+func TestProtectedAdmissionTrustedUncertaintyBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*receiver.Prepared)
+	}{
+		{"credential expires within uncertainty", func(pr *receiver.Prepared) {
+			na := ids.Format(time.Now().UTC().Add(500 * time.Millisecond))
+			pr.Protected.Credential.NotAfter = na
+			pr.Protected.Proof.Deadline = na
+		}},
+		{"credential not yet conservative", func(pr *receiver.Prepared) {
+			nb := ids.Format(time.Now().UTC().Add(-500 * time.Millisecond))
+			pr.Protected.Credential.NotBefore = nb
+			pr.Protected.Proof.CreatedAt = nb
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, b, _, prepared, fresh, msgID, digest := receiverFixture(t)
+			clone := *prepared
+			clone.Protected = &delegationpayload.Protected{Credential: new(credential.CredentialV2), Action: prepared.Protected.Action, Proof: new(delegationpayload.Proof)}
+			*clone.Protected.Credential = *prepared.Protected.Credential
+			*clone.Protected.Proof = *prepared.Protected.Proof
+			tc.change(&clone)
+			trusted := delegationclock.TrustedTime{Now: time.Now().UTC(), Uncertainty: time.Second}
+			if _, err := b.admitDelegationProtectedTrusted(&clone, fresh, "a", msgID, digest, trusted); err == nil {
+				t.Fatal("accepted outside conservative validity window")
+			}
+		})
+	}
+}

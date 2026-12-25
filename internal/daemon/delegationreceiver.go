@@ -156,11 +156,15 @@ func (n *Node) makeProtectedReceipt(peerID, msgID, envelopeDigest string, at tim
 // receiver without clock storage keeps admission fail-closed until a reading is
 // available; missing files are not a startup failure.
 func (n *Node) loadDelegationClock() error {
-	if !n.cfg.DelegationReceiverEnabled {
+	if !n.cfg.DelegationReceiverEnabled && !n.cfg.DelegationClockEnabled {
 		return nil
 	}
 	m, err := delegationclock.Open(filepath.Join(n.dataDir, "state", "delegation-clock"),
 		filepath.Join(n.dataDir, "protected", "delegation-clock.head"), n.keys.Sign)
+	if errors.Is(err, delegationclock.ErrMissing) && n.cfg.DelegationClockEnabled {
+		m, err = delegationclock.Create(filepath.Join(n.dataDir, "state", "delegation-clock"),
+			filepath.Join(n.dataDir, "protected", "delegation-clock.head"), n.keys.Sign)
+	}
 	if errors.Is(err, delegationclock.ErrMissing) {
 		return nil
 	}
@@ -168,21 +172,67 @@ func (n *Node) loadDelegationClock() error {
 		return err
 	}
 	n.delegationClock = m
+	if !n.cfg.DelegationClockEnabled {
+		return nil
+	}
+	n.delegationClockUncertainty = time.Duration(n.cfg.DelegationClockUncertaintyMS) * time.Millisecond
+	n.delegationClockOrigin = time.Now()
+	s, ok := n.delegationClockSample()
+	if ok {
+		if _, err := n.delegationClock.Observe(s); err != nil && !errors.Is(err, delegationclock.ErrClockJump) {
+			_ = m.Close()
+			n.delegationClock = nil
+			return err
+		}
+	}
 	return nil
+}
+
+func (n *Node) delegationClockSample() (delegationclock.Sample, bool) {
+	if n == nil || n.cfg == nil || !n.cfg.DelegationClockEnabled || n.delegationClock == nil || n.delegationClockUncertainty <= 0 {
+		return delegationclock.Sample{}, false
+	}
+	return delegationclock.Sample{Wall: time.Now().UTC(), Monotonic: time.Since(n.delegationClockOrigin),
+		Uncertainty: n.delegationClockUncertainty, Synchronized: true}, true
+}
+
+func (n *Node) trustedDelegationTime() (delegationclock.TrustedTime, error) {
+	if s, ok := n.delegationClockSample(); ok {
+		return n.delegationClock.Observe(s)
+	}
+	if n == nil || n.delegationClock == nil {
+		return delegationclock.TrustedTime{}, delegationclock.ErrNoReading
+	}
+	return n.delegationClock.Current()
+}
+
+func (n *Node) recheckDelegationTime(fallback delegationclock.TrustedTime) (delegationclock.TrustedTime, error) {
+	if s, ok := n.delegationClockSample(); ok {
+		return n.delegationClock.Recheck(s)
+	}
+	return fallback, nil
 }
 
 // admitDelegationProtected commits a prepared request after freshness and
 // returns the original durable receipt. It does not accept or dispatch work.
 func (n *Node) admitDelegationProtected(p *receiver.Prepared, fresh *receiver.FreshnessResult, peerID, msgID, envelopeDigest string, now time.Time) (*ProtectedAdmission, error) {
+	return n.admitDelegationProtectedTrusted(p, fresh, peerID, msgID, envelopeDigest,
+		delegationclock.TrustedTime{Now: now, Uncertainty: 0})
+}
+
+func (n *Node) admitDelegationProtectedTrusted(p *receiver.Prepared, fresh *receiver.FreshnessResult, peerID, msgID, envelopeDigest string,
+	trusted delegationclock.TrustedTime) (*ProtectedAdmission, error) {
 	if !identity.ValidNodeID(peerID) || ids.ValidateUUIDv7(msgID) != nil || !canonicalValidDigest(envelopeDigest) ||
-		fresh == nil || fresh.FreshnessClass == "" || now.IsZero() || p == nil || p.Protected == nil ||
+		fresh == nil || fresh.FreshnessClass == "" || trusted.Now.IsZero() || trusted.Uncertainty < 0 ||
+		trusted.Uncertainty > delegationclock.MaxUncertainty || p == nil || p.Protected == nil ||
 		p.Protected.Proof == nil || p.Protected.Credential == nil {
 		return nil, errors.New("invalid admission input")
 	}
 	if msgID != p.Protected.Proof.MsgID || peerID != p.Protected.Credential.SubjectNode {
 		return nil, errors.New("admission endpoint does not match request")
 	}
-	now = now.UTC()
+	now := trusted.Now.UTC()
+	uncertainty := trusted.Uncertainty
 	n.delegationAuthMu.Lock()
 	defer n.delegationAuthMu.Unlock()
 	if err := n.receiverCurrent(p); err != nil {
@@ -216,14 +266,17 @@ func (n *Node) admitDelegationProtected(p *receiver.Prepared, fresh *receiver.Fr
 	fv, e6 := ids.Parse(ids.Format(fresh.ValidUntil.UTC()))
 	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || e6 != nil ||
 		ids.Format(nb) != c.NotBefore || ids.Format(na) != c.NotAfter || ids.Format(pe) != p.Policy.NotAfter ||
-		now.Before(nb) || !now.Before(na) || !now.Before(pe) || now.Add(delegationclock.MaxUncertainty).Before(fi) || fi.After(fn) ||
-		!now.Before(fv) || !now.Before(fn) {
+		now.Add(-uncertainty).Before(nb) || !now.Add(uncertainty).Before(na) || !now.Add(uncertainty).Before(pe) ||
+		now.Add(uncertainty+delegationclock.FutureAllowance).Before(fi) || fi.After(fn) ||
+		!now.Add(uncertainty).Before(fv) || !now.Add(uncertainty).Before(fn) {
 		return nil, errors.New("stale credential or freshness result")
 	}
 	pc, e7 := ids.Parse(p.Protected.Proof.CreatedAt)
 	pd, e8 := ids.Parse(p.Protected.Proof.Deadline)
 	if e7 != nil || e8 != nil || ids.Format(pc) != p.Protected.Proof.CreatedAt || ids.Format(pd) != p.Protected.Proof.Deadline ||
-		now.Before(pc) || !now.Before(pd) || now.Add(delegationclock.MaxUncertainty).Sub(pc) > delegationclock.MaxProofAge || pd.After(na) {
+		pc.Before(nb) || !pc.Before(na) || !pc.Before(pd) || pd.After(na) ||
+		pc.After(now.Add(uncertainty+delegationclock.FutureAllowance)) ||
+		now.Add(uncertainty).Sub(pc) > delegationclock.MaxProofAge || !now.Add(uncertainty).Before(pd) {
 		return nil, errors.New("stale proof deadline")
 	}
 	highWater, err := n.delegationAvailability.HighWater(p.Policy.Domain, p.Rule.Issuer)
