@@ -25,6 +25,8 @@ import (
 var (
 	ErrInvalid   = errors.New("invalid delegation issuance")
 	ErrTransport = errors.New("delegation issuance transport")
+
+	randRead = rand.Read
 )
 
 type Call func(ctx context.Context, path string, body []byte) ([]byte, error)
@@ -49,7 +51,13 @@ func NewQuery(p *delegationpolicy.Policy, r *delegationpolicy.Rule, caller ed255
 	}
 	if nonce == "" {
 		var b [32]byte
-		rand.Read(b[:])
+		n, err := randRead(b[:])
+		if err != nil {
+			return nil, fmt.Errorf("%w: nonce: %w", ErrInvalid, err)
+		}
+		if n != len(b) {
+			return nil, fmt.Errorf("%w: nonce: short random read", ErrInvalid)
+		}
 		nonce = hex.EncodeToString(b[:])
 	}
 	digest, err := p.Digest()

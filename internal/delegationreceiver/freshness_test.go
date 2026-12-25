@@ -212,3 +212,32 @@ func TestBoundedDependenciesDerivedFromPrepared(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifyFreshnessPolicyExpired(t *testing.T) {
+	for _, state := range []protection.State{protection.RequiredFresh, protection.RequiredBounded} {
+		t.Run(string(state), func(t *testing.T) {
+			t.Parallel()
+			for _, tc := range []struct {
+				name     string
+				notAfter string
+			}{
+				// Trusted.Uncertainty is 1s, so T + U == NotAfter is expired with no grace.
+				{"at uncertainty boundary", at(1000)},
+				{"already past", at(-1000)},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					p, r := evidence(t, state)
+					r.Trusted.Uncertainty = time.Second
+					p.Policy.NotAfter = tc.notAfter
+					rejectEvidence(t, p, r, delegationclock.ErrPolicyExpired)
+					c := p.Protected.Credential
+					seq, err := r.Availability.HighWater(c.Domain, c.Issuer)
+					expect(t, err, nil)
+					if seq != 0 {
+						t.Fatalf("expired policy advanced high-water mark to %d", seq)
+					}
+				})
+			}
+		})
+	}
+}
