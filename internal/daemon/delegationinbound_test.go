@@ -8,21 +8,29 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/agenttok"
 	"github.com/mmini-bot/a2a/internal/credential"
+	"github.com/mmini-bot/a2a/internal/delegationadmission"
+	"github.com/mmini-bot/a2a/internal/delegationaudit"
+	"github.com/mmini-bot/a2a/internal/delegationavailability"
 	"github.com/mmini-bot/a2a/internal/delegationclock"
 	dx "github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/delegationpath"
 	"github.com/mmini-bot/a2a/internal/delegationpayload"
+	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	dp "github.com/mmini-bot/a2a/internal/delegationprotection"
 	receiver "github.com/mmini-bot/a2a/internal/delegationreceiver"
+	ds "github.com/mmini-bot/a2a/internal/delegationstatus"
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/jcs"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 func TestPrepareDelegationInboundUnavailable(t *testing.T) {
@@ -314,9 +322,44 @@ func TestNilNodeProtectedEntries(t *testing.T) {
 }
 
 func TestPrepareDelegationInboundSuccess(t *testing.T) {
-	a, b, caller, _ := issuePair(t, dp.RequiredFresh, false)
-	b.cfg.DelegationReceiverEnabled = true
-	p := a.delegationPolicy
+	a, b := capabilityPair(t, nil)
+	installProtection(t, a, dp.RequiredFresh)
+	installProtection(t, b, dp.RequiredFresh)
+	callerPub, caller, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuerPub, issuerPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := installCapabilityPolicy(t, b, func(p *delegationpolicy.Policy) {
+		r := &p.Rules[0]
+		r.CallerKey = identity.SignKeyString(callerPub)
+		r.Issuer, r.IssuerKey = "hub", identity.SignKeyString(issuerPub)
+		r.SubjectNode, r.AudienceNode = "b", "a"
+		r.StatusNode, r.StatusKey = "b", b.pub.SignKey
+	})
+	a.delegationPolicy = p
+	a.cfg.DelegationPolicyEnabled, a.cfg.DelegationPolicyKey = b.cfg.DelegationPolicyEnabled, b.cfg.DelegationPolicyKey
+	status, err := ds.CreateStore(filepath.Join(b.dataDir, "state", "delegation-status"),
+		filepath.Join(b.dataDir, "protected", "delegation-status.head"), b.keys.Sign,
+		ds.Config{Domain: p.Domain, Issuer: "hub", RuleID: "text", StatusNode: "b", StatusKID: identity.Fingerprint(b.keys.Sign.Public().(ed25519.PublicKey))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := status.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b.cfg.DelegationStatusEnabled = true
+	b.cfg.DelegationStatusRuleID = "text"
+	status, err = b.loadDelegationStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.delegationStatus = status
+	t.Cleanup(func() { _ = status.Close() })
+	a.cfg.DelegationReceiverEnabled = true
 	r := &p.Rules[0]
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	msgID, requestID, proofID := ids.UUIDv7(), ids.UUIDv7(), ids.UUIDv7()
@@ -333,11 +376,6 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	callerPub := caller.Public().(ed25519.PublicKey)
-	issuerPub, err := identity.ParseSignKey(r.IssuerKey)
-	if err != nil {
-		t.Fatal(err)
-	}
 	policyDigest, err := p.Digest()
 	if err != nil {
 		t.Fatal(err)
@@ -349,7 +387,7 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 		RepresentedAgent: r.RepresentedAgent, AudienceNode: r.AudienceNode, DestinationNode: r.AudienceNode,
 		DestinationAgent: r.DestinationAgent, Scope: []string{r.Operation}, Operation: r.Operation, MessageKind: r.MessageKind,
 		RequestID: requestID, ActionDigest: actionDigest, SingleUse: true, IssuedAt: notBefore, NotBefore: notBefore, NotAfter: notAfter}
-	credRaw, err := credential.SignV2(cred, b.keys.Sign)
+	credRaw, err := credential.SignV2(cred, issuerPriv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -372,18 +410,190 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 		Trusted: delegationclock.TrustedTime{Now: now.Add(time.Second), Uncertainty: time.Second},
 		Envelope: delegationpayload.EnvelopeBinding{MsgID: msgID, From: r.SubjectNode, FromAgent: r.RepresentedAgent,
 			To: r.AudienceNode, ToAgent: r.DestinationAgent, IdempotencyKey: requestID, CreatedAt: created, Deadline: deadline, RosterSeq: uint64(p.RosterSeq)}}
-	prepared, err := b.prepareDelegationInbound(in)
+	prepared, err := a.prepareDelegationInbound(in)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if prepared.Protected == nil || prepared.Rule == nil || prepared.Policy == nil ||
 		prepared.Protected.Credential.ID != cred.ID || prepared.Protected.Action.Operation != r.Operation ||
-		prepared.Rule.RuleID != r.RuleID || prepared.PolicyDigest != policyDigest || prepared.RequiredFreshness != "fresh" {
+		prepared.Rule.RuleID != r.RuleID || prepared.PolicyDigest != policyDigest || prepared.RequiredFreshness != "fresh" ||
+		prepared.ActionDigest != actionDigest || prepared.CredentialDigest != proof.CredentialDigest {
 		t.Fatalf("unexpected prepared: %+v", prepared)
 	}
 	app, err := prepared.Application()
 	if err != nil || app.MessageKind != "msg.text" || app.ContentType != dx.TextContentType ||
-		string(app.Data) != "hello" || app.RepresentedAgent != r.RepresentedAgent || app.DestinationAgent != r.DestinationAgent {
+		string(app.Data) != "hello" || app.RepresentedAgent != r.RepresentedAgent || app.DestinationAgent != r.DestinationAgent ||
+		app.Operation != "send.text" || app.Schema != "text" || app.DestinationNode != r.AudienceNode {
 		t.Fatalf("application view: %+v, %v", app, err)
+	}
+	target, ok := b.rosterNode("a")
+	if !ok {
+		t.Fatal("receiver missing from sender roster")
+	}
+	encPub, err := identity.ParseEncKey(target.EncKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := envelope.Seal(plain, "application/vnd.a2a.delegation.v1+json", encPub, identity.Fingerprint(encPub.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outer := envelope.Envelope{V: envelope.Version, Kind: envelope.KindProtected,
+		From: r.SubjectNode, FromAgent: r.RepresentedAgent, To: r.AudienceNode, ToAgent: r.DestinationAgent,
+		MsgID: msgID, IdempotencyKey: requestID, CreatedAt: created, Deadline: deadline, RosterSeq: uint64(p.RosterSeq),
+		PayloadHash: envelope.PayloadHash(plain), Payload: sealed, KeyID: b.keys.KeyID()}
+	outerRaw, err := envelope.Sign(&outer, b.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.verifyProtectedEnvelopeSignature(&outer, outerRaw); err != nil {
+		t.Fatalf("outer signature: %v", err)
+	}
+	digest, err := delegationEnvelopeDigest(outerRaw, in)
+	if err != nil || len(digest) != len("sha256:")+64 {
+		t.Fatalf("envelope digest: %q, %v", digest, err)
+	}
+	audit, err := delegationaudit.Create(filepath.Join(a.dataDir, "state", "delegation-audit"),
+		filepath.Join(a.dataDir, "protected", "delegation-audit.head"), a.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := delegationavailability.CreateStore(filepath.Join(a.dataDir, "state", "delegation-availability"),
+		filepath.Join(a.dataDir, "protected", "delegation-availability.head"), a.keys.Sign); err != nil {
+		t.Fatal(err)
+	}
+	adm, err := delegationadmission.Create(filepath.Join(a.dataDir, "state", "delegation-admission"),
+		filepath.Join(a.dataDir, "protected", "delegation-admission.head"), a.keys.Sign, audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := adm.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := audit.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.loadDelegationReceiver(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if a.delegationAdmission != nil {
+			_ = a.delegationAdmission.Close()
+		}
+		if a.delegationAvailability != nil {
+			_ = a.delegationAvailability.Close()
+		}
+		if a.delegationAudit != nil {
+			_ = a.delegationAudit.Close()
+		}
+	})
+	trusted := delegationclock.TrustedTime{Now: now, Uncertainty: time.Second}
+	if _, err := a.admitProtectedInbound(context.Background(), &outer, outerRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil); err == nil {
+		t.Fatal("unknown credential admitted protected envelope")
+	}
+	if _, err := status.RegisterCredential(credRaw); err != nil {
+		t.Fatal(err)
+	}
+	missing := a.acceptInbound("b", envelope.Wrapper{Attempt: 1, SentAt: ids.Now(), Envelope: outerRaw}, pathPushedByPeer)
+	if missing.Status != store.AnswerRejected || missing.Reason != "protected_unavailable" || len(missing.Receipt) == 0 {
+		t.Fatalf("missing clock answer: %+v", missing)
+	}
+	if rc := a.storedReceipt("b", msgID, missing.Receipt); rc == nil || rc.CorrelationID != envelope.StageRejected {
+		t.Fatalf("missing clock rejection receipt: %+v", rc)
+	}
+	mon, err := delegationclock.Create(filepath.Join(a.dataDir, "state", "delegation-clock"),
+		filepath.Join(a.dataDir, "protected", "delegation-clock.head"), a.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mon.Close() })
+	if _, err := mon.Observe(delegationclock.Sample{Wall: now, Monotonic: time.Second, Uncertainty: time.Second, Synchronized: true}); err != nil {
+		t.Fatal(err)
+	}
+	a.delegationClock = mon
+	ans := a.acceptInbound("b", envelope.Wrapper{Attempt: 1, SentAt: ids.Now(), Envelope: outerRaw}, pathPushedByPeer)
+	if ans.MsgID != msgID || ans.Status != store.AnswerAccepted || len(ans.Receipt) == 0 {
+		t.Fatalf("sync answer: %+v", ans)
+	}
+	rcEnvelope := a.storedReceipt("b", msgID, ans.Receipt)
+	if rcEnvelope == nil {
+		t.Fatal("receipt does not verify")
+	}
+	key, _, ok := b.encryptionKey(rcEnvelope.Payload.RcptKey)
+	if !ok {
+		t.Fatal("receipt key missing")
+	}
+	rcPlain, err := envelope.Open(rcEnvelope.Payload, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rc envelope.Receipt
+	if err := json.Unmarshal(rcPlain, &rc); err != nil {
+		t.Fatal(err)
+	}
+	if rc.For != msgID || rc.Stage != envelope.StageAccepted || rc.Detail != "delegation.v1 "+digest || rc.At != ids.Format(now.UTC()) {
+		t.Fatalf("receipt binding: %+v", rc)
+	}
+	retry, err := a.admitProtectedInbound(context.Background(), &outer, outerRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil)
+	if err != nil || retry == nil || retry.Created || string(retry.Receipt) != string(ans.Receipt) {
+		t.Fatalf("retry: %+v, %v", retry, err)
+	}
+	if _, ok := a.st.GetIn("b", msgID); ok {
+		t.Fatal("protected admission stored an inbox row")
+	}
+	bad := outer
+	bad.Sig = base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
+	badRaw, err := json.Marshal(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.admitProtectedInbound(context.Background(), &bad, badRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil); err == nil || err.Error() != "bad_signature" {
+		t.Fatalf("tampered outer signature: %v", err)
+	}
+	badHash := outer
+	badHash.PayloadHash = envelope.PayloadHash([]byte("different"))
+	badHashRaw, err := envelope.Sign(&badHash, b.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.admitProtectedInbound(context.Background(), &badHash, badHashRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil); err == nil || err.Error() != "payload binding mismatch" {
+		t.Fatalf("mismatched payload hash: %v", err)
+	}
+	noKey := outer
+	payloadCopy := *sealed
+	payloadCopy.RcptKey = "sha256:" + strings.Repeat("00", 32)
+	noKey.Payload = &payloadCopy
+	noKeyRaw, err := envelope.Sign(&noKey, b.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.admitProtectedInbound(context.Background(), &noKey, noKeyRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil); err == nil || err.Error() != "payload key unavailable" {
+		t.Fatalf("unknown payload key: %v", err)
+	}
+}
+
+func TestLoadDelegationClock(t *testing.T) {
+	_, a := capabilityPair(t, nil)
+	a.cfg.DelegationReceiverEnabled = false
+	if err := a.loadDelegationClock(); err != nil || a.delegationClock != nil {
+		t.Fatalf("disabled receiver clock: %v", err)
+	}
+	a.cfg.DelegationReceiverEnabled = true
+	if err := a.loadDelegationClock(); err != nil || a.delegationClock != nil {
+		t.Fatalf("missing clock storage: %v", err)
+	}
+	m, err := delegationclock.Create(filepath.Join(a.dataDir, "state", "delegation-clock"),
+		filepath.Join(a.dataDir, "protected", "delegation-clock.head"), a.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.loadDelegationClock(); err != nil || a.delegationClock == nil {
+		t.Fatalf("existing clock storage: %v", err)
+	}
+	if err := a.delegationClock.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

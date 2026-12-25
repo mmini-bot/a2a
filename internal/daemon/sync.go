@@ -365,6 +365,12 @@ func (n *Node) validateInboundPath(peerID string, e *envelope.Envelope, raw []by
 	if envelope.IsProtectedKind(e.Kind) {
 		return inboundVerdict{reason: envelope.ErrProtectedNotEnabled.Error(), kind: string(e.Kind), noStore: true}
 	}
+	return n.validateInboundEnvelope(peerID, e, raw, p)
+}
+
+// validateInboundEnvelope performs the ordinary inbound envelope checks. The
+// caller chooses whether protected kinds may proceed to admission.
+func (n *Node) validateInboundEnvelope(peerID string, e *envelope.Envelope, raw []byte, p delegationpath.Path) inboundVerdict {
 	if reason := n.protectionReason(e, p); reason != "" {
 		return inboundVerdict{reason: reason, kind: string(e.Kind), noStore: true}
 	}
@@ -658,6 +664,49 @@ func (n *Node) answerAccessOnce(peerID string, w envelope.Wrapper) {
 	n.answerAccessRequest(peerID, e, plain, w.Envelope)
 }
 
+// acceptProtectedInbound returns the admission receipt for a protected
+// envelope. It does not store an inbox row or expose executable work.
+func (n *Node) acceptProtectedInbound(peerID string, e *envelope.Envelope, raw []byte, p delegationpath.Path) store.Answer {
+	ans := store.Answer{MsgID: e.MsgID}
+	reject := func(reason string) store.Answer {
+		ans.Status, ans.Reason = store.AnswerRejected, reason
+		if e.From == peerID {
+			rec := &store.InRecord{From: peerID, MsgID: e.MsgID, Kind: e.Kind, FromAgent: e.FromAgent, ToAgent: e.ToAgent}
+			if raw, err := n.makeReceiptFor(rec, envelope.StageRejected, "", reason); err == nil {
+				ans.Receipt = raw
+			}
+		}
+		n.audit(map[string]any{"side": "receiver", "event": "rejected", "msg_id": e.MsgID, "peer": peerID,
+			"reason": reason, "kind": string(e.Kind)})
+		return ans
+	}
+	if e.From != peerID {
+		return reject("from_does_not_match_authenticated_peer")
+	}
+	if e.To != n.cfg.NodeID {
+		return reject("not_addressed_to_this_node")
+	}
+	if n.delegationClock == nil {
+		return reject("protected_unavailable")
+	}
+	trusted, err := n.delegationClock.Current()
+	if err != nil {
+		return reject("protected_unavailable")
+	}
+	admitted, err := n.admitProtectedInbound(context.Background(), e, raw, p, trusted, true, false, nil, nil)
+	if err != nil {
+		if errors.Is(err, ErrDelegationReceiverUnavailable) {
+			return reject("protected_unavailable")
+		}
+		return reject("protected_rejected")
+	}
+	if admitted == nil {
+		return reject("protected_rejected")
+	}
+	ans.Status, ans.Receipt = store.AnswerAccepted, admitted.Receipt
+	return ans
+}
+
 // acceptInboundChecked is acceptInbound without the panic net. When this call
 // committed and accepted the envelope it sets *fresh from the committed row.
 // A retry can keep an earlier attempt's first_seen and path.
@@ -669,6 +718,9 @@ func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path stri
 	n.acceptMu.Lock()
 	defer n.acceptMu.Unlock()
 	p := inboundPath(path)
+	if envelope.IsProtectedKind(e.Kind) && n.cfg.DelegationReceiverEnabled {
+		return n.acceptProtectedInbound(peerID, e, w.Envelope, p)
+	}
 	// Verify receipts before dedupe. An unverified copy must neither inherit
 	// a cached acceptance nor reserve the id of a later genuine receipt.
 	var receipt envelope.Receipt

@@ -152,6 +152,25 @@ func (n *Node) makeProtectedReceipt(peerID, msgID, envelopeDigest string, at tim
 	return raw, err
 }
 
+// loadDelegationClock opens the durable clock monitor in the background. A
+// receiver without clock storage keeps admission fail-closed until a reading is
+// available; missing files are not a startup failure.
+func (n *Node) loadDelegationClock() error {
+	if !n.cfg.DelegationReceiverEnabled {
+		return nil
+	}
+	m, err := delegationclock.Open(filepath.Join(n.dataDir, "state", "delegation-clock"),
+		filepath.Join(n.dataDir, "protected", "delegation-clock.head"), n.keys.Sign)
+	if errors.Is(err, delegationclock.ErrMissing) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	n.delegationClock = m
+	return nil
+}
+
 // admitDelegationProtected commits a prepared request after freshness and
 // returns the original durable receipt. It does not accept or dispatch work.
 func (n *Node) admitDelegationProtected(p *receiver.Prepared, fresh *receiver.FreshnessResult, peerID, msgID, envelopeDigest string, now time.Time) (*ProtectedAdmission, error) {
@@ -197,7 +216,7 @@ func (n *Node) admitDelegationProtected(p *receiver.Prepared, fresh *receiver.Fr
 	fv, e6 := ids.Parse(ids.Format(fresh.ValidUntil.UTC()))
 	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || e6 != nil ||
 		ids.Format(nb) != c.NotBefore || ids.Format(na) != c.NotAfter || ids.Format(pe) != p.Policy.NotAfter ||
-		now.Before(nb) || !now.Before(na) || !now.Before(pe) || now.Before(fi) || fi.After(fn) ||
+		now.Before(nb) || !now.Before(na) || !now.Before(pe) || now.Add(delegationclock.MaxUncertainty).Before(fi) || fi.After(fn) ||
 		!now.Before(fv) || !now.Before(fn) {
 		return nil, errors.New("stale credential or freshness result")
 	}
