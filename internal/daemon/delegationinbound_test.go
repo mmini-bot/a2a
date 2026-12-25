@@ -30,6 +30,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/jcs"
+	"github.com/mmini-bot/a2a/internal/store"
 )
 
 func TestPrepareDelegationInboundUnavailable(t *testing.T) {
@@ -551,5 +552,25 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	}
 	if _, err := a.admitProtectedInbound(context.Background(), &noKey, noKeyRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil); err == nil || err.Error() != "payload key unavailable" {
 		t.Fatalf("unknown payload key: %v", err)
+	}
+	mon, err := delegationclock.Create(filepath.Join(a.dataDir, "state", "delegation-clock"),
+		filepath.Join(a.dataDir, "protected", "delegation-clock.head"), a.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mon.Close() })
+	if _, err := mon.Observe(delegationclock.Sample{Wall: now, Monotonic: time.Second, Uncertainty: time.Second, Synchronized: true}); err != nil {
+		t.Fatal(err)
+	}
+	if ans := a.acceptInbound("b", envelope.Wrapper{Attempt: 1, SentAt: ids.Now(), Envelope: outerRaw}, pathPushedByPeer); ans.Status != store.AnswerRejected || ans.Reason != "protected_unavailable" {
+		t.Fatalf("missing clock answer: %+v", ans)
+	}
+	a.delegationClock = mon
+	ans := a.acceptInbound("b", envelope.Wrapper{Attempt: 1, SentAt: ids.Now(), Envelope: outerRaw}, pathPushedByPeer)
+	if ans.MsgID != msgID || ans.Status != store.AnswerAccepted || string(ans.Receipt) != string(admitted.Receipt) {
+		t.Fatalf("sync answer: %+v", ans)
+	}
+	if _, ok := a.st.GetIn("b", msgID); ok {
+		t.Fatal("protected admission stored an inbox row")
 	}
 }
