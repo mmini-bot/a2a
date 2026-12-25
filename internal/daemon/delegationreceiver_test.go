@@ -260,3 +260,22 @@ func TestProtectedAdmissionStaleRevocation(t *testing.T) {
 		t.Fatal("stale revocation accepted")
 	}
 }
+
+func TestProtectedAdmissionReceiptImmutability(t *testing.T) {
+	_, b, _, prepared, fresh, msgID, digest := receiverFixture(t)
+	now := time.Now().UTC()
+	first, err := b.admitDelegationProtected(prepared, fresh, "a", msgID, digest, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := bytes.Clone(first.Receipt)
+	first.Receipt[0] = 'X'
+	first.Record.Receipt[0] = 'Y'
+	second, err := b.admitDelegationProtected(prepared, fresh, "a", msgID, digest, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(second.Receipt, original) || !bytes.Equal(second.Record.Receipt, original) {
+		t.Fatal("mutating returned receipt changed stored admission")
+	}
+}
