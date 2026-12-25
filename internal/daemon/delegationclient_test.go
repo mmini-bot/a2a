@@ -55,7 +55,8 @@ func TestDelegationClientIssue(t *testing.T) {
 		t.Fatal("wrong peer")
 	}
 
-	key := b.keys.Sign.Public().(ed25519.PublicKey)
+	issuerKey := issueSigningKey(t, b)
+	key := issuerKey.Public().(ed25519.PublicKey)
 	for _, fault := range []string{"signature", "binding", "expired", "future", "response", "stale", "credential", "lifetime", "not yet valid"} {
 		t.Run(fault, func(t *testing.T) {
 			now := time.Now().Add(2 * time.Second)
@@ -86,7 +87,7 @@ func TestDelegationClientIssue(t *testing.T) {
 					default:
 						return raw, nil
 					}
-					return dx.SignIssueChallenge(ch, b.keys.Sign)
+					return dx.SignIssueChallenge(ch, issuerKey)
 				}
 				resp, err := dx.ParseIssueResponse(raw)
 				if err != nil {
@@ -110,11 +111,11 @@ func TestDelegationClientIssue(t *testing.T) {
 				default:
 					t.Fatal("signed an invalid challenge")
 				}
-				resp.Credential, err = credential.SignV2(c, b.keys.Sign)
+				resp.Credential, err = credential.SignV2(c, issuerKey)
 				if err != nil {
 					t.Fatal(err)
 				}
-				return dx.SignIssueResponse(resp, b.keys.Sign)
+				return dx.SignIssueResponse(resp, issuerKey)
 			}
 			if result, err := client.Issue(t.Context(), &q, p, r, caller, key, now, transport); result != nil || !errors.Is(err, client.ErrInvalid) || calls == 0 {
 				t.Fatal(fault, calls, err)
