@@ -632,3 +632,51 @@ func TestApplication(t *testing.T) {
 		}
 	}
 }
+
+func TestApplicationErrors(t *testing.T) {
+	r := fixture(t, "text", p.RequiredFresh, nil)
+	prepared, err := Prepare(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clone := func() *Prepared {
+		x := *prepared
+		rule := *prepared.Rule
+		protectedCopy := *prepared.Protected
+		protectedCopy.Data = bytes.Clone(prepared.Protected.Data)
+		actionCopy := *prepared.Protected.Action
+		protectedCopy.Action = &actionCopy
+		x.Rule = &rule
+		x.Protected = &protectedCopy
+		return &x
+	}
+	cases := []struct {
+		name string
+		kill func(*Prepared)
+		want string
+	}{
+		{"nil rule", func(x *Prepared) { x.Rule = nil }, ErrNotProtected.Error()},
+		{"nil policy", func(x *Prepared) { x.Policy = nil }, ErrNotProtected.Error()},
+		{"empty data", func(x *Prepared) { x.Protected.Data = nil }, "invalid application data"},
+		{"trailing nul", func(x *Prepared) { x.Protected.Data = []byte("a\x00") }, "invalid application data"},
+		{"invalid utf8", func(x *Prepared) { x.Protected.Data = []byte{0xff} }, "invalid application data"},
+		{"oversized data", func(x *Prepared) { x.Protected.Data = bytes.Repeat([]byte("a"), 8193) }, "invalid application data"},
+		{"rule mismatch", func(x *Prepared) { x.Rule.Operation = "send.task" }, "application does not match rule"},
+		{"unsupported schema", func(x *Prepared) { x.Protected.Action.Parameters.Schema = "bogus" }, "unsupported application schema"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			x := clone()
+			tc.kill(x)
+			if _, err := x.Application(); err == nil || err.Error() != tc.want {
+				t.Fatalf("want %q, got %v", tc.want, err)
+			}
+		})
+	}
+	x := clone()
+	x.Protected.Data = bytes.Repeat([]byte("a"), 8192)
+	app, err := x.Application()
+	if err != nil || len(app.Data) != 8192 {
+		t.Fatalf("8192-byte application rejected: %v", err)
+	}
+}
