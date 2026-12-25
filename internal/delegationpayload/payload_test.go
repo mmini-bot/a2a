@@ -197,11 +197,13 @@ func TestProtected(t *testing.T) {
 	expect(t, err, ErrSignature)
 	_, err = VerifyProtected(raw, cp, cp)
 	expect(t, err, ErrSignature)
-	for _, b := range [][]byte{nil, {0}, []byte("a\x00b"), {0xff}, {0xc3}} {
+	for _, b := range [][]byte{nil, {0}, []byte("a\x00b"), []byte("a\x00"), {0xff}, {0xc3}} {
 		_, err = ParseProtected(encode(t, fixture(t, b)))
 		expect(t, err, ErrInvalid)
 	}
 	_, err = ParseProtected(encode(t, fixture(t, []byte("\u4f60\u597d"))))
+	expect(t, err, nil)
+	_, err = ParseProtected(encode(t, fixture(t, bytes.Repeat([]byte("\u00e9"), 4096))))
 	expect(t, err, nil)
 	_, err = ParseProtected(encode(t, fixture(t, append(data, 'a'))))
 	expect(t, err, ErrInvalid)

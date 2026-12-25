@@ -617,6 +617,8 @@ func TestApplication(t *testing.T) {
 		func(x *Prepared) { x.Policy = nil },
 		func(x *Prepared) { x.Protected.Data = nil },
 		func(x *Prepared) { x.Protected.Data = []byte("a\x00b") },
+		func(x *Prepared) { x.Protected.Data = []byte("a\x00") },
+		func(x *Prepared) { x.Protected.Data = bytes.Repeat([]byte("a"), 8193) },
 		func(x *Prepared) { x.Protected.Data = []byte{0xff} },
 	} {
 		x := *prepared

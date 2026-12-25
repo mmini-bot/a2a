@@ -145,7 +145,7 @@ func TestProtectedAdmissionCommitAndRetry(t *testing.T) {
 	if err := json.Unmarshal(plain, &rc); err != nil {
 		t.Fatal(err)
 	}
-	if rc.For != msgID || rc.Stage != envelope.StageAccepted || rc.Detail != "delegation.v1 "+digest || rc.At == "" {
+	if rc.For != msgID || rc.Stage != envelope.StageAccepted || rc.Detail != "delegation.v1 "+digest || rc.At != ids.Format(now.UTC()) {
 		t.Fatalf("receipt binding: %+v", rc)
 	}
 	if _, err := b.admitDelegationProtected(prepared, fresh, "a", msgID, "sha256:"+strings.Repeat("ff", 32), now); !errors.Is(err, delegationadmission.ErrRequestConflict) {
