@@ -200,3 +200,188 @@ func TestDelegationClientFreshness(t *testing.T) {
 		})
 	}
 }
+
+func TestDelegationClientFetchValidation(t *testing.T) {
+	a, b, caller, _ := issuePair(t, dp.RequiredFresh, false)
+	p := a.delegationPolicy
+	r := &p.Rules[0]
+	now := time.Now().UTC().Add(2 * time.Second)
+	q, err := client.NewQuery(p, r, caller, issueChallengeQuery(t, p).Action, "", "", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := a.issueDelegationCredential(t.Context(), "b", q, caller, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuerKey := issueSigningKey(t, b)
+	key := issuerKey.Public().(ed25519.PublicKey)
+	policyEnd, err := ids.Parse(p.NotAfter)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Challenge validity checks on fetched challenge bytes.
+	for _, tc := range []struct {
+		name string
+		edit func(*dx.IssueChallenge)
+	}{
+		{"expired challenge", func(ch *dx.IssueChallenge) {
+			ch.IssuedAt = ids.Format(now.Add(-2 * time.Second))
+			ch.NotAfter = ids.Format(now)
+		}},
+		{"future challenge", func(ch *dx.IssueChallenge) {
+			ch.IssuedAt = ids.Format(now.Add(6 * time.Second))
+			ch.NotAfter = ids.Format(now.Add(16 * time.Second))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ch, err := dx.ParseIssueChallenge(first.ChallengeRaw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.edit(ch)
+			raw, err := dx.SignIssueChallenge(ch, issuerKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := verifyFetchedIssueChallenge(raw, q, key, now); !errors.Is(err, client.ErrInvalid) {
+				t.Fatalf("expected invalid challenge, got %v", err)
+			}
+		})
+	}
+
+	// Response and credential validity checks on fetched issuance response bytes.
+	for _, tc := range []struct {
+		name string
+		edit func(*dx.IssueResponse, *credential.CredentialV2)
+	}{
+		{"stale response", func(resp *dx.IssueResponse, _ *credential.CredentialV2) {
+			resp.IssuedAt = ids.Format(now.Add(-6 * time.Second))
+		}},
+		{"future response", func(resp *dx.IssueResponse, _ *credential.CredentialV2) {
+			resp.IssuedAt = ids.Format(now.Add(6 * time.Second))
+		}},
+		{"credential not yet valid", func(_ *dx.IssueResponse, c *credential.CredentialV2) {
+			c.NotBefore = ids.Format(now.Add(time.Second))
+		}},
+		{"credential expired", func(_ *dx.IssueResponse, c *credential.CredentialV2) {
+			c.IssuedAt = ids.Format(now.Add(-10 * time.Second))
+			c.NotBefore = ids.Format(now.Add(-10 * time.Second))
+			c.NotAfter = ids.Format(now)
+		}},
+		{"credential exceeds rule lifetime", func(_ *dx.IssueResponse, c *credential.CredentialV2) {
+			c.NotAfter = ids.Format(now.Add(time.Duration(r.MaxLifetimeSeconds+5) * time.Second))
+		}},
+		{"credential exceeds policy expiry", func(_ *dx.IssueResponse, c *credential.CredentialV2) {
+			c.IssuedAt = ids.Format(policyEnd.Add(-10 * time.Second))
+			c.NotBefore = ids.Format(policyEnd.Add(-10 * time.Second))
+			c.NotAfter = ids.Format(policyEnd.Add(time.Second))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := dx.ParseIssueResponse(first.ResponseRaw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := credential.ParseV2(resp.Credential)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkNow := now
+			if tc.name == "credential exceeds policy expiry" {
+				checkNow = policyEnd.Add(-5 * time.Second)
+				resp.IssuedAt = ids.Format(checkNow)
+			}
+			tc.edit(resp, c)
+			resp.Credential, err = credential.SignV2(c, issuerKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := dx.SignIssueResponse(resp, issuerKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := verifyFetchedIssueResponse(raw, first.Request, key, *r, policyEnd, checkNow); !errors.Is(err, client.ErrInvalid) {
+				t.Fatalf("expected invalid response, got %v", err)
+			}
+		})
+	}
+
+	// Fetch helpers reject queries/requests bound to a different subject, stale policy head, or expired policy.
+	badQuery := *q
+	badQuery.PolicySeq++
+	if _, _, err := a.fetchDelegationIssueChallengeAt(t.Context(), "b", &badQuery, now); !errors.Is(err, client.ErrInvalid) {
+		t.Fatalf("expected policy head mismatch rejection, got %v", err)
+	}
+	badSubject := *q
+	badSubject.Action.SubjectNode = "b"
+	if _, _, err := a.fetchDelegationIssueChallengeAt(t.Context(), "b", &badSubject, now); !errors.Is(err, client.ErrInvalid) {
+		t.Fatalf("expected subject mismatch rejection, got %v", err)
+	}
+	if _, _, err := a.fetchDelegationIssueChallengeAt(t.Context(), "b", q, policyEnd); !errors.Is(err, client.ErrInvalid) {
+		t.Fatalf("expected expired policy rejection on challenge fetch, got %v", err)
+	}
+	if _, _, err := a.fetchDelegationIssueAt(t.Context(), "b", first.Request, policyEnd); !errors.Is(err, client.ErrInvalid) {
+		t.Fatalf("expected expired policy rejection on issue fetch, got %v", err)
+	}
+}
+
+func TestDelegationClientFreshnessPolicyExpired(t *testing.T) {
+	for _, state := range []dp.State{dp.RequiredFresh, dp.RequiredBounded} {
+		t.Run(string(state), func(t *testing.T) {
+			a, b := capabilityPair(t, nil)
+			installProtection(t, b, state)
+			p := installCapabilityPolicy(t, a, func(p *delegationpolicy.Policy) {
+				r := &p.Rules[0]
+				r.SubjectNode, r.AudienceNode = "b", "a"
+				r.StatusNode, r.StatusKey = "b", b.pub.SignKey
+				if state == dp.RequiredBounded {
+					r.Freshness = "bounded"
+				}
+			})
+			r := &p.Rules[0]
+			digest, _ := p.Digest()
+			q, _ := authorityQueries()
+			policyEnd, err := ids.Parse(p.NotAfter)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := &credential.CredentialV2{ID: q.ID, RequestID: q.RequestID, Domain: p.Domain, Issuer: r.Issuer, RuleID: r.RuleID, AudienceNode: "a",
+				RosterSeq: uint64(p.RosterSeq), RosterDigest: p.RosterDigest, PolicySeq: uint64(p.Seq), PolicyDigest: digest, NotAfter: ids.Format(policyEnd.Add(time.Minute))}
+			b.delegationStatus = &clientAuthority{&fakeStatusAuthority{kid: b.keys.KeyID(), decision: dx.DecisionActive, enabled: true}, dx.ActiveCredential{ID: c.ID, CredentialDigest: q.CredentialDigest, RequestID: c.RequestID, ActionDigest: q.ActionDigest, NotAfter: c.NotAfter}}
+			prepared := &receiver.Prepared{Policy: p, Rule: r, PolicyDigest: digest, RequiredFreshness: r.Freshness, CredentialDigest: q.CredentialDigest, ActionDigest: q.ActionDigest,
+				Decision:  delegationpath.Decision{Action: delegationpath.ProtectedAdmission, Enforced: true, State: state},
+				Protected: &delegationpayload.Protected{Credential: c, Action: &dx.Action{Operation: r.Operation}, Proof: &delegationpayload.Proof{}}}
+			root := t.TempDir()
+			store, err := av.CreateStore(filepath.Join(root, "state"), filepath.Join(root, "protected", "head"), a.keys.Sign)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			for _, tc := range []struct {
+				name string
+				now  time.Time
+			}{
+				// T + U == policy.NotAfter must fail closed (no grace period).
+				{"at uncertainty boundary", policyEnd.Add(-time.Second)},
+				{"after policy expiry", policyEnd.Add(time.Second)},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					req := receiver.ExchangeRequest{
+						Prepared: prepared, Online: true, Availability: store, Challenges: delegationchallenge.New(),
+						StatusKey: b.keys.Sign.Public().(ed25519.PublicKey),
+						Trusted:   delegationclock.TrustedTime{Now: tc.now, Uncertainty: time.Second},
+					}
+					if _, err := a.acquireDelegationFreshness(t.Context(), req); !errors.Is(err, receiver.ErrFreshness) || !errors.Is(err, delegationclock.ErrPolicyExpired) {
+						t.Fatalf("expected ErrFreshness+ErrPolicyExpired, got %v", err)
+					}
+					seq, err := store.HighWater(p.Domain, r.Issuer)
+					if err != nil || seq != 0 {
+						t.Fatalf("expired policy advanced high-water mark: seq=%d err=%v", seq, err)
+					}
+				})
+			}
+		})
+	}
+}

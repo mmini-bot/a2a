@@ -109,3 +109,48 @@ func TestNewQueryAndPreflight(t *testing.T) {
 		t.Fatal("unexpected retry")
 	}
 }
+
+func TestNewQueryRandReadFailure(t *testing.T) {
+	now := time.Now().UTC()
+	pub, caller, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := delegationpolicy.Rule{RuleID: "text", Enabled: true, Issuer: "b", IssuerKey: identity.SignKeyString(issuer),
+		CallerKey: identity.SignKeyString(pub), SubjectNode: "a", SubjectAgent: "caller", RepresentedAgent: "operator",
+		AudienceNode: "b", DestinationAgent: "worker", Operation: "send.text", MessageKind: "msg.text", MaxLifetimeSeconds: 60, Freshness: "fresh"}
+	digest := "sha256:" + strings.Repeat("ab", 32)
+	p := delegationpolicy.Policy{V: 1, Type: delegationpolicy.DocType, Domain: "example", Seq: 1, RosterSeq: 1, RosterDigest: digest,
+		IssuedAt: ids.Format(now.Add(-time.Minute)), NotAfter: ids.Format(now.Add(time.Minute)), Rules: []delegationpolicy.Rule{r}}
+	id := ids.UUIDv7()
+	a := dx.Action{V: 1, Type: dx.ActionType, Domain: p.Domain, RequestID: id, IdempotencyKey: id, SubjectNode: r.SubjectNode, SubjectAgent: r.SubjectAgent,
+		RepresentedAgent: r.RepresentedAgent, AudienceNode: r.AudienceNode, DestinationNode: r.AudienceNode, DestinationAgent: r.DestinationAgent,
+		Operation: r.Operation, MessageKind: r.MessageKind, PayloadDigest: digest, Parameters: dx.Parameters{V: 1, Schema: "text", ContentType: dx.TextContentType}}
+
+	orig := randRead
+	defer func() { randRead = orig }()
+
+	wantErr := errors.New("entropy unavailable")
+	randRead = func([]byte) (int, error) { return 0, wantErr }
+	if got, err := NewQuery(&p, &r, caller, a, "", "", now); got != nil || !errors.Is(err, ErrInvalid) || !errors.Is(err, wantErr) {
+		t.Fatalf("expected fail-closed rand error, got (%v, %v)", got, err)
+	}
+
+	randRead = func(b []byte) (int, error) { return len(b) / 2, nil }
+	if got, err := NewQuery(&p, &r, caller, a, "", "", now); got != nil || !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected fail-closed short read, got (%v, %v)", got, err)
+	}
+
+	// Explicit nonce does not invoke randRead.
+	called := false
+	randRead = func([]byte) (int, error) { called = true; return 0, wantErr }
+	nonce := strings.Repeat("01", 32)
+	got, err := NewQuery(&p, &r, caller, a, id, nonce, now)
+	if err != nil || got == nil || got.ClientNonce != nonce || called {
+		t.Fatalf("expected explicit nonce to succeed without randRead, got (%v, %v, called=%v)", got, err, called)
+	}
+}

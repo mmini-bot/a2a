@@ -100,6 +100,9 @@ func verifyFreshness(p *Prepared, req FreshnessRequest) (*FreshnessResult, error
 	if len(req.StatusKey) != ed25519.PublicKeySize || identity.SignKeyString(req.StatusKey) != p.Rule.StatusKey {
 		return nil, ErrKey
 	}
+	if err := req.Trusted.CheckPolicy(policyEnd); err != nil {
+		return nil, err
+	}
 	// The exchange checks response-to-query bindings. Bind the query to Prepare
 	// before allowing either acceptance path to update durable state.
 	if fresh {
