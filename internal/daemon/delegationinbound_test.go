@@ -378,12 +378,41 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	}
 	if prepared.Protected == nil || prepared.Rule == nil || prepared.Policy == nil ||
 		prepared.Protected.Credential.ID != cred.ID || prepared.Protected.Action.Operation != r.Operation ||
-		prepared.Rule.RuleID != r.RuleID || prepared.PolicyDigest != policyDigest || prepared.RequiredFreshness != "fresh" {
+		prepared.Rule.RuleID != r.RuleID || prepared.PolicyDigest != policyDigest || prepared.RequiredFreshness != "fresh" ||
+		prepared.ActionDigest != actionDigest || prepared.CredentialDigest != proof.CredentialDigest {
 		t.Fatalf("unexpected prepared: %+v", prepared)
 	}
 	app, err := prepared.Application()
 	if err != nil || app.MessageKind != "msg.text" || app.ContentType != dx.TextContentType ||
-		string(app.Data) != "hello" || app.RepresentedAgent != r.RepresentedAgent || app.DestinationAgent != r.DestinationAgent {
+		string(app.Data) != "hello" || app.RepresentedAgent != r.RepresentedAgent || app.DestinationAgent != r.DestinationAgent ||
+		app.Operation != "send.text" || app.Schema != "text" || app.DestinationNode != r.AudienceNode {
 		t.Fatalf("application view: %+v, %v", app, err)
+	}
+	outer := envelope.Envelope{V: envelope.Version, Kind: envelope.KindProtected,
+		From: r.SubjectNode, FromAgent: r.RepresentedAgent, To: r.AudienceNode, ToAgent: r.DestinationAgent,
+		MsgID: msgID, IdempotencyKey: requestID, CreatedAt: created, Deadline: deadline, RosterSeq: uint64(p.RosterSeq),
+		PayloadHash: envelope.PayloadHash(plain),
+		Payload: &envelope.Payload{Enc: envelope.EncScheme, RcptKey: b.cfg.NodeID, CT: "opaque", Size: int64(len(plain)),
+			ContentType: "application/vnd.a2a.delegation.v1+json"},
+		KeyID: a.keys.KeyID()}
+	outerRaw, err := json.Marshal(outer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := envelope.CanonicalRaw(outerRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outer.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(a.keys.Sign, canonical))
+	outerRaw, err = json.Marshal(outer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.verifyProtectedEnvelopeSignature(&outer, outerRaw); err != nil {
+		t.Fatalf("outer signature: %v", err)
+	}
+	digest, err := delegationEnvelopeDigest(outerRaw, in)
+	if err != nil || len(digest) != len("sha256:")+64 {
+		t.Fatalf("envelope digest: %q, %v", digest, err)
 	}
 }
