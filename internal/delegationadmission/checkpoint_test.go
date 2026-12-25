@@ -49,6 +49,11 @@ func checkRejectionCheckpoint(t *testing.T, dir string, seq uint64) {
 	checkJournalCheckpoint(t, filepath.Join(dir, rejectionFileName), checkpointFile(dir)+".rejections", seq)
 }
 
+func checkOutcomeCheckpoint(t *testing.T, dir string, seq uint64) {
+	t.Helper()
+	checkJournalCheckpoint(t, filepath.Join(dir, outcomeFileName), checkpointFile(dir)+".outcomes", seq)
+}
+
 func checkJournalCheckpoint(t *testing.T, journal, path string, seq uint64) {
 	t.Helper()
 	var cp checkpoint
@@ -98,6 +103,7 @@ func TestStorageLifecycle(t *testing.T) {
 	s := createTestStore(t, dir)
 	checkCheckpoint(t, dir, 0)
 	checkRejectionCheckpoint(t, dir, 0)
+	checkOutcomeCheckpoint(t, dir, 0)
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -108,14 +114,16 @@ func TestStorageLifecycle(t *testing.T) {
 		}
 	}
 	if runtime.GOOS != "windows" {
-		for path, mode := range map[string]os.FileMode{dir: 0700, journal: 0600, cp: 0600, filepath.Join(dir, rejectionFileName): 0600, cp + ".rejections": 0600} {
+		for path, mode := range map[string]os.FileMode{dir: 0700, journal: 0600, cp: 0600, filepath.Join(dir, rejectionFileName): 0600, cp + ".rejections": 0600,
+			filepath.Join(dir, outcomeFileName): 0600, cp + ".outcomes": 0600} {
 			info, err := os.Stat(path)
 			if err != nil || info.Mode().Perm() != mode {
 				t.Fatalf("%s: %v %v", path, info, err)
 			}
 		}
 	}
-	for _, path := range []string{journal, cp, filepath.Join(dir, rejectionFileName), cp + ".rejections"} {
+	for _, path := range []string{journal, cp, filepath.Join(dir, rejectionFileName), cp + ".rejections",
+		filepath.Join(dir, outcomeFileName), cp + ".outcomes"} {
 		data := readBytes(t, path)
 		if err := os.Remove(path); err != nil {
 			t.Fatal(err)
@@ -177,7 +185,7 @@ func TestJournalEvidence(t *testing.T) {
 }
 
 func TestCheckpointIntegrity(t *testing.T) {
-	for _, suffix := range []string{"", ".rejections"} {
+	for _, suffix := range []string{"", ".rejections", ".outcomes"} {
 		t.Run("checkpoint"+suffix, func(t *testing.T) { testCheckpointIntegrity(t, suffix) })
 	}
 }
@@ -213,10 +221,16 @@ func testCheckpointIntegrity(t *testing.T, suffix string) {
 		})
 	}
 	overwrite(t, path, []byte(genesis))
-	if suffix == "" {
+	switch suffix {
+	case "":
 		admitNew(t, s, sampleRecord(), 1)
-	} else {
+	case ".rejections":
 		rejectNew(t, s, rejectionFor(sampleRecord()), 1)
+	case ".outcomes":
+		r := sampleRecord()
+		admitNew(t, s, r, 1)
+		o := outcomeFor(r, "redelivery", "exact_redelivery", "redelivery")
+		recordOutcomeNew(t, s, &o, 1)
 	}
 	good := readBytes(t, path)
 	for name, tc := range map[string]struct {
@@ -557,7 +571,9 @@ func TestStoragePermissions(t *testing.T) {
 		mode os.FileMode
 	}{
 		{dir, 0755}, {filepath.Dir(cp), 0755}, {filepath.Join(dir, "admission.journal"), 0644},
-		{filepath.Join(dir, rejectionFileName), 0644}, {cp + ".rejections", 0644}, {checkpointFile(dir), 0644}, {filepath.Join(dir, ".lock"), 0644},
+		{filepath.Join(dir, rejectionFileName), 0644}, {cp + ".rejections", 0644},
+		{filepath.Join(dir, outcomeFileName), 0644}, {cp + ".outcomes", 0644},
+		{checkpointFile(dir), 0644}, {filepath.Join(dir, ".lock"), 0644},
 	} {
 		info, err := os.Stat(tc.path)
 		if err != nil {
@@ -649,7 +665,8 @@ func TestLooseLockRejectedBeforePublish(t *testing.T) {
 	if _, err := Create(dir, checkpointFile(dir), testKey, testAudit(t, dir)); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("loose lock accepted: %v", err)
 	}
-	for _, path := range []string{filepath.Join(dir, "admission.journal"), checkpointFile(dir), filepath.Join(dir, rejectionFileName), checkpointFile(dir) + ".rejections"} {
+	for _, path := range []string{filepath.Join(dir, "admission.journal"), checkpointFile(dir), filepath.Join(dir, rejectionFileName), checkpointFile(dir) + ".rejections",
+		filepath.Join(dir, outcomeFileName), checkpointFile(dir) + ".outcomes"} {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("rejected create published %s: %v", path, err)
 		}
