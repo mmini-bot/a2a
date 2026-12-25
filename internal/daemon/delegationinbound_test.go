@@ -513,7 +513,7 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	})
 	ans := a.acceptInbound("b", envelope.Wrapper{Attempt: 1, SentAt: ids.Now(), Envelope: outerRaw}, pathPushedByPeer)
 	if ans.MsgID != msgID || ans.Status != store.AnswerAccepted || len(ans.Receipt) == 0 {
-		t.Fatalf("sync answer: %+v", ans)
+		t.Fatalf("sync answer status=%q reason=%q receipt=%d", ans.Status, ans.Reason, len(ans.Receipt))
 	}
 	rcEnvelope := a.storedReceipt("b", msgID, ans.Receipt)
 	if rcEnvelope == nil {
@@ -619,13 +619,13 @@ func TestDelegationClockSampling(t *testing.T) {
 	if err != nil || trusted.Now.IsZero() || trusted.Uncertainty != time.Second {
 		t.Fatalf("trusted time: %+v, %v", trusted, err)
 	}
-	if err := a.recheckDelegationTime(); err != nil {
-		t.Fatal(err)
+	if rechecked, err := a.recheckDelegationTime(trusted); err != nil || rechecked.Now.IsZero() {
+		t.Fatalf("recheck: %+v, %v", rechecked, err)
 	}
 	if err := a.delegationClock.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.recheckDelegationTime(); err == nil {
+	if _, err := a.recheckDelegationTime(trusted); err == nil {
 		t.Fatal("closed clock monitor recheck succeeded")
 	}
 }

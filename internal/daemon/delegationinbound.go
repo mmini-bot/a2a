@@ -280,10 +280,11 @@ func (n *Node) admitDelegationInbound(ctx context.Context, in delegationreceiver
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := n.recheckDelegationTime(); err != nil {
+	rechecked, err := n.recheckDelegationTime(trusted)
+	if err != nil {
 		return nil, nil, err
 	}
-	admission, err := n.admitDelegationProtected(ready, fresh, in.Envelope.From, in.Envelope.MsgID, digest, trusted.Now.UTC())
+	admission, err := n.admitDelegationProtectedTrusted(ready, fresh, in.Envelope.From, in.Envelope.MsgID, digest, rechecked)
 	if err != nil {
 		return nil, nil, err
 	}
