@@ -496,6 +496,25 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	if admitted == nil || !admitted.Created || admitted.Record.Seq != 1 || len(admitted.Receipt) == 0 {
 		t.Fatalf("admission: %+v", admitted)
 	}
+	rcEnvelope := a.storedReceipt("b", msgID, admitted.Receipt)
+	if rcEnvelope == nil {
+		t.Fatal("receipt does not verify")
+	}
+	key, _, ok := b.encryptionKey(rcEnvelope.Payload.RcptKey)
+	if !ok {
+		t.Fatal("receipt key missing")
+	}
+	rcPlain, err := envelope.Open(rcEnvelope.Payload, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rc envelope.Receipt
+	if err := json.Unmarshal(rcPlain, &rc); err != nil {
+		t.Fatal(err)
+	}
+	if rc.For != msgID || rc.Stage != envelope.StageAccepted || rc.Detail != "delegation.v1 "+digest || rc.At != ids.Format(now.UTC()) {
+		t.Fatalf("receipt binding: %+v", rc)
+	}
 	retry, _, err := a.admitProtectedEnvelope(context.Background(), outerRaw, delegationpath.SyncRequest, plain, trusted, true, false, nil, nil)
 	if err != nil || retry == nil || retry.Created || string(retry.Receipt) != string(admitted.Receipt) {
 		t.Fatalf("retry: %+v, %v", retry, err)
