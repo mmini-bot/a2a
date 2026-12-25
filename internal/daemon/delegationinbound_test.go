@@ -3,18 +3,24 @@ package daemon
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/agenttok"
+	"github.com/mmini-bot/a2a/internal/credential"
 	"github.com/mmini-bot/a2a/internal/delegationclock"
+	dx "github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/delegationpath"
 	"github.com/mmini-bot/a2a/internal/delegationpayload"
+	dp "github.com/mmini-bot/a2a/internal/delegationprotection"
 	receiver "github.com/mmini-bot/a2a/internal/delegationreceiver"
 	"github.com/mmini-bot/a2a/internal/envelope"
+	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/jcs"
 )
@@ -304,5 +310,80 @@ func TestNilNodeProtectedEntries(t *testing.T) {
 	}
 	if _, _, err := n.admitProtectedEnvelope(context.Background(), nil, delegationpath.SyncRequest, nil, delegationclock.TrustedTime{Now: time.Now()}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
 		t.Fatalf("entry: %v", err)
+	}
+}
+
+func TestPrepareDelegationInboundSuccess(t *testing.T) {
+	a, b, caller, _ := issuePair(t, dp.RequiredFresh, false)
+	b.cfg.DelegationReceiverEnabled = true
+	p := a.delegationPolicy
+	r := &p.Rules[0]
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	msgID, requestID, proofID := ids.UUIDv7(), ids.UUIDv7(), ids.UUIDv7()
+	data := []byte("hello")
+	created, deadline := ids.Format(now), ids.Format(now.Add(10*time.Second))
+	notBefore, notAfter := ids.Format(now.Add(-5*time.Second)), ids.Format(now.Add(30*time.Second))
+	action := &dx.Action{V: 1, Type: dx.ActionType, Domain: p.Domain, RequestID: requestID, IdempotencyKey: requestID,
+		SubjectNode: r.SubjectNode, SubjectAgent: r.SubjectAgent, RepresentedAgent: r.RepresentedAgent,
+		AudienceNode: r.AudienceNode, DestinationNode: r.AudienceNode, DestinationAgent: r.DestinationAgent,
+		Operation: r.Operation, MessageKind: r.MessageKind,
+		PayloadDigest: fmt.Sprintf("sha256:%x", sha256.Sum256(data)),
+		Parameters:    dx.Parameters{V: 1, Schema: "text", ContentType: dx.TextContentType}}
+	actionDigest, err := action.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	callerPub := caller.Public().(ed25519.PublicKey)
+	issuerPub, err := identity.ParseSignKey(r.IssuerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policyDigest, err := p.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred := &credential.CredentialV2{V: 2, Type: "delegation.credential", ID: ids.UUIDv7(), Issuer: r.Issuer,
+		IssuerKID: identity.Fingerprint(issuerPub), Domain: p.Domain, RuleID: r.RuleID,
+		RosterSeq: uint64(p.RosterSeq), RosterDigest: p.RosterDigest, PolicySeq: uint64(p.Seq), PolicyDigest: policyDigest,
+		SubjectNode: r.SubjectNode, SubjectAgent: r.SubjectAgent, CallerKID: identity.Fingerprint(callerPub),
+		RepresentedAgent: r.RepresentedAgent, AudienceNode: r.AudienceNode, DestinationNode: r.AudienceNode,
+		DestinationAgent: r.DestinationAgent, Scope: []string{r.Operation}, Operation: r.Operation, MessageKind: r.MessageKind,
+		RequestID: requestID, ActionDigest: actionDigest, SingleUse: true, IssuedAt: notBefore, NotBefore: notBefore, NotAfter: notAfter}
+	credRaw, err := credential.SignV2(cred, b.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := &delegationpayload.Proof{V: 1, Type: delegationpayload.ProofType, Domain: p.Domain,
+		CallerKID: identity.Fingerprint(callerPub), SubjectNode: r.SubjectNode, SubjectAgent: r.SubjectAgent,
+		RepresentedAgent: r.RepresentedAgent, AudienceNode: r.AudienceNode,
+		CredentialDigest: fmt.Sprintf("sha256:%x", sha256.Sum256(credRaw)), ActionDigest: actionDigest,
+		RequestID: requestID, MsgID: msgID, IdempotencyKey: requestID, ProofID: proofID,
+		CreatedAt: created, Deadline: deadline}
+	proofRaw, err := delegationpayload.SignProof(proof, caller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := json.Marshal(map[string]any{"v": 1, "type": delegationpayload.ProtectedType, "action": action,
+		"credential": json.RawMessage(credRaw), "proof": json.RawMessage(proofRaw), "data": base64.StdEncoding.EncodeToString(data)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := receiver.Inbound{Path: delegationpath.SyncRequest, OuterKind: string(envelope.KindProtected), Plaintext: plain,
+		Trusted: delegationclock.TrustedTime{Now: now.Add(time.Second), Uncertainty: time.Second},
+		Envelope: delegationpayload.EnvelopeBinding{MsgID: msgID, From: r.SubjectNode, FromAgent: r.RepresentedAgent,
+			To: r.AudienceNode, ToAgent: r.DestinationAgent, IdempotencyKey: requestID, CreatedAt: created, Deadline: deadline, RosterSeq: uint64(p.RosterSeq)}}
+	prepared, err := b.prepareDelegationInbound(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prepared.Protected == nil || prepared.Rule == nil || prepared.Policy == nil ||
+		prepared.Protected.Credential.ID != cred.ID || prepared.Protected.Action.Operation != r.Operation ||
+		prepared.Rule.RuleID != r.RuleID || prepared.PolicyDigest != policyDigest || prepared.RequiredFreshness != "fresh" {
+		t.Fatalf("unexpected prepared: %+v", prepared)
+	}
+	app, err := prepared.Application()
+	if err != nil || app.MessageKind != "msg.text" || app.ContentType != dx.TextContentType ||
+		string(app.Data) != "hello" || app.RepresentedAgent != r.RepresentedAgent || app.DestinationAgent != r.DestinationAgent {
+		t.Fatalf("application view: %+v, %v", app, err)
 	}
 }
