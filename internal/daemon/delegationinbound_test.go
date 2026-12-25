@@ -501,16 +501,16 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	if rc := a.storedReceipt("b", msgID, missing.Receipt); rc == nil || rc.CorrelationID != envelope.StageRejected {
 		t.Fatalf("missing clock rejection receipt: %+v", rc)
 	}
-	mon, err := delegationclock.Create(filepath.Join(a.dataDir, "state", "delegation-clock"),
-		filepath.Join(a.dataDir, "protected", "delegation-clock.head"), a.keys.Sign)
-	if err != nil {
+	a.cfg.DelegationClockEnabled = true
+	a.cfg.DelegationClockUncertaintyMS = 1000
+	if err := a.loadDelegationClock(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = mon.Close() })
-	if _, err := mon.Observe(delegationclock.Sample{Wall: now, Monotonic: time.Second, Uncertainty: time.Second, Synchronized: true}); err != nil {
-		t.Fatal(err)
-	}
-	a.delegationClock = mon
+	t.Cleanup(func() {
+		if a.delegationClock != nil {
+			_ = a.delegationClock.Close()
+		}
+	})
 	ans := a.acceptInbound("b", envelope.Wrapper{Attempt: 1, SentAt: ids.Now(), Envelope: outerRaw}, pathPushedByPeer)
 	if ans.MsgID != msgID || ans.Status != store.AnswerAccepted || len(ans.Receipt) == 0 {
 		t.Fatalf("sync answer: %+v", ans)
@@ -531,7 +531,11 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	if err := json.Unmarshal(rcPlain, &rc); err != nil {
 		t.Fatal(err)
 	}
-	if rc.For != msgID || rc.Stage != envelope.StageAccepted || rc.Detail != "delegation.v1 "+digest || rc.At != ids.Format(now.UTC()) {
+	receiptAt, err := ids.Parse(rc.At)
+	if err != nil || receiptAt.Before(now) || receiptAt.After(now.Add(2*time.Second)) {
+		t.Fatalf("receipt time: %+v, %v", rc, err)
+	}
+	if rc.For != msgID || rc.Stage != envelope.StageAccepted || rc.Detail != "delegation.v1 "+digest {
 		t.Fatalf("receipt binding: %+v", rc)
 	}
 	retry, err := a.admitProtectedInbound(context.Background(), &outer, outerRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil)
