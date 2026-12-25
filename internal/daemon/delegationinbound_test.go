@@ -8,11 +8,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/agenttok"
 	"github.com/mmini-bot/a2a/internal/credential"
+	"github.com/mmini-bot/a2a/internal/delegationadmission"
+	"github.com/mmini-bot/a2a/internal/delegationaudit"
+	"github.com/mmini-bot/a2a/internal/delegationavailability"
 	"github.com/mmini-bot/a2a/internal/delegationclock"
 	dx "github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/delegationpath"
@@ -414,5 +418,53 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	digest, err := delegationEnvelopeDigest(outerRaw, in)
 	if err != nil || len(digest) != len("sha256:")+64 {
 		t.Fatalf("envelope digest: %q, %v", digest, err)
+	}
+	audit, err := delegationaudit.Create(filepath.Join(b.dataDir, "state", "delegation-audit"),
+		filepath.Join(b.dataDir, "protected", "delegation-audit.head"), b.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := delegationavailability.CreateStore(filepath.Join(b.dataDir, "state", "delegation-availability"),
+		filepath.Join(b.dataDir, "protected", "delegation-availability.head"), b.keys.Sign); err != nil {
+		t.Fatal(err)
+	}
+	adm, err := delegationadmission.Create(filepath.Join(b.dataDir, "state", "delegation-admission"),
+		filepath.Join(b.dataDir, "protected", "delegation-admission.head"), b.keys.Sign, audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := adm.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := audit.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.loadDelegationReceiver(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if b.delegationAdmission != nil {
+			_ = b.delegationAdmission.Close()
+		}
+		if b.delegationAvailability != nil {
+			_ = b.delegationAvailability.Close()
+		}
+		if b.delegationAudit != nil {
+			_ = b.delegationAudit.Close()
+		}
+	})
+	fresh := &receiver.FreshnessResult{FreshnessClass: "fresh", RevocationSequence: 1,
+		IssuedAt: now, NotAfter: now.Add(time.Minute), ValidUntil: now.Add(time.Minute)}
+	at := now.Add(time.Second)
+	admitted, err := b.admitDelegationProtected(prepared, fresh, r.SubjectNode, msgID, digest, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !admitted.Created || admitted.Record.Seq != 1 || len(admitted.Receipt) == 0 {
+		t.Fatalf("admission: %+v", admitted)
+	}
+	retry, err := b.admitDelegationProtected(prepared, fresh, r.SubjectNode, msgID, digest, at)
+	if err != nil || retry.Created || string(retry.Receipt) != string(admitted.Receipt) {
+		t.Fatalf("retry: %+v, %v", retry, err)
 	}
 }
