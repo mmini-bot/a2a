@@ -13,6 +13,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationadmission"
 	"github.com/mmini-bot/a2a/internal/delegationaudit"
 	"github.com/mmini-bot/a2a/internal/delegationavailability"
+	"github.com/mmini-bot/a2a/internal/delegationclock"
 	dx "github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/delegationpath"
 	"github.com/mmini-bot/a2a/internal/delegationpayload"
@@ -154,6 +155,32 @@ func TestProtectedAdmissionCommitAndRetry(t *testing.T) {
 	late, err := b.admitDelegationProtected(prepared, fresh, "a", msgID, digest, now.Add(2*time.Hour))
 	if err != nil || late.Created || !bytes.Equal(late.Receipt, first.Receipt) || late.Record.Seq != first.Record.Seq {
 		t.Fatalf("expired exact retry: %+v, %v", late, err)
+	}
+}
+
+func TestProtectedAdmissionAllowsAuthorityClockLead(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		lead time.Duration
+		ok   bool
+	}{
+		{"within max uncertainty", delegationclock.MaxUncertainty, true},
+		{"beyond max uncertainty", delegationclock.MaxUncertainty + time.Millisecond, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, b, _, prepared, fresh, msgID, digest := receiverFixture(t)
+			now := time.Now().UTC()
+			fr := *fresh
+			fr.IssuedAt = now.Add(tc.lead)
+			admitted, err := b.admitDelegationProtected(prepared, &fr, "a", msgID, digest, now)
+			if tc.ok {
+				if err != nil || admitted == nil || !admitted.Created {
+					t.Fatalf("within uncertainty: %+v, %v", admitted, err)
+				}
+			} else if err == nil {
+				t.Fatal("authority lead beyond max uncertainty accepted")
+			}
+		})
 	}
 }
 

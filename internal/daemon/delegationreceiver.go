@@ -197,7 +197,7 @@ func (n *Node) admitDelegationProtected(p *receiver.Prepared, fresh *receiver.Fr
 	fv, e6 := ids.Parse(ids.Format(fresh.ValidUntil.UTC()))
 	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || e6 != nil ||
 		ids.Format(nb) != c.NotBefore || ids.Format(na) != c.NotAfter || ids.Format(pe) != p.Policy.NotAfter ||
-		now.Before(nb) || !now.Before(na) || !now.Before(pe) || now.Before(fi) || fi.After(fn) ||
+		now.Before(nb) || !now.Before(na) || !now.Before(pe) || now.Add(delegationclock.MaxUncertainty).Before(fi) || fi.After(fn) ||
 		!now.Before(fv) || !now.Before(fn) {
 		return nil, errors.New("stale credential or freshness result")
 	}
