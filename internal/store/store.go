@@ -720,11 +720,28 @@ func (r *OutRecord) OrdinaryEnvelope() *envelope.Envelope {
 	return e
 }
 
-// outByIdem is the oldest non-receipt row with key. Caller holds s.mu.
+// storedProtected reports whether the bytes agree with the protected label.
+// A protected row is valid outbox state only when its document is a complete
+// protected outer envelope bound to the row's stored identifiers.
+func storedProtected(r *OutRecord) bool {
+	if r == nil || r.Kind != envelope.KindProtected || r.IsReceipt || r.IdempotencyKey == "" {
+		return false
+	}
+	if envelope.ValidateProtectedOuter(r.Envelope) != nil {
+		return false
+	}
+	e, err := envelope.Parse(r.Envelope)
+	return err == nil && e.Kind == envelope.KindProtected && e.MsgID == r.MsgID &&
+		e.To == r.Peer && e.FromAgent == r.FromAgent && e.ToAgent == r.ToAgent &&
+		e.IdempotencyKey == r.IdempotencyKey
+}
+
+// outByIdem is the oldest non-receipt ordinary or protected row with key.
+// Caller holds s.mu.
 func (s *Store) outByIdem(key string) *OutRecord {
 	var best *OutRecord
 	for _, r := range s.out {
-		if r.IsReceipt || r.IdempotencyKey != key || !r.Ordinary() {
+		if r.IsReceipt || r.IdempotencyKey != key || (!r.Ordinary() && !storedProtected(r)) {
 			continue
 		}
 		if best == nil || r.MsgID < best.MsgID {
