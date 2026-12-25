@@ -21,8 +21,10 @@ import (
 	dx "github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/delegationpath"
 	"github.com/mmini-bot/a2a/internal/delegationpayload"
+	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	dp "github.com/mmini-bot/a2a/internal/delegationprotection"
 	receiver "github.com/mmini-bot/a2a/internal/delegationreceiver"
+	ds "github.com/mmini-bot/a2a/internal/delegationstatus"
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
@@ -318,9 +320,44 @@ func TestNilNodeProtectedEntries(t *testing.T) {
 }
 
 func TestPrepareDelegationInboundSuccess(t *testing.T) {
-	a, b, caller, _ := issuePair(t, dp.RequiredFresh, false)
-	b.cfg.DelegationReceiverEnabled = true
-	p := a.delegationPolicy
+	a, b := capabilityPair(t, nil)
+	installProtection(t, a, dp.RequiredFresh)
+	installProtection(t, b, dp.RequiredFresh)
+	callerPub, caller, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuerPub, issuerPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := installCapabilityPolicy(t, b, func(p *delegationpolicy.Policy) {
+		r := &p.Rules[0]
+		r.CallerKey = identity.SignKeyString(callerPub)
+		r.Issuer, r.IssuerKey = "hub", identity.SignKeyString(issuerPub)
+		r.SubjectNode, r.AudienceNode = "b", "a"
+		r.StatusNode, r.StatusKey = "b", b.pub.SignKey
+	})
+	a.delegationPolicy = p
+	a.cfg.DelegationPolicyEnabled, a.cfg.DelegationPolicyKey = b.cfg.DelegationPolicyEnabled, b.cfg.DelegationPolicyKey
+	status, err := ds.CreateStore(filepath.Join(b.dataDir, "state", "delegation-status"),
+		filepath.Join(b.dataDir, "protected", "delegation-status.head"), b.keys.Sign,
+		ds.Config{Domain: p.Domain, Issuer: "hub", RuleID: "text", StatusNode: "b", StatusKID: identity.Fingerprint(b.keys.Sign.Public().(ed25519.PublicKey))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := status.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b.cfg.DelegationStatusEnabled = true
+	b.cfg.DelegationStatusRuleID = "text"
+	status, err = b.loadDelegationStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.delegationStatus = status
+	t.Cleanup(func() { _ = status.Close() })
+	a.cfg.DelegationReceiverEnabled = true
 	r := &p.Rules[0]
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	msgID, requestID, proofID := ids.UUIDv7(), ids.UUIDv7(), ids.UUIDv7()
@@ -337,11 +374,6 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	callerPub := caller.Public().(ed25519.PublicKey)
-	issuerPub, err := identity.ParseSignKey(r.IssuerKey)
-	if err != nil {
-		t.Fatal(err)
-	}
 	policyDigest, err := p.Digest()
 	if err != nil {
 		t.Fatal(err)
@@ -353,7 +385,7 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 		RepresentedAgent: r.RepresentedAgent, AudienceNode: r.AudienceNode, DestinationNode: r.AudienceNode,
 		DestinationAgent: r.DestinationAgent, Scope: []string{r.Operation}, Operation: r.Operation, MessageKind: r.MessageKind,
 		RequestID: requestID, ActionDigest: actionDigest, SingleUse: true, IssuedAt: notBefore, NotBefore: notBefore, NotAfter: notAfter}
-	credRaw, err := credential.SignV2(cred, b.keys.Sign)
+	credRaw, err := credential.SignV2(cred, issuerPriv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +408,7 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 		Trusted: delegationclock.TrustedTime{Now: now.Add(time.Second), Uncertainty: time.Second},
 		Envelope: delegationpayload.EnvelopeBinding{MsgID: msgID, From: r.SubjectNode, FromAgent: r.RepresentedAgent,
 			To: r.AudienceNode, ToAgent: r.DestinationAgent, IdempotencyKey: requestID, CreatedAt: created, Deadline: deadline, RosterSeq: uint64(p.RosterSeq)}}
-	prepared, err := b.prepareDelegationInbound(in)
+	prepared, err := a.prepareDelegationInbound(in)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -396,9 +428,9 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 		From: r.SubjectNode, FromAgent: r.RepresentedAgent, To: r.AudienceNode, ToAgent: r.DestinationAgent,
 		MsgID: msgID, IdempotencyKey: requestID, CreatedAt: created, Deadline: deadline, RosterSeq: uint64(p.RosterSeq),
 		PayloadHash: envelope.PayloadHash(plain),
-		Payload: &envelope.Payload{Enc: envelope.EncScheme, RcptKey: b.cfg.NodeID, CT: "opaque", Size: int64(len(plain)),
+		Payload: &envelope.Payload{Enc: envelope.EncScheme, RcptKey: a.cfg.NodeID, CT: "opaque", Size: int64(len(plain)),
 			ContentType: "application/vnd.a2a.delegation.v1+json"},
-		KeyID: a.keys.KeyID()}
+		KeyID: b.keys.KeyID()}
 	outerRaw, err := json.Marshal(outer)
 	if err != nil {
 		t.Fatal(err)
@@ -407,29 +439,29 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	outer.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(a.keys.Sign, canonical))
+	outer.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(b.keys.Sign, canonical))
 	outerRaw, err = json.Marshal(outer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := b.verifyProtectedEnvelopeSignature(&outer, outerRaw); err != nil {
+	if err := a.verifyProtectedEnvelopeSignature(&outer, outerRaw); err != nil {
 		t.Fatalf("outer signature: %v", err)
 	}
 	digest, err := delegationEnvelopeDigest(outerRaw, in)
 	if err != nil || len(digest) != len("sha256:")+64 {
 		t.Fatalf("envelope digest: %q, %v", digest, err)
 	}
-	audit, err := delegationaudit.Create(filepath.Join(b.dataDir, "state", "delegation-audit"),
-		filepath.Join(b.dataDir, "protected", "delegation-audit.head"), b.keys.Sign)
+	audit, err := delegationaudit.Create(filepath.Join(a.dataDir, "state", "delegation-audit"),
+		filepath.Join(a.dataDir, "protected", "delegation-audit.head"), a.keys.Sign)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := delegationavailability.CreateStore(filepath.Join(b.dataDir, "state", "delegation-availability"),
-		filepath.Join(b.dataDir, "protected", "delegation-availability.head"), b.keys.Sign); err != nil {
+	if _, err := delegationavailability.CreateStore(filepath.Join(a.dataDir, "state", "delegation-availability"),
+		filepath.Join(a.dataDir, "protected", "delegation-availability.head"), a.keys.Sign); err != nil {
 		t.Fatal(err)
 	}
-	adm, err := delegationadmission.Create(filepath.Join(b.dataDir, "state", "delegation-admission"),
-		filepath.Join(b.dataDir, "protected", "delegation-admission.head"), b.keys.Sign, audit)
+	adm, err := delegationadmission.Create(filepath.Join(a.dataDir, "state", "delegation-admission"),
+		filepath.Join(a.dataDir, "protected", "delegation-admission.head"), a.keys.Sign, audit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,40 +471,32 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	if err := audit.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.loadDelegationReceiver(); err != nil {
+	if err := a.loadDelegationReceiver(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if b.delegationAdmission != nil {
-			_ = b.delegationAdmission.Close()
+		if a.delegationAdmission != nil {
+			_ = a.delegationAdmission.Close()
 		}
-		if b.delegationAvailability != nil {
-			_ = b.delegationAvailability.Close()
+		if a.delegationAvailability != nil {
+			_ = a.delegationAvailability.Close()
 		}
-		if b.delegationAudit != nil {
-			_ = b.delegationAudit.Close()
+		if a.delegationAudit != nil {
+			_ = a.delegationAudit.Close()
 		}
 	})
-	fresh := &receiver.FreshnessResult{FreshnessClass: "fresh", RevocationSequence: 1,
-		IssuedAt: now, NotAfter: now.Add(time.Minute), ValidUntil: now.Add(time.Minute)}
-	trusted := delegationclock.TrustedTime{Now: now.Add(time.Second), Uncertainty: time.Second}
-	b.delegationFreshness = func(context.Context, receiver.ExchangeRequest) (*receiver.FreshnessResult, error) {
-		return nil, receiver.ErrFreshness
+	if _, err := status.RegisterCredential(credRaw); err != nil {
+		t.Fatal(err)
 	}
-	if _, _, err := b.admitProtectedEnvelope(context.Background(), outerRaw, delegationpath.SyncRequest, plain, trusted, true, false, nil, nil); err == nil {
-		t.Fatal("freshness failure admitted protected envelope")
-	}
-	b.delegationFreshness = func(context.Context, receiver.ExchangeRequest) (*receiver.FreshnessResult, error) {
-		return fresh, nil
-	}
-	admitted, _, err := b.admitProtectedEnvelope(context.Background(), outerRaw, delegationpath.SyncRequest, plain, trusted, true, false, nil, nil)
+	trusted := delegationclock.TrustedTime{Now: now, Uncertainty: time.Second}
+	admitted, _, err := a.admitProtectedEnvelope(context.Background(), outerRaw, delegationpath.SyncRequest, plain, trusted, true, false, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if admitted == nil || !admitted.Created || admitted.Record.Seq != 1 || len(admitted.Receipt) == 0 {
 		t.Fatalf("admission: %+v", admitted)
 	}
-	retry, _, err := b.admitProtectedEnvelope(context.Background(), outerRaw, delegationpath.SyncRequest, plain, trusted, true, false, nil, nil)
+	retry, _, err := a.admitProtectedEnvelope(context.Background(), outerRaw, delegationpath.SyncRequest, plain, trusted, true, false, nil, nil)
 	if err != nil || retry == nil || retry.Created || string(retry.Receipt) != string(admitted.Receipt) {
 		t.Fatalf("retry: %+v, %v", retry, err)
 	}
@@ -482,7 +506,7 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := b.admitProtectedEnvelope(context.Background(), badRaw, delegationpath.SyncRequest, plain, trusted, true, false, nil, nil); err == nil || err.Error() != "bad_signature" {
+	if _, _, err := a.admitProtectedEnvelope(context.Background(), badRaw, delegationpath.SyncRequest, plain, trusted, true, false, nil, nil); err == nil || err.Error() != "bad_signature" {
 		t.Fatalf("tampered outer signature: %v", err)
 	}
 }

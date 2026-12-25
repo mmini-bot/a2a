@@ -17,8 +17,6 @@ import (
 	"github.com/mmini-bot/a2a/internal/roster"
 )
 
-type delegationFreshnessFunc func(context.Context, delegationreceiver.ExchangeRequest) (*delegationreceiver.FreshnessResult, error)
-
 // prepareDelegationInbound authenticates one protected inbound document using
 // the node's pinned policy and protection snapshot. It performs no durable
 // admission and does not consult the network.
@@ -250,11 +248,7 @@ func (n *Node) admitDelegationInbound(ctx context.Context, in delegationreceiver
 		Trusted: trusted, StatusKey: statusKey, Online: online, LocalRevoked: localRevoked,
 		RevokedKIDs: revokedKIDs, DisabledAgents: disabledAgents,
 	}
-	acquire := n.acquireDelegationFreshness
-	if n.delegationFreshness != nil {
-		acquire = n.delegationFreshness
-	}
-	fresh, err := acquire(ctx, request)
+	fresh, err := n.acquireDelegationFreshness(ctx, request)
 	if err != nil {
 		return nil, nil, err
 	}

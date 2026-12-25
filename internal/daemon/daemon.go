@@ -111,7 +111,6 @@ type Node struct {
 	delegationAvailability  *delegationavailability.Store
 	delegationAdmission     *delegationadmission.Store
 	delegationChallenges    *delegationchallenge.Manager
-	delegationFreshness     delegationFreshnessFunc
 	statusRulePolicyAllowed bool
 	statusAPIMu             sync.Mutex // Keep local mutations and multi-read summaries consistent.
 	delegationAuthMu        sync.Mutex // Serialize roster installation with delegation authorization checks and commits.
