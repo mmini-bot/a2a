@@ -455,10 +455,16 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	})
 	fresh := &receiver.FreshnessResult{FreshnessClass: "fresh", RevocationSequence: 1,
 		IssuedAt: now, NotAfter: now.Add(time.Minute), ValidUntil: now.Add(time.Minute)}
+	trusted := delegationclock.TrustedTime{Now: now.Add(time.Second), Uncertainty: time.Second}
+	b.delegationFreshness = func(context.Context, receiver.ExchangeRequest) (*receiver.FreshnessResult, error) {
+		return nil, receiver.ErrFreshness
+	}
+	if _, _, err := b.admitProtectedEnvelope(context.Background(), outerRaw, delegationpath.SyncRequest, plain, trusted, true, false, nil, nil); err == nil {
+		t.Fatal("freshness failure admitted protected envelope")
+	}
 	b.delegationFreshness = func(context.Context, receiver.ExchangeRequest) (*receiver.FreshnessResult, error) {
 		return fresh, nil
 	}
-	trusted := delegationclock.TrustedTime{Now: now.Add(time.Second), Uncertainty: time.Second}
 	admitted, _, err := b.admitProtectedEnvelope(context.Background(), outerRaw, delegationpath.SyncRequest, plain, trusted, true, false, nil, nil)
 	if err != nil {
 		t.Fatal(err)
