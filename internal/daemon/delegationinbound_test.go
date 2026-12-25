@@ -494,14 +494,24 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	if _, err := status.RegisterCredential(credRaw); err != nil {
 		t.Fatal(err)
 	}
-	admitted, err := a.admitProtectedInbound(context.Background(), &outer, outerRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil)
+	if ans := a.acceptInbound("b", envelope.Wrapper{Attempt: 1, SentAt: ids.Now(), Envelope: outerRaw}, pathPushedByPeer); ans.Status != store.AnswerRejected || ans.Reason != "protected_unavailable" {
+		t.Fatalf("missing clock answer: %+v", ans)
+	}
+	mon, err := delegationclock.Create(filepath.Join(a.dataDir, "state", "delegation-clock"),
+		filepath.Join(a.dataDir, "protected", "delegation-clock.head"), a.keys.Sign)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if admitted == nil || !admitted.Created || admitted.Record.Seq != 1 || len(admitted.Receipt) == 0 {
-		t.Fatalf("admission: %+v", admitted)
+	t.Cleanup(func() { _ = mon.Close() })
+	if _, err := mon.Observe(delegationclock.Sample{Wall: now, Monotonic: time.Second, Uncertainty: time.Second, Synchronized: true}); err != nil {
+		t.Fatal(err)
 	}
-	rcEnvelope := a.storedReceipt("b", msgID, admitted.Receipt)
+	a.delegationClock = mon
+	ans := a.acceptInbound("b", envelope.Wrapper{Attempt: 1, SentAt: ids.Now(), Envelope: outerRaw}, pathPushedByPeer)
+	if ans.MsgID != msgID || ans.Status != store.AnswerAccepted || len(ans.Receipt) == 0 {
+		t.Fatalf("sync answer: %+v", ans)
+	}
+	rcEnvelope := a.storedReceipt("b", msgID, ans.Receipt)
 	if rcEnvelope == nil {
 		t.Fatal("receipt does not verify")
 	}
@@ -521,8 +531,11 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 		t.Fatalf("receipt binding: %+v", rc)
 	}
 	retry, err := a.admitProtectedInbound(context.Background(), &outer, outerRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil)
-	if err != nil || retry == nil || retry.Created || string(retry.Receipt) != string(admitted.Receipt) {
+	if err != nil || retry == nil || retry.Created || string(retry.Receipt) != string(ans.Receipt) {
 		t.Fatalf("retry: %+v, %v", retry, err)
+	}
+	if _, ok := a.st.GetIn("b", msgID); ok {
+		t.Fatal("protected admission stored an inbox row")
 	}
 	bad := outer
 	bad.Sig = base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
@@ -552,25 +565,5 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	}
 	if _, err := a.admitProtectedInbound(context.Background(), &noKey, noKeyRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil); err == nil || err.Error() != "payload key unavailable" {
 		t.Fatalf("unknown payload key: %v", err)
-	}
-	mon, err := delegationclock.Create(filepath.Join(a.dataDir, "state", "delegation-clock"),
-		filepath.Join(a.dataDir, "protected", "delegation-clock.head"), a.keys.Sign)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = mon.Close() })
-	if _, err := mon.Observe(delegationclock.Sample{Wall: now, Monotonic: time.Second, Uncertainty: time.Second, Synchronized: true}); err != nil {
-		t.Fatal(err)
-	}
-	if ans := a.acceptInbound("b", envelope.Wrapper{Attempt: 1, SentAt: ids.Now(), Envelope: outerRaw}, pathPushedByPeer); ans.Status != store.AnswerRejected || ans.Reason != "protected_unavailable" {
-		t.Fatalf("missing clock answer: %+v", ans)
-	}
-	a.delegationClock = mon
-	ans := a.acceptInbound("b", envelope.Wrapper{Attempt: 1, SentAt: ids.Now(), Envelope: outerRaw}, pathPushedByPeer)
-	if ans.MsgID != msgID || ans.Status != store.AnswerAccepted || string(ans.Receipt) != string(admitted.Receipt) {
-		t.Fatalf("sync answer: %+v", ans)
-	}
-	if _, ok := a.st.GetIn("b", msgID); ok {
-		t.Fatal("protected admission stored an inbox row")
 	}
 }
