@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
 	"github.com/mmini-bot/a2a/internal/delegationpath"
 	dp "github.com/mmini-bot/a2a/internal/delegationprotection"
 	"github.com/mmini-bot/a2a/internal/envelope"
@@ -212,5 +213,118 @@ func TestProtectionRedeliveryAfterRestart(t *testing.T) {
 	r, ok := b.st.GetIn("a", e.MsgID)
 	if !ok || r.Answer.Status != store.AnswerAccepted || r.AttemptsSeen != 2 {
 		t.Fatalf("new policy changed cached row: %+v", r)
+	}
+}
+
+func initAdminAudit(t *testing.T, b *reachNode) {
+	t.Helper()
+	dir := filepath.Join(b.dataDir, "state", "delegation-admin-audit")
+	cp := filepath.Join(b.dataDir, "protected", "delegation-admin-audit.head")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(cp), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := delegationadminaudit.Create(dir, cp, b.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestApplyProtectionChangeAuditedAndImmutableRuntime(t *testing.T) {
+	_, b, _, _ := receiptNodes(t)
+	installProtection(t, b, dp.RequiredFresh)
+
+	// Build revision 2: explicit downgrade of send.text operator->worker to observe.
+	s, err := dp.OpenStore(filepath.Join(b.dataDir, "state", "protection"), filepath.Join(b.dataDir, "protected", "protection.head"), b.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, _, err := s.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	prevDigest, err := cur.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2 := &dp.Change{
+		V: 1, Type: dp.ChangeType, Domain: cur.Domain, ReceiverNode: b.cfg.NodeID, Revision: 2,
+		PrevDigest: prevDigest, DefaultState: dp.Disabled, Rules: []dp.Rule{{
+			Operation: "send.text", MessageKind: "msg.text", RepresentedAgent: "operator", DestinationAgent: "worker", State: dp.Observe,
+		}}, IssuedAt: ids.Now(), KeyID: identity.Fingerprint(b.keys.Sign.Public().(ed25519.PublicKey)),
+	}
+	raw2, err := dp.Sign(c2, b.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Fails closed when protection is disabled by default.
+	b.cfg.ProtectionEnabled = false
+	if res, err := applyProtectionChange(b.dataDir, b.cfg, b.keys, raw2, "explicit_downgrade"); res != nil || err == nil {
+		t.Fatalf("expected disabled protection refusal, got %+v, %v", res, err)
+	}
+	b.cfg.ProtectionEnabled = true
+
+	// Fails closed when admin audit storage is missing.
+	if res, err := applyProtectionChange(b.dataDir, b.cfg, b.keys, raw2, "explicit_downgrade"); res != nil || err == nil {
+		t.Fatalf("expected missing admin audit refusal, got %+v, %v", res, err)
+	}
+
+	// Initialize admin audit storage and verify wrong receiver node fails closed.
+	initAdminAudit(t, b)
+	b.cfg.NodeID = "other"
+	if res, err := applyProtectionChange(b.dataDir, b.cfg, b.keys, raw2, "explicit_downgrade"); res != nil || err == nil {
+		t.Fatalf("expected wrong receiver refusal, got %+v, %v", res, err)
+	}
+	b.cfg.NodeID = "b"
+
+	// Apply authorized downgrade: durably updates protection store and admin audit.
+	res, err := applyProtectionChange(b.dataDir, b.cfg, b.keys, raw2, "explicit_downgrade")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res == nil || !res.Notice.Applied || res.Notice.Downgrade == nil || len(res.AuditRecords) != 1 ||
+		res.AuditRecords[0].Event.Kind != "protection_downgrade" ||
+		res.AuditRecords[0].Event.FromState != "required-fresh" ||
+		res.AuditRecords[0].Event.ToState != "observe" {
+		t.Fatalf("unexpected audited apply result: %+v", res)
+	}
+
+	// Running node keeps its immutable startup snapshot until restart (loadProtection).
+	if state, err := b.protection.Resolve("send.text", "msg.text", "operator", "worker"); err != nil || state != dp.RequiredFresh {
+		t.Fatalf("running snapshot unexpectedly mutated: state=%q err=%v", state, err)
+	}
+	reloaded, err := loadProtection(b.dataDir, b.cfg, b.keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state, err := reloaded.Resolve("send.text", "msg.text", "operator", "worker"); err != nil || state != dp.Observe {
+		t.Fatalf("reloaded snapshot mismatch: state=%q err=%v", state, err)
+	}
+
+	// Exact retry deduplicates without appending a duplicate admin audit record.
+	retryRes, err := applyProtectionChange(b.dataDir, b.cfg, b.keys, raw2, "explicit_downgrade")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retryRes.Notice.Applied || !retryRes.Notice.Current || len(retryRes.AuditRecords) != 0 {
+		t.Fatalf("unexpected retry result: %+v", retryRes)
+	}
+	as, err := delegationadminaudit.Open(filepath.Join(b.dataDir, "state", "delegation-admin-audit"), filepath.Join(b.dataDir, "protected", "delegation-admin-audit.head"), b.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer as.Close()
+	head, ok, err := as.Head()
+	if err != nil || !ok || head.Seq != 1 || head.Event.Kind != "protection_downgrade" {
+		t.Fatalf("unexpected admin audit head: ok=%v head=%+v err=%v", ok, head, err)
 	}
 }

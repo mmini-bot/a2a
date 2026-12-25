@@ -1,17 +1,20 @@
 package daemon
 
 import (
+	"crypto/ed25519"
 	"errors"
 	"path/filepath"
 
 	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
 	"github.com/mmini-bot/a2a/internal/delegationpath"
 	"github.com/mmini-bot/a2a/internal/delegationprotection"
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/identity"
 )
 
-// Keep only the immutable startup snapshot. The daemon never applies changes.
+// Keep only the immutable startup snapshot. Runtime protection changes require
+// a restart after applying an audited change on disk.
 func loadProtection(dataDir string, cfg *config.Config, keys *identity.Keys) (*delegationprotection.Selector, error) {
 	if !cfg.ProtectionEnabled {
 		return nil, nil
@@ -28,6 +31,51 @@ func loadProtection(dataDir string, cfg *config.Config, keys *identity.Keys) (*d
 		return nil, errors.New("invalid protection receiver for this node")
 	}
 	return selector, nil
+}
+
+// applyProtectionChange validates and applies an authorized signed protection
+// change to disk while durably recording its administrative audit events. It
+// fails closed when protection is disabled or admin audit storage is
+// unavailable, and never mutates a running Node's immutable startup snapshot.
+func applyProtectionChange(dataDir string, cfg *config.Config, keys *identity.Keys, raw []byte, reason string) (*delegationprotection.AuditedApplyResult, error) {
+	if cfg == nil || !cfg.ProtectionEnabled {
+		return nil, errors.New("protection is disabled")
+	}
+	if keys == nil || len(keys.Sign) != ed25519.PrivateKeySize {
+		return nil, errors.New("missing node signing key")
+	}
+	change, err := delegationprotection.Verify(raw, keys.Sign.Public().(ed25519.PublicKey))
+	if err != nil {
+		return nil, err
+	}
+	if !identity.ValidNodeID(change.ReceiverNode) || change.ReceiverNode != cfg.NodeID {
+		return nil, errors.New("invalid protection receiver for this node")
+	}
+	auditStream, err := delegationadminaudit.Open(
+		filepath.Join(dataDir, "state", "delegation-admin-audit"),
+		filepath.Join(dataDir, "protected", "delegation-admin-audit.head"),
+		keys.Sign,
+	)
+	if err != nil {
+		return nil, err
+	}
+	store, err := delegationprotection.OpenStore(
+		filepath.Join(dataDir, "state", "protection"),
+		filepath.Join(dataDir, "protected", "protection.head"),
+		keys.Sign,
+	)
+	if err != nil {
+		return nil, errors.Join(err, auditStream.Close())
+	}
+	current, _, err := store.Current()
+	if err != nil {
+		return nil, errors.Join(err, store.Close(), auditStream.Close())
+	}
+	if !identity.ValidNodeID(current.ReceiverNode) || current.ReceiverNode != cfg.NodeID {
+		return nil, errors.Join(errors.New("invalid protection receiver for this node"), store.Close(), auditStream.Close())
+	}
+	res, err := store.ApplyAudited(auditStream, raw, reason)
+	return res, errors.Join(err, store.Close(), auditStream.Close())
 }
 
 func inboundPath(path string) delegationpath.Path {

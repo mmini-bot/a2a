@@ -444,6 +444,10 @@ func (s *Store) Apply(raw []byte) (*ApplyNotice, error) {
 	if err != nil {
 		return nil, err
 	}
+	return s.applyLocked(raw, c, digest)
+}
+
+func (s *Store) applyLocked(raw []byte, c *Change, digest string) (*ApplyNotice, error) {
 	notice := &ApplyNotice{Revision: c.Revision, Digest: digest, Current: true}
 	if c.Revision < s.head.Revision {
 		return nil, ErrStaleRevision
@@ -467,6 +471,7 @@ func (s *Store) Apply(raw []byte) (*ApplyNotice, error) {
 		return nil, err
 	}
 	line := append(bytes.Clone(raw), '\n')
+	var err error
 	if _, err = s.file.WriteAt(line, s.size); err == nil {
 		err = fsutil.SyncFile(s.file)
 	}
