@@ -365,6 +365,12 @@ func (n *Node) validateInboundPath(peerID string, e *envelope.Envelope, raw []by
 	if envelope.IsProtectedKind(e.Kind) {
 		return inboundVerdict{reason: envelope.ErrProtectedNotEnabled.Error(), kind: string(e.Kind), noStore: true}
 	}
+	return n.validateInboundEnvelope(peerID, e, raw, p)
+}
+
+// validateInboundEnvelope performs the ordinary inbound envelope checks. The
+// caller chooses whether protected kinds may proceed to admission.
+func (n *Node) validateInboundEnvelope(peerID string, e *envelope.Envelope, raw []byte, p delegationpath.Path) inboundVerdict {
 	if reason := n.protectionReason(e, p); reason != "" {
 		return inboundVerdict{reason: reason, kind: string(e.Kind), noStore: true}
 	}
