@@ -6,6 +6,7 @@ import (
 
 	"github.com/mmini-bot/a2a/internal/delegationadmission"
 	"github.com/mmini-bot/a2a/internal/delegationaudit"
+	dx "github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/ids"
 )
 
@@ -42,6 +43,40 @@ func (n *Node) recordDelegationOutcome(base delegationadmission.Outcome, source 
 	base.Decision, base.Reason, base.At, base.Audit = decision, reason, ids.Format(at.UTC()), event
 	_, _, err = n.delegationAdmission.RecordOutcome(base, at)
 	return err
+}
+
+// recordDelegationRecovery records the authenticated recovery query decision
+// against the matching committed admission or terminal rejection.
+func (n *Node) recordDelegationRecovery(q *dx.AdmissionQuery, decision string, at time.Time) error {
+	if n == nil || n.delegationAdmission == nil || q == nil || at.IsZero() {
+		return ErrDelegationReceiverUnavailable
+	}
+	base := delegationadmission.Outcome{Domain: q.Domain, OriginNode: q.From, ReceiverNode: q.To,
+		RequestID: q.RequestID, MsgID: q.MsgID, ActionDigest: q.ActionDigest, EnvelopeDigest: q.EnvelopeDigest}
+	switch decision {
+	case dx.DecisionAdmitted:
+		rec, ok, err := n.delegationAdmission.Lookup(q.Domain, q.From, q.RequestID)
+		if err != nil {
+			return err
+		}
+		if !ok || rec.ReceiverNode != q.To || rec.MsgID != q.MsgID || rec.ActionDigest != q.ActionDigest ||
+			rec.EnvelopeDigest != q.EnvelopeDigest {
+			return errors.New("recovery record does not match query")
+		}
+		return n.recordDelegationOutcome(base, rec.Audit, at, "recovery", "historical_recovery", "receipt")
+	case dx.DecisionRejected:
+		rej, ok, err := n.delegationAdmission.LookupRejection(q.Domain, q.From, q.RequestID)
+		if err != nil {
+			return err
+		}
+		if !ok || rej.ReceiverNode != q.To || rej.MsgID != q.MsgID || rej.ActionDigest != q.ActionDigest ||
+			rej.EnvelopeDigest != q.EnvelopeDigest {
+			return errors.New("recovery rejection does not match query")
+		}
+		return n.recordDelegationOutcome(base, rej.Audit, at, "recovery", "historical_recovery", "proof")
+	default:
+		return nil
+	}
 }
 
 // recordDelegationRedelivery records historical decision recovery for an exact
