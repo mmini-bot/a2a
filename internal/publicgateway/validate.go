@@ -25,11 +25,13 @@ import (
 // Fixed hard implementation maxima. These cannot be raised by configuration;
 // a value above its maximum refuses gateway enablement.
 const (
-	MaxHeaderBytes                    = 64 * 1024
-	MaxBodyBytes                      = 4 * 1024 * 1024
-	MaxTextBytes                      = 64 * 1024
-	MaxResponseBytes                  = 64 * 1024
-	MaxParts                          = 32
+	MaxHeaderBytes   = 64 * 1024
+	MaxBodyBytes     = 4 * 1024 * 1024
+	MaxTextBytes     = 64 * 1024
+	MaxResponseBytes = 64 * 1024
+	// MaxParts is the schema maximum of 8 text parts, not a tunable ceiling;
+	// configuration may lower limits.max_parts but values above 8 are refused.
+	MaxParts                          = GatewayMaxTextParts
 	MaxContextIDBytes                 = 64
 	MaxTimeoutSeconds                 = 60
 	MaxConnections                    = 256

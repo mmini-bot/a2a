@@ -775,6 +775,28 @@ func TestValidateEveryLimitIsBounded(t *testing.T) {
 	}
 }
 
+func TestValidateRejectsConfiguredMaxPartsAboveEight(t *testing.T) {
+	f := newFixture(t)
+	f.cfg.Limits.MaxParts = 32
+	err := f.validate()
+	if err == nil {
+		t.Fatal("limits.max_parts=32 was accepted")
+	}
+	var verr *ValidationError
+	if !errors.As(err, &verr) || !verr.HasField("limits.max_parts") {
+		t.Fatalf("missing diagnostic for limits.max_parts: %v", err)
+	}
+	found := false
+	for _, p := range verr.Problems {
+		if p.Field == "limits.max_parts" && p.Code == "exceeds_hard_maximum" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing exceeds_hard_maximum code for limits.max_parts: %v", err)
+	}
+}
+
 func TestValidateDiagnosticsNeverEchoValues(t *testing.T) {
 	f := newFixture(t)
 	f.cfg.GatewayID = "secret-token-value-1234567890!"
