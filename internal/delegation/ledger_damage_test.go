@@ -198,16 +198,16 @@ func TestLedgerDamageOverwrittenGrantDoesNotHashToItsName(t *testing.T) {
 		t.Fatalf("a file the journal names is reported as a stray: %+v", u)
 	}
 	d := got.Damaged()
-	found := false
-	for _, p := range d {
-		if p.Kind == JournalGrant && p.ID == grantID && p.File == grantDocPath(l, grantID) &&
-			strings.Contains(p.Problem, "no longer hashes to its name") &&
-			strings.Contains(p.Problem, shortHash(otherID)) {
-			found = true
-		}
+	if len(d) != 1 {
+		t.Fatalf("Damaged reports %+v, want one finding for the overwritten grant", d)
 	}
-	if !found {
-		t.Fatalf("Damaged reports %+v, want the overwritten grant named as not hashing to its name", d)
+	p := d[0]
+	if p.Kind != JournalGrant || p.ID != grantID || p.File != grantDocPath(l, grantID) ||
+		!strings.Contains(p.Problem, "no longer hashes to its name") || !strings.Contains(p.Problem, shortHash(otherID)) {
+		t.Fatalf("the overwritten grant is reported as %+v, want it named as not hashing to its name", p)
+	}
+	if strings.Contains(p.Problem, "missing") {
+		t.Fatalf("a file that is present and overwritten is reported as missing: %q", p.Problem)
 	}
 
 	// The authority path refuses a record resting on the overwritten grant as
@@ -248,18 +248,17 @@ func TestLedgerDamageUnreadableDocumentIsReported(t *testing.T) {
 	if _, ok := got.GrantRaw(grantID); ok {
 		t.Fatalf("a document whose file cannot be read was loaded as authority")
 	}
-	var unreadable []DocProblem
-	for _, p := range got.Damaged() {
-		if strings.Contains(p.Problem, "cannot be read") {
-			unreadable = append(unreadable, p)
-		}
+	d := got.Damaged()
+	if len(d) != 1 {
+		t.Fatalf("Damaged reports %+v, want one finding for the unreadable grant", d)
 	}
-	if len(unreadable) != 1 {
-		t.Fatalf("Damaged reports %+v, want one finding that the file cannot be read", got.Damaged())
-	}
-	if p := unreadable[0]; p.Kind != JournalGrant || p.ID != grantID || p.File != path {
-		t.Fatalf("the unreadable document is reported as %+v, want kind %q id %s file %s",
+	p := d[0]
+	if !strings.Contains(p.Problem, "cannot be read") || p.Kind != JournalGrant || p.ID != grantID || p.File != path {
+		t.Fatalf("the unreadable document is reported as %+v, want kind %q id %s file %s and a problem that says it cannot be read",
 			p, JournalGrant, grantID, path)
+	}
+	if strings.Contains(p.Problem, "missing") {
+		t.Fatalf("a file that is present and unreadable is reported as missing: %q", p.Problem)
 	}
 }
 
