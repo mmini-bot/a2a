@@ -139,11 +139,15 @@ type Config struct {
 	// Relay is the optional hub. Enabled defaults to false. While it is false
 	// this node never deposits or fetches, and the no-relay guarantees hold.
 	Relay RelayConfig `json:"relay,omitempty"`
-	// GoogleA2A is the optional public-protocol gateway. An empty Listen
-	// leaves it off, which is the default.
+	// GoogleA2A is the optional legacy public-protocol gateway. It is
+	// loopback-only and deprecated; non-loopback exposure requires
+	// PublicGateway. An empty Listen leaves it off, which is the default.
 	GoogleA2A GoogleA2AConfig `json:"google_a2a,omitempty"`
-	Marker    string          `json:"marker"`
-	Volume    string          `json:"volume"`
+	// PublicGateway is the optional Stage 4.2 public A2A gateway. Its zero
+	// value (or absent block) is completely off and does nothing.
+	PublicGateway PublicGatewayConfig `json:"public_gateway,omitempty"`
+	Marker        string              `json:"marker"`
+	Volume        string              `json:"volume"`
 }
 
 // BackoffCap returns the configured direct-retry backoff ceiling (SPEC 3).

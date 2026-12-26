@@ -142,3 +142,70 @@ func TestConfigDelegationReceiver(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicGatewayConfigRoundTripAndDefaults(t *testing.T) {
+	c := Config{
+		NodeID: "n1",
+		PublicGateway: PublicGatewayConfig{
+			SchemaVersion:  PublicGatewaySchemaVersion,
+			Enabled:        true,
+			GatewayID:      "gateway-a",
+			Listen:         "127.0.0.1:8787",
+			AdvertiseURL:   "https://gw.example.test/",
+			AllowedHosts:   []string{"gw.example.test"},
+			AllowedOrigins: []string{"https://app.example.test"},
+			GatewayAgent:   "gateway",
+			Auth: PublicGatewayAuthConfig{
+				Mode: "signed_request", CallerRegistryFile: "gateway/callers.json",
+				MaxClockSkewSeconds: 60, NonceRetentionSeconds: 300, ReplayStoreDir: "state/gateway/replay",
+			},
+			TLS:        PublicGatewayTLSConfig{Mode: "gateway", CertFile: "gateway/tls/server.crt", KeyFile: "gateway/tls/server.key", MinVersion: "1.2"},
+			Revocation: PublicGatewayRevocation{ReloadIntervalSeconds: 5, MaxStalenessSeconds: 30},
+			Card:       PublicGatewayCardConfig{Name: "Gateway"},
+			Limits:     DefaultPublicGatewayLimits(),
+			Audit:      PublicGatewayAuditConfig{Enabled: true, EventStream: "gateway", FailClosedOnUnavailable: true},
+		},
+	}
+	raw, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got Config
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.PublicGateway.SchemaVersion != 1 || !got.PublicGateway.Enabled || got.PublicGateway.GatewayID != "gateway-a" ||
+		got.PublicGateway.AdvertiseURL != "https://gw.example.test/" || got.PublicGateway.Auth.Mode != "signed_request" ||
+		got.PublicGateway.TLS.Mode != "gateway" || got.PublicGateway.Limits != DefaultPublicGatewayLimits() ||
+		!got.PublicGateway.Audit.Enabled || got.PublicGateway.Audit.EventStream != "gateway" {
+		// The nested slices cannot be compared with ==; check the shape that
+		// matters for the new block.
+		t.Fatalf("round trip lost public_gateway fields: %+v", got.PublicGateway)
+	}
+}
+
+func TestPublicGatewayDecodeErrorDoesNotFailLoad(t *testing.T) {
+	dir := t.TempDir()
+	raw := []byte(`{"node_id":"n1","public_gateway":{"enabled":true,"schema_version":"one"}}`)
+	if err := os.WriteFile(filepath.Join(dir, configFile), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(dir)
+	if err != nil {
+		t.Fatalf("malformed public_gateway block refused the whole config: %v", err)
+	}
+	if !c.PublicGateway.Enabled || c.PublicGateway.ParseError() == nil {
+		t.Fatalf("malformed enabled block did not preserve its diagnostic: enabled=%v err=%v", c.PublicGateway.Enabled, c.PublicGateway.ParseError())
+	}
+	raw = []byte(`{"node_id":"n1","public_gateway":{"enabled":false,"schema_version":"one"}}`)
+	if err := os.WriteFile(filepath.Join(dir, configFile), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err = Load(dir)
+	if err != nil {
+		t.Fatalf("malformed disabled public_gateway block refused the whole config: %v", err)
+	}
+	if c.PublicGateway.Enabled {
+		t.Fatalf("disabled block was read as enabled: %+v", c.PublicGateway)
+	}
+}

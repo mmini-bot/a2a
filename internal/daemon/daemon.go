@@ -203,8 +203,11 @@ type Node struct {
 	// creds holds scoped credentials this node issued for other nodes' agents.
 	// It is separate from the vault grant store.
 	creds *credential.Store
-	// gw is the public A2A gateway. Nil unless google_a2a.listen is set.
+	// gw is the legacy google_a2a gateway. Nil unless google_a2a.listen is set.
 	gw *http.Server
+	// pubGwMu guards pubGwStatus, the safe last-evaluated public_gateway state.
+	pubGwMu     sync.Mutex
+	pubGwStatus PublicGatewayStatus
 	// lastSweep is the previous sweeper tick, used to notice a wake from sleep
 	// in this same process.
 	lastSweep time.Time
@@ -609,9 +612,14 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	// listener. The CLI idem test exposed it under load (ARCH-341 S5c).
 	n.ensurePeers()
 
-	// The public gateway is bound before the start is published. A bad token
-	// file or a busy port is a configuration refusal, not a crash after the
-	// node has announced itself. An empty listen address starts nothing.
+	// The public gateway is evaluated before readiness but never refuses the
+	// daemon: invalid configuration disables only the gateway (OD-12). This
+	// slice records its status and does not bind a public listener.
+	n.evaluatePublicGateway()
+
+	// The legacy public gateway is bound before the start is published. A bad
+	// token file or a busy port is a configuration refusal, not a crash after
+	// the node has announced itself. An empty listen address starts nothing.
 	if err := n.startGoogleGateway(ctx); err != nil {
 		apiLn.Close()
 		if peerLn != nil {
