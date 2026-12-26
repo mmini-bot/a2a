@@ -72,6 +72,12 @@ func receiverFixture(t *testing.T) (*reachNode, *reachNode, *delegationpolicy.Po
 	fresh := &receiver.FreshnessResult{FreshnessClass: "fresh", RevocationSequence: 1,
 		IssuedAt: now, NotAfter: now.Add(time.Minute), ValidUntil: now.Add(time.Minute)}
 
+	initProtectedReceiver(t, b)
+	return a, b, p, prepared, fresh, msgID, "sha256:" + strings.Repeat("cd", 32)
+}
+
+func initProtectedReceiver(t *testing.T, b *reachNode) {
+	t.Helper()
 	audit, err := delegationaudit.Create(filepath.Join(b.dataDir, "state", "delegation-audit"),
 		filepath.Join(b.dataDir, "protected", "delegation-audit.head"), b.keys.Sign)
 	if err != nil {
@@ -107,7 +113,6 @@ func receiverFixture(t *testing.T) (*reachNode, *reachNode, *delegationpolicy.Po
 			_ = b.delegationAudit.Close()
 		}
 	})
-	return a, b, p, prepared, fresh, msgID, "sha256:" + strings.Repeat("cd", 32)
 }
 
 func TestProtectedAdmissionCommitAndRetry(t *testing.T) {

@@ -175,6 +175,7 @@ const (
 	Unprocessed       SenderState = "UNPROCESSED"
 	FailedUndelivered SenderState = "FAILED_UNDELIVERED"
 	Rejected          SenderState = "REJECTED"
+	Expired           SenderState = "EXPIRED"
 	// BlobWaiting: accepted, but the referenced blob has not moved for the
 	// stall grace; `a2a status` says why and for how long.
 	BlobWaiting SenderState = "BLOB_WAITING"
@@ -183,7 +184,7 @@ const (
 // Final reports whether no further transition is expected.
 func (s SenderState) Final() bool {
 	switch s {
-	case Done, FailedOutcome, FailedUndelivered, Rejected:
+	case Done, FailedOutcome, FailedUndelivered, Rejected, Expired:
 		return true
 	}
 	return false

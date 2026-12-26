@@ -30,6 +30,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationadmission"
 	"github.com/mmini-bot/a2a/internal/delegationaudit"
 	"github.com/mmini-bot/a2a/internal/delegationavailability"
+	"github.com/mmini-bot/a2a/internal/delegationcapability"
 	"github.com/mmini-bot/a2a/internal/delegationchallenge"
 	"github.com/mmini-bot/a2a/internal/delegationclock"
 	"github.com/mmini-bot/a2a/internal/delegationissuance"
@@ -103,6 +104,7 @@ type Node struct {
 	keys                       *identity.Keys
 	protection                 *runtimeProtection
 	delegationPolicy           *delegationpolicy.Policy
+	capabilities               delegationcapability.Cache
 	delegationStatus           DelegationStatusAuthority
 	statusSigningKey           ed25519.PrivateKey
 	issuerSigningKey           ed25519.PrivateKey
@@ -1020,8 +1022,13 @@ func (n *Node) pendingCount(id string, includeInFlight bool) int {
 // loop every second for nothing.
 func (n *Node) dueCount(id string, now time.Time) int {
 	return len(n.st.ListOut(func(o *store.OutRecord) bool {
-		return n.canSendStored(o) && o.Peer == id && now.Before(o.Deadline) && !now.Before(o.NextAttempt) &&
-			(o.State == envelope.Queued || o.State == envelope.WaitingPath)
+		if o.Peer != id || !now.Before(o.Deadline) || now.Before(o.NextAttempt) {
+			return false
+		}
+		if o.Protected != nil {
+			return n.delegationPolicy != nil && o.State.Undelivered() && validProtectedRow(o)
+		}
+		return n.canSendStored(o) && (o.State == envelope.Queued || o.State == envelope.WaitingPath)
 	}))
 }
 
@@ -1222,6 +1229,7 @@ func (n *Node) sweeper(ctx context.Context) {
 			default:
 			}
 		}
+		n.expireProtected(now)
 		for _, id := range n.st.OutIDs(func(o *store.OutRecord) bool { return ordinaryOut(o) && !o.State.Final() }) {
 			o, ok := n.st.GetOut(id)
 			if !ok || !ordinaryOut(o) || o.State.Final() {

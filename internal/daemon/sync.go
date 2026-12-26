@@ -3,6 +3,7 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,13 +50,17 @@ func (n *Node) canSendStored(o *store.OutRecord) bool {
 	return e != nil && e.MsgID == o.MsgID && e.CorrelationID == o.CorrelationID
 }
 
+func syncLimits(first bool) (int, int) {
+	if first {
+		return exchange.FirstSyncMaxEnvelopes, exchange.FirstSyncMaxBytes
+	}
+	return exchange.BatchMaxEnvelopes, exchange.BatchMaxBytes
+}
+
 // pendingFor returns envelopes to hand to peer in one exchange, within the
 // batch limits (64 envelopes / 1 MiB on the first exchange after a restart).
 func (n *Node) pendingFor(peerID string, first bool) []*store.OutRecord {
-	maxN, maxB := exchange.BatchMaxEnvelopes, exchange.BatchMaxBytes
-	if first {
-		maxN, maxB = exchange.FirstSyncMaxEnvelopes, exchange.FirstSyncMaxBytes
-	}
+	maxN, maxB := syncLimits(first)
 	now := time.Now()
 	all := n.st.ListOutPrefix(func(o *store.OutRecord) bool {
 		return o.Peer == peerID && n.canSendStored(o) && o.State.Undelivered() && now.Before(o.Deadline) && !now.Before(o.NextAttempt)
@@ -96,12 +101,29 @@ func (n *Node) wrapForSend(recs []*store.OutRecord) []envelope.Wrapper {
 // IN_FLIGHT. Writing IN_FLIGHT after that would hide the advance and let the
 // message be offered again.
 func (n *Node) markAttempt(recs []*store.OutRecord, path string) []envelope.Wrapper {
+	return n.recordAttempts(recs, path, false)
+}
+
+func (n *Node) recordAttempts(recs []*store.OutRecord, path string, protected bool) []envelope.Wrapper {
 	wraps := make([]envelope.Wrapper, 0, len(recs))
 	for _, o := range recs {
 		var w envelope.Wrapper
 		werr := n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
 			// A responder hands out the current row, not the pendingFor snapshot.
-			if r.Peer != o.Peer || !n.canSendStored(r) {
+			if protected {
+				if !sameProtectedOffer(r, o) || !r.State.Undelivered() || r.Attempts != o.Attempts {
+					return errOutMoved
+				}
+				if path == pathPulledByPeer {
+					// No immediate result on a pull. Pace retransmission if the
+					// next request carrying the acknowledgement never arrives.
+					now := time.Now()
+					if !now.Before(r.Deadline) || now.Before(r.NextAttempt) {
+						return errOutMoved
+					}
+					r.NextAttempt = n.nextRetryAt(r.Attempts, now, r.Deadline)
+				}
+			} else if r.Peer != o.Peer || !n.canSendStored(r) {
 				return envelope.ErrProtectedNotEnabled
 			}
 			now := ids.Now()
@@ -180,8 +202,17 @@ func (n *Node) syncOnce(ctx context.Context, p *peer) error {
 	if req.Acks == nil {
 		req.Acks = []store.Answer{}
 	}
-	body, _ := json.Marshal(req)
-	rb, err := n.call(ctx, p, http.MethodPost, "/v1/sync", body)
+	candidates := n.protectedCandidates(ctx, p.id, first, recs)
+	var offered []*store.OutRecord
+	ordinary := req.Envelopes
+	rb, err := n.callWithBody(ctx, p, http.MethodPost, "/v1/sync", func() []byte {
+		// Track the final body built for the request actually sent. Endpoint
+		// failover rebuilds it, and a qualification may expire in between.
+		offered = n.activeProtected(candidates)
+		req.Envelopes = append(ordinary, n.protectedWrapForSend(offered)...)
+		body, _ := json.Marshal(req)
+		return body
+	}, nil)
 
 	// An attempt means the envelopes were handed to the transport. When no
 	// endpoint was available to send to (every one is backing off, or the peer
@@ -202,9 +233,11 @@ func (n *Node) syncOnce(ctx context.Context, p *peer) error {
 	var notSent *notSentError
 	if !errors.As(err, &notSent) {
 		n.markAttempt(recs, pathPush)
+		n.recordAttempts(offered, pathPush, true)
 	}
 	if err != nil {
 		n.requeue(recs, "transport error: "+err.Error())
+		n.requeueProtected(offered, nil, "transport error")
 		if ctx.Err() != nil {
 			return err
 		}
@@ -238,6 +271,7 @@ func (n *Node) syncOnce(ctx context.Context, p *peer) error {
 	var resp exchange.Response
 	if err := json.Unmarshal(rb, &resp); err != nil || resp.From != p.id || resp.To != n.cfg.NodeID {
 		n.requeue(recs, "bad sync response")
+		n.requeueProtected(offered, nil, "bad sync response")
 		n.syncFailed(p, &serviceError{err: errors.New("bad sync response")}, 0)
 		return errors.New("bad sync response")
 	}
@@ -251,7 +285,7 @@ func (n *Node) syncOnce(ctx context.Context, p *peer) error {
 	var answerErr error
 	for _, a := range resp.Results {
 		answered[a.MsgID] = true
-		if err := n.applyAnswer(p.id, a); err != nil && answerErr == nil {
+		if err := n.applyDirectAnswer(p.id, a); err != nil && answerErr == nil {
 			answerErr = err
 		}
 	}
@@ -262,6 +296,7 @@ func (n *Node) syncOnce(ctx context.Context, p *peer) error {
 		}
 	}
 	n.requeue(missing, "no answer in sync response")
+	n.requeueProtected(offered, answered, "no answer in sync response")
 
 	var newAcks []store.Answer
 	for _, w := range resp.Envelopes {
@@ -299,7 +334,7 @@ func (n *Node) handleSync(w http.ResponseWriter, r *http.Request, peerID string,
 	// window in its next request.
 	n.applyRosterSegment(peerID, req.RosterSegment)
 	for _, a := range req.Acks {
-		if err := n.applyAnswer(peerID, a); err != nil {
+		if err := n.applyDirectAnswer(peerID, a); err != nil {
 			// The initiator retains its pending acks until a successful sync.
 			http.Error(w, "receipt storage unavailable", http.StatusServiceUnavailable)
 			return
@@ -322,6 +357,13 @@ func (n *Node) handleSync(w http.ResponseWriter, r *http.Request, peerID string,
 	resp := exchange.Response{From: n.cfg.NodeID, To: peerID, RosterSeq: n.rs.Seq(), RosterFork: n.rs.Fork() != nil,
 		Results: results, Envelopes: n.markAttempt(hand, pathPulledByPeer),
 		RosterSegment: n.rosterSegmentFor(req.RosterSeq)}
+	// Never wait for a competing outbound sync while answering a peer.
+	// A simultaneous push already has first choice of the protected rows.
+	if n.delegationPolicy != nil && p.syncMu.TryLock() {
+		defer p.syncMu.Unlock()
+		candidates := n.protectedCandidates(r.Context(), peerID, first, hand)
+		resp.Envelopes = append(resp.Envelopes, n.recordAttempts(n.activeProtected(candidates), pathPulledByPeer, true)...)
+	}
 	if resp.Envelopes == nil {
 		resp.Envelopes = []envelope.Wrapper{}
 	}
@@ -1089,6 +1131,10 @@ func (n *Node) verifyAnswerReceipt(peerID string, a store.Answer) (*envelope.Rec
 	if err != nil {
 		return nil, err
 	}
+	return n.verifyAnswerWithKey(peerID, a, pub)
+}
+
+func (n *Node) verifyAnswerWithKey(peerID string, a store.Answer, pub ed25519.PublicKey) (*envelope.Receipt, error) {
 	// A cached answer can predate a local encryption key rotation.
 	header, err := envelope.Parse(a.Receipt)
 	if err != nil || header.Payload == nil {
@@ -1127,8 +1173,12 @@ func (n *Node) invalidReceipt(peerID, msgID, why string) store.Answer {
 // An error means a verified receipt took effect but remains unproven on
 // disk after a retry. The exchange must surface that storage failure.
 func (n *Node) applyAnswer(peerID string, a store.Answer) error {
-	o, ok := n.st.GetOut(a.MsgID)
-	if !ok || !ordinaryOut(o) || o.Peer != peerID {
+	o, _ := n.st.GetOut(a.MsgID)
+	return n.applyOrdinaryAnswer(o, peerID, a)
+}
+
+func (n *Node) applyOrdinaryAnswer(o *store.OutRecord, peerID string, a store.Answer) error {
+	if o == nil || !ordinaryOut(o) || o.Peer != peerID {
 		n.invalidReceipt(peerID, a.MsgID, "answer for unknown or withheld message or wrong peer")
 		return nil
 	}

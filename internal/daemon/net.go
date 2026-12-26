@@ -410,6 +410,12 @@ func (n *Node) call(ctx context.Context, p *peer, method, path string, body []by
 }
 
 func (n *Node) callWithHeaders(ctx context.Context, p *peer, method, path string, body []byte, extra map[string]string) ([]byte, error) {
+	return n.callWithBody(ctx, p, method, path, func() []byte { return body }, extra)
+}
+
+// Build the body after acquiring a session and again on endpoint failover.
+// A protected offer may cease to be eligible while the request waits.
+func (n *Node) callWithBody(ctx context.Context, p *peer, method, path string, body func() []byte, extra map[string]string) ([]byte, error) {
 	rn, ok := n.rosterNode(p.id)
 	if !ok || len(rn.Listen) == 0 {
 		return nil, &notSentError{errors.New("peer has no listen address")}
@@ -459,7 +465,7 @@ func (e *deniedError) Error() string {
 // "cannot reach", an HTTP answer that is not a verified 200 as "reached but
 // the service said no". The first endpoint that answers properly ends the
 // pass. If every endpoint is backing off it sends nothing and says so.
-func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p *peer, method, path string, body []byte, extra map[string]string) ([]byte, error) {
+func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p *peer, method, path string, body func() []byte, extra map[string]string) ([]byte, error) {
 	try, earliest := n.endpointsToTry(p, listen, time.Now())
 	if len(try) == 0 {
 		return nil, &backedOffError{until: earliest}
@@ -467,7 +473,7 @@ func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p 
 	var unreachable, refusal error
 	var denial *deniedError
 	for _, base := range try {
-		rb, refused, floor, err := n.callEndpoint(ctx, c, base, p, method, path, body, extra)
+		rb, refused, floor, err := n.callEndpoint(ctx, c, base, p, method, path, body(), extra)
 		if err == nil {
 			n.endpointOK(p, base)
 			return rb, nil
@@ -481,7 +487,10 @@ func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p 
 			// and the caller waits out the window the peer asked for.
 			return nil, err
 		}
-		n.endpointFailed(p, base, err, refused, path == "/v1/probe", floor)
+		// Refusing an optional capability route says nothing about sync.
+		if path != capabilityPath || !refused {
+			n.endpointFailed(p, base, err, refused, path == "/v1/probe", floor)
+		}
 		if errors.As(err, &denial) {
 			denial = err.(*deniedError)
 			refusal = err
