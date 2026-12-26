@@ -60,3 +60,37 @@ func TestPurgeRemovesOldFinalOutboxRows(t *testing.T) {
 		t.Fatalf("unexpected other removals: %+v", res)
 	}
 }
+
+func TestProtectedOutboxPurgeFloors(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Truncate(time.Millisecond)
+	// Separate the floors with deliberately distant expirations.
+	for _, tc := range []struct {
+		name                        string
+		state                       envelope.SenderState
+		deadline, credential, until time.Duration
+	}{
+		{"expired", envelope.Expired, 0, time.Minute, DedupWindow},
+		{"refused", envelope.Rejected, time.Minute, time.Hour, DedupWindow},
+		{"admitted", envelope.Accepted, time.Minute, time.Hour, DedupWindow},
+		{"proof", envelope.Expired, DedupWindow + time.Hour, 0, DedupWindow + time.Hour + time.Minute},
+		{"credential", envelope.FailedUndelivered, time.Minute, DedupWindow + time.Hour, DedupWindow + time.Hour + time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := &OutRecord{MsgID: ids.UUIDv7(), Kind: envelope.KindProtected, State: tc.state, CreatedAt: ids.Format(at.Add(-time.Minute)), Deadline: at.Add(tc.deadline),
+				History: []Transition{{At: ids.Format(at), State: string(tc.state)}}, Protected: &ProtectedBinding{CredentialExpiry: at.Add(tc.credential)}}
+			if err := st.PutOut(row); err != nil {
+				t.Fatal(err)
+			}
+			if n := st.Purge(at.Add(tc.until)).Outbox; n != 0 {
+				t.Fatal("removed at retention bound")
+			}
+			if n := st.Purge(at.Add(tc.until + time.Millisecond)).Outbox; n != 1 {
+				t.Fatal("retained beyond all bounds")
+			}
+		})
+	}
+}

@@ -57,6 +57,26 @@ type Transition struct {
 	Why   string `json:"why,omitempty"`
 }
 
+// ProtectedBinding retains the authorization context needed after restart.
+// The credential, proof and application data remain inside the ciphertext.
+type ProtectedBinding struct {
+	Domain           string    `json:"domain"`
+	RuleID           string    `json:"rule_id"`
+	Issuer           string    `json:"issuer"`
+	SubjectAgent     string    `json:"subject_agent"`
+	Operation        string    `json:"operation"`
+	MessageKind      string    `json:"message_kind"`
+	RosterDigest     string    `json:"roster_digest"`
+	PolicySeq        uint64    `json:"policy_seq"`
+	PolicyDigest     string    `json:"policy_digest"`
+	EnvelopeDigest   string    `json:"envelope_digest"`
+	ActionDigest     string    `json:"action_digest"`
+	CredentialDigest string    `json:"credential_digest"`
+	CredentialID     string    `json:"credential_id"`
+	ProofID          string    `json:"proof_id"`
+	CredentialExpiry time.Time `json:"credential_expiry"`
+}
+
 // OutRecord is one outbox row and the sender's audit row for it.
 type OutRecord struct {
 	MsgID          string        `json:"msg_id"`
@@ -110,6 +130,7 @@ type OutRecord struct {
 	ReceiptStages []string          `json:"receipt_stages,omitempty"`
 	History       []Transition      `json:"history"`
 	Envelope      json.RawMessage   `json:"envelope"`
+	Protected     *ProtectedBinding `json:"protected,omitempty"`
 }
 
 // Claim is the idempotency claim of one accepted message. It is stored inside
@@ -617,6 +638,11 @@ func (s *Store) writeChecked(path string, v any) error {
 
 func cloneOut(r *OutRecord) *OutRecord {
 	c := *r
+	if r.Protected != nil {
+		b := *r.Protected
+		c.Protected = &b
+		c.Envelope = bytes.Clone(r.Envelope)
+	}
 	c.Receipts = append([]json.RawMessage(nil), r.Receipts...)
 	c.History = append([]Transition(nil), r.History...)
 	return &c
@@ -705,6 +731,12 @@ func (s *Store) putOut(r *OutRecord, once bool) (stored *OutRecord, reused bool,
 	return cloneOut(r), false, err
 }
 
+// Final includes admission for protected sends. Ordinary acceptance still
+// awaits the application lifecycle receipts.
+func (r *OutRecord) Final() bool {
+	return r.State.Final() || r.Kind == envelope.KindProtected && r.State == envelope.Accepted
+}
+
 // Ordinary reports whether the bytes agree with both outbox labels.
 func (r *OutRecord) Ordinary() bool {
 	return r.OrdinaryEnvelope() != nil
@@ -712,6 +744,9 @@ func (r *OutRecord) Ordinary() bool {
 
 // OrdinaryEnvelope also checks the receipt role and destination before returning parsed bytes.
 func (r *OutRecord) OrdinaryEnvelope() *envelope.Envelope {
+	if r.Protected != nil {
+		return nil
+	}
 	e := envelope.ParseOrdinaryStored(r.Envelope, r.Kind)
 	if e == nil || r.IsReceipt != (e.Kind == envelope.KindReceipt) ||
 		(r.IsReceipt && (e.To != r.Peer || e.MsgID != r.MsgID || e.InReplyTo != r.ReceiptFor || e.CorrelationID != r.CorrelationID)) {
@@ -720,10 +755,10 @@ func (r *OutRecord) OrdinaryEnvelope() *envelope.Envelope {
 	return e
 }
 
-// storedProtected reports whether the bytes agree with the protected label.
+// StoredProtected reports whether the bytes agree with the protected label.
 // A protected row is valid outbox state only when its document is a complete
 // protected outer envelope bound to the row's stored identifiers.
-func storedProtected(r *OutRecord) bool {
+func (r *OutRecord) StoredProtected() bool {
 	if r == nil || r.Kind != envelope.KindProtected || r.IsReceipt || r.IdempotencyKey == "" {
 		return false
 	}
@@ -741,7 +776,7 @@ func storedProtected(r *OutRecord) bool {
 func (s *Store) outByIdem(key string) *OutRecord {
 	var best *OutRecord
 	for _, r := range s.out {
-		if r.IsReceipt || r.IdempotencyKey != key || (!r.Ordinary() && !storedProtected(r)) {
+		if r.IsReceipt || r.IdempotencyKey != key || (!r.Ordinary() && !r.StoredProtected()) {
 			continue
 		}
 		if best == nil || r.MsgID < best.MsgID {
@@ -1159,12 +1194,20 @@ purgeRows:
 		}
 	}
 	for k, r := range s.out {
-		if !r.State.Final() {
+		if !r.Final() {
 			continue
 		}
 		at, ok := outboxFinalAt(r)
 		if !ok || now.Sub(at) <= OutboxRetention {
 			continue
+		}
+		// Keep the request binding and signed evidence for the full dedupe
+		// window after delivery ends. A proof cannot outlive its deadline.
+		if r.Kind == envelope.KindProtected || r.Protected != nil || r.State == envelope.Expired {
+			if now.Sub(at) <= DedupWindow || !now.After(r.Deadline.Add(60*time.Second)) ||
+				(r.Protected != nil && !now.After(r.Protected.CredentialExpiry.Add(60*time.Second))) {
+				continue
+			}
 		}
 		os.Remove(s.outPath(r.MsgID))
 		delete(s.out, k)

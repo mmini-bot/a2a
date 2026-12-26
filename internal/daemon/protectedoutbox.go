@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/mmini-bot/a2a/internal/delegationpayload"
 	"github.com/mmini-bot/a2a/internal/delegationsender"
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/ids"
@@ -32,12 +33,7 @@ func protectedEnvelopeDigest(raw []byte) (string, error) {
 // converts the operation to an ordinary kind, and never produces a second row
 // for the same logical operation.
 //
-// The row is deliberately inert on the ordinary delivery paths: sync
-// selection, attempts, retries, receipt application, deadline sweeping and
-// relay deposit all require an ordinary row and therefore withhold it. It
-// remains durable sender state for an explicit protected direct-synchronization
-// path, which must perform the authenticated capability exchange before
-// offering it.
+// Only direct synchronization may offer this row after qualifying the peer.
 func (n *Node) enqueueProtectedOutbox(p *delegationsender.Prepared) (*store.OutRecord, bool, error) {
 	if n == nil || n.st == nil || n.cfg == nil {
 		return nil, false, fmt.Errorf("%w: node is unavailable", errProtectedOutbox)
@@ -102,7 +98,27 @@ func (n *Node) enqueueProtectedOutbox(p *delegationsender.Prepared) (*store.OutR
 		return nil, false, fmt.Errorf("%w: protected destination is not in the roster", errProtectedOutbox)
 	}
 
+	// Derive the durable capability tuple from the hash-bound plaintext.
+	// The sender cannot open the receiver's ciphertext after restart.
+	payload, err := delegationpayload.ParseProtected(p.Plaintext)
+	if err != nil || delegationpayload.CheckEnvelope(payload, protectedEnvelopeBinding(e)) != nil ||
+		payload.Proof.ActionDigest != p.ActionDigest || payload.Proof.CredentialDigest != p.CredentialDigest ||
+		payload.Proof.ProofID != p.ProofID {
+		return nil, false, fmt.Errorf("%w: protected authorization binding mismatch", errProtectedOutbox)
+	}
+	c = payload.Credential
+	expiry, err := ids.Parse(c.NotAfter)
+	if err != nil || deadline.After(expiry) {
+		return nil, false, fmt.Errorf("%w: credential expiry", errProtectedOutbox)
+	}
 	o := &store.OutRecord{
+		Protected: &store.ProtectedBinding{
+			Domain: c.Domain, RuleID: c.RuleID, Issuer: c.Issuer, SubjectAgent: c.SubjectAgent,
+			Operation: c.Operation, MessageKind: c.MessageKind, RosterDigest: c.RosterDigest,
+			PolicySeq: c.PolicySeq, PolicyDigest: c.PolicyDigest, EnvelopeDigest: digest,
+			ActionDigest: p.ActionDigest, CredentialDigest: p.CredentialDigest,
+			CredentialID: c.ID, ProofID: p.ProofID, CredentialExpiry: expiry,
+		},
 		MsgID: e.MsgID, Peer: e.To, Kind: envelope.KindProtected,
 		FromAgent: e.FromAgent, ToAgent: e.ToAgent, CorrelationID: e.CorrelationID,
 		IdempotencyKey: e.IdempotencyKey, PayloadHash: e.PayloadHash,
@@ -135,6 +151,7 @@ func (n *Node) enqueueProtectedOutbox(p *delegationsender.Prepared) (*store.OutR
 	if !n.outboxWritten(e.MsgID, "protected send", err) {
 		return nil, false, fmt.Errorf("%w: outbox commit failed: %v", errProtectedOutbox, err)
 	}
+	n.wakePeer(e.To)
 	return stored, false, nil
 }
 
