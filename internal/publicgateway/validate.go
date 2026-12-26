@@ -1,20 +1,18 @@
-// Package publicgateway validates the optional Stage 4.2 public A2A gateway
-// configuration. Validation is separate from configuration loading: an invalid
-// enabled public_gateway block disables only the gateway and never refuses the
-// daemon's direct service.
+// Package publicgateway validates configuration and authenticates requests
+// for the optional public A2A gateway. Validation is separate from configuration
+// loading. An invalid enabled block disables only the gateway and leaves the
+// daemon's direct service running.
 package publicgateway
 
 import (
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
-	"io"
+	"io/fs"
+	"math"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -344,7 +342,7 @@ func (v *validator) validateAuth() {
 	if a.Mode != "signed_request" {
 		v.add("auth.mode", "unsupported_auth_mode", "auth.mode must be signed_request")
 	}
-	if err := validateCallerRegistry(v.deps.DataDir, a.CallerRegistryFile); err != nil {
+	if _, err := readRegistry(v.deps.DataDir, *v.cfg); err != nil {
 		v.add("auth.caller_registry_file", "invalid_caller_registry", err.Error())
 	}
 	if a.MaxClockSkewSeconds <= 0 {
@@ -354,6 +352,8 @@ func (v *validator) validateAuth() {
 	}
 	if a.NonceRetentionSeconds <= 0 {
 		v.add("auth.nonce_retention_seconds", "not_positive", "auth.nonce_retention_seconds must be positive")
+	} else if int64(a.NonceRetentionSeconds) > math.MaxInt64/int64(time.Second) {
+		v.add("auth.nonce_retention_seconds", "exceeds_hard_maximum", "nonce retention must fit in a duration")
 	} else if a.MaxClockSkewSeconds > 0 && v.cfg.Limits.HandlerTimeoutSeconds > 0 {
 		minimum := 2*a.MaxClockSkewSeconds + v.cfg.Limits.HandlerTimeoutSeconds
 		if a.NonceRetentionSeconds < minimum {
@@ -361,55 +361,30 @@ func (v *validator) validateAuth() {
 				"auth.nonce_retention_seconds must be at least twice auth.max_clock_skew_seconds plus limits.handler_timeout_seconds")
 		}
 	}
-	replayPath, err := resolveUnder(v.deps.DataDir, a.ReplayStoreDir)
+	replayRel, replaySlash, err := confinedRelative(v.deps.DataDir, a.ReplayStoreDir)
+	if err == nil && replaySlash == "." {
+		err = errors.New("must name a directory beneath the data directory")
+	}
 	if err != nil {
 		v.add("auth.replay_store_dir", "invalid_replay_store_dir", "auth.replay_store_dir "+err.Error())
 	} else {
-		if registryPath, rerr := resolveUnder(v.deps.DataDir, a.CallerRegistryFile); rerr == nil && replayPath == registryPath {
+		if registryRel, _, rerr := confinedRelative(v.deps.DataDir, a.CallerRegistryFile); rerr == nil && replayRel == registryRel {
 			v.add("auth.replay_store_dir", "invalid_replay_store_dir", "auth.replay_store_dir must differ from auth.caller_registry_file")
 		}
-		if info, serr := os.Stat(replayPath); serr == nil {
-			if !info.IsDir() {
-				v.add("auth.replay_store_dir", "invalid_replay_store_dir", "auth.replay_store_dir must be a directory")
-			}
-		} else if !os.IsNotExist(serr) {
+		if dataRoot, _, oerr := openDataRoot(v.deps.DataDir); oerr != nil {
 			v.add("auth.replay_store_dir", "invalid_replay_store_dir", "auth.replay_store_dir cannot be inspected")
+		} else {
+			info, lerr := dataRoot.Lstat(replayRel)
+			_ = dataRoot.Close()
+			if lerr == nil {
+				if !info.IsDir() {
+					v.add("auth.replay_store_dir", "invalid_replay_store_dir", "auth.replay_store_dir must be a directory")
+				}
+			} else if !errors.Is(lerr, fs.ErrNotExist) {
+				v.add("auth.replay_store_dir", "invalid_replay_store_dir", "auth.replay_store_dir cannot be inspected")
+			}
 		}
 	}
-}
-
-func validateCallerRegistry(root, path string) error {
-	resolved, err := resolveUnder(root, path)
-	if err != nil {
-		return err
-	}
-	info, err := os.Stat(resolved)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return errors.New("must name an existing file beneath the data directory")
-		}
-		return errors.New("cannot be inspected")
-	}
-	if !info.Mode().IsRegular() {
-		return errors.New("must name a regular file")
-	}
-	if err := fileOwnedByCurrentUser(resolved, info); err != nil {
-		return err
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
-		return errors.New("must have mode 0600 so group and other cannot read it")
-	}
-	f, err := os.Open(resolved)
-	if err != nil {
-		return errors.New("must be readable by the daemon account")
-	}
-	var one [1]byte
-	_, rerr := f.Read(one[:])
-	_ = f.Close()
-	if rerr != nil && !errors.Is(rerr, io.EOF) {
-		return errors.New("must be readable by the daemon account")
-	}
-	return nil
 }
 
 func (v *validator) validateTLSAndProxy() {
@@ -419,7 +394,7 @@ func (v *validator) validateTLSAndProxy() {
 	}
 	switch t.Mode {
 	case "gateway":
-		v.validateGatewayTLS(t)
+		v.loadTLS(t)
 	case "reverse_proxy":
 		v.validateReverseProxy(t)
 	default:
@@ -442,60 +417,11 @@ func (v *validator) validateTLSAndProxy() {
 	}
 }
 
-func (v *validator) validateGatewayTLS(t config.PublicGatewayTLSConfig) {
-	certPath, err := resolveTLSFile(v.deps.DataDir, t.CertFile)
-	if err != nil {
-		v.add("tls.cert_file", "invalid_tls_cert_file", "tls.cert_file "+err.Error())
-	}
-	keyPath, keyErr := resolveTLSFile(v.deps.DataDir, t.KeyFile)
-	if keyErr != nil {
-		v.add("tls.key_file", "invalid_tls_key_file", "tls.key_file "+keyErr.Error())
-	}
-	if err != nil || keyErr != nil {
-		return
-	}
-	certInfo, cerr := readableRegular(certPath)
-	if cerr != nil {
-		v.add("tls.cert_file", "invalid_tls_cert_file", "tls.cert_file must be an existing readable regular file")
-	}
-	keyInfo, kerr := readableRegular(keyPath)
-	if kerr != nil {
-		v.add("tls.key_file", "invalid_tls_key_file", "tls.key_file must be an existing readable regular file")
-	} else if runtime.GOOS != "windows" && keyInfo.Mode().Perm()&0o077 != 0 {
-		v.add("tls.key_file", "insecure_tls_key_permissions", "tls.key_file permissions must exclude group and other access")
-	}
-	if cerr != nil || kerr != nil {
-		return
-	}
-	_ = certInfo
-	certPEM, err := os.ReadFile(certPath)
-	if err != nil {
-		v.add("tls.cert_file", "invalid_tls_cert_file", "tls.cert_file is not readable")
-		return
-	}
-	keyPEM, err := os.ReadFile(keyPath)
-	if err != nil {
-		v.add("tls.key_file", "invalid_tls_key_file", "tls.key_file is not readable")
-		return
-	}
-	pair, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil || len(pair.Certificate) == 0 {
-		v.add("tls.cert_file", "tls_material_invalid", "tls.cert_file and tls.key_file must be valid, matching TLS material")
-		return
-	}
-	leaf, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil {
-		v.add("tls.cert_file", "tls_material_invalid", "tls.cert_file must contain a valid certificate")
-		return
-	}
-	if v.now.Before(leaf.NotBefore) {
-		v.add("tls.cert_file", "tls_cert_not_yet_valid", "tls.cert_file is not yet valid")
-	} else if v.now.After(leaf.NotAfter) {
-		v.add("tls.cert_file", "tls_cert_expired", "tls.cert_file is expired")
-	}
-}
-
 func (v *validator) validateReverseProxy(_ config.PublicGatewayTLSConfig) {
+	if !v.cfg.Proxy.RequireHTTPSForwardedProto {
+		v.add("proxy.require_https_forwarded_proto", "https_assertion_required",
+			"reverse_proxy mode requires proxy.require_https_forwarded_proto so a trusted proxy asserts HTTPS")
+	}
 	if len(v.cfg.Proxy.TrustedCIDRs) == 0 {
 		v.add("proxy.trusted_cidrs", "trusted_cidrs_required", "reverse_proxy mode requires at least one trusted CIDR")
 	}
@@ -651,27 +577,6 @@ func checkAuditWritable(dir string) error {
 		return errors.New("audit stream directory is not writable")
 	}
 	return nil
-}
-
-func readableRegular(path string) (os.FileInfo, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, errors.New("not found")
-	}
-	if !info.Mode().IsRegular() {
-		return nil, errors.New("not a regular file")
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, errors.New("not readable")
-	}
-	var one [1]byte
-	_, rerr := f.Read(one[:])
-	_ = f.Close()
-	if rerr != nil && !errors.Is(rerr, io.EOF) {
-		return nil, errors.New("not readable")
-	}
-	return info, nil
 }
 
 func resolveTLSFile(root, p string) (string, error) {

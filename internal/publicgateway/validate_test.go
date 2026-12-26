@@ -25,6 +25,7 @@ type fixture struct {
 	now      time.Time
 	assigned map[string]bool
 	cfg      config.PublicGatewayConfig
+	pki      *testCA
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -39,12 +40,15 @@ func newFixture(t *testing.T) *fixture {
 	if _, err := identity.CreateAgentKey(dir, "local-node", "gateway"); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "gateway", "callers.json"), []byte("{}"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "gateway", "callers.json"), []byte(`{"schema_version":1,"revision":1,"callers":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	generateTLS(t, filepath.Join(dir, "gateway", "tls", "server.crt"), filepath.Join(dir, "gateway", "tls", "server.key"), now.Add(-time.Hour), now.Add(24*time.Hour))
+	ca := newTestCA(t, "Gateway Test Root", now.Add(-365*24*time.Hour), now.Add(365*24*time.Hour))
+	writeCertFile(t, filepath.Join(dir, "gateway", "tls", "trust-roots.pem"), ca.cert)
+	leaf, leafKey := ca.leaf(t, []string{"gw.example.test"}, now.Add(-time.Hour), now.Add(24*time.Hour))
+	writeKeyPair(t, filepath.Join(dir, "gateway", "tls", "server.crt"), filepath.Join(dir, "gateway", "tls", "server.key"), []*x509.Certificate{leaf}, leafKey)
 	f := &fixture{
-		t: t, dir: dir, now: now,
+		t: t, dir: dir, now: now, pki: ca,
 		assigned: map[string]bool{"gateway": true},
 	}
 	f.cfg = config.PublicGatewayConfig{
@@ -64,10 +68,11 @@ func newFixture(t *testing.T) *fixture {
 			ReplayStoreDir:        "state/gateway/replay",
 		},
 		TLS: config.PublicGatewayTLSConfig{
-			Mode:       "gateway",
-			CertFile:   "gateway/tls/server.crt",
-			KeyFile:    "gateway/tls/server.key",
-			MinVersion: "1.2",
+			Mode:           "gateway",
+			CertFile:       "gateway/tls/server.crt",
+			KeyFile:        "gateway/tls/server.key",
+			TrustRootsFile: "gateway/tls/trust-roots.pem",
+			MinVersion:     "1.2",
 		},
 		Proxy: config.PublicGatewayProxyConfig{},
 		Revocation: config.PublicGatewayRevocation{
@@ -99,41 +104,174 @@ func (f *fixture) validate() error {
 	return Validate(&f.cfg, f.deps())
 }
 
-func generateTLS(t *testing.T, certPath, keyPath string, notBefore, notAfter time.Time) {
+type testCA struct {
+	cert *x509.Certificate
+	key  ed25519.PrivateKey
+}
+
+func testSerial(t *testing.T) *big.Int {
+	t.Helper()
+	n, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n.Add(n, big.NewInt(1))
+}
+
+func newTestCA(t *testing.T, commonName string, notBefore, notAfter time.Time) *testCA {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "gateway.example.test"},
+		SerialNumber:          testSerial(t),
+		Subject:               pkix.Name{CommonName: commonName},
 		NotBefore:             notBefore,
 		NotAfter:              notAfter,
-		KeyUsage:              x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		BasicConstraintsValid: true,
-		DNSNames:              []string{"gw.example.test"},
+		IsCA:                  true,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
 	if err != nil {
 		t.Fatal(err)
 	}
-	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	cert, err := x509.ParseCertificate(der)
 	if err != nil {
 		t.Fatal(err)
 	}
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
-	if err := os.MkdirAll(filepath.Dir(certPath), 0o700); err != nil {
+	return &testCA{cert: cert, key: priv}
+}
+
+func (ca *testCA) intermediate(t *testing.T, commonName string, notBefore, notAfter time.Time) *testCA {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+	tmpl := &x509.Certificate{
+		SerialNumber:          testSerial(t),
+		Subject:               pkix.Name{CommonName: commonName},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		MaxPathLen:            0,
+		MaxPathLenZero:        true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, pub, ca.key)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
 		t.Fatal(err)
 	}
+	return &testCA{cert: cert, key: priv}
+}
+
+func (ca *testCA) leaf(t *testing.T, dnsNames []string, notBefore, notAfter time.Time) (*x509.Certificate, ed25519.PrivateKey) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          testSerial(t),
+		Subject:               pkix.Name{CommonName: dnsNames[0]},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              dnsNames,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, pub, ca.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert, priv
+}
+
+func newSelfSignedLeaf(t *testing.T, dnsName string, notBefore, notAfter time.Time) (*x509.Certificate, ed25519.PrivateKey) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          testSerial(t),
+		Subject:               pkix.Name{CommonName: dnsName},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              []string{dnsName},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert, priv
+}
+
+func writeCertFile(t *testing.T, path string, certs ...*x509.Certificate) {
+	t.Helper()
+	var data []byte
+	for _, cert := range certs {
+		data = append(data, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})...)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeKeyFile(t *testing.T, path string, key ed25519.PrivateKey) {
+	t.Helper()
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeKeyPair(t *testing.T, certPath, keyPath string, certs []*x509.Certificate, key ed25519.PrivateKey) {
+	t.Helper()
+	writeCertFile(t, certPath, certs...)
+	writeKeyFile(t, keyPath, key)
+}
+
+func writeFixtureLeaf(t *testing.T, f *fixture, ca *testCA, notBefore, notAfter time.Time, chain ...*x509.Certificate) {
+	t.Helper()
+	leaf, key := ca.leaf(t, []string{"gw.example.test"}, notBefore, notAfter)
+	certs := append([]*x509.Certificate{leaf}, chain...)
+	writeKeyPair(t, filepath.Join(f.dir, f.cfg.TLS.CertFile), filepath.Join(f.dir, f.cfg.TLS.KeyFile), certs, key)
+}
+
+func writeFixtureSelfSigned(t *testing.T, f *fixture, notBefore, notAfter time.Time) *x509.Certificate {
+	t.Helper()
+	leaf, key := newSelfSignedLeaf(t, "gw.example.test", notBefore, notAfter)
+	writeKeyPair(t, filepath.Join(f.dir, f.cfg.TLS.CertFile), filepath.Join(f.dir, f.cfg.TLS.KeyFile), []*x509.Certificate{leaf}, key)
+	return leaf
 }
 
 func TestValidateDefaultsAndValidVariants(t *testing.T) {
@@ -182,16 +320,20 @@ func TestValidateDefaultsAndValidVariants(t *testing.T) {
 		{"reverse_proxy_loopback", func(t *testing.T, f *fixture) {
 			f.cfg.TLS = config.PublicGatewayTLSConfig{Mode: "reverse_proxy"}
 			f.cfg.Proxy.TrustedCIDRs = []string{"127.0.0.1/32", "10.0.0.0/8"}
+			f.cfg.Proxy.RequireHTTPSForwardedProto = true
 		}},
 		{"reverse_proxy_private", func(t *testing.T, f *fixture) {
 			f.cfg.Listen = "10.1.2.3:8787"
 			f.cfg.TLS = config.PublicGatewayTLSConfig{Mode: "reverse_proxy"}
 			f.cfg.Proxy.TrustedCIDRs = []string{"10.0.0.0/8"}
+			f.cfg.Proxy.RequireHTTPSForwardedProto = true
 		}},
 		{"reverse_proxy_localhost", func(t *testing.T, f *fixture) {
 			f.cfg.Listen = "localhost:8787"
 			f.cfg.TLS = config.PublicGatewayTLSConfig{Mode: "reverse_proxy"}
 			f.cfg.Proxy.TrustedCIDRs = []string{"127.0.0.1/32"}
+			f.cfg.Proxy.RequireHTTPSForwardedProto = true
+			f.cfg.Proxy.TrustForwardedFor = false
 		}},
 		{"gateway_tls_with_trusted_proxy", func(t *testing.T, f *fixture) {
 			f.cfg.Proxy.TrustedCIDRs = []string{"192.168.1.0/24"}
@@ -210,6 +352,14 @@ func TestValidateDefaultsAndValidVariants(t *testing.T) {
 		}},
 		{"tls_min_version_empty_defaults", func(t *testing.T, f *fixture) {
 			f.cfg.TLS.MinVersion = ""
+		}},
+		{"tls_chain_with_intermediate", func(t *testing.T, f *fixture) {
+			intermediate := f.pki.intermediate(t, "Gateway Intermediate", f.now.Add(-30*24*time.Hour), f.now.Add(30*24*time.Hour))
+			writeFixtureLeaf(t, f, intermediate, f.now.Add(-time.Hour), f.now.Add(24*time.Hour), intermediate.cert)
+		}},
+		{"tls_explicit_self_signed_pin", func(t *testing.T, f *fixture) {
+			leaf := writeFixtureSelfSigned(t, f, f.now.Add(-time.Hour), f.now.Add(24*time.Hour))
+			writeCertFile(t, filepath.Join(f.dir, f.cfg.TLS.TrustRootsFile), leaf)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -312,7 +462,7 @@ func TestValidateInvalidConfigMatrix(t *testing.T) {
 		{"caller_registry_outside_root", func(t *testing.T, f *fixture) {
 			outside := t.TempDir()
 			p := filepath.Join(outside, "callers.json")
-			if err := os.WriteFile(p, []byte("{}"), 0o600); err != nil {
+			if err := os.WriteFile(p, []byte(`{"schema_version":1,"revision":1,"callers":[]}`), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			f.cfg.Auth.CallerRegistryFile = p
@@ -321,7 +471,7 @@ func TestValidateInvalidConfigMatrix(t *testing.T) {
 		{"caller_registry_symlink_escape", func(t *testing.T, f *fixture) {
 			outside := t.TempDir()
 			target := filepath.Join(outside, "callers.json")
-			if err := os.WriteFile(target, []byte("{}"), 0o600); err != nil {
+			if err := os.WriteFile(target, []byte(`{"schema_version":1,"revision":1,"callers":[]}`), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			link := filepath.Join(f.dir, "gateway", "callers-link.json")
@@ -358,6 +508,14 @@ func TestValidateInvalidConfigMatrix(t *testing.T) {
 			}
 			f.cfg.Auth.ReplayStoreDir = "state/gateway/not-a-dir"
 		}, "auth.replay_store_dir", ""},
+		{"replay_store_dir_symlink_escape", func(t *testing.T, f *fixture) {
+			outside := t.TempDir()
+			link := filepath.Join(f.dir, "state", "gateway", "replay-link")
+			if err := os.Symlink(outside, link); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			f.cfg.Auth.ReplayStoreDir = "state/gateway/replay-link"
+		}, "auth.replay_store_dir", ""},
 
 		{"tls_mode_empty", func(_ *testing.T, f *fixture) { f.cfg.TLS.Mode = "" }, "tls.mode", ""},
 		{"tls_mode_unknown", func(_ *testing.T, f *fixture) { f.cfg.TLS.Mode = "plain" }, "tls.mode", ""},
@@ -370,24 +528,41 @@ func TestValidateInvalidConfigMatrix(t *testing.T) {
 			}
 		}, "tls.key_file", ""},
 		{"tls_cert_key_mismatch", func(t *testing.T, f *fixture) {
-			tmp := t.TempDir()
-			otherCert := filepath.Join(tmp, "other.crt")
-			otherKey := filepath.Join(tmp, "other.key")
-			generateTLS(t, otherCert, otherKey, f.now.Add(-time.Hour), f.now.Add(24*time.Hour))
-			raw, err := os.ReadFile(otherKey)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(f.dir, "gateway", "tls", "server.key"), raw, 0o600); err != nil {
-				t.Fatal(err)
-			}
+			other := newTestCA(t, "Other Test Root", f.now.Add(-time.Hour), f.now.Add(24*time.Hour))
+			_, key := other.leaf(t, []string{"gw.example.test"}, f.now.Add(-time.Hour), f.now.Add(24*time.Hour))
+			writeKeyFile(t, filepath.Join(f.dir, "gateway", "tls", "server.key"), key)
 		}, "tls.cert_file", "tls_material_invalid"},
 		{"tls_cert_expired", func(t *testing.T, f *fixture) {
-			generateTLS(t, filepath.Join(f.dir, "gateway", "tls", "server.crt"), filepath.Join(f.dir, "gateway", "tls", "server.key"), f.now.Add(-48*time.Hour), f.now.Add(-24*time.Hour))
+			writeFixtureLeaf(t, f, f.pki, f.now.Add(-48*time.Hour), f.now.Add(-24*time.Hour))
 		}, "tls.cert_file", "tls_cert_expired"},
 		{"tls_cert_not_yet_valid", func(t *testing.T, f *fixture) {
-			generateTLS(t, filepath.Join(f.dir, "gateway", "tls", "server.crt"), filepath.Join(f.dir, "gateway", "tls", "server.key"), f.now.Add(24*time.Hour), f.now.Add(48*time.Hour))
+			writeFixtureLeaf(t, f, f.pki, f.now.Add(24*time.Hour), f.now.Add(48*time.Hour))
 		}, "tls.cert_file", "tls_cert_not_yet_valid"},
+		{"tls_trust_roots_missing", func(_ *testing.T, f *fixture) {
+			f.cfg.TLS.TrustRootsFile = "gateway/tls/missing-roots.pem"
+		}, "tls.trust_roots_file", "invalid_tls_trust_roots_file"},
+		{"tls_trust_roots_invalid", func(t *testing.T, f *fixture) {
+			if err := os.WriteFile(filepath.Join(f.dir, "gateway", "tls", "bad-roots.pem"), []byte("not a certificate"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f.cfg.TLS.TrustRootsFile = "gateway/tls/bad-roots.pem"
+		}, "tls.trust_roots_file", "invalid_tls_trust_roots_file"},
+		{"tls_unknown_issuer_with_root_in_chain", func(t *testing.T, f *fixture) {
+			other := newTestCA(t, "Other Test Root", f.now.Add(-30*24*time.Hour), f.now.Add(30*24*time.Hour))
+			writeFixtureLeaf(t, f, other, f.now.Add(-time.Hour), f.now.Add(24*time.Hour), other.cert)
+		}, "tls.cert_file", "tls_material_invalid"},
+		{"tls_missing_intermediate", func(t *testing.T, f *fixture) {
+			intermediate := f.pki.intermediate(t, "Gateway Intermediate", f.now.Add(-30*24*time.Hour), f.now.Add(30*24*time.Hour))
+			writeFixtureLeaf(t, f, intermediate, f.now.Add(-time.Hour), f.now.Add(24*time.Hour))
+		}, "tls.cert_file", "tls_material_invalid"},
+		{"tls_private_root_not_implicitly_trusted", func(t *testing.T, f *fixture) {
+			f.cfg.TLS.TrustRootsFile = ""
+			writeFixtureLeaf(t, f, f.pki, f.now.Add(-time.Hour), f.now.Add(24*time.Hour), f.pki.cert)
+		}, "tls.cert_file", "tls_material_invalid"},
+		{"tls_self_signed_leaf_not_implicitly_trusted", func(t *testing.T, f *fixture) {
+			f.cfg.TLS.TrustRootsFile = ""
+			writeFixtureSelfSigned(t, f, f.now.Add(-time.Hour), f.now.Add(24*time.Hour))
+		}, "tls.cert_file", "tls_material_invalid"},
 
 		{"proxy_trust_without_cidrs_gateway_mode", func(_ *testing.T, f *fixture) {
 			f.cfg.Proxy.TrustForwardedFor = true
@@ -400,24 +575,38 @@ func TestValidateInvalidConfigMatrix(t *testing.T) {
 		}, "proxy.trusted_cidrs[0]", ""},
 		{"reverse_proxy_empty_cidrs", func(_ *testing.T, f *fixture) {
 			f.cfg.TLS = config.PublicGatewayTLSConfig{Mode: "reverse_proxy"}
+			f.cfg.Proxy.RequireHTTPSForwardedProto = true
 		}, "proxy.trusted_cidrs", ""},
+		{"reverse_proxy_zero_forwarding_flags", func(_ *testing.T, f *fixture) {
+			f.cfg.TLS = config.PublicGatewayTLSConfig{Mode: "reverse_proxy"}
+			f.cfg.Proxy.TrustedCIDRs = []string{"10.0.0.0/8"}
+		}, "proxy.require_https_forwarded_proto", "https_assertion_required"},
+		{"reverse_proxy_attribution_without_https_assertion", func(_ *testing.T, f *fixture) {
+			f.cfg.TLS = config.PublicGatewayTLSConfig{Mode: "reverse_proxy"}
+			f.cfg.Proxy.TrustedCIDRs = []string{"10.0.0.0/8"}
+			f.cfg.Proxy.TrustForwardedFor = true
+		}, "proxy.require_https_forwarded_proto", "https_assertion_required"},
 		{"reverse_proxy_cidr_host_bits", func(_ *testing.T, f *fixture) {
 			f.cfg.TLS = config.PublicGatewayTLSConfig{Mode: "reverse_proxy"}
 			f.cfg.Proxy.TrustedCIDRs = []string{"10.0.0.1/8"}
+			f.cfg.Proxy.RequireHTTPSForwardedProto = true
 		}, "proxy.trusted_cidrs[0]", ""},
 		{"reverse_proxy_cidr_not_cidr", func(_ *testing.T, f *fixture) {
 			f.cfg.TLS = config.PublicGatewayTLSConfig{Mode: "reverse_proxy"}
 			f.cfg.Proxy.TrustedCIDRs = []string{"*"}
+			f.cfg.Proxy.RequireHTTPSForwardedProto = true
 		}, "proxy.trusted_cidrs[0]", ""},
 		{"reverse_proxy_public_backend", func(_ *testing.T, f *fixture) {
 			f.cfg.Listen = "192.0.2.10:8787"
 			f.cfg.TLS = config.PublicGatewayTLSConfig{Mode: "reverse_proxy"}
 			f.cfg.Proxy.TrustedCIDRs = []string{"10.0.0.0/8"}
+			f.cfg.Proxy.RequireHTTPSForwardedProto = true
 		}, "listen", "proxy_backend_not_local"},
 		{"reverse_proxy_wildcard_backend", func(_ *testing.T, f *fixture) {
 			f.cfg.Listen = "0.0.0.0:8787"
 			f.cfg.TLS = config.PublicGatewayTLSConfig{Mode: "reverse_proxy"}
 			f.cfg.Proxy.TrustedCIDRs = []string{"10.0.0.0/8"}
+			f.cfg.Proxy.RequireHTTPSForwardedProto = true
 		}, "listen", "proxy_backend_not_local"},
 
 		{"revocation_reload_zero", func(_ *testing.T, f *fixture) { f.cfg.Revocation.ReloadIntervalSeconds = 0 }, "revocation.reload_interval_seconds", ""},

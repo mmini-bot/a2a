@@ -38,6 +38,7 @@ var privateModeWriters = []allowance{
 	{"internal/delegationissuance/", "issuance challenge records, consumption markers and issuance history: document metadata, no private key and no bearer"},
 	{"internal/delegationadmission/", "receiver admission records: identifiers, digests and the signed receipt, no private key and no bearer"},
 	{"internal/delegationaudit/", "protected admission audit journal, lock and signed checkpoints: digests and public metadata, no private key and no bearer"},
+	{"internal/publicgateway/replay.go", "replay anchor, ledger and lock hold only spent nonce digests, expiry times, policy metadata and format metadata"},
 	{"internal/recoverystate/", "signed legacy recovery checkpoints and storage identity marker: digests and public metadata, no private key and no bearer"},
 	{"internal/enckeys/enckeys.go", "the record beside a retained key holds its id and retirement time, not the key itself"},
 	{"internal/identity/agentkeys.go", "the record beside an agent key holds the public key, not the private one"},
@@ -59,6 +60,8 @@ var writeCalls = []string{
 	"fsutil.WriteFileAtomic(",
 	"fsutil.CreateFileExclusive(",
 	"fsutil.WriteJSONAtomic(",
+	"createFileExclusiveAt(",
+	"writeFileAtomicAt(",
 	"os.WriteFile(",
 	"os.OpenFile(",
 }
