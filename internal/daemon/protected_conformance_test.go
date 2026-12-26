@@ -217,7 +217,7 @@ func TestProtectedInboundEntryRejectionsFailClosed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, raw := envelopeFor(tc.from, tc.to)
-			ans := b.acceptProtectedInbound("a", e, raw, delegationpath.SyncRequest)
+			ans := b.beginInbound().acceptProtectedInbound("a", e, raw, delegationpath.SyncRequest)
 			if ans.MsgID != e.MsgID || ans.Status != "rejected" || ans.Reason != tc.reason {
 				t.Fatalf("answer: %+v, want reason %q", ans, tc.reason)
 			}
@@ -238,7 +238,7 @@ func TestProtectedInboundEntryRejectionsFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		e, raw := envelopeFor("a", "b")
-		ans := b.acceptProtectedInbound("a", e, raw, delegationpath.SyncRequest)
+		ans := b.beginInbound().acceptProtectedInbound("a", e, raw, delegationpath.SyncRequest)
 		if ans.MsgID != e.MsgID || ans.Status != "rejected" || ans.Reason != "protected_unavailable" {
 			t.Fatalf("answer: %+v", ans)
 		}

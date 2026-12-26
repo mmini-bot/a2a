@@ -35,17 +35,17 @@ import (
 
 func TestPrepareDelegationInboundUnavailable(t *testing.T) {
 	_, b, _, _, _, _, _ := receiverFixture(t)
-	if _, err := b.prepareDelegationInbound(receiver.Inbound{Plaintext: []byte("{")}); err == nil || errors.Is(err, ErrDelegationReceiverUnavailable) {
+	if _, err := b.beginInbound().prepareDelegationInbound(receiver.Inbound{Plaintext: []byte("{")}); err == nil || errors.Is(err, ErrDelegationReceiverUnavailable) {
 		t.Fatalf("malformed should reach parser: %v", err)
 	}
 	b.cfg.DelegationReceiverEnabled = false
-	if _, err := b.prepareDelegationInbound(receiver.Inbound{}); !errors.Is(err, ErrDelegationReceiverUnavailable) {
+	if _, err := b.beginInbound().prepareDelegationInbound(receiver.Inbound{}); !errors.Is(err, ErrDelegationReceiverUnavailable) {
 		t.Fatalf("disabled: %v", err)
 	}
 	b.cfg.DelegationReceiverEnabled = true
 	policy := b.delegationPolicy
 	b.delegationPolicy = nil
-	if _, err := b.prepareDelegationInbound(receiver.Inbound{}); !errors.Is(err, ErrDelegationReceiverUnavailable) {
+	if _, err := b.beginInbound().prepareDelegationInbound(receiver.Inbound{}); !errors.Is(err, ErrDelegationReceiverUnavailable) {
 		t.Fatalf("missing policy: %v", err)
 	}
 	b.delegationPolicy = policy
@@ -108,10 +108,10 @@ func TestDelegationEnvelopeDigest(t *testing.T) {
 }
 func TestAdmitDelegationInboundUnavailable(t *testing.T) {
 	_, b, _, _, _, _, _ := receiverFixture(t)
-	if _, _, err := b.admitDelegationInbound(nil, receiver.Inbound{}, nil, delegationclock.TrustedTime{}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
+	if _, _, err := b.beginInbound().admitDelegationInbound(nil, receiver.Inbound{}, nil, delegationclock.TrustedTime{}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
 		t.Fatalf("nil ctx: %v", err)
 	}
-	if _, _, err := b.admitDelegationInbound(context.Background(), receiver.Inbound{Plaintext: []byte("{")}, nil, delegationclock.TrustedTime{Now: time.Now()}, true, false, nil, nil); err == nil || errors.Is(err, ErrDelegationReceiverUnavailable) {
+	if _, _, err := b.beginInbound().admitDelegationInbound(context.Background(), receiver.Inbound{Plaintext: []byte("{")}, nil, delegationclock.TrustedTime{Now: time.Now()}, true, false, nil, nil); err == nil || errors.Is(err, ErrDelegationReceiverUnavailable) {
 		t.Fatalf("malformed should reach parser: %v", err)
 	}
 }
@@ -178,7 +178,7 @@ func TestAdmitDelegationInboundRejectsBadOuterSignatureBeforePrepare(t *testing.
 		MsgID: e.MsgID, From: e.From, FromAgent: e.FromAgent, To: e.To, ToAgent: e.ToAgent,
 		IdempotencyKey: e.IdempotencyKey, CreatedAt: e.CreatedAt, Deadline: e.Deadline, RosterSeq: e.RosterSeq,
 	}}
-	if _, _, err := b.admitDelegationInbound(context.Background(), in, raw, delegationclock.TrustedTime{Now: now}, true, false, nil, nil); err == nil || err.Error() != "bad_signature" {
+	if _, _, err := b.beginInbound().admitDelegationInbound(context.Background(), in, raw, delegationclock.TrustedTime{Now: now}, true, false, nil, nil); err == nil || err.Error() != "bad_signature" {
 		t.Fatalf("want bad_signature before prepare: %v", err)
 	}
 }
@@ -209,7 +209,7 @@ func TestAdmitDelegationInboundValidOuterReachesPrepare(t *testing.T) {
 		MsgID: e.MsgID, From: e.From, FromAgent: e.FromAgent, To: e.To, ToAgent: e.ToAgent,
 		IdempotencyKey: e.IdempotencyKey, CreatedAt: e.CreatedAt, Deadline: e.Deadline, RosterSeq: e.RosterSeq,
 	}}
-	if _, _, err := b.admitDelegationInbound(context.Background(), in, raw, delegationclock.TrustedTime{Now: now}, true, false, nil, nil); err == nil || err.Error() == "bad_signature" {
+	if _, _, err := b.beginInbound().admitDelegationInbound(context.Background(), in, raw, delegationclock.TrustedTime{Now: now}, true, false, nil, nil); err == nil || err.Error() == "bad_signature" {
 		t.Fatalf("valid outer should reach prepare: %v", err)
 	}
 }
@@ -228,14 +228,14 @@ func TestAdmitDelegationInboundFailsClosedWhenComponentsUnavailable(t *testing.T
 		t.Run(tc.name, func(t *testing.T) {
 			_, b, _, _, _, _, _ := receiverFixture(t)
 			tc.kill(b.Node)
-			if _, _, err := b.admitDelegationInbound(context.Background(), receiver.Inbound{}, nil, delegationclock.TrustedTime{Now: time.Now()}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
+			if _, _, err := b.beginInbound().admitDelegationInbound(context.Background(), receiver.Inbound{}, nil, delegationclock.TrustedTime{Now: time.Now()}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
 				t.Fatalf("want unavailable: %v", err)
 			}
 		})
 	}
 	t.Run("missing trusted time", func(t *testing.T) {
 		_, b, _, _, _, _, _ := receiverFixture(t)
-		if _, _, err := b.admitDelegationInbound(context.Background(), receiver.Inbound{}, nil, delegationclock.TrustedTime{}, true, false, nil, nil); err == nil || err.Error() != "missing trusted time" {
+		if _, _, err := b.beginInbound().admitDelegationInbound(context.Background(), receiver.Inbound{}, nil, delegationclock.TrustedTime{}, true, false, nil, nil); err == nil || err.Error() != "missing trusted time" {
 			t.Fatalf("want missing trusted time: %v", err)
 		}
 	})
@@ -264,15 +264,15 @@ func TestProtectedInboundForEnvelope(t *testing.T) {
 
 func TestAdmitProtectedEnvelopeEntry(t *testing.T) {
 	_, b, _, _, _, _, _ := receiverFixture(t)
-	if _, _, err := b.admitProtectedEnvelope(context.Background(), nil, delegationpath.SyncRequest, nil, delegationclock.TrustedTime{Now: time.Now()}, true, false, nil, nil); err == nil || errors.Is(err, ErrDelegationReceiverUnavailable) {
+	if _, _, err := b.beginInbound().admitProtectedEnvelope(context.Background(), nil, delegationpath.SyncRequest, nil, delegationclock.TrustedTime{Now: time.Now()}, true, false, nil, nil); err == nil || errors.Is(err, ErrDelegationReceiverUnavailable) {
 		t.Fatalf("malformed should fail at parse: %v", err)
 	}
-	if _, _, err := b.admitProtectedEnvelope(context.Background(), nil, delegationpath.SyncRequest, nil, delegationclock.TrustedTime{}, true, false, nil, nil); err == nil || err.Error() != "missing trusted time" {
+	if _, _, err := b.beginInbound().admitProtectedEnvelope(context.Background(), nil, delegationpath.SyncRequest, nil, delegationclock.TrustedTime{}, true, false, nil, nil); err == nil || err.Error() != "missing trusted time" {
 		t.Fatalf("want missing trusted time: %v", err)
 	}
 	_, c, _, _, _, _, _ := receiverFixture(t)
 	c.cfg.DelegationReceiverEnabled = false
-	if _, _, err := c.admitProtectedEnvelope(context.Background(), nil, delegationpath.SyncRequest, nil, delegationclock.TrustedTime{Now: time.Now()}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
+	if _, _, err := c.beginInbound().admitProtectedEnvelope(context.Background(), nil, delegationpath.SyncRequest, nil, delegationclock.TrustedTime{Now: time.Now()}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
 		t.Fatalf("want unavailable: %v", err)
 	}
 }
@@ -280,7 +280,7 @@ func TestAdmitProtectedEnvelopeEntry(t *testing.T) {
 func TestAdmitProtectedEnvelopeEntryHardening(t *testing.T) {
 	_, b, _, _, _, _, _ := receiverFixture(t)
 	now := time.Now().UTC()
-	if _, _, err := b.admitProtectedEnvelope(nil, nil, delegationpath.SyncRequest, nil, delegationclock.TrustedTime{Now: now}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
+	if _, _, err := b.beginInbound().admitProtectedEnvelope(nil, nil, delegationpath.SyncRequest, nil, delegationclock.TrustedTime{Now: now}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
 		t.Fatalf("nil ctx: %v", err)
 	}
 	for _, kill := range []func(*Node){
@@ -290,7 +290,7 @@ func TestAdmitProtectedEnvelopeEntryHardening(t *testing.T) {
 	} {
 		_, n, _, _, _, _, _ := receiverFixture(t)
 		kill(n.Node)
-		if _, _, err := n.admitProtectedEnvelope(context.Background(), nil, delegationpath.SyncRequest, nil, delegationclock.TrustedTime{Now: now}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
+		if _, _, err := n.beginInbound().admitProtectedEnvelope(context.Background(), nil, delegationpath.SyncRequest, nil, delegationclock.TrustedTime{Now: now}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
 			t.Fatalf("missing component: %v", err)
 		}
 	}
@@ -303,20 +303,20 @@ func TestAdmitProtectedEnvelopeEntryHardening(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := c.admitProtectedEnvelope(context.Background(), raw, delegationpath.SyncRequest, []byte("x"), delegationclock.TrustedTime{Now: now}, true, false, nil, nil); err == nil || err.Error() != "not a protected envelope" {
+	if _, _, err := c.beginInbound().admitProtectedEnvelope(context.Background(), raw, delegationpath.SyncRequest, []byte("x"), delegationclock.TrustedTime{Now: now}, true, false, nil, nil); err == nil || err.Error() != "not a protected envelope" {
 		t.Fatalf("ordinary kind: %v", err)
 	}
 }
 
 func TestNilNodeProtectedEntries(t *testing.T) {
 	var n *Node
-	if _, err := n.prepareDelegationInbound(receiver.Inbound{}); !errors.Is(err, ErrDelegationReceiverUnavailable) {
+	if _, err := n.beginInbound().prepareDelegationInbound(receiver.Inbound{}); !errors.Is(err, ErrDelegationReceiverUnavailable) {
 		t.Fatalf("prepare: %v", err)
 	}
-	if _, _, err := n.admitDelegationInbound(context.Background(), receiver.Inbound{}, nil, delegationclock.TrustedTime{Now: time.Now()}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
+	if _, _, err := n.beginInbound().admitDelegationInbound(context.Background(), receiver.Inbound{}, nil, delegationclock.TrustedTime{Now: time.Now()}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
 		t.Fatalf("admit: %v", err)
 	}
-	if _, _, err := n.admitProtectedEnvelope(context.Background(), nil, delegationpath.SyncRequest, nil, delegationclock.TrustedTime{Now: time.Now()}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
+	if _, _, err := n.beginInbound().admitProtectedEnvelope(context.Background(), nil, delegationpath.SyncRequest, nil, delegationclock.TrustedTime{Now: time.Now()}, true, false, nil, nil); !errors.Is(err, ErrDelegationReceiverUnavailable) {
 		t.Fatalf("entry: %v", err)
 	}
 }
@@ -410,7 +410,7 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 		Trusted: delegationclock.TrustedTime{Now: now.Add(time.Second), Uncertainty: time.Second},
 		Envelope: delegationpayload.EnvelopeBinding{MsgID: msgID, From: r.SubjectNode, FromAgent: r.RepresentedAgent,
 			To: r.AudienceNode, ToAgent: r.DestinationAgent, IdempotencyKey: requestID, CreatedAt: created, Deadline: deadline, RosterSeq: uint64(p.RosterSeq)}}
-	prepared, err := a.prepareDelegationInbound(in)
+	prepared, err := a.beginInbound().prepareDelegationInbound(in)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,7 +488,7 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 		}
 	})
 	trusted := delegationclock.TrustedTime{Now: now, Uncertainty: time.Second}
-	if _, err := a.admitProtectedInbound(context.Background(), &outer, outerRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil); err == nil {
+	if _, err := a.beginInbound().admitProtectedInbound(context.Background(), &outer, outerRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil); err == nil {
 		t.Fatal("unknown credential admitted protected envelope")
 	}
 	if _, err := status.RegisterCredential(credRaw); err != nil {
@@ -538,7 +538,7 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	if rc.For != msgID || rc.Stage != envelope.StageAccepted || rc.Detail != "delegation.v1 "+digest {
 		t.Fatalf("receipt binding: %+v", rc)
 	}
-	retry, err := a.admitProtectedInbound(context.Background(), &outer, outerRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil)
+	retry, err := a.beginInbound().admitProtectedInbound(context.Background(), &outer, outerRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil)
 	if err != nil || retry == nil || retry.Created || string(retry.Receipt) != string(ans.Receipt) {
 		t.Fatalf("retry: %+v, %v", retry, err)
 	}
@@ -551,7 +551,7 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.admitProtectedInbound(context.Background(), &bad, badRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil); err == nil || err.Error() != "bad_signature" {
+	if _, err := a.beginInbound().admitProtectedInbound(context.Background(), &bad, badRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil); err == nil || err.Error() != "bad_signature" {
 		t.Fatalf("tampered outer signature: %v", err)
 	}
 	badHash := outer
@@ -560,7 +560,7 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.admitProtectedInbound(context.Background(), &badHash, badHashRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil); err == nil || err.Error() != "payload binding mismatch" {
+	if _, err := a.beginInbound().admitProtectedInbound(context.Background(), &badHash, badHashRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil); err == nil || err.Error() != "payload binding mismatch" {
 		t.Fatalf("mismatched payload hash: %v", err)
 	}
 	noKey := outer
@@ -571,8 +571,21 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.admitProtectedInbound(context.Background(), &noKey, noKeyRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil); err == nil || err.Error() != "payload key unavailable" {
+	if _, err := a.beginInbound().admitProtectedInbound(context.Background(), &noKey, noKeyRaw, delegationpath.SyncRequest, trusted, true, false, nil, nil); err == nil || err.Error() != "payload key unavailable" {
 		t.Fatalf("unknown payload key: %v", err)
+	}
+
+	// A protected operation also pins its selector before opening the
+	// envelope. The identical input must fail a new preparation after a downgrade.
+	initAdminAudit(t, a)
+	api := newProtectionAPI(t, a)
+	inFlight := a.beginInbound()
+	api.post(api.operator, protectionBody(t, protectionNext(t, a, dp.Observe), a.keys.Sign, "observe_rule"), 200)
+	if _, err := inFlight.prepareDelegationInbound(in); err != nil {
+		t.Fatalf("in-flight preparation lost protection: %v", err)
+	}
+	if _, err := a.beginInbound().prepareDelegationInbound(in); !errors.Is(err, delegationpath.ErrNotEnforced) {
+		t.Fatalf("new protected preparation ignored downgrade: %v", err)
 	}
 }
 

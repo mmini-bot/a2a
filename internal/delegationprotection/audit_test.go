@@ -274,3 +274,38 @@ func TestApplyAuditedAuditsWhenCheckpointPublishFails(t *testing.T) {
 		t.Fatalf("expected single audit record after retry, got %+v", head)
 	}
 }
+
+func TestVerifyHeadAuditRequiresEveryTransition(t *testing.T) {
+	for _, conflict := range []bool{false, true} {
+		initial := genesis()
+		s := freshWithInitial(t, initial)
+		audit, _, _ := freshAuditStream(t, key)
+		must(t, s.VerifyHeadAudit(audit))
+		c := next(t, initial)
+		c.Rules = []Rule{rule(Disabled)}
+		raw := signed(t, c)
+		notice, err := s.Apply(raw)
+		must(t, err)
+		events, err := buildAuditEvents(initial, c, notice.Digest, Transitions(initial, c), "change_policy")
+		must(t, err)
+		if len(events) != 2 {
+			t.Fatal("expected two transitions")
+		}
+		_, err = audit.Append(events[0])
+		must(t, err)
+		want(t, s.VerifyHeadAudit(audit), delegationadminaudit.ErrCorrupt)
+		if conflict {
+			events[1].Reason = "different_reason"
+			_, err = audit.Append(events[1])
+			must(t, err)
+			want(t, s.VerifyHeadAudit(audit), delegationadminaudit.ErrCorrupt)
+			continue
+		}
+		result, err := s.ApplyAudited(audit, raw, "change_policy")
+		must(t, err)
+		if len(result.AuditRecords) != 1 {
+			t.Fatal("partial audit was not repaired exactly once")
+		}
+		must(t, s.VerifyHeadAudit(audit))
+	}
+}

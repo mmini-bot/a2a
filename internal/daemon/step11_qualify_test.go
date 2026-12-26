@@ -195,7 +195,7 @@ func TestQualificationNarrowRequiredFreshAcrossEntryPoints(t *testing.T) {
 				{"other destination agent", envelope.KindText, "operator", "carol", dp.Disabled},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					state, err := b.protection.Resolve(operationForKind(tc.kind), string(tc.kind), tc.from, tc.to)
+					state, err := b.protection.selector.Load().Resolve(operationForKind(tc.kind), string(tc.kind), tc.from, tc.to)
 					if err != nil || state != tc.state {
 						t.Fatalf("selector state = %q, %v; want %q", state, err, tc.state)
 					}

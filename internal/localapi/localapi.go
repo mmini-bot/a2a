@@ -649,6 +649,19 @@ func (c *Client) DoResponse(method, path string, in, out any) (http.Header, erro
 	return resp.Header, nil
 }
 
+// DelegationProtectionRequest carries a canonical, already signed change
+// and a bounded administrative reason code.
+type DelegationProtectionRequest struct {
+	Change json.RawMessage `json:"change"`
+	Reason string          `json:"reason"`
+}
+
+type DelegationProtectionResponse struct {
+	Revision  uint64 `json:"revision"`
+	Digest    string `json:"digest"`
+	Downgrade bool   `json:"downgrade"`
+}
+
 type DelegationStatusCredentialRequest struct {
 	Credential json.RawMessage `json:"credential"`
 }

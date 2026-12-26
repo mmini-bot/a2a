@@ -83,7 +83,7 @@ func TestObservationExplicitOptInAndSelectedOperation(t *testing.T) {
 	installProtectionState(t, b, dp.Disabled, dp.Rule{
 		Operation: "send.text", MessageKind: "msg.text", RepresentedAgent: "operator", DestinationAgent: "worker", State: dp.Observe,
 	})
-	state, err := b.protection.Resolve("send.text", "msg.text", "operator", "worker")
+	state, err := b.protection.selector.Load().Resolve("send.text", "msg.text", "operator", "worker")
 	if err != nil || state != dp.Observe || !dp.IsObservation(state) || dp.IsEnforced(state) ||
 		dp.ClaimsEnforcement(state) || dp.AllowsProtectedOnly(state) {
 		t.Fatalf("selected observation state: %q %v", state, err)
@@ -93,7 +93,7 @@ func TestObservationExplicitOptInAndSelectedOperation(t *testing.T) {
 		{"send.task", "msg.task", "operator", "worker"},
 		{"send.reply", "msg.reply", "operator", "worker"},
 	} {
-		state, err := b.protection.Resolve(tuple[0], tuple[1], tuple[2], tuple[3])
+		state, err := b.protection.selector.Load().Resolve(tuple[0], tuple[1], tuple[2], tuple[3])
 		if err != nil || state != dp.Disabled {
 			t.Fatalf("unselected tuple %v: %q %v", tuple, state, err)
 		}
@@ -149,7 +149,7 @@ func TestObservationExplicitOptInAndSelectedOperation(t *testing.T) {
 
 	// Observation never admits protected kinds and never claims enforcement.
 	decision, err := delegationpath.Evaluate(delegationpath.Request{
-		Path: delegationpath.SyncRequest, Selector: b.protection, ProtectedKind: true,
+		Path: delegationpath.SyncRequest, Selector: b.protection.selector.Load(), ProtectedKind: true,
 		OuterKind: string(envelope.KindProtected), Operation: "send.text", MessageKind: "msg.text",
 		RepresentedAgent: "operator", DestinationAgent: "worker", SignatureVerified: true,
 	})

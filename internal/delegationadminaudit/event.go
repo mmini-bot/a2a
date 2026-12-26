@@ -95,6 +95,9 @@ func strength(state string) int {
 	return 0
 }
 
+// ValidReason accepts only bounded administrative reason codes.
+func ValidReason(reason string) bool { return reasonRE.MatchString(reason) }
+
 func (e *Event) Validate() error {
 	if e == nil || e.V != 1 || e.Type != EventType {
 		return invalid("header")
@@ -111,7 +114,7 @@ func (e *Event) Validate() error {
 	if e.SubjectNode != "" && !identity.ValidNodeID(e.SubjectNode) || e.SubjectAgent != "" && !identity.ValidAgentName(e.SubjectAgent) {
 		return invalid("subject")
 	}
-	if !reasonRE.MatchString(e.Reason) {
+	if !ValidReason(e.Reason) {
 		return invalid("reason")
 	}
 	if e.DetailDigest != "" && !digestRE.MatchString(e.DetailDigest) {

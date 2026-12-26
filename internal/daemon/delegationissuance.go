@@ -88,7 +88,7 @@ func (n *Node) issuanceKeyID() string {
 	return identity.Fingerprint(n.issuerSigningKey.Public().(ed25519.PublicKey))
 }
 
-func (n *Node) validateIssueQuery(w http.ResponseWriter, peerID string, q *delegationexchange.IssueQuery, now time.Time) (time.Time, bool) {
+func (n *Node) validateIssueQuery(w http.ResponseWriter, peerID string, q *delegationexchange.IssueQuery, now time.Time, selector *dp.Selector) (time.Time, bool) {
 	unavailable := func() (time.Time, bool) {
 		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return time.Time{}, false
@@ -126,7 +126,7 @@ func (n *Node) validateIssueQuery(w http.ResponseWriter, peerID string, q *deleg
 	if err != nil || ids.Format(created) != q.CreatedAt || now.Sub(created).Abs() > 5*time.Second {
 		return bad()
 	}
-	state, err := n.protection.Resolve(a.Operation, a.MessageKind, a.RepresentedAgent, a.DestinationAgent)
+	state, err := selector.Resolve(a.Operation, a.MessageKind, a.RepresentedAgent, a.DestinationAgent)
 	if err != nil || !dp.IsEnforced(state) {
 		return unavailable()
 	}
@@ -140,6 +140,7 @@ func (n *Node) handleDelegationIssueChallenge(w http.ResponseWriter, r *http.Req
 	}
 	bad := func() { http.Error(w, "bad_query", http.StatusBadRequest) }
 	unavailable := func() { http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable) }
+	selector := n.protection.selector.Load()
 	q, err := delegationexchange.ParseIssueQuery(body)
 	if err != nil {
 		bad()
@@ -148,7 +149,7 @@ func (n *Node) handleDelegationIssueChallenge(w http.ResponseWriter, r *http.Req
 	n.delegationAuthMu.Lock()
 	defer n.delegationAuthMu.Unlock()
 	now := time.Now().UTC()
-	policyEnd, ok := n.validateIssueQuery(w, peerID, q, now)
+	policyEnd, ok := n.validateIssueQuery(w, peerID, q, now, selector)
 	if !ok {
 		return
 	}
@@ -208,6 +209,7 @@ func (n *Node) handleDelegationIssue(w http.ResponseWriter, r *http.Request, pee
 		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	selector := n.protection.selector.Load()
 	caller, err := identity.ParseSignKey(n.issuanceRule.CallerKey)
 	if err != nil {
 		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
@@ -221,20 +223,20 @@ func (n *Node) handleDelegationIssue(w http.ResponseWriter, r *http.Request, pee
 	// Verification already checked both nested documents and their mutual bindings.
 	q, _ := delegationexchange.ParseIssueQuery(req.Query)
 	ch, _ := delegationexchange.ParseIssueChallenge(req.Challenge)
-	raw := n.commitIssue(w, status, peerID, req, q, ch)
+	raw := n.commitIssue(w, status, peerID, req, q, ch, selector)
 	if raw != nil {
 		n.writeSigned(w, r, peerID, f.Nonce, raw)
 	}
 }
 
-func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store, peerID string, req *delegationexchange.IssueRequest, q *delegationexchange.IssueQuery, ch *delegationexchange.IssueChallenge) []byte {
+func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store, peerID string, req *delegationexchange.IssueRequest, q *delegationexchange.IssueQuery, ch *delegationexchange.IssueChallenge, selector *dp.Selector) []byte {
 	n.delegationAuthMu.Lock()
 	defer n.delegationAuthMu.Unlock()
 	n.statusAPIMu.Lock()
 	defer n.statusAPIMu.Unlock()
 	unavailable := func() []byte { http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable); return nil }
 	now := time.Now().UTC()
-	end, ok := n.validateIssueQuery(w, peerID, q, now)
+	end, ok := n.validateIssueQuery(w, peerID, q, now, selector)
 	if !ok {
 		return nil
 	}

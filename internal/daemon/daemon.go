@@ -34,7 +34,6 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationclock"
 	"github.com/mmini-bot/a2a/internal/delegationissuance"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
-	"github.com/mmini-bot/a2a/internal/delegationprotection"
 	"github.com/mmini-bot/a2a/internal/delegationstatus"
 	"github.com/mmini-bot/a2a/internal/enckeys"
 	"github.com/mmini-bot/a2a/internal/envelope"
@@ -102,7 +101,7 @@ type Node struct {
 	version                    string
 	cfg                        *config.Config
 	keys                       *identity.Keys
-	protection                 *delegationprotection.Selector
+	protection                 *runtimeProtection
 	delegationPolicy           *delegationpolicy.Policy
 	delegationStatus           DelegationStatusAuthority
 	statusSigningKey           ed25519.PrivateKey
