@@ -517,8 +517,7 @@ func TestHeadCheckpointMustMatchTheEntryItCounts(t *testing.T) {
 		t.Fatalf("the head was rewritten even though its checkpoint did not match: %s", after)
 	}
 
-	// The legitimate case is still repaired: a head that lags, with the right
-	// tip for the entry it counts, is brought forward.
+	// Inspection verifies both positions but leaves recovery to Open.
 	want := l.Journal().Entries()
 	if err := writeHeadFile(headPath, map[string]any{"entries": 1, "tip": want[0].Hash, "at": ids.Now()}); err != nil {
 		t.Fatal(err)
@@ -527,8 +526,22 @@ func TestHeadCheckpointMustMatchTheEntryItCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !rep.Intact || rep.Entries != uint64(len(want)) || rep.Head != rep.Entries {
-		t.Fatalf("a lagging head with the right tip was not repaired: %+v", rep)
+	if !rep.Intact || rep.Entries != 2 || rep.Tip != want[1].Hash || rep.Head != 1 || rep.HeadTip != want[0].Hash {
+		t.Fatalf("inspection lost the checkpoint or the verified journal tip: %+v", rep)
+	}
+	reopened, err := Open(filepath.Dir(filepath.Dir(dir)), keys.lookup, sink.sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reopened.Journal().Report(); !got.Intact || got.Head != 2 || got.HeadTip != want[1].Hash {
+		t.Fatalf("Open did not advance the valid checkpoint: %+v", got)
+	}
+	rep, err = InspectJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Intact || rep.Head != 2 || rep.HeadTip != want[1].Hash {
+		t.Fatalf("Open did not persist the repaired checkpoint: %+v", rep)
 	}
 }
 
