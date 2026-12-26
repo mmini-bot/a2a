@@ -98,8 +98,12 @@ func TestLedgerDamageRecordFileUnreadable(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
 
 	got := f.reopen(t)
-	if !recGapFindProblem(got.Damaged(), JournalRecord, f.recID, "missing or unreadable") {
-		t.Fatalf("an unreadable record is not reported as damaged: %+v", got.Damaged())
+	// Where the directory scan already reported this id as unreadable, a dedupe
+	// drops the second finding from the commit check, so accept either wording.
+	damaged := got.Damaged()
+	if !recGapFindProblem(damaged, JournalRecord, f.recID, "cannot be read") &&
+		!recGapFindProblem(damaged, JournalRecord, f.recID, "missing or unreadable") {
+		t.Fatalf("an unreadable record is not reported as damaged: %+v", damaged)
 	}
 	if _, ok := got.RecordRaw(f.recID); ok {
 		t.Fatalf("an unreadable record was loaded as authority")
