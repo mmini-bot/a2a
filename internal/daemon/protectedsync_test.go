@@ -471,6 +471,7 @@ func TestProtectedDirectRefusalAndExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := a.st.UpdateOut(queued.MsgID, func(r *store.OutRecord) error {
+		r.Attempts = 1
 		r.SetState(envelope.InFlight, "awaiting acknowledgment")
 		r.NextAttempt = r.Deadline
 		return nil
@@ -487,11 +488,34 @@ func TestProtectedDirectRefusalAndExpiry(t *testing.T) {
 	if expired.State != envelope.Expired || !expired.State.Final() || !expired.NextAttempt.IsZero() || !bytes.Equal(expired.Envelope, other.Envelope) {
 		t.Fatal("expiry failed")
 	}
+	retries := expired.RetryCount
+	// Unsigned, invalid and late-signed answers must leave the expired row
+	// exactly as it is.
 	if err := a.applyDirectAnswer(b.cfg.NodeID, store.Answer{MsgID: queued.MsgID, Status: store.AnswerAccepted}); err != nil {
 		t.Fatal(err)
 	}
-	if later, _ := a.st.GetOut(queued.MsgID); later.State != envelope.Expired || len(later.Receipts) != 0 {
-		t.Fatal("late answer reopened expired row")
+	if later, _ := a.st.GetOut(queued.MsgID); later.State != envelope.Expired || len(later.Receipts) != 0 || later.RetryCount != retries {
+		t.Fatal("late unsigned answer reopened expired row")
+	}
+	invalid, err := b.makeProtectedReceipt(a.cfg.NodeID, queued.MsgID, "sha256:"+strings.Repeat("0", 64), queued.Deadline.Add(-time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.applyDirectAnswer(b.cfg.NodeID, store.Answer{MsgID: queued.MsgID, Status: store.AnswerAccepted, Receipt: invalid}); err != nil {
+		t.Fatal(err)
+	}
+	if later, _ := a.st.GetOut(queued.MsgID); later.State != envelope.Expired || len(later.Receipts) != 0 || later.RetryCount != retries {
+		t.Fatal("late invalid receipt reopened expired row")
+	}
+	late, err := b.makeProtectedReceipt(a.cfg.NodeID, queued.MsgID, other.EnvelopeDigest, queued.Deadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.applyDirectAnswer(b.cfg.NodeID, store.Answer{MsgID: queued.MsgID, Status: store.AnswerAccepted, Receipt: late}); err != nil {
+		t.Fatal(err)
+	}
+	if later, _ := a.st.GetOut(queued.MsgID); later.State != envelope.Expired || len(later.Receipts) != 0 || later.RetryCount != retries {
+		t.Fatal("late-signed receipt reopened expired row")
 	}
 	if a.st.Purge(time.Now().Add(29*24*time.Hour)).Outbox != 0 {
 		t.Fatal("early purge")
@@ -501,6 +525,80 @@ func TestProtectedDirectRefusalAndExpiry(t *testing.T) {
 	}
 	if a.st.Purge(time.Now().Add(31*24*time.Hour)).Outbox != 2 {
 		t.Fatal("terminal protected rows leaked")
+	}
+}
+
+func TestProtectedDirectLateSignedReceipt(t *testing.T) {
+	a, b, prepared := protectedSyncPair(t)
+	row, ok := a.st.GetOut(prepared.MsgID)
+	if !ok {
+		t.Fatal("missing protected row")
+	}
+	wraps := a.recordAttempts([]*store.OutRecord{row}, pathPush, true)
+	if len(wraps) != 1 {
+		t.Fatalf("attempt not recorded: %+v", wraps)
+	}
+	// The receiver admits and signs its receipt before the deadline. The
+	// sender's copy of that receipt arrives only after the deadline passes.
+	ans := b.acceptInbound(a.cfg.NodeID, wraps[0], pathPushedByPeer)
+	if ans.Status != store.AnswerAccepted || len(ans.Receipt) == 0 {
+		t.Fatalf("receiver did not accept before deadline: %+v", ans)
+	}
+	sent, _ := a.st.GetOut(prepared.MsgID)
+	rc, err := a.verifyProtectedAnswer(sent, ans)
+	if err != nil {
+		t.Fatalf("receipt signed before deadline did not verify: %v", err)
+	}
+	signedAt, err := ids.Parse(rc.At)
+	if err != nil || !signedAt.Before(sent.Deadline) {
+		t.Fatalf("fixture receipt signed at %q is not before deadline %v", rc.At, sent.Deadline)
+	}
+	a.expireProtected(sent.Deadline)
+	expired, _ := a.st.GetOut(prepared.MsgID)
+	if expired.State != envelope.Expired || len(expired.Receipts) != 0 || !bytes.Equal(expired.Envelope, prepared.Envelope) {
+		t.Fatalf("protected row did not expire: %+v", expired)
+	}
+	// The receipt returns through the peer acknowledgement path after expiry.
+	reverse, ok := b.peer(a.cfg.NodeID)
+	if !ok {
+		t.Fatal("missing reverse peer")
+	}
+	b.mu.Lock()
+	reverse.pendingAcks = append(reverse.pendingAcks, ans)
+	b.mu.Unlock()
+	if err := b.syncOnce(t.Context(), reverse); err != nil {
+		t.Fatalf("late acknowledgement sync: %v", err)
+	}
+	after, _ := a.st.GetOut(prepared.MsgID)
+	if after.State != envelope.Accepted || !after.Final() || after.AcceptedAt != rc.At || after.Reason != "" ||
+		!after.NextAttempt.IsZero() || len(after.Receipts) != 1 || !bytes.Equal(after.Receipts[0], ans.Receipt) ||
+		len(after.ReceiptStages) != 1 || after.ReceiptStages[0] != envelope.StageAccepted {
+		t.Fatalf("late signed receipt not committed: %+v", after)
+	}
+	admitted, found, err := b.delegationAdmission.Lookup(prepared.Credential.Domain, a.cfg.NodeID, prepared.Credential.RequestID)
+	if err != nil || !found || admitted.EnvelopeDigest != prepared.EnvelopeDigest || !bytes.Equal(admitted.Receipt, after.Receipts[0]) {
+		t.Fatalf("admission evidence mismatch: found=%v err=%v", found, err)
+	}
+	// Re-delivery is idempotent, the row is not offered again and its request
+	// binding stays usable for the full deduplication window.
+	if err := a.applyDirectAnswer(b.cfg.NodeID, ans); err != nil {
+		t.Fatal(err)
+	}
+	again, _ := a.st.GetOut(prepared.MsgID)
+	if again.State != envelope.Accepted || len(again.Receipts) != 1 || !bytes.Equal(again.Receipts[0], ans.Receipt) {
+		t.Fatalf("late receipt redelivery changed evidence: %+v", again)
+	}
+	if len(a.protectedPendingFor(b.cfg.NodeID, false)) != 0 {
+		t.Fatal("accepted row offered again")
+	}
+	if existing, reused, err := a.enqueueProtectedOutbox(prepared); err != nil || !reused || existing.MsgID != prepared.MsgID {
+		t.Fatalf("idempotent enqueue after late receipt: row=%v reused=%v err=%v", existing, reused, err)
+	}
+	if res := a.st.Purge(time.Now().Add(store.DedupWindow - time.Hour)); res.Outbox != 0 {
+		t.Fatalf("late admission evidence purged inside retention window: %+v", res)
+	}
+	if res := a.st.Purge(time.Now().Add(store.DedupWindow + time.Hour)); res.Outbox != 1 {
+		t.Fatalf("terminal protected row not purged after retention: %+v", res)
 	}
 }
 

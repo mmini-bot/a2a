@@ -58,6 +58,9 @@ func (n *Node) verifyProtectedAnswer(o *store.OutRecord, a store.Answer) (*envel
 	if err != nil || parseErr != nil || now.CheckIssuancePlausible(at) != nil || at.Before(created.Add(-delegationclock.FutureAllowance-delegationclock.MaxUncertainty)) {
 		return nil, errors.New("implausible protected receipt time")
 	}
+	if o.State == envelope.Expired && !at.Before(o.Deadline) {
+		return nil, errors.New("protected receipt signed after deadline")
+	}
 	if rc.Stage == envelope.StageAccepted {
 		digest, err := protectedEnvelopeDigest(o.Envelope)
 		if err != nil || digest != o.Protected.EnvelopeDigest || rc.Detail != "delegation.v1 "+digest ||
@@ -75,16 +78,38 @@ func (n *Node) applyDirectAnswer(peerID string, a store.Answer) error {
 	if !ok || o.Kind != envelope.KindProtected {
 		return n.applyOrdinaryAnswer(o, peerID, a)
 	}
-	if o.Peer != peerID || o.Protected == nil || !validProtectedRow(o) || o.Attempts == 0 || o.Final() {
+	if o.Peer != peerID || o.Protected == nil || !validProtectedRow(o) || o.Attempts == 0 {
 		return nil
 	}
-	if a.Status != store.AnswerAccepted && a.Status != store.AnswerRejected && a.Status != store.AnswerUndeliverable {
+	terminal := a.Status == store.AnswerAccepted || a.Status == store.AnswerRejected || a.Status == store.AnswerUndeliverable
+	if o.State == envelope.Expired {
+		return n.applyExpiredProtectedAnswer(o, a, terminal)
+	}
+	if o.Final() {
+		return nil
+	}
+	if !terminal {
 		return n.retryProtected(o, "protected delivery unconfirmed")
 	}
 	rc, err := n.verifyProtectedAnswer(o, a)
 	if err != nil {
 		n.invalidReceipt(peerID, a.MsgID, err.Error())
 		return n.retryProtected(o, "invalid protected receipt")
+	}
+	return n.commitProtectedReceipt(o, rc, a.Receipt)
+}
+
+// applyExpiredProtectedAnswer records a terminal receipt signed before the
+// deadline that arrives after the sender marked the row expired. Unsigned,
+// invalid or late-signed answers leave the retained expired row untouched.
+func (n *Node) applyExpiredProtectedAnswer(o *store.OutRecord, a store.Answer, terminal bool) error {
+	if !terminal || len(a.Receipt) == 0 {
+		return nil
+	}
+	rc, err := n.verifyProtectedAnswer(o, a)
+	if err != nil {
+		n.invalidReceipt(o.Peer, a.MsgID, err.Error())
+		return nil
 	}
 	return n.commitProtectedReceipt(o, rc, a.Receipt)
 }
@@ -99,7 +124,14 @@ func (n *Node) commitProtectedReceipt(o *store.OutRecord, rc *envelope.Receipt, 
 				return nil
 			}
 			if !r.State.Undelivered() {
-				return errOutMoved
+				if r.State != envelope.Expired {
+					return errOutMoved
+				}
+				// An expired row only accepts a receipt signed before the
+				// deadline; a late-signed receipt cannot reopen it.
+				if at, err := ids.Parse(rc.At); err != nil || !at.Before(r.Deadline) {
+					return errOutMoved
+				}
 			}
 			r.Receipts = append(r.Receipts, bytes.Clone(raw))
 			r.ReceiptStages = append(r.ReceiptStages, rc.Stage)
