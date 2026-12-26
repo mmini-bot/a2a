@@ -4,7 +4,8 @@
 **Default state** — Disabled  
 **Deployment model** — Separate optional listener in the daemon, or a listener behind an explicitly configured trusted reverse proxy  
 **Protocol surface** — A2A Agent Card plus JSON-RPC 2.0 `message/send` mapped to one native signed text envelope  
-**Document scope** — Design only. Production code, tests, and configuration semantics are not changed by this document.
+**Document scope** — Design only. Production code, tests, and configuration semantics are not changed by this document.  
+**Decision record** — On 2026-12-26 the operator approved all recommended proposals in Section 12. Numeric resource budgets (OD-9) are operator-configurable within hard implementation maxima. References below to an "open decision OD-N" record alternatives that were considered; the recommendation in Section 12 is the approved direction.
 
 ---
 
@@ -800,11 +801,11 @@ Deployment documentation must use role placeholders, not real host names, addres
 
 ---
 
-## 12. Open decisions for operator and security review
+## 12. Decisions for operator and security review
 
-Each item is an open decision. Recommendations are proposals, not approved decisions.
+The operator approved all recommended proposals in this table on 2026-12-26. Numeric resource budgets (OD-9) are operator-configurable within hard implementation maxima. This table records the alternatives considered and the security-review ownership; the recommended proposal column is the approved direction.
 
-| ID | Open decision | Options and tradeoffs | Recommended proposal | Needed approval |
+| ID | Decision area | Options and tradeoffs | Approved direction | Review owner |
 |---|---|---|---|---|
 | OD-1 | Caller authentication profile | Ed25519 signed requests; mTLS client certs; scoped opaque bearer; external OIDC/JWT | Signed requests as baseline; optional mTLS as second factor/direct-TLS profile; no shared bearer for public enablement | Security review |
 | OD-2 | Gateway envelope authority and represented principal | Dedicated gateway agent only; new signed envelope extension declaring gateway authority and represented local principal; gateway authoring as mapped local agent | Dedicated gateway agent only for 4.2 baseline; any represented-principal claim requires separate signed envelope extension and SPEC/threat-model review; refuse silent local-agent impersonation | Security review / protocol owner |
@@ -829,4 +830,4 @@ Each item is an open decision. Recommendations are proposals, not approved decis
 
 ---
 
-**End of design.** Implementation requires resolution of the open decisions and completion of the security gates in §9.1. No production code, test, configuration behavior, or public enablement is changed by this document.
+**End of design.** Implementation proceeds under the approved decisions and requires completion of the security gates in §9.1. No production code, test, configuration behavior, or public enablement is changed by this document.
