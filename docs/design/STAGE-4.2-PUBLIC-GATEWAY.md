@@ -208,7 +208,7 @@ Test IDs refer to §10.
 | TG-14 | Secrets, payloads, or signatures in logs; log flooding | Required: allowlisted audit fields; redaction; no payload/token/signature/nonce logging; bounded event rate with counters | Authorized operators can read audit metadata | GW-AUDIT-01, GW-AUDIT-02 |
 | TG-15 | Revoked caller retains access | Required: registry reload cadence, documented maximum revocation window, fail closed on unreadable/stale registry, emergency disablement | Already queued messages are not recalled by revocation | GW-REV-01, GW-AC-5 |
 | TG-16 | Gateway reaches local admin, keys, roster, or other mailboxes | Required: separate route allowlist; narrow internal send-only capability; no local API proxy; no admin/read methods; loopback-only operator API unchanged | Same-process code compromise remains host-compromise risk | GW-MGMT-01, GW-AC-2 |
-| TG-17 | Method alias or native-only field enables unintended behavior | Required: reject `SendMessage` unless explicitly approved; reject attachments, broadcast, L3, delegation, protected kinds, reply/correlation fields, long-text override | Compatibility with legacy clients is an open decision | GW-VAL-04, GW-AC-2 |
+| TG-17 | Method alias or native-only field enables unintended behavior | Required: reject `SendMessage` and other undocumented aliases; reject attachments, broadcast, L3, delegation, protected kinds, reply/correlation fields, long-text override | Approved OD-10 rejects undocumented aliases | GW-VAL-04, GW-AC-2 |
 | TG-18 | Gateway failure aborts daemon or direct messaging | Required: gateway config/start/runtime failure disables gateway only; independent shutdown; direct path and local API continue; no insecure fallback | Operator may not notice gateway down without monitoring | GW-ISO-01, GW-ISO-02, GW-AC-6 |
 | TG-19 | Public Agent Card leaks deployment details | Required: configurable minimal card; rate limit; no internal inventory, versions beyond configured value, proxy or roster data; exact Host validation | Node/agent identity may be intentionally public if card enabled | GW-CARD-01 |
 | TG-20 | DNS rebinding or hostile browser origin | Required: exact Host allowlist; exact Origin allowlist; reject wildcard; CORS only for allowed origin; no credentials from untrusted origin | Allowed origins can make requests on their own behalf | GW-ORIGIN-01, GW-ORIGIN-02 |
@@ -268,7 +268,7 @@ Verification requirements:
 - Reject duplicate, missing, ambiguous, or oversized authentication headers.
 - Reject query strings and any content encoding other than identity before authentication.
 - Read the body only up to the configured cheap maximum, compute its SHA-256 digest, then verify the Ed25519 signature against the registered public key for the exact key identifier.
-- Reject a timestamp outside configured clock skew (proposed maximum ±60 seconds, open decision) or unparseable/noncanonical timestamp.
+- Reject a timestamp outside the approved configured clock skew (maximum ±60 seconds, OD-8) or unparseable/noncanonical timestamp.
 - Reject a nonce already seen for the same `gateway_id` and caller key within the replay retention window.
 - Replay state MUST survive restart or be reconstructed durably before accepting authenticated requests. If replay storage is unavailable or corrupt, authenticated requests MUST fail closed with a retryable unavailable response; they MUST NOT bypass replay checks.
 - Look up the caller by exact key identifier and exact registry snapshot; no case folding, wildcard, prefix, or alias matching.
@@ -282,7 +282,7 @@ The timestamp window alone is insufficient; the durable nonce ledger is what pre
 | Model | Advantages | Disadvantages | Recommendation |
 |---|---|---|---|
 | Per-caller Ed25519 signed requests (baseline) | No shared secret; replay resistance; works unchanged behind a trusted TLS proxy; simple local pinning; aligns with repository crypto conventions | Caller must sign canonical HTTP request; timestamp/clock and replay store required; key lifecycle needed | **Recommended baseline** for public callers |
-| Mutual TLS client certificates mapped by SPKI pin | Strong channel binding; familiar TLS operations; no custom signing format | Requires TLS termination at gateway or authenticated identity forwarding from proxy; rotation/proxy complexity; awkward when TLS terminates externally | Optional defense-in-depth for direct TLS deployments; open decision |
+| Mutual TLS client certificates mapped by SPKI pin | Strong channel binding; familiar TLS operations; no custom signing format | Requires TLS termination at gateway or authenticated identity forwarding from proxy; rotation/proxy complexity; awkward when TLS terminates externally | Approved optional second factor layered on signed-request authentication; never a standalone authentication mode |
 | Scoped opaque bearer tokens | Easiest client integration; works with existing HTTP clients | Replayable if intercepted or logged; revocation/reload and TLS are the only controls; no request binding; shared-token failure mode is easy to repeat | Not recommended for new public enablement; at most loopback development compatibility |
 | External OAuth/OIDC/JWT issuer | Central identity lifecycle and enterprise integration | Adds issuer discovery, key rotation, audience/claim validation, revocation lag, availability dependency, and configuration complexity | Optional future profile; requires separate security review |
 
@@ -306,7 +306,7 @@ The explicit mapping in the caller registry has one meaning:
 | Limits | Per-caller rate, concurrency, payload, pending quota, deadline maximum |
 | Lifecycle | `enabled`, key validity interval, revocation state, key rotation overlap |
 
-The external caller MUST NOT select its effective identity, local agent, or gateway agent through request fields. The gateway agent is fixed by gateway configuration for all callers. If an integration requires a caller to represent a different local business agent, that is not baseline supported: it requires either a separate dedicated gateway agent for that deployment boundary or a separately specified signed envelope authority/represented-principal extension (open decision OD-2).
+The external caller MUST NOT select its effective identity, local agent, or gateway agent through request fields. The gateway agent is fixed by gateway configuration for all callers. If an integration requires a caller to represent a different local business agent, that is not baseline supported: it requires either a separate dedicated gateway agent for that deployment boundary or a separately specified signed envelope authority/represented-principal extension (approved OD-2).
 
 A caller may choose among its explicitly allowed destinations only through a validated destination field (the existing `message.metadata.peer` field is retained as the canonical destination selector for compatibility). A request with no destination is accepted only if the caller registry entry has an explicit default destination that is also in its allowlist. A destination outside the caller's allowlist is denied uniformly without revealing roster membership.
 
@@ -347,13 +347,13 @@ The response may state the canonical destination and the native message identifi
 
 ### 4.7 Optional mTLS and trusted-proxy identity rules
 
-An optional deployment profile MAY add mutual TLS client-certificate authentication at the gateway, mapping the verified leaf certificate's SPKI pin to the same caller registry. In that profile, the certificate fingerprint is the caller key identifier and no separate signature header is required, provided the TLS connection is terminated at the gateway and the peer certificate is verified against the configured pin or trusted client CA.
+An optional deployment profile MAY add mutual TLS client-certificate authentication at the gateway as a second factor layered on the baseline signed-request profile. The verified leaf certificate's SPKI pin MUST match the same caller registry entry. Every request in that profile MUST still carry the signed-request timestamp, nonce, body digest, signature header, and durable replay checks in §4.2 and §6.4; mTLS alone MUST NOT authenticate a request or bypass timestamp/nonce replay binding.
 
 When TLS terminates at a trusted reverse proxy:
 
 - The baseline signed-request profile remains authoritative for caller identity. The proxy forwards the caller's signature headers and exact body unchanged.
 - Plain forwarded identity headers such as `X-Forwarded-User`, `X-Remote-User`, `X-Authenticated-User`, or `X-A2A-Caller` MUST NOT establish identity in baseline.
-- If an optional trusted-proxy identity mode is later approved, the proxy MUST authenticate itself to the gateway (for example, mTLS or a loopback-only Unix socket plus a shared proxy key), the gateway MUST accept only configured proxy source addresses, and the proxy must provide a signed or otherwise authenticated assertion bound to the gateway audience and request. This mode is an open decision (OD-11), not baseline.
+- If an optional trusted-proxy identity mode is later approved, the proxy MUST authenticate itself to the gateway (for example, mTLS or a loopback-only Unix socket plus a shared proxy key), the gateway MUST accept only configured proxy source addresses, and the proxy must provide a signed or otherwise authenticated assertion bound to the gateway audience and request. This mode is not baseline; approved OD-11 requires a separate design and security review before any trusted-proxy identity mode is permitted.
 - Forwarded connection metadata (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`) is accepted only from a configured trusted proxy source and only for the uses allowed in §5.4.
 
 ---
@@ -362,7 +362,7 @@ When TLS terminates at a trusted reverse proxy:
 
 ### 5.1 Recommended configuration block and default-off behavior
 
-The design recommends a new versioned `public_gateway` configuration block rather than overloading the existing `google_a2a` block. The existing `google_a2a` fields remain legacy and may only bind loopback for development compatibility; non-loopback use requires migration to `public_gateway` and full validation. Whether to version in place or add a new block is open decision OD-5.
+The design recommends a new versioned `public_gateway` configuration block rather than overloading the existing `google_a2a` block. The existing `google_a2a` fields remain legacy and may only bind loopback for development compatibility; non-loopback use requires migration to `public_gateway` and full validation. Approved OD-5 selects the new versioned `public_gateway` block.
 
 The zero value or absent block means the gateway is completely off: no listener, no socket, no background registry reload, no card, no gateway audit noise.
 
@@ -394,8 +394,8 @@ Illustrative schema (all values are placeholders, not deployment credentials):
     },
     "proxy": {
       "trusted_cidrs": [],
-      "require_https_forwarded_proto": true,
-      "trust_forwarded_for": true
+      "require_https_forwarded_proto": false,
+      "trust_forwarded_for": false
     },
     "revocation": {
       "reload_interval_seconds": 5,
@@ -449,14 +449,14 @@ When `enabled` is true, all of the following MUST be valid or the gateway MUST N
 - `allowed_hosts` is nonempty and contains exact normalized host authorities. Wildcards, empty strings, and unparsed values are rejected.
 - `allowed_origins` contains exact `scheme://host[:port]` origins or is empty. Wildcard `*`, `null`, prefix wildcards, and userinfo are rejected. Requests with an `Origin` header are accepted only if that exact origin is listed.
 - `gateway_agent` is a valid non-operator agent name assigned to the local node in the accepted roster, has its own enrolled key, and is not the same as any interactive/admin agent configured by the operator.
-- `auth.mode` is exactly `signed_request` in baseline (or `mtls` if separately approved). `caller_registry_file` resolves beneath an approved local root, is owned by the daemon account, is mode `0600`, and is readable.
+- `auth.mode` is exactly `signed_request`; optional mTLS is a separate second-factor profile layered on signed requests and MUST NOT be an alternative authentication mode that bypasses signed-request timestamp, nonce, and replay checks. `caller_registry_file` resolves beneath an approved local root, is owned by the daemon account, is mode `0600`, and is readable.
 - `tls.mode` is exactly `gateway` or `reverse_proxy`. In `gateway` mode, certificate and key files exist, are readable, match, are not expired or not-yet-valid, and key file permissions exclude group and other access. In `reverse_proxy` mode, `proxy.trusted_cidrs` is nonempty and does not include `0.0.0.0/0` or `::/0`; the backend bind address is loopback, private, or a Unix socket protected by filesystem permissions.
 - `proxy.trusted_cidrs` contains only canonical CIDR ranges. When `tls.mode` is `gateway`, forwarded headers are not trusted unless an explicit trusted-proxy configuration is approved; default is to ignore/reject forwarded metadata from all sources.
 - `revocation.reload_interval_seconds` is at least 1 and no greater than 5; `max_staleness_seconds` is at least the reload interval and no greater than 30.
-- Limit values are positive, internally consistent, and bounded above by hard implementation maxima. Hard implementation maxima cannot be raised into unbounded behavior by configuration.
+- Limit values are positive, internally consistent, and bounded above by hard implementation maxima. Fixed hard implementation maxima (not configurable): header 64 KiB, body 4 MiB, text 64 KiB, response 64 KiB, parts 32, connections 256, global inflight 128, per-caller inflight 16, rate 600/minute, burst 50, gateway queue share 50%, handler/read/write timeout 60 seconds, deadline 86400 seconds. Hard maxima cannot be raised by configuration; values above them refuse enablement, and operator-configurable values within them are validated.
 - Audit cannot be disabled for authenticated public enablement; its stream directory is writable and durable.
 
-Any failure when `enabled` is true MUST result in the gateway not listening, a clear safe diagnostic (configuration field name, not secret values), and an audit event. The daemon's direct service SHOULD continue; whether daemon startup should be refused instead is open decision OD-12, with the recommendation to keep direct service operational.
+Any failure when `enabled` is true MUST result in the gateway not listening, a clear safe diagnostic (configuration field name, not secret values), and an audit event. Per approved OD-12, the daemon's direct service continues; invalid gateway configuration disables only the gateway and reports a safe diagnostic and audit event.
 
 When `enabled` is false, partial or stale gateway configuration MUST NOT bind or start any gateway listener. Legacy `google_a2a.listen` on a non-loopback address MUST be refused (not merely warned), and the refusal message must direct migration to `public_gateway`.
 
@@ -470,7 +470,7 @@ In direct gateway TLS mode:
 - Verify the certificate at startup and fail closed on unreadable, mismatched, expired, or unusable material.
 - The Agent Card and `advertise_url` MUST use `https://`.
 - Keep server timeouts, header limits, connection limits, and request limits in §6–§7 applied to the TLS server as well as behind a proxy.
-- Document certificate renewal and rotation. Reloading certificate material must be atomic; a failed reload keeps serving only with a still-valid old certificate or fails closed according to a documented policy (open decision with security review).
+- Document certificate renewal and rotation. Reloading certificate material must be atomic; per approved OD-14, reload is atomic, a failed reload keeps only still-valid old material or fails closed, and certificate expiry is monitored.
 
 ### 5.4 Trusted reverse-proxy requirements
 
@@ -499,7 +499,7 @@ A trusted reverse proxy is permitted only when all of the following hold:
 |---|---|
 | `GET /.well-known/agent-card.json` | Optional minimal Agent Card only when `card.enabled` is true; unauthenticated by A2A convention, rate-limited, exact Host allowlist, no cacheable sensitive data |
 | `POST /rpc` | Authenticated JSON-RPC `message/send` endpoint |
-| `POST /` | Optional exact alias for `/rpc` only if retained for client compatibility; same full validation; otherwise 404 |
+| `POST /` | Unsupported legacy alias; rejected with 404. Clients MUST use `/rpc`. |
 | `OPTIONS /rpc` | CORS preflight only for an exact allowed origin; no auth bypass |
 | Any other method/path | 404 or 405 with minimal body; no reflection of path or internal routing |
 
@@ -515,22 +515,22 @@ The parser MUST:
 - Reject duplicate member names at every object level, reject case-insensitive field variants, reject unknown fields, and reject unexpected null values.
 - Use exact JSON types; integers must be within the interoperable safe integer range and strings exact.
 - Reject a JSON-RPC request if `jsonrpc` is not exactly `"2.0"` or `method` is not exactly `"message/send"`.
-- Treat the `SendMessage` alias as unsupported unless a compatibility decision explicitly approves it; the recommendation is to reject it and name `message/send` only (open decision OD-10).
+- Reject the `SendMessage` alias; require exactly `message/send` (approved OD-10).
 - Require `id` to be a string of 1 to 64 ASCII safe characters or a safe integer; reject null, objects, arrays, floats, and booleans. Echo the exact validated `id` in the response. The `id` is not a replay key or idempotency key.
 - Require `params` to be an object with exactly the `message` member; reject all other parameter members, including any task, stream, push, or extension members.
 - Require `params.message` to be an object with only these allowed fields:
   - `role`: required, exactly `"user"` in v1.
   - `contextId`: optional string, 1–64 ASCII characters from a documented safe set (letters, digits, `_`, `-`, `.`, `:`), no control or whitespace, echoed exactly or rejected.
-  - `messageId`: optional canonical lowercase UUID string (v4 or v7 accepted only if explicitly approved; recommendation is canonical lowercase UUID with bounded length) used for idempotency derivation.
+  - `messageId`: optional canonical lowercase UUIDv4 or UUIDv7 string; reject other UUID versions, uppercase or noncanonical forms, and use it for idempotency derivation (approved OD-10).
   - `parts`: required array of 1–8 objects, each with exactly:
     - `kind`: required, exactly `"text"`;
     - `text`: required nonempty UTF-8 string, no NUL, bounded length; total concatenated text bounded by `max_text_bytes`.
   - `metadata`: optional object with only the allowed members:
     - `peer`: optional destination selector, either canonical roster node ID or `node/agent` with valid agent name; MUST be in the caller's destination allowlist; if absent, the caller's configured default destination is used only if present and allowed;
     - `deadline`: optional RFC 3339 UTC timestamp with exactly three fractional digits and terminal `Z`, bounded as in §6.3;
-    - `idempotency_key` or `messageId`-derived key if approved; no arbitrary unbounded caller key.
+    - `idempotency_key`: unsupported in v1 and MUST be rejected; native idempotency is derived only from a validated `messageId` (approved OD-10).
 - Reject `type`, `mediaType`, `url`, `data`, `file`, `bytes`, `role` values other than `"user"`, `referenceTaskIds`, `extensions`, `taskId`, `status`, `final`, `pushNotification`, `historyLength`, `attach`, `attach_data`, `allow_long_text`, `broadcast`, `delegation`, `data_class`, `correlation_id`, and `in_reply_to` in this gateway profile. These are either unsupported A2A features or native fields that only the local API may set.
-- Preserve text semantics exactly: require valid UTF-8, reject NUL; if multiple text parts are allowed, the concatenation rule MUST be explicit and identical to the implementation (the current adapter joins parts with a single LF; the recommendation is to preserve that exact rule for compatibility or restrict v1 to one text part, open decision OD-10). No trimming, Unicode normalization, HTML stripping, or template expansion is permitted.
+- Preserve text semantics exactly: require valid UTF-8, reject NUL. Allow 1–8 text parts and concatenate their text values in array order with one LF (U+000A) between parts, with no leading or trailing added LF; `max_text_bytes` bounds the concatenated UTF-8 byte length. No trimming, Unicode normalization, HTML stripping, or template expansion is permitted (approved OD-10).
 - Reject unknown `metadata` members and any field whose only effect would be routing, identity, authority, kind, attachment, broadcast, or deadline extension.
 
 ### 6.3 Deadline and timeout validation
@@ -544,7 +544,7 @@ The parser MUST:
 ### 6.4 Replay, idempotency, and duplicate suppression
 
 - Every externally authenticated request MUST carry a fresh nonce and timestamp bound into the signature. The gateway records the nonce in a bounded durable replay store before admitting the request; a duplicate nonce is rejected as a replay with no side effect.
-- Replay records are keyed by `gateway_id`, caller key identifier, and nonce. They are retained longer than the maximum accepted timestamp skew plus the maximum request handling time, and are not evicted to make room for newer admissions while still live.
+- Replay records are keyed by `gateway_id`, caller key identifier, and nonce. They are retained for at least twice the allowed clock skew plus the maximum request handling time (matching §4.2 and OD-8), and are not evicted to make room for newer admissions while still live.
 - The JSON-RPC `id` is only a response correlation identifier, not an idempotency key.
 - When a validated `messageId` is present, the gateway derives a native idempotency key bound to the caller principal and message ID (for example, a canonical length-delimited or digest form that cannot collide across callers). Repeated logical retries with the same authenticated caller and same validated message ID and same payload MUST reuse the native idempotency behavior and return the original result or a conflict without creating another outbox row. A reused key with a different destination, payload, content type, or kind MUST return a conflict and MUST NOT overwrite the original row.
 - When no `messageId` is present, the gateway generates a new native message identity per accepted request and cannot suppress duplicate logical operations across separate HTTP requests. The response MUST make this distinction visible in documentation; applications needing duplicate suppression should send a validated `messageId`.
@@ -593,7 +593,7 @@ Budgets are layered so unauthenticated traffic cannot consume authenticated call
 | Audit/log rate | Source and global | Aggregated counters + sampled/aggregated security events | Preserve first/last and counts; never drop required acceptance decisions |
 | Response size | Request | Limit-aware writer | Safe bounded error or truncation refusal; never unbounded |
 
-Proposed initial numeric defaults are in §5.1 and are open decision OD-9. The design requires that every budget be configurable within hard maxima and that the effective values be reported safely by local health/diagnostics.
+Approved initial numeric defaults are in §5.1 (OD-9); every budget is operator-configurable within the fixed hard maxima in §5.2 and effective values are reported safely by local health/diagnostics.
 
 ### 7.2 Processing rules
 
@@ -753,7 +753,7 @@ Slices must preserve default-off and never ship an insecure fallback (for exampl
 | GW-MGMT-01 | Requests to `/local/v1/*`, credentials, roster, keys, agents, inbox, ack, stop, blobs, relay, test ingress | 404/405 before auth or safe denial; no state change |
 | GW-MGMT-02 | Config/registry/key file permissions wrong, path traversal, symlink, gateway request attempts file path influence | Enablement/reload refused; no gateway-controlled file read |
 | GW-VAL-01 | Malformed JSON, duplicate keys, unknown fields, case variants, null, invalid UTF-8, deep nesting, trailing data, batch, wrong JSON-RPC version | Rejected strictly; bounded work; sanitized error |
-| GW-VAL-02 | Unknown/multiple/empty text parts, nontext kinds, file/data/url parts, wrong role, bad contextId, oversized strings/metadata, caller-supplied native flags | Rejected; no native submission; text rule exact |
+| GW-VAL-02 | Empty/unknown text parts, nontext kinds, file/data/url parts, wrong role, bad contextId, oversized strings/metadata, caller-supplied native flags | Rejected; no native submission; text rule exact (1–8 parts, single-LF concatenation, `max_text_bytes` on concatenated UTF-8) |
 | GW-VAL-03 | Error paths trigger internal native errors; inspect response | No native strings, roster details, policy details, stack traces, or payload echoes |
 | GW-VAL-04 | `SendMessage` alias, `tasks/get`, streaming, push, extensions, attachment/broadcast/L3/delegation/reply fields | Unsupported method or field rejected; no alternative path |
 | GW-RES-01 | Body/header over limits, declared/actual mismatch, compressed body, chunked slow body | Early bounded rejection; connection timeout/close; no unbounded allocation |
@@ -794,7 +794,7 @@ The separate deployment guide required by the Roadmap acceptance criteria should
 8. **Operations** — health/diagnostics commands, audit inspection and retention, monitoring/alerting on auth failures, 429/503, listener down, registry stale, certificate expiry, disk/audit failures, and how to distinguish gateway health from direct-node health.
 9. **Revocation and rotation** — disable/remove caller, key rotation overlap, gateway agent key rotation, TLS certificate rotation, registry reload expectations, documented 30-second window, and queued-row handling.
 10. **Disablement and incident runbook** — graceful disable, emergency listener/proxy stop, caller containment, gateway key rotation, queue inspection/purge decision, direct-messaging verification, post-incident review, and re-enablement gate.
-11. **Limitations and troubleshooting** — unsupported methods/kinds, no attachments/broadcast/L3/protected kinds, no anonymous callers, browser origin behavior, clock-skew failures, replay-store failures, audit fail-closed behavior, and explicit pointers to open decisions.
+11. **Limitations and troubleshooting** — unsupported methods/kinds, no attachments/broadcast/L3/protected kinds, no anonymous callers, browser origin behavior, clock-skew failures, replay-store failures, audit fail-closed behavior, and explicit pointers to the approved decisions in Section 12.
 12. **Verification log template** — record configuration version, enabled state, test request identifiers (sanitized), TLS/proxy verification result, revocation-window test, disablement drill timestamp, and reviewer approval.
 
 Deployment documentation must use role placeholders, not real host names, addresses, credentials, or personal identifiers.
@@ -816,7 +816,7 @@ The operator approved all recommended proposals in this table on 2026-12-26. Num
 | OD-7 | Revocation window and queued-message semantics | Numeric window values; whether revocation purges already queued rows | 5-second reload, maximum 30-second window; fail closed on stale/unreadable registry; revocation does not recall queued rows; explicit local purge with audit | Operator / security review |
 | OD-8 | Replay and clock tolerances | Allowed clock skew, nonce retention, durable replay store implementation and failure behavior | ±60 seconds skew, retention at least twice skew plus max request duration, durable fail-closed replay storage | Security review |
 | OD-9 | Default numeric budgets | Connection, body, header, text, response, concurrency, rate, quota, queue share, deadline values | Proposed defaults in §5.1; must be within hard maxima and tunable by local operator; direct-message reserve is mandatory | Operator / capacity review |
-| OD-10 | Compatibility surface | Keep or reject `SendMessage` alias, `/` alias, `agent.json` alias, multiple text parts/newline concatenation, `messageId` format/version | Reject undocumented aliases; canonical `/rpc` and `agent-card.json`; explicitly define one-part rule or preserve current LF concatenation; accept canonical lowercase UUIDs with documented version policy | Operator / interoperability review |
+| OD-10 | Compatibility surface | Keep or reject `SendMessage` alias, `/` alias, `agent.json` alias, multiple text parts/newline concatenation, `messageId` format/version | Reject undocumented aliases (`SendMessage`, `POST /`, `agent.json`); canonical `POST /rpc` and `GET /.well-known/agent-card.json`; allow 1–8 text parts concatenated in order with one LF and `max_text_bytes` on the concatenated UTF-8; accept canonical lowercase UUIDv4/v7 `messageId` only; reject `metadata.idempotency_key` | Operator / interoperability review |
 | OD-11 | Trusted-proxy identity mode | Never accept forwarded identity; accept only from mTLS-authenticated proxy with signed assertion; accept plain trusted-proxy header only inside loopback | Never accept plain forwarded identity in baseline; permit only signed-request identity across proxy; any proxy identity mode requires separate design and review | Security review |
 | OD-12 | Invalid gateway config startup behavior | Refuse daemon startup (current behavior); disable gateway only and keep direct service running | Disable gateway only, report error in diagnostics/audit, keep direct messaging operational; explicit operator action required to fix gateway | Operator / availability review |
 | OD-13 | Audit stream, retention, and failure behavior | Existing audit log vs separate gateway stream; retention length; fail-closed sends on audit unavailable | Durable gateway decision events in restricted audit stream with existing 30-day minimum; accepted sends fail closed if audit is unavailable; administrative events retained | Security review / operations |
