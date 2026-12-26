@@ -355,6 +355,12 @@ func (l *Ledger) loadCommitted() {
 		}
 		want[e.ID] = sub
 	}
+	// reported names the committed documents whose file was read and found
+	// damaged (unreadable or no longer hashing to its name). The pass below
+	// already said why they are damaged; the final pass is only for committed
+	// documents with no file on disk, and must not add a second, blunter
+	// finding that says the file is missing when it is right there.
+	reported := map[string]bool{}
 	for _, sub := range []string{"grants", "records"} {
 		kind := JournalGrant
 		if sub == "records" {
@@ -377,11 +383,13 @@ func (l *Ledger) loadCommitted() {
 			}
 			b, err := os.ReadFile(path)
 			if err != nil {
+				reported[id] = true
 				l.damaged = append(l.damaged, DocProblem{Kind: kind, ID: id, File: path, Problem: "the file cannot be read: " + err.Error()})
 				continue
 			}
 			got, err := idOf(b)
 			if err != nil || got != id {
+				reported[id] = true
 				l.damaged = append(l.damaged, DocProblem{Kind: kind, ID: id, File: path,
 					Problem: fmt.Sprintf("the file no longer hashes to its name (it hashes to %s): it is not the document the journal committed", shortHash(got))})
 				continue
@@ -394,6 +402,9 @@ func (l *Ledger) loadCommitted() {
 		}
 	}
 	for id, sub := range want {
+		if reported[id] {
+			continue
+		}
 		have := l.grants[id]
 		if sub == "records" {
 			have = l.records[id]
