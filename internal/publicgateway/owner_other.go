@@ -7,10 +7,12 @@ import (
 	"os"
 )
 
-// fileOwnedByCurrentUser fails closed where the platform cannot report a file
-// owner: a registry whose ownership cannot be verified is not trusted.
-func fileOwnedByCurrentUser(path string, info os.FileInfo) error {
-	_ = path
-	_ = info
-	return errors.New("owner cannot be verified on this platform")
+// Fail closed where the platform cannot report an owner or access control
+// list: private gateway material is not trusted without that evidence.
+func checkFileProtection(*os.File, os.FileInfo, fileKind) error {
+	return errors.New("file protection cannot be verified on this platform")
+}
+
+func checkDirectoryProtection(*os.File, os.FileInfo) error {
+	return errors.New("directory protection cannot be verified on this platform")
 }

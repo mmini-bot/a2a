@@ -159,7 +159,10 @@ func TestPublicGatewayConfigRoundTripAndDefaults(t *testing.T) {
 				Mode: "signed_request", CallerRegistryFile: "gateway/callers.json",
 				MaxClockSkewSeconds: 60, NonceRetentionSeconds: 300, ReplayStoreDir: "state/gateway/replay",
 			},
-			TLS:        PublicGatewayTLSConfig{Mode: "gateway", CertFile: "gateway/tls/server.crt", KeyFile: "gateway/tls/server.key", MinVersion: "1.2"},
+			TLS: PublicGatewayTLSConfig{
+				Mode: "gateway", CertFile: "gateway/tls/server.crt", KeyFile: "gateway/tls/server.key",
+				TrustRootsFile: "gateway/tls/trust-roots.pem", MinVersion: "1.2",
+			},
 			Revocation: PublicGatewayRevocation{ReloadIntervalSeconds: 5, MaxStalenessSeconds: 30},
 			Card:       PublicGatewayCardConfig{Name: "Gateway"},
 			Limits:     DefaultPublicGatewayLimits(),
@@ -176,7 +179,8 @@ func TestPublicGatewayConfigRoundTripAndDefaults(t *testing.T) {
 	}
 	if got.PublicGateway.SchemaVersion != 1 || !got.PublicGateway.Enabled || got.PublicGateway.GatewayID != "gateway-a" ||
 		got.PublicGateway.AdvertiseURL != "https://gw.example.test/" || got.PublicGateway.Auth.Mode != "signed_request" ||
-		got.PublicGateway.TLS.Mode != "gateway" || got.PublicGateway.Limits != DefaultPublicGatewayLimits() ||
+		got.PublicGateway.TLS.Mode != "gateway" || got.PublicGateway.TLS.TrustRootsFile != "gateway/tls/trust-roots.pem" ||
+		got.PublicGateway.Limits != DefaultPublicGatewayLimits() ||
 		!got.PublicGateway.Audit.Enabled || got.PublicGateway.Audit.EventStream != "gateway" {
 		// The nested slices cannot be compared with ==; check the shape that
 		// matters for the new block.

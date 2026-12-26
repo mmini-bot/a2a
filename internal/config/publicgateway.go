@@ -46,10 +46,15 @@ type PublicGatewayAuthConfig struct {
 // PublicGatewayTLSConfig selects gateway-terminated TLS or a trusted reverse
 // proxy with a restricted backend.
 type PublicGatewayTLSConfig struct {
-	Mode       string `json:"mode,omitempty"`
-	CertFile   string `json:"cert_file,omitempty"`
-	KeyFile    string `json:"key_file,omitempty"`
-	MinVersion string `json:"min_version,omitempty"`
+	Mode     string `json:"mode,omitempty"`
+	CertFile string `json:"cert_file,omitempty"`
+	KeyFile  string `json:"key_file,omitempty"`
+	// TrustRootsFile is an optional PEM bundle of trust anchors used to verify
+	// the served chain at startup and reload. Empty uses the operating system
+	// roots; private roots and self-signed certificates must be listed here
+	// explicitly.
+	TrustRootsFile string `json:"trust_roots_file,omitempty"`
+	MinVersion     string `json:"min_version,omitempty"`
 }
 
 // PublicGatewayProxyConfig controls which sources may supply forwarded

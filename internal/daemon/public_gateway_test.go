@@ -168,15 +168,36 @@ func TestPublicGatewayInvalidConfigDoesNotBlockDaemon(t *testing.T) {
 	}
 }
 
-func writeTLSForTest(t *testing.T, certPath, keyPath string) {
+func writeTLSForTest(t *testing.T, certPath, keyPath, rootsPath string) {
 	t.Helper()
+	now := time.Now()
+	caPub, caKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Gateway Test Root"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caPub, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now()
 	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
+		SerialNumber: big.NewInt(2),
 		Subject:      pkix.Name{CommonName: "gateway.example.test"},
 		NotBefore:    now.Add(-time.Hour),
 		NotAfter:     now.Add(24 * time.Hour),
@@ -184,7 +205,7 @@ func writeTLSForTest(t *testing.T, certPath, keyPath string) {
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		DNSNames:     []string{"gw.example.test"},
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, pub, caKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,10 +216,16 @@ func writeTLSForTest(t *testing.T, certPath, keyPath string) {
 	if err := os.MkdirAll(filepath.Dir(certPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Dir(rootsPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rootsPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -217,10 +244,13 @@ func TestPublicGatewayValidEnabledReportsUnavailableWithoutListener(t *testing.T
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(a.dataDir, "gateway", "callers.json"), []byte("{}"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(a.dataDir, "gateway", "callers.json"), []byte(`{"schema_version":1,"revision":1,"callers":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	writeTLSForTest(t, filepath.Join(a.dataDir, "gateway", "tls", "server.crt"), filepath.Join(a.dataDir, "gateway", "tls", "server.key"))
+	writeTLSForTest(t,
+		filepath.Join(a.dataDir, "gateway", "tls", "server.crt"),
+		filepath.Join(a.dataDir, "gateway", "tls", "server.key"),
+		filepath.Join(a.dataDir, "gateway", "tls", "trust-roots.pem"))
 	gwAddr := freeAddr(t)
 	a.cfg.PublicGateway = config.PublicGatewayConfig{
 		SchemaVersion:  1,
@@ -235,7 +265,10 @@ func TestPublicGatewayValidEnabledReportsUnavailableWithoutListener(t *testing.T
 			Mode: "signed_request", CallerRegistryFile: "gateway/callers.json",
 			MaxClockSkewSeconds: 60, NonceRetentionSeconds: 300, ReplayStoreDir: "state/gateway/replay",
 		},
-		TLS:        config.PublicGatewayTLSConfig{Mode: "gateway", CertFile: "gateway/tls/server.crt", KeyFile: "gateway/tls/server.key", MinVersion: "1.2"},
+		TLS: config.PublicGatewayTLSConfig{
+			Mode: "gateway", CertFile: "gateway/tls/server.crt", KeyFile: "gateway/tls/server.key",
+			TrustRootsFile: "gateway/tls/trust-roots.pem", MinVersion: "1.2",
+		},
 		Revocation: config.PublicGatewayRevocation{ReloadIntervalSeconds: 5, MaxStalenessSeconds: 30},
 		Limits:     config.DefaultPublicGatewayLimits(),
 		Audit:      config.PublicGatewayAuditConfig{Enabled: true, EventStream: "gateway", FailClosedOnUnavailable: true},
