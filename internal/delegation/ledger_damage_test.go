@@ -3,12 +3,13 @@ package delegation
 // The ledger's damage detection: a document the journal commits whose file is
 // missing, unreadable, or no longer hashes to the id it is named by is never
 // loaded as authority. It is reported by Damaged() with its kind, id, file and
-// a problem that says what is wrong, and by the operator's InspectJournal as a
-// missing entry with Intact false and a sentence that says the ledger does not
-// verify. A damaged document and a stray document are two different findings,
-// and neither getter hands the caller the ledger's own slice.
+// a problem that says what is wrong. InspectJournal distinguishes these same
+// findings by entry and reports that the ledger does not verify. Damage and
+// stray documents are separate findings, and both getters return copies.
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -107,8 +108,8 @@ func TestLedgerDamageDeletedGrantIsReportedNotLoaded(t *testing.T) {
 	if len(rep.Missing) != 1 || rep.Missing[0] != want {
 		t.Fatalf("the report lists %v as missing, want %q", rep.Missing, want)
 	}
-	if rep.Intact {
-		t.Fatalf("a journal entry whose document is gone still reads intact: %+v", rep)
+	if rep.Intact || !rep.Broken || len(rep.Mismatched) != 0 || len(rep.Unreadable) != 0 {
+		t.Fatalf("a deleted document should only be reported as missing: %+v", rep)
 	}
 	if s := rep.Sentence(); !strings.Contains(s, "DOES NOT VERIFY") || !strings.Contains(s, deleted) {
 		t.Fatalf("the operator's sentence does not report the missing document: %q", s)
@@ -210,6 +211,15 @@ func TestLedgerDamageOverwrittenGrantDoesNotHashToItsName(t *testing.T) {
 		t.Fatalf("a file that is present and overwritten is reported as missing: %q", p.Problem)
 	}
 
+	rep, err := InspectJournal(l.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Intact || !rep.Broken || len(rep.Missing) != 0 || len(rep.Unreadable) != 0 ||
+		len(rep.Mismatched) != 1 || rep.Mismatched[0] != "entry 1 ("+grantID+")" {
+		t.Fatalf("expected only a hash mismatch for the overwritten grant: %+v", rep)
+	}
+
 	// The authority path refuses a record resting on the overwritten grant as
 	// it refuses an unknown grant.
 	reopened, err := Open(dataDir, keys.lookup, sink.sink)
@@ -225,11 +235,7 @@ func TestLedgerDamageOverwrittenGrantDoesNotHashToItsName(t *testing.T) {
 
 // A committed document whose file cannot be read is damage: the loader reports
 // that the file cannot be read rather than believing or silently dropping it.
-// Root ignores the file mode, so the case is skipped there.
 func TestLedgerDamageUnreadableDocumentIsReported(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root ignores the file mode, so the document cannot be made unreadable")
-	}
 	keys := newTestKeys(t, "keeper", "steward", "worker")
 	sink := &auditSink{}
 	l, _ := factsLedger(t, keys, sink)
@@ -240,6 +246,11 @@ func TestLedgerDamageUnreadableDocumentIsReported(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+	if _, err := os.ReadFile(path); err == nil {
+		t.Skip("the document remains readable with mode 000")
+	} else if !os.IsPermission(err) {
+		t.Fatal(err)
+	}
 
 	got, err := OpenReadOnly(dataDir)
 	if err != nil {
@@ -259,6 +270,48 @@ func TestLedgerDamageUnreadableDocumentIsReported(t *testing.T) {
 	}
 	if strings.Contains(p.Problem, "missing") {
 		t.Fatalf("a file that is present and unreadable is reported as missing: %q", p.Problem)
+	}
+
+	rep, err := InspectJournal(l.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Intact || !rep.Broken || len(rep.Missing) != 0 || len(rep.Mismatched) != 0 ||
+		len(rep.Unreadable) != 1 || rep.Unreadable[0] != "entry 1 ("+grantID+")" {
+		t.Fatalf("expected only an unreadable grant: %+v", rep)
+	}
+}
+
+func TestInspectJournalExecuteOnlyRecordsDirectory(t *testing.T) {
+	f := recGapLedger(t)
+	dir := filepath.Join(f.dir, "records")
+	if err := os.Chmod(dir, 0o100); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if _, err := os.ReadDir(dir); err == nil {
+		t.Skip("the records directory remains listable with mode 0100")
+	} else if !os.IsPermission(err) {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(recGapRecordPath(f, f.recID)); err != nil {
+		t.Fatalf("the record must still be readable by name: %v", err)
+	}
+
+	rep, err := InspectJournal(f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Intact || !rep.Broken || len(rep.Missing) != 0 || len(rep.Mismatched) != 0 ||
+		len(rep.Unreadable) != 1 || rep.Unreadable[0] != "entry 2 ("+f.recID+")" {
+		t.Fatalf("expected only the record in the unlistable directory to be unreadable: %+v", rep)
+	}
+	reader, err := OpenReadOnly(f.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := reader.Damaged(); len(d) != 1 || d[0].Kind != JournalRecord || d[0].ID != f.recID {
+		t.Fatalf("reader and inspection disagree on the damaged record: %+v", d)
 	}
 }
 
@@ -354,5 +407,70 @@ func TestLedgerDamageGettersReturnCopies(t *testing.T) {
 	}
 	if len(u2) != 1 || u2[0] != wantU {
 		t.Fatalf("Uncommitted changed after its result was edited: %+v, want %+v", u2, wantU)
+	}
+}
+
+func TestInspectJournalCanonicalHashAndReadOnlyCheckpoint(t *testing.T) {
+	f := recGapLedger(t)
+	path := recGapRecordPath(f, f.recID)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	// The signature and JSON formatting are outside the document ID.
+	delete(doc, "sig")
+	formatted, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, formatted, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	log, head := journalPaths(f.dir)
+	// A checkpoint at the start of this journal is valid but behind its tip.
+	checkpoint := []byte(`{"entries":0,"tip":""}`)
+	if err := os.WriteFile(head, checkpoint, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lines, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines = append(lines, '{')
+	if err := os.WriteFile(log, lines, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := InspectJournal(f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Intact || !rep.UncommittedTail || rep.Head != 0 || rep.HeadTip != "" ||
+		rep.Entries != 2 || len(rep.Sequence) != 2 || rep.Tip != rep.Sequence[1].Hash {
+		t.Fatalf("canonical document and verified journal should be intact: %+v", rep)
+	}
+	if s := rep.Sentence(); !strings.Contains(s, "ignored because it never committed") || strings.Contains(s, "dropped") {
+		t.Fatalf("inspection should explain why it ignored the partial line: %q", s)
+	}
+	for file, want := range map[string][]byte{log: lines, head: checkpoint, path: formatted} {
+		got, err := os.ReadFile(file)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("inspection changed %s: %v", filepath.Base(file), err)
+		}
+	}
+
+	if err := os.WriteFile(path, []byte("[]"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = InspectJournal(f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Intact || len(rep.Mismatched) != 1 || !strings.Contains(rep.Mismatched[0], f.recID) {
+		t.Fatalf("a non-object cannot hash to the committed record ID: %+v", rep)
 	}
 }

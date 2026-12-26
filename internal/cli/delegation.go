@@ -39,9 +39,8 @@ func runDelegation(args []string, stdout, stderr io.Writer) error {
 	}
 }
 
-// runDelegationLedger answers whether the ledger's order is intact: the chain of
-// entry hashes, and whether the tail is missing. A damaged ledger is a finding
-// and exits non-zero; the sentence says which damage it is.
+// runDelegationLedger reports the journal order and committed document hashes.
+// Damage is a finding and exits non-zero.
 func runDelegationLedger(args []string, stdout, stderr io.Writer) error {
 	fs, dd, js := newFlags("delegation ledger", stderr)
 	if _, err := parse(fs, args); err != nil {
@@ -66,6 +65,10 @@ func runDelegationLedger(args []string, stdout, stderr io.Writer) error {
 		}
 	} else {
 		fmt.Fprintln(stdout, rep.Sentence())
+		if len(rep.Missing)+len(rep.Unreadable)+len(rep.Mismatched) > 0 {
+			fmt.Fprintf(stdout, "Committed documents: %d missing, %d unreadable, %d with a hash mismatch\n",
+				len(rep.Missing), len(rep.Unreadable), len(rep.Mismatched))
+		}
 		tw := tabwriter.NewWriter(stdout, 2, 4, 2, ' ', 0)
 		fmt.Fprintln(tw, "ENTRY	KIND	DOCUMENT	ROSTER	AT")
 		for _, e := range rep.Sequence {

@@ -325,7 +325,7 @@ func (l *Ledger) Journal() *Journal { return l.journal }
 func Open(dataDir string, lookup KeyLookup, audit func(map[string]any) error) (*Ledger, error) {
 	l := &Ledger{dir: filepath.Join(dataDir, "state", "delegation"), lookup: lookup, audit: audit,
 		now: time.Now, grants: map[string]json_raw{}, records: map[string]json_raw{}}
-	j, err := openJournal(l.dir, true)
+	j, err := openJournal(l.dir, journalWriter)
 	if err != nil {
 		return nil, err
 	}
@@ -1115,7 +1115,7 @@ func (l *Ledger) checkClearance(r *Record, msgLabel, callerClearance string, ev 
 func OpenReadOnly(dataDir string) (*Ledger, error) {
 	l := &Ledger{dir: filepath.Join(dataDir, "state", "delegation"), now: time.Now,
 		grants: map[string]json_raw{}, records: map[string]json_raw{}}
-	j, err := openJournal(l.dir, false)
+	j, err := openJournal(l.dir, journalReader)
 	if err != nil {
 		return nil, err
 	}

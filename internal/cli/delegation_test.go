@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -362,5 +363,88 @@ func TestDelegationShowSaysWhenTheMessageNamesNoRecord(t *testing.T) {
 	}
 	if !bytes.Contains(errb.Bytes(), []byte("no delegation record")) {
 		t.Errorf("the error does not say the message names no record: %s", errb.String())
+	}
+}
+
+func TestDelegationLedgerJSONPreservesLaggingCheckpoint(t *testing.T) {
+	f := buildDelegationFixture(t)
+	dir := filepath.Join(f.dd, "state", "delegation")
+	initial, err := delegation.InspectJournal(dir)
+	if err != nil || len(initial.Sequence) != 3 {
+		t.Fatalf("expected three committed entries, got %+v, %v", initial, err)
+	}
+	head := filepath.Join(dir, "ledger.head.json")
+	checkpoint := fmt.Sprintf(`{"entries":1,"tip":%q}`, initial.Sequence[0].Hash)
+	if err := os.WriteFile(head, []byte(checkpoint), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out, stderr := runCLI(t, "delegation", "ledger", "--data-dir", f.dd, "--json")
+	var rep delegation.JournalReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil || code != ExitOK {
+		t.Fatalf("ledger --json: exit %d, error %v, stdout %q, stderr %q", code, err, out, stderr)
+	}
+	if !rep.Intact || rep.Head != 1 || rep.HeadTip != initial.Sequence[0].Hash ||
+		rep.Entries != 3 || rep.Tip != initial.Sequence[2].Hash {
+		t.Fatalf("expected the observed checkpoint and the verified tip: %s", out)
+	}
+	if got, err := os.ReadFile(head); err != nil || string(got) != checkpoint {
+		t.Fatalf("inspection changed the checkpoint: %s, %v", got, err)
+	}
+}
+
+func TestDelegationLedgerReportsDocumentDamage(t *testing.T) {
+	f := buildDelegationFixture(t)
+	args := []string{"delegation", "ledger", "--data-dir", f.dd}
+	code, out, stderr := runCLI(t, args...)
+	if code != ExitOK || !strings.HasPrefix(out, "ledger intact: 3 entries, tip ") {
+		t.Fatalf("intact ledger: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+
+	dir := filepath.Join(f.dd, "state", "delegation")
+	first := filepath.Join(dir, "records", trimSHA(f.first)+".json")
+	second := filepath.Join(dir, "records", trimSHA(f.second)+".json")
+	raw, err := os.ReadFile(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(second, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(first); err != nil {
+		t.Fatal(err)
+	}
+	// A directory at the document path is unreadable even with elevated privileges.
+	if err := os.Mkdir(first, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "grants", trimSHA(f.grantID)+".json")); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out, stderr = runCLI(t, args...)
+	if code != ExitError || !strings.HasPrefix(out, "ledger DOES NOT VERIFY") {
+		t.Fatalf("damaged ledger: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+	for _, want := range []string{
+		"missing document: entry 1 (" + f.grantID + ")",
+		"unreadable document: entry 2 (" + f.first + ")",
+		"document hash mismatch: entry 3 (" + f.second + ")",
+		"1 missing, 1 unreadable, 1 with a hash mismatch",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("ledger output lacks %q:\n%s", want, out)
+		}
+	}
+
+	code, out, stderr = runCLI(t, append(args, "--json")...)
+	var rep delegation.JournalReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil || code != ExitError {
+		t.Fatalf("ledger --json: exit %d, error %v, stdout %q, stderr %q", code, err, out, stderr)
+	}
+	if rep.Intact || !rep.Broken || len(rep.Missing) != 1 || !strings.Contains(rep.Missing[0], f.grantID) ||
+		len(rep.Unreadable) != 1 || !strings.Contains(rep.Unreadable[0], f.first) ||
+		len(rep.Mismatched) != 1 || !strings.Contains(rep.Mismatched[0], f.second) {
+		t.Fatalf("incorrect document findings in JSON: %s", out)
 	}
 }

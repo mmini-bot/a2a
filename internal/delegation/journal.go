@@ -14,18 +14,15 @@ package delegation
 // file:
 //
 //   - intact: every line verifies, its prev is the previous line's hash, and
-//     the head names the same count and tip. The end of the file is the end of
-//     the ledger.
+//     the head, if present, matches the entry it counts. It may lag the tip.
 //   - truncated: the journal holds fewer lines than the head names. The tail is
 //     missing; that is not a legitimate end of file, and the ledger refuses to
 //     append until an operator has looked.
 //   - broken: a line's own hash does not verify, or its prev is not the line
 //     before it. An entry was altered, removed from the middle, or reordered.
 //
-// A partial last line is the one case that is repaired: an append that a crash
-// cut short never committed, because the head is written after the line and
-// only then is the append reported as done. The incomplete line is dropped, the
-// file is cut back to the last committed newline, and the report says so.
+// A partial last line never committed. Inspection ignores it and a writer
+// cuts the file back to the last committed newline.
 
 import (
 	"crypto/sha256"
@@ -93,8 +90,9 @@ type journalHeadFile struct {
 	At      string `json:"at"`
 }
 
-// JournalReport is one inspection of the journal: what it holds, whether the
-// chain verifies, and whether the head agrees with the file.
+// JournalReport describes the verified journal position (Entries and Tip)
+// and the checkpoint (Head and HeadTip). InspectJournal reports the checkpoint
+// as read from disk, even when it lags the verified position.
 type JournalReport struct {
 	Entries uint64 `json:"entries"`
 	Head    uint64 `json:"head_entries"`
@@ -104,17 +102,22 @@ type JournalReport struct {
 	// Truncated means the head names more entries than the journal holds: the
 	// tail is missing, which is not a legitimate end of file.
 	Truncated bool `json:"truncated,omitempty"`
-	// Broken means an entry's own hash or its prev link does not verify, or an
-	// entry names a document the ledger does not hold.
+	// Broken means an entry's own hash or its prev link does not verify, or
+	// a committed document is missing, unreadable or fails its hash check.
 	Broken bool `json:"broken,omitempty"`
-	// UncommittedTail means a partial last line was found and dropped: an
-	// append that a crash cut short, which never committed.
+	// UncommittedTail means a partial last line was found. Only a writer removes it.
 	UncommittedTail bool `json:"uncommitted_tail,omitempty"`
 	// Problem is one sentence naming what is wrong, empty when intact.
 	Problem string `json:"problem,omitempty"`
 	// Missing names entry ids whose document the ledger does not hold (only
 	// InspectJournal fills this: the writer knows what it wrote).
 	Missing []string `json:"missing,omitempty"`
+	// Unreadable lists committed entries whose files could not be read or
+	// whose directory could not be listed.
+	Unreadable []string `json:"unreadable,omitempty"`
+	// Mismatched lists committed entries whose documents cannot be
+	// canonicalised or whose canonical hash differs from the entry ID.
+	Mismatched []string `json:"mismatched,omitempty"`
 	// Uncommitted names documents found on disk that the journal never
 	// committed. They are not authority and the ledger does not load them;
 	// this list is how a stray file is reported rather than silently believed
@@ -152,21 +155,27 @@ func journalPaths(dir string) (string, string) {
 	return filepath.Join(dir, journalFile), filepath.Join(dir, journalHead)
 }
 
+type journalMode int
+
+const (
+	journalWriter     journalMode = iota
+	journalReader                 // OpenReadOnly leaves partial lines but advances a verified lagging head.
+	journalInspection             // Inspection leaves both files untouched.
+)
+
 // openJournal loads the journal under dir. It creates nothing: a directory with
 // no journal is a new ledger, and the file is created by the first append.
-func openJournal(dir string, repair bool) (*Journal, error) {
+func openJournal(dir string, mode journalMode) (*Journal, error) {
 	j := &Journal{dir: dir}
 	j.path, j.headPath = journalPaths(dir)
-	if err := j.load(repair); err != nil {
+	if err := j.load(mode); err != nil {
 		return nil, err
 	}
 	return j, nil
 }
 
-// load reads the head and the journal, drops an uncommitted tail, and decides
-// whether writing may continue. repair=false is the operator's reader: it must
-// change nothing on disk, so an uncommitted tail is reported and left alone.
-func (j *Journal) load(repair bool) error {
+// load checks the head and journal. Only a writer drops a partial last line.
+func (j *Journal) load(mode journalMode) error {
 	var head journalHeadFile
 	headKnown := false
 	if b, err := os.ReadFile(j.headPath); err == nil {
@@ -197,7 +206,7 @@ func (j *Journal) load(repair bool) error {
 			// A partial last line: an append that never committed. Drop it and
 			// say so. Nothing is lost: the head was not advanced for it either.
 			// A reader leaves it where it is and reports it.
-			if !repair {
+			if mode != journalWriter {
 				j.uncommitted = true
 				break
 			}
@@ -272,6 +281,9 @@ func (j *Journal) load(repair bool) error {
 				j.stuck = fmt.Sprintf("the ledger head records %d entries with tip %s, but entry %d of the journal hashes to %s: the head's checkpoint is not this journal's",
 					j.head, shortHash(j.headTip), j.head, shortHash(expected))
 				j.broken = true
+				return nil
+			}
+			if mode == journalInspection {
 				return nil
 			}
 			if err := j.writeHead(); err != nil {
@@ -439,7 +451,7 @@ func (r JournalReport) Sentence() string {
 	}
 	switch {
 	case r.Intact && r.UncommittedTail:
-		return fmt.Sprintf("ledger intact: %d entries, tip %s (an interrupted append was dropped: it never committed)%s",
+		return fmt.Sprintf("ledger intact: %d entries, tip %s (an interrupted append was ignored because it never committed)%s",
 			r.Entries, shortHash(r.Tip), stray)
 	case r.Intact:
 		return fmt.Sprintf("ledger intact: %d entries, tip %s%s", r.Entries, shortHash(r.Tip), stray)
@@ -455,59 +467,90 @@ func plural(n int, one, many string) string {
 	return many
 }
 
-// InspectJournal reads the journal from disk, without a writer and without
-// creating anything: the operator's reader for `a2a delegation ledger`. It
-// verifies the same chain the writer does, and additionally checks that every
-// entry names a document the ledger holds.
+// InspectJournal verifies the journal and the canonical hash of each committed
+// document without repairing files or loading documents as authority.
 func InspectJournal(dir string) (*JournalReport, error) {
-	j, err := openJournal(dir, false)
+	j, err := openJournal(dir, journalInspection)
 	if err != nil {
 		return nil, err
 	}
 	r := j.Report()
 	r.Sequence = j.Entries()
-	r.Missing = checkJournalDocs(dir, j.Entries())
-	r.Uncommitted = checkUncommittedDocs(dir, j.Entries())
-	if len(r.Missing) > 0 {
+	r.checkJournalDocs(dir)
+	return &r, nil
+}
+
+func (r *JournalReport) checkJournalDocs(dir string) {
+	unlistable := r.scanDocumentDirs(dir)
+	for _, e := range r.Sequence {
+		sub := "grants"
+		if e.Kind == JournalRecord {
+			sub = "records"
+		}
+		name := strings.TrimPrefix(e.ID, "sha256:") + ".json"
+		entry := func() string { return fmt.Sprintf("entry %d (%s)", e.Seq, e.ID) }
+		// A journal ID must name a single file in the kind's directory.
+		if !filepath.IsLocal(name) || filepath.Base(name) != name {
+			r.Mismatched = append(r.Mismatched, entry())
+			continue
+		}
+		// loadCommitted requires directory enumeration even when the file
+		// can be read by name through an execute-only directory.
+		if unlistable[sub] {
+			r.Unreadable = append(r.Unreadable, entry())
+			continue
+		}
+		path := filepath.Join(dir, sub, name)
+		info, err := os.Stat(path)
+		if err == nil && !info.Mode().IsRegular() {
+			// Do not block on a pipe or read a device as a document.
+			r.Unreadable = append(r.Unreadable, entry())
+			continue
+		}
+		var raw []byte
+		if err == nil {
+			raw, err = os.ReadFile(path)
+		}
+		switch {
+		case os.IsNotExist(err):
+			r.Missing = append(r.Missing, entry())
+		case err != nil:
+			r.Unreadable = append(r.Unreadable, entry())
+		default:
+			if id, err := idOf(raw); err != nil || id != e.ID {
+				r.Mismatched = append(r.Mismatched, entry())
+			}
+		}
+	}
+
+	report := func(label string, entries []string) {
+		if len(entries) == 0 {
+			return
+		}
 		r.Intact = false
 		r.Broken = true
 		if r.Problem != "" {
 			r.Problem += "; "
 		}
-		r.Problem += fmt.Sprintf("%d journal entr%s a document the ledger does not hold (the entry names it, the file is gone): %s",
-			len(r.Missing), map[bool]string{true: "y names", false: "ies name"}[len(r.Missing) == 1], strings.Join(r.Missing, ", "))
+		r.Problem += label + ": " + strings.Join(entries, ", ")
 	}
-	return &r, nil
+	report("missing document", r.Missing)
+	report("unreadable document", r.Unreadable)
+	report("document hash mismatch", r.Mismatched)
 }
 
-func checkJournalDocs(dir string, entries []JournalEntry) []string {
-	var missing []string
-	for _, e := range entries {
-		sub := "grants"
-		if e.Kind == JournalRecord {
-			sub = "records"
-		}
-		p := filepath.Join(dir, sub, strings.TrimPrefix(e.ID, "sha256:")+".json")
-		if _, err := os.Stat(p); err != nil {
-			missing = append(missing, fmt.Sprintf("entry %d (%s)", e.Seq, e.ID))
-		}
-	}
-	return missing
-}
-
-// checkUncommittedDocs lists the files under grants/ and records/ that no
-// journal entry names. Such a file is readable and says nothing: the journal is
-// the only record of what was ever authority, and the report names the strays
-// so an operator can remove them deliberately rather than have them believed.
-func checkUncommittedDocs(dir string, entries []JournalEntry) []string {
+// scanDocumentDirs records stray files and returns the directories that
+// could not be listed. An absent directory yields missing documents instead.
+func (r *JournalReport) scanDocumentDirs(dir string) map[string]bool {
 	named := map[string]bool{}
-	for _, e := range entries {
+	for _, e := range r.Sequence {
 		named[e.ID] = true
 	}
-	var stray []string
+	unlistable := map[string]bool{}
 	for _, sub := range []string{"grants", "records"} {
 		ents, err := os.ReadDir(filepath.Join(dir, sub))
 		if err != nil {
+			unlistable[sub] = !os.IsNotExist(err)
 			continue
 		}
 		for _, e := range ents {
@@ -516,12 +559,12 @@ func checkUncommittedDocs(dir string, entries []JournalEntry) []string {
 			}
 			id := idFromFile(e.Name())
 			if !named[id] {
-				stray = append(stray, fmt.Sprintf("%s/%s", sub, e.Name()))
+				r.Uncommitted = append(r.Uncommitted, fmt.Sprintf("%s/%s", sub, e.Name()))
 			}
 		}
 	}
-	sort.Strings(stray)
-	return stray
+	sort.Strings(r.Uncommitted)
+	return unlistable
 }
 
 // Entries copies the committed entries, oldest first, for a reader that wants
