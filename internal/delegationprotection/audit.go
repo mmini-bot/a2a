@@ -158,6 +158,53 @@ func buildAuditEvents(prev, next *Change, changeDigest string, transitions []Tra
 	return events, nil
 }
 
+// VerifyHeadAudit prevents restart from activating a journal append that
+// committed before its audit completed. It never manufactures missing events.
+func (s *Store) VerifyHeadAudit(audit *delegationadminaudit.Stream) error {
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	prev, next, digest := s.previous, s.head, s.digest
+	unlock()
+	if prev == nil { // Genesis has no predecessor.
+		return nil
+	}
+	transitions := Transitions(prev, next)
+	if len(transitions) == 0 || audit == nil {
+		return ErrInvalid
+	}
+	first, err := transitionEventID(next, digest, transitions[0])
+	if err != nil {
+		return err
+	}
+	_, reason, ok, err := audit.LookupDigestAndReason(first)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return delegationadminaudit.ErrMissing
+	}
+	events, err := buildAuditEvents(prev, next, digest, transitions, reason)
+	if err != nil {
+		return err
+	}
+	for _, event := range events {
+		want, err := event.Digest()
+		if err != nil {
+			return err
+		}
+		got, ok, err := audit.LookupDigest(event.EventID)
+		if err != nil {
+			return err
+		}
+		if !ok || got != want {
+			return delegationadminaudit.ErrCorrupt
+		}
+	}
+	return nil
+}
+
 // ApplyAudited applies an authorized protection change and durably records its
 // administrative audit events (protection_state_change / protection_downgrade).
 // It fails closed before mutating the protection journal if audit storage is
@@ -216,7 +263,7 @@ func (s *Store) ApplyAudited(audit *delegationadminaudit.Stream, raw []byte, rea
 	transitions := Transitions(prev, next)
 	if len(transitions) == 0 {
 		unlock()
-		return nil, fmt.Errorf("%w: no protection state transition", ErrInvalid)
+		return nil, ErrNoTransition
 	}
 	events, err := buildAuditEvents(prev, next, digest, transitions, reason)
 	if err != nil {

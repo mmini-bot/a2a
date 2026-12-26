@@ -20,8 +20,8 @@ import (
 // prepareDelegationInbound authenticates one protected inbound document using
 // the node's pinned policy and protection snapshot. It performs no durable
 // admission and does not consult the network.
-func (n *Node) prepareDelegationInbound(in delegationreceiver.Inbound) (*delegationreceiver.Prepared, error) {
-	if n == nil || n.cfg == nil || !n.cfg.DelegationReceiverEnabled || n.delegationPolicy == nil || n.protection == nil {
+func (n inboundOperation) prepareDelegationInbound(in delegationreceiver.Inbound) (*delegationreceiver.Prepared, error) {
+	if n.Node == nil || n.cfg == nil || !n.cfg.DelegationReceiverEnabled || n.delegationPolicy == nil || n.selector == nil {
 		return nil, ErrDelegationReceiverUnavailable
 	}
 	key, err := n.cfg.PolicyPublicKey()
@@ -33,7 +33,7 @@ func (n *Node) prepareDelegationInbound(in delegationreceiver.Inbound) (*delegat
 		return nil, err
 	}
 	in.NodeID = n.cfg.NodeID
-	in.Selector = n.protection
+	in.Selector = n.selector
 	in.PolicyRaw = raw
 	in.PolicyKey = key
 	return delegationreceiver.PrepareInbound(in)
@@ -190,9 +190,9 @@ func protectedInboundForEnvelope(e *envelope.Envelope, p delegationpath.Path, pl
 // receiver binding from the parsed outer envelope and delegates to the
 // normal protected admission sequence; callers must not treat the returned
 // receipt as delivery.
-func (n *Node) admitProtectedEnvelope(ctx context.Context, rawEnvelope []byte, p delegationpath.Path, plaintext []byte,
+func (n inboundOperation) admitProtectedEnvelope(ctx context.Context, rawEnvelope []byte, p delegationpath.Path, plaintext []byte,
 	trusted delegationclock.TrustedTime, online, localRevoked bool, revokedKIDs, disabledAgents []string) (*ProtectedAdmission, *delegationreceiver.Prepared, error) {
-	if ctx == nil || n == nil || n.cfg == nil || !n.cfg.DelegationReceiverEnabled || n.delegationChallenges == nil ||
+	if ctx == nil || n.Node == nil || n.cfg == nil || !n.cfg.DelegationReceiverEnabled || n.delegationChallenges == nil ||
 		n.delegationAdmission == nil || n.delegationAvailability == nil {
 		return nil, nil, ErrDelegationReceiverUnavailable
 	}
@@ -211,9 +211,9 @@ func (n *Node) admitProtectedEnvelope(ctx context.Context, rawEnvelope []byte, p
 
 // admitProtectedInbound opens a sealed protected envelope, verifies its outer
 // signature and payload binding, then admits it.
-func (n *Node) admitProtectedInbound(ctx context.Context, e *envelope.Envelope, raw []byte, path delegationpath.Path,
+func (n inboundOperation) admitProtectedInbound(ctx context.Context, e *envelope.Envelope, raw []byte, path delegationpath.Path,
 	trusted delegationclock.TrustedTime, online, localRevoked bool, revokedKIDs, disabledAgents []string) (*ProtectedAdmission, error) {
-	if n == nil || e == nil || !envelope.IsProtectedKind(e.Kind) {
+	if n.Node == nil || e == nil || !envelope.IsProtectedKind(e.Kind) {
 		return nil, errors.New("not a protected envelope")
 	}
 	if err := n.verifyProtectedEnvelopeSignature(e, raw); err != nil {
@@ -239,9 +239,9 @@ func (n *Node) admitProtectedInbound(ctx context.Context, e *envelope.Envelope, 
 
 // admitDelegationInbound prepares, obtains freshness, then commits one protected
 // inbound request. It does not deliver or dispatch the message.
-func (n *Node) admitDelegationInbound(ctx context.Context, in delegationreceiver.Inbound, rawEnvelope []byte,
+func (n inboundOperation) admitDelegationInbound(ctx context.Context, in delegationreceiver.Inbound, rawEnvelope []byte,
 	trusted delegationclock.TrustedTime, online, localRevoked bool, revokedKIDs, disabledAgents []string) (*ProtectedAdmission, *delegationreceiver.Prepared, error) {
-	if ctx == nil || n == nil || n.cfg == nil || !n.cfg.DelegationReceiverEnabled ||
+	if ctx == nil || n.Node == nil || n.cfg == nil || !n.cfg.DelegationReceiverEnabled ||
 		n.delegationChallenges == nil || n.delegationAdmission == nil || n.delegationAvailability == nil {
 		return nil, nil, ErrDelegationReceiverUnavailable
 	}

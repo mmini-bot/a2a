@@ -29,6 +29,7 @@ const (
 
 var (
 	ErrInvalid       = errors.New("invalid delegation protection")
+	ErrNoTransition  = fmt.Errorf("%w: no protection state transition", ErrInvalid)
 	ErrSuccessor     = fmt.Errorf("%w: invalid successor", ErrInvalid)
 	ErrConflict      = fmt.Errorf("%w: conflicting revision", ErrInvalid)
 	ErrStaleRevision = fmt.Errorf("%w: stale revision", ErrInvalid)
@@ -104,11 +105,47 @@ func Sign(c *Change, priv ed25519.PrivateKey) ([]byte, error) {
 	return raw, nil
 }
 
-// canonicalObject rejects duplicate names through Decode. Matching the typed
-// encoding byte for byte also excludes omitted, extra, null and mis-cased
-// members when combined with validation of all required fields.
+func exactFields(value any, fields ...string) bool {
+	obj, ok := value.(map[string]any)
+	if !ok || len(obj) != len(fields) {
+		return false
+	}
+	for _, field := range fields {
+		if obj[field] == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// Check all signed members before encoding/json can match names ignoring case
+// or turn null into a zero value. Decode rejects duplicates at every depth.
+func changeMembers(value any) bool {
+	if !exactFields(value, "v", "type", "domain", "receiver_node", "revision", "prev_digest",
+		"default_state", "rules", "issued_at", "key_id", "sig") {
+		return false
+	}
+	rules, ok := value.(map[string]any)["rules"].([]any)
+	if !ok {
+		return false
+	}
+	for _, rule := range rules {
+		if !exactFields(rule, "operation", "message_kind", "represented_agent", "destination_agent", "state") {
+			return false
+		}
+	}
+	return true
+}
+
 func canonicalObject(raw []byte, dst any) bool {
-	if _, err := jcs.Decode(raw); err != nil || json.Unmarshal(raw, dst) != nil {
+	value, err := jcs.Decode(raw)
+	if err != nil {
+		return false
+	}
+	if _, change := dst.(*Change); change && !changeMembers(value) {
+		return false
+	}
+	if json.Unmarshal(raw, dst) != nil {
 		return false
 	}
 	encoded, err := jcs.Marshal(dst)

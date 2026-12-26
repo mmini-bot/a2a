@@ -56,7 +56,7 @@ func (n *Node) bindLocalAPI() (net.Listener, *http.Server, error) {
 	mux.HandleFunc("POST /local/v1/credentials/revoke", n.local(n.apiCredentialRevoke))
 	mux.HandleFunc("POST /local/v1/credentials/check", n.local(n.apiCredentialCheck))
 	mux.HandleFunc("GET /local/v1/credentials", n.local(n.apiCredentialList))
-	n.registerStatusRoutes(mux)
+	n.registerDelegationOperatorRoutes(mux)
 	mux.HandleFunc("GET /local/v1/inbox", n.local(n.apiInbox))
 	mux.HandleFunc("GET /local/v1/backlog", n.local(n.apiBacklog))
 	mux.HandleFunc("POST /local/v1/ack", n.local(n.apiAck))
@@ -1407,7 +1407,8 @@ func attachRefusal(err error) string {
 	return "the attachment could not be opened under A2A_ATTACH_ROOT"
 }
 
-func (n *Node) registerStatusRoutes(mux *http.ServeMux) {
+func (n *Node) registerDelegationOperatorRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /local/v1/delegation/protection", n.local(n.apiDelegationProtection))
 	mux.HandleFunc("POST /local/v1/delegation/status/credential", n.local(n.statusOperator("register delegation credential", n.apiStatusCredential)))
 	mux.HandleFunc("POST /local/v1/delegation/status/revoke", n.local(n.statusOperator("revoke delegation", n.apiStatusRevoke)))
 	mux.HandleFunc("POST /local/v1/delegation/status/rule", n.local(n.statusOperator("change delegation rule", n.apiStatusRule)))

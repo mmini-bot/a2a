@@ -183,7 +183,7 @@ func statusAPICaller(t *testing.T, b *reachNode) func(string, string, string, in
 	}
 	b.agents = agents
 	mux := http.NewServeMux()
-	b.registerStatusRoutes(mux)
+	b.registerDelegationOperatorRoutes(mux)
 	return func(token, path, body string, want int) string {
 		t.Helper()
 		method := "POST"

@@ -356,10 +356,10 @@ type inboundVerdict struct {
 
 // validateInbound returns a verdict on one inbound envelope.
 func (n *Node) validateInbound(peerID string, e *envelope.Envelope, raw []byte) inboundVerdict {
-	return n.validateInboundPath(peerID, e, raw, delegationpath.SyncRequest)
+	return n.beginInbound().validateInboundPath(peerID, e, raw, delegationpath.SyncRequest)
 }
 
-func (n *Node) validateInboundPath(peerID string, e *envelope.Envelope, raw []byte, p delegationpath.Path) inboundVerdict {
+func (n inboundOperation) validateInboundPath(peerID string, e *envelope.Envelope, raw []byte, p delegationpath.Path) inboundVerdict {
 	// B1 cannot select policy from the encrypted operation and message kind.
 	// Refuse protected traffic until B2/B3 wire endpoints and admission.
 	if envelope.IsProtectedKind(e.Kind) {
@@ -370,7 +370,7 @@ func (n *Node) validateInboundPath(peerID string, e *envelope.Envelope, raw []by
 
 // validateInboundEnvelope performs the ordinary inbound envelope checks. The
 // caller chooses whether protected kinds may proceed to admission.
-func (n *Node) validateInboundEnvelope(peerID string, e *envelope.Envelope, raw []byte, p delegationpath.Path) inboundVerdict {
+func (n inboundOperation) validateInboundEnvelope(peerID string, e *envelope.Envelope, raw []byte, p delegationpath.Path) inboundVerdict {
 	if reason := n.protectionReason(e, p); reason != "" {
 		return inboundVerdict{reason: reason, kind: string(e.Kind), noStore: true}
 	}
@@ -583,6 +583,7 @@ func (n *Node) checkAgentSignature(e *envelope.Envelope, raw []byte) (string, bo
 // acceptInbound commits one envelope (or recognises a redelivery) and returns
 // the answer. Redeliveries get their first answer again (SPEC 3).
 func (n *Node) acceptInbound(peerID string, w envelope.Wrapper, path string) (ans store.Answer) {
+	op := n.beginInbound()
 	var msgID string
 	var kind envelope.Kind
 	if e, err := envelope.Parse(w.Envelope); err == nil {
@@ -610,7 +611,7 @@ func (n *Node) acceptInbound(peerID string, w envelope.Wrapper, path string) (an
 		}
 	}()
 	var fresh peerview.Reception
-	ans = n.acceptInboundChecked(peerID, w, path, &fresh)
+	ans = op.acceptInboundChecked(peerID, w, path, &fresh)
 	// Received mail, recorded once, here, for both paths (pathPull and
 	// pathPushedByPeer): only a first acceptance counts - not a redelivery
 	// answered from dedupe, not a rejection, not a retry.
@@ -666,7 +667,7 @@ func (n *Node) answerAccessOnce(peerID string, w envelope.Wrapper) {
 
 // acceptProtectedInbound returns the admission receipt for a protected
 // envelope. It does not store an inbox row or expose executable work.
-func (n *Node) acceptProtectedInbound(peerID string, e *envelope.Envelope, raw []byte, p delegationpath.Path) store.Answer {
+func (n inboundOperation) acceptProtectedInbound(peerID string, e *envelope.Envelope, raw []byte, p delegationpath.Path) store.Answer {
 	ans := store.Answer{MsgID: e.MsgID}
 	reject := func(reason string) store.Answer {
 		ans.Status, ans.Reason = store.AnswerRejected, reason
@@ -710,7 +711,7 @@ func (n *Node) acceptProtectedInbound(peerID string, e *envelope.Envelope, raw [
 // acceptInboundChecked is acceptInbound without the panic net. When this call
 // committed and accepted the envelope it sets *fresh from the committed row.
 // A retry can keep an earlier attempt's first_seen and path.
-func (n *Node) acceptInboundChecked(peerID string, w envelope.Wrapper, path string, fresh *peerview.Reception) store.Answer {
+func (n inboundOperation) acceptInboundChecked(peerID string, w envelope.Wrapper, path string, fresh *peerview.Reception) store.Answer {
 	e, err := envelope.Parse(w.Envelope)
 	if err != nil {
 		return store.Answer{Status: "rejected", Reason: "malformed_envelope"}

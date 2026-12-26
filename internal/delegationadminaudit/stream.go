@@ -155,6 +155,10 @@ func (s *Stream) writeCheckpoint(create bool) error {
 	return nil
 }
 
+type eventIndexEntry struct {
+	digest, reason string
+}
+
 // Stream serializes operations on one open journal.
 type Stream struct {
 	mu                               sync.Mutex
@@ -166,7 +170,7 @@ type Stream struct {
 	priv                             ed25519.PrivateKey
 	size                             int64
 	head                             Record
-	digests                          map[string]string
+	events                           map[string]eventIndexEntry
 	cpSeq                            uint64
 	cpLink                           string
 }
@@ -220,7 +224,7 @@ func openStream(dir, path string, priv ed25519.PrivateKey, create bool) (*Stream
 		priv:           bytes.Clone(priv),
 		head:           Record{Link: GenesisLink},
 		cpLink:         GenesisLink,
-		digests:        make(map[string]string),
+		events:         make(map[string]eventIndexEntry),
 		prefix:         sha256.New(),
 	}
 	journal := filepath.Join(dir, "admin.journal")
@@ -314,7 +318,7 @@ func (s *Stream) replay(cp checkpoint) error {
 			return ErrCorrupt
 		}
 		e, err := Parse(w.Event)
-		if err != nil || s.digests[e.EventID] != "" {
+		if err != nil || s.events[e.EventID].digest != "" {
 			return ErrCorrupt
 		}
 		eventDigest := digest(w.Event)
@@ -322,7 +326,7 @@ func (s *Stream) replay(cp checkpoint) error {
 			return ErrCorrupt
 		}
 		s.head = Record{w.Seq, w.Prev, *e, w.Link}
-		s.digests[e.EventID] = eventDigest
+		s.events[e.EventID] = eventIndexEntry{eventDigest, e.Reason}
 		s.prefix.Write(line)
 		s.size += int64(len(line))
 	}
@@ -414,7 +418,7 @@ func (s *Stream) Append(e Event) (Record, error) {
 	if len(raw) > MaxEventBytes {
 		return Record{}, invalid("size limit")
 	}
-	if s.digests[e.EventID] != "" {
+	if s.events[e.EventID].digest != "" {
 		return Record{}, ErrConflict
 	}
 	seq, prev := s.head.Seq+1, s.head.Link
@@ -447,7 +451,7 @@ func (s *Stream) Append(e Event) (Record, error) {
 	s.head = Record{seq, prev, e, link}
 	s.prefix.Write(line.Bytes())
 	s.size += int64(line.Len())
-	s.digests[e.EventID] = eventDigest
+	s.events[e.EventID] = eventIndexEntry{eventDigest, e.Reason}
 	if err = s.writeCheckpoint(false); err != nil {
 		return Record{}, err
 	}
@@ -477,15 +481,22 @@ func (s *Stream) SyncCheckpoint() error {
 
 // LookupDigest returns the canonical event digest for an exact event ID.
 func (s *Stream) LookupDigest(eventID string) (string, bool, error) {
+	digest, _, ok, err := s.LookupDigestAndReason(eventID)
+	return digest, ok, err
+}
+
+// LookupDigestAndReason lets recovery reconstruct and check an expected
+// event whose operator reason is stored only in the administrative stream.
+func (s *Stream) LookupDigestAndReason(eventID string) (string, string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	unlock, err := s.lockCurrent()
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
 	defer unlock()
-	d, ok := s.digests[eventID]
-	return d, ok, nil
+	entry, ok := s.events[eventID]
+	return entry.digest, entry.reason, ok, nil
 }
 
 // Head returns a snapshot of the last committed record.

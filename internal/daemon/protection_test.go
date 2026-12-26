@@ -59,7 +59,7 @@ func TestLoadProtection(t *testing.T) {
 	}
 	fail()
 	installProtection(t, b, dp.RequiredFresh)
-	if state, err := b.protection.Resolve("send.text", "msg.text", "operator", "worker"); state != dp.RequiredFresh || err != nil {
+	if state, err := b.protection.selector.Load().Resolve("send.text", "msg.text", "operator", "worker"); state != dp.RequiredFresh || err != nil {
 		t.Fatal(state, err)
 	}
 	b.cfg.NodeID = "other"
@@ -97,7 +97,7 @@ func TestProtectionSync(t *testing.T) {
 				if dp.IsEnforced(state) {
 					want, status = "protected_required", store.AnswerRejected
 				}
-				if v := b.validateInboundPath("a", e, w.Envelope, p); v.reason != want {
+				if v := b.beginInbound().validateInboundPath("a", e, w.Envelope, p); v.reason != want {
 					t.Fatalf("%s verdict: %+v", p, v)
 				}
 				logs.Reset()
@@ -108,7 +108,7 @@ func TestProtectionSync(t *testing.T) {
 				}
 				if state == dp.Observe {
 					decision, err := delegationpath.Evaluate(delegationpath.Request{
-						Path: p, Selector: b.protection, OuterKind: string(e.Kind), Operation: "send.text",
+						Path: p, Selector: b.protection.selector.Load(), OuterKind: string(e.Kind), Operation: "send.text",
 						MessageKind: string(e.Kind), RepresentedAgent: e.FromAgent, DestinationAgent: e.ToAgent,
 					})
 					if err != nil || decision.Action != delegationpath.Observe || decision.ClaimsEnforcement() || decision.Enforced || decision.AllowsProtectedOnly {
@@ -159,7 +159,7 @@ func TestProtectionBeforeDedupe(t *testing.T) {
 	if r, ok := b.st.GetIn("a", e.MsgID); !ok || r.AttemptsSeen != 1 || r.Answer.Status != store.AnswerAccepted {
 		t.Fatal("changed original acceptance")
 	}
-	if v := b.validateInboundPath("a", e, w.Envelope, inboundPath("unknown")); v.reason != "protection_invalid" || v.kind != "msg.text" {
+	if v := b.beginInbound().validateInboundPath("a", e, w.Envelope, inboundPath("unknown")); v.reason != "protection_invalid" || v.kind != "msg.text" {
 		t.Fatal(v)
 	}
 }
@@ -268,26 +268,26 @@ func TestApplyProtectionChangeAuditedAndImmutableRuntime(t *testing.T) {
 
 	// Fails closed when protection is disabled by default.
 	b.cfg.ProtectionEnabled = false
-	if res, err := applyProtectionChange(b.dataDir, b.cfg, b.keys, raw2, "explicit_downgrade"); res != nil || err == nil {
+	if res, err := applyProtectionChange(b.dataDir, b.cfg, b.keys, raw2, "explicit_downgrade", b.protection.digest); res != nil || err == nil {
 		t.Fatalf("expected disabled protection refusal, got %+v, %v", res, err)
 	}
 	b.cfg.ProtectionEnabled = true
 
 	// Fails closed when admin audit storage is missing.
-	if res, err := applyProtectionChange(b.dataDir, b.cfg, b.keys, raw2, "explicit_downgrade"); res != nil || err == nil {
+	if res, err := applyProtectionChange(b.dataDir, b.cfg, b.keys, raw2, "explicit_downgrade", b.protection.digest); res != nil || err == nil {
 		t.Fatalf("expected missing admin audit refusal, got %+v, %v", res, err)
 	}
 
 	// Initialize admin audit storage and verify wrong receiver node fails closed.
 	initAdminAudit(t, b)
 	b.cfg.NodeID = "other"
-	if res, err := applyProtectionChange(b.dataDir, b.cfg, b.keys, raw2, "explicit_downgrade"); res != nil || err == nil {
+	if res, err := applyProtectionChange(b.dataDir, b.cfg, b.keys, raw2, "explicit_downgrade", b.protection.digest); res != nil || err == nil {
 		t.Fatalf("expected wrong receiver refusal, got %+v, %v", res, err)
 	}
 	b.cfg.NodeID = "b"
 
 	// Apply authorized downgrade: durably updates protection store and admin audit.
-	res, err := applyProtectionChange(b.dataDir, b.cfg, b.keys, raw2, "explicit_downgrade")
+	res, err := applyProtectionChange(b.dataDir, b.cfg, b.keys, raw2, "explicit_downgrade", b.protection.digest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,20 +298,20 @@ func TestApplyProtectionChangeAuditedAndImmutableRuntime(t *testing.T) {
 		t.Fatalf("unexpected audited apply result: %+v", res)
 	}
 
-	// Running node keeps its immutable startup snapshot until restart (loadProtection).
-	if state, err := b.protection.Resolve("send.text", "msg.text", "operator", "worker"); err != nil || state != dp.RequiredFresh {
+	// The disk helper alone does not publish to the running node.
+	if state, err := b.protection.selector.Load().Resolve("send.text", "msg.text", "operator", "worker"); err != nil || state != dp.RequiredFresh {
 		t.Fatalf("running snapshot unexpectedly mutated: state=%q err=%v", state, err)
 	}
 	reloaded, err := loadProtection(b.dataDir, b.cfg, b.keys)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state, err := reloaded.Resolve("send.text", "msg.text", "operator", "worker"); err != nil || state != dp.Observe {
+	if state, err := reloaded.selector.Load().Resolve("send.text", "msg.text", "operator", "worker"); err != nil || state != dp.Observe {
 		t.Fatalf("reloaded snapshot mismatch: state=%q err=%v", state, err)
 	}
 
 	// Exact retry deduplicates without appending a duplicate admin audit record.
-	retryRes, err := applyProtectionChange(b.dataDir, b.cfg, b.keys, raw2, "explicit_downgrade")
+	retryRes, err := applyProtectionChange(b.dataDir, b.cfg, b.keys, raw2, "explicit_downgrade", b.protection.digest)
 	if err != nil {
 		t.Fatal(err)
 	}

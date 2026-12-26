@@ -61,6 +61,7 @@ func (n *Node) handleDelegationCapabilities(w http.ResponseWriter, r *http.Reque
 		unavailable()
 		return
 	}
+	selector := n.protection.selector.Load()
 	q, err := delegationexchange.ParseCapabilityQuery(body)
 	if err != nil || q.From != peerID || q.To != n.cfg.NodeID {
 		badQuery()
@@ -85,7 +86,7 @@ func (n *Node) handleDelegationCapabilities(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "stale_heads", http.StatusServiceUnavailable)
 		return
 	}
-	state, err := n.protection.Resolve(q.Operation, q.MessageKind, q.RepresentedAgent, q.DestinationAgent)
+	state, err := selector.Resolve(q.Operation, q.MessageKind, q.RepresentedAgent, q.DestinationAgent)
 	if err != nil {
 		badQuery()
 		return
