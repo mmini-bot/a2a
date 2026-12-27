@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -378,16 +379,32 @@ func TestCheckPolicySelectorScope(t *testing.T) {
 		p.Rules[0].AudienceNode = "node-x"
 		fpExpectRefused(t, "missing audience", CheckPolicy(&p, f.roster), "not in the roster")
 	})
+	t.Run("missing issuer node", func(t *testing.T) {
+		p := f.policyCopy()
+		p.Rules[0].Issuer = "node-x"
+		p.Rules[0].StatusNode = "node-x"
+		fpExpectRefused(t, "missing issuer", CheckPolicy(&p, f.roster), "issuer node")
+	})
+	t.Run("missing status node", func(t *testing.T) {
+		p := f.policyCopy()
+		p.Rules[0].StatusNode = "node-x"
+		fpExpectRefused(t, "missing status", CheckPolicy(&p, f.roster), "status_node")
+	})
 }
 
 func fpApproval(t *testing.T, priv ed25519.PrivateKey, p *delegationpolicy.Policy, rule delegationpolicy.Rule, candidateDigest string) *Approval {
+	t.Helper()
+	return fpApprovalChallenge(t, priv, p, rule, candidateDigest, "challenge-1")
+}
+
+func fpApprovalChallenge(t *testing.T, priv ed25519.PrivateKey, p *delegationpolicy.Policy, rule delegationpolicy.Rule, candidateDigest, challengeID string) *Approval {
 	t.Helper()
 	scope, err := ScopeDigest(p, rule)
 	if err != nil {
 		t.Fatal(err)
 	}
 	a := &Approval{
-		ChallengeID:     "challenge-1",
+		ChallengeID:     challengeID,
 		RequestDigest:   fpDigest("11"),
 		Agent:           rule.SubjectAgent,
 		CallerKey:       rule.CallerKey,
@@ -401,6 +418,28 @@ func fpApproval(t *testing.T, priv ed25519.PrivateKey, p *delegationpolicy.Polic
 		t.Fatalf("sign approval: %v", err)
 	}
 	return a
+}
+
+func fpLedgerRecord(t *testing.T, a *Approval) *LedgerRecord {
+	t.Helper()
+	raw, err := jcs.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &LedgerRecord{
+		ChallengeID:   a.ChallengeID,
+		ScopeDigest:   a.ScopeDigest,
+		ApprovalBytes: base64.StdEncoding.EncodeToString(raw),
+	}
+}
+
+func fpLedgerJSON(t *testing.T, rec *LedgerRecord) []byte {
+	t.Helper()
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }
 
 func TestApprovalSignAndVerify(t *testing.T) {
@@ -602,12 +641,16 @@ func TestCheckCoverageGenesisAndDisabled(t *testing.T) {
 	}
 	digest, _ := p.Digest()
 	a := fpApproval(t, f.policyPriv, &p, p.Rules[0], digest)
-	if err := CheckCoverage(&p, nil, []*Approval{a}, nil, f.policyPub); err != nil {
-		t.Fatalf("genesis approval refused: %v", err)
+	if err := CheckCoverage(&p, nil, []*Approval{a}, nil, f.policyPub); !errors.Is(err, ErrInvalid) ||
+		!strings.Contains(err.Error(), "ledger") {
+		t.Fatalf("genesis approval without ledger record: %v", err)
+	}
+	if err := CheckCoverage(&p, nil, []*Approval{a}, []*LedgerRecord{fpLedgerRecord(t, a)}, f.policyPub); err != nil {
+		t.Fatalf("genesis approval with ledger record refused: %v", err)
 	}
 	disabledDigest, _ := disabled.Digest()
 	disabledApproval := fpApproval(t, f.policyPriv, &disabled, disabled.Rules[0], disabledDigest)
-	if err := CheckCoverage(&disabled, nil, []*Approval{disabledApproval}, nil, f.policyPub); !errors.Is(err, ErrInvalid) ||
+	if err := CheckCoverage(&disabled, nil, []*Approval{disabledApproval}, []*LedgerRecord{fpLedgerRecord(t, disabledApproval)}, f.policyPub); !errors.Is(err, ErrInvalid) ||
 		!strings.Contains(err.Error(), "unused") {
 		t.Fatalf("approval for disabled rule: %v", err)
 	}
@@ -619,16 +662,14 @@ func TestCheckCoverageOmittedAndUnused(t *testing.T) {
 	two.Rules = append(two.Rules, f.secondRule())
 	digest, _ := two.Digest()
 	firstApproval := fpApproval(t, f.policyPriv, &two, two.Rules[0], digest)
-	if err := CheckCoverage(&two, nil, []*Approval{firstApproval}, nil, f.policyPub); !errors.Is(err, ErrInvalid) ||
+	if err := CheckCoverage(&two, nil, []*Approval{firstApproval}, []*LedgerRecord{fpLedgerRecord(t, firstApproval)}, f.policyPub); !errors.Is(err, ErrInvalid) ||
 		!strings.Contains(err.Error(), "rule-two") {
 		t.Fatalf("omitted approval for second rule: %v", err)
 	}
-	both := []*Approval{
-		firstApproval,
-		fpApproval(t, f.policyPriv, &two, two.Rules[1], digest),
-	}
-	if err := CheckCoverage(&two, nil, both, nil, f.policyPub); err != nil {
-		t.Fatalf("both approvals refused: %v", err)
+	secondApproval := fpApprovalChallenge(t, f.policyPriv, &two, two.Rules[1], digest, "challenge-2")
+	both := []*Approval{firstApproval, secondApproval}
+	if err := CheckCoverage(&two, nil, both, []*LedgerRecord{fpLedgerRecord(t, firstApproval), fpLedgerRecord(t, secondApproval)}, f.policyPub); err != nil {
+		t.Fatalf("both approvals with ledger records refused: %v", err)
 	}
 
 	one := f.policyCopy()
@@ -636,8 +677,8 @@ func TestCheckCoverageOmittedAndUnused(t *testing.T) {
 	good := fpApproval(t, f.policyPriv, &one, one.Rules[0], oneDigest)
 	otherRule := one.Rules[0]
 	otherRule.RuleID = "rule-other"
-	unused := fpApproval(t, f.policyPriv, &one, otherRule, oneDigest)
-	if err := CheckCoverage(&one, nil, []*Approval{good, unused}, nil, f.policyPub); !errors.Is(err, ErrInvalid) ||
+	unused := fpApprovalChallenge(t, f.policyPriv, &one, otherRule, oneDigest, "challenge-2")
+	if err := CheckCoverage(&one, nil, []*Approval{good, unused}, []*LedgerRecord{fpLedgerRecord(t, good)}, f.policyPub); !errors.Is(err, ErrInvalid) ||
 		!strings.Contains(err.Error(), "unused") {
 		t.Fatalf("unused approval: %v", err)
 	}
@@ -648,10 +689,156 @@ func TestCheckCoverageOmittedAndUnused(t *testing.T) {
 	withDisabled.Rules = append(withDisabled.Rules, r2)
 	withDisabledDigest, _ := withDisabled.Digest()
 	goodOne := fpApproval(t, f.policyPriv, &withDisabled, withDisabled.Rules[0], withDisabledDigest)
-	forDisabled := fpApproval(t, f.policyPriv, &withDisabled, withDisabled.Rules[1], withDisabledDigest)
-	if err := CheckCoverage(&withDisabled, nil, []*Approval{goodOne, forDisabled}, nil, f.policyPub); !errors.Is(err, ErrInvalid) ||
+	forDisabled := fpApprovalChallenge(t, f.policyPriv, &withDisabled, withDisabled.Rules[1], withDisabledDigest, "challenge-2")
+	if err := CheckCoverage(&withDisabled, nil, []*Approval{goodOne, forDisabled}, []*LedgerRecord{fpLedgerRecord(t, goodOne)}, f.policyPub); !errors.Is(err, ErrInvalid) ||
 		!strings.Contains(err.Error(), "unused") {
 		t.Fatalf("approval for disabled candidate rule: %v", err)
+	}
+}
+
+func TestCheckCoverageLedgerRequirement(t *testing.T) {
+	f := fpNewFixture(t)
+	p := f.policyCopy()
+	digest, _ := p.Digest()
+	a := fpApproval(t, f.policyPriv, &p, p.Rules[0], digest)
+
+	t.Run("missing record", func(t *testing.T) {
+		if err := CheckCoverage(&p, nil, []*Approval{a}, nil, f.policyPub); !errors.Is(err, ErrInvalid) ||
+			!strings.Contains(err.Error(), "ledger") {
+			t.Fatalf("missing ledger record accepted: %v", err)
+		}
+	})
+
+	t.Run("mismatched record fields", func(t *testing.T) {
+		rec := fpLedgerRecord(t, a)
+		rec.ScopeDigest = fpDigest("cd")
+		if err := CheckCoverage(&p, nil, []*Approval{a}, []*LedgerRecord{rec}, f.policyPub); !errors.Is(err, ErrInvalid) ||
+			!strings.Contains(err.Error(), "scope_digest") {
+			t.Fatalf("mismatched ledger scope accepted: %v", err)
+		}
+		if _, _, err := ParseLedgerRecord(fpLedgerJSON(t, rec), f.policyPub); !errors.Is(err, ErrInvalid) ||
+			!strings.Contains(err.Error(), "scope_digest") {
+			t.Fatalf("ParseLedgerRecord accepted mismatched scope: %v", err)
+		}
+	})
+
+	t.Run("mismatched record approval", func(t *testing.T) {
+		other := *a
+		other.ChallengeID = "challenge-2"
+		if _, err := SignApproval(&other, f.policyPriv); err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckCoverage(&p, nil, []*Approval{a}, []*LedgerRecord{fpLedgerRecord(t, &other)}, f.policyPub); !errors.Is(err, ErrInvalid) ||
+			!strings.Contains(err.Error(), "ledger") {
+			t.Fatalf("approval without its own ledger record accepted: %v", err)
+		}
+	})
+
+	t.Run("conflicting records", func(t *testing.T) {
+		other := *a
+		other.RequestDigest = fpDigest("22")
+		if _, err := SignApproval(&other, f.policyPriv); err != nil {
+			t.Fatal(err)
+		}
+		rec1 := fpLedgerRecord(t, a)
+		rec2 := fpLedgerRecord(t, &other)
+		if err := CheckCoverage(&p, nil, []*Approval{a}, []*LedgerRecord{rec1, rec2}, f.policyPub); !errors.Is(err, ErrInvalid) ||
+			!strings.Contains(err.Error(), "conflict") {
+			t.Fatalf("conflicting ledger records accepted: %v", err)
+		}
+	})
+}
+
+func TestParseLedgerRecordStrict(t *testing.T) {
+	f := fpNewFixture(t)
+	p := f.policyCopy()
+	digest, _ := p.Digest()
+	a := fpApproval(t, f.policyPriv, &p, p.Rules[0], digest)
+	rec := fpLedgerRecord(t, a)
+	raw := fpLedgerJSON(t, rec)
+	if got, gotApproval, err := ParseLedgerRecord(raw, f.policyPub); err != nil {
+		t.Fatalf("valid ledger record refused: %v", err)
+	} else if got.ChallengeID != rec.ChallengeID || got.ScopeDigest != rec.ScopeDigest ||
+		gotApproval.ChallengeID != a.ChallengeID || gotApproval.Sig != a.Sig {
+		t.Fatalf("ledger record round trip mismatch: %+v %+v", got, gotApproval)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range ledgerRecordMembers {
+		t.Run("missing "+name, func(t *testing.T) {
+			bad := fpCloneMap(t, doc)
+			delete(bad, name)
+			if _, _, err := ParseLedgerRecord(fpMustJSON(t, bad), f.policyPub); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("missing %s accepted: %v", name, err)
+			}
+		})
+		t.Run("null "+name, func(t *testing.T) {
+			bad := fpCloneMap(t, doc)
+			bad[name] = nil
+			if _, _, err := ParseLedgerRecord(fpMustJSON(t, bad), f.policyPub); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("null %s accepted: %v", name, err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(map[string]any)
+		want   string
+	}{
+		{"unknown member", func(m map[string]any) { m["extra"] = true }, "unknown member"},
+		{"wrong case member", func(m map[string]any) {
+			m["Challenge_ID"] = m["challenge_id"]
+			delete(m, "challenge_id")
+		}, "unknown member"},
+		{"bad base64", func(m map[string]any) { m["approval_bytes"] = "***" }, "base64"},
+		{"noncanonical base64", func(m map[string]any) {
+			m["approval_bytes"] = m["approval_bytes"].(string) + "\n"
+		}, "base64"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := fpCloneMap(t, doc)
+			tc.mutate(bad)
+			if _, _, err := ParseLedgerRecord(fpMustJSON(t, bad), f.policyPub); !errors.Is(err, ErrInvalid) ||
+				!strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s accepted or unclear: %v", tc.name, err)
+			}
+		})
+	}
+	// Duplicate member names are refused by jcs.
+	dup := strings.Replace(string(raw), `"challenge_id":`, `"challenge_id":"x","challenge_id":`, 1)
+	if _, _, err := ParseLedgerRecord([]byte(dup), f.policyPub); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("duplicate member accepted: %v", err)
+	}
+	// Wrong policy key.
+	_, otherPriv := fpNewKey(t)
+	otherPub := otherPriv.Public().(ed25519.PublicKey)
+	if _, _, err := ParseLedgerRecord(raw, otherPub); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ledger record verified under wrong key: %v", err)
+	}
+	// Noncanonical approval JSON bytes are refused.
+	approvalRaw, err := base64.StdEncoding.DecodeString(rec.ApprovalBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noncanonical := append([]byte(" "), approvalRaw...)
+	bad := fpCloneMap(t, doc)
+	bad["approval_bytes"] = base64.StdEncoding.EncodeToString(noncanonical)
+	if _, _, err := ParseLedgerRecord(fpMustJSON(t, bad), f.policyPub); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("noncanonical approval JSON accepted: %v", err)
+	}
+	// Mismatched challenge id.
+	other := *a
+	other.ChallengeID = "challenge-2"
+	if _, err := SignApproval(&other, f.policyPriv); err != nil {
+		t.Fatal(err)
+	}
+	bad = fpCloneMap(t, doc)
+	bad["approval_bytes"] = fpLedgerRecord(t, &other).ApprovalBytes
+	if _, _, err := ParseLedgerRecord(fpMustJSON(t, bad), f.policyPub); !errors.Is(err, ErrInvalid) ||
+		!strings.Contains(err.Error(), "challenge_id") {
+		t.Fatalf("mismatched record challenge accepted: %v", err)
 	}
 }
 
@@ -666,7 +853,8 @@ func TestCheckCoverageSuccessorAndIssuerRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ledgerApproval := fpApproval(t, f.policyPriv, &prev, prev.Rules[0], prevDigest)
+	prevApproval := fpApproval(t, f.policyPriv, &prev, prev.Rules[0], prevDigest)
+	ledgerApproval := fpLedgerRecord(t, prevApproval)
 
 	next := f.policyCopy()
 	next.Seq = 2
@@ -676,20 +864,21 @@ func TestCheckCoverageSuccessorAndIssuerRotation(t *testing.T) {
 	if nextScope, _ := ScopeDigest(&next, next.Rules[0]); nextScope != prevScope {
 		t.Fatal("issuer key rotation changed the approved caller scope digest")
 	}
-	if err := CheckCoverage(&next, &prev, nil, []*Approval{ledgerApproval}, f.policyPub); err != nil {
+	if err := CheckCoverage(&next, &prev, nil, []*LedgerRecord{ledgerApproval}, f.policyPub); err != nil {
 		t.Fatalf("issuer rotation successor with empty approvals and ledger: %v", err)
 	}
 	if err := CheckCoverage(&next, &prev, nil, nil, f.policyPub); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("issuer rotation successor without ledger approval accepted: %v", err)
 	}
 	nextDigest, _ := next.Digest()
-	wrongLedger := fpApproval(t, f.policyPriv, &prev, prev.Rules[0], nextDigest)
-	if err := CheckCoverage(&next, &prev, nil, []*Approval{wrongLedger}, f.policyPub); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("ledger approval naming candidate digest instead of prev digest accepted: %v", err)
+	// Predecessor provenance does not constrain candidate_digest.
+	otherDigestApproval := fpApproval(t, f.policyPriv, &prev, prev.Rules[0], nextDigest)
+	if err := CheckCoverage(&next, &prev, nil, []*LedgerRecord{fpLedgerRecord(t, otherDigestApproval)}, f.policyPub); err != nil {
+		t.Fatalf("predecessor ledger approval with another candidate digest refused: %v", err)
 	}
 	_, otherPriv := fpNewKey(t)
-	badLedger := fpApproval(t, otherPriv, &prev, prev.Rules[0], prevDigest)
-	if err := CheckCoverage(&next, &prev, nil, []*Approval{badLedger}, f.policyPub); !errors.Is(err, ErrInvalid) {
+	badLedger := fpLedgerRecord(t, fpApproval(t, otherPriv, &prev, prev.Rules[0], prevDigest))
+	if err := CheckCoverage(&next, &prev, nil, []*LedgerRecord{badLedger}, f.policyPub); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("ledger approval signed by wrong key accepted: %v", err)
 	}
 
@@ -697,23 +886,60 @@ func TestCheckCoverageSuccessorAndIssuerRotation(t *testing.T) {
 	changed.Seq = 2
 	changed.Prev = prevDigest
 	changed.Rules[0].MaxLifetimeSeconds = 90
-	if err := CheckCoverage(&changed, &prev, nil, []*Approval{ledgerApproval}, f.policyPub); !errors.Is(err, ErrInvalid) ||
+	if err := CheckCoverage(&changed, &prev, nil, []*LedgerRecord{ledgerApproval}, f.policyPub); !errors.Is(err, ErrInvalid) ||
 		!strings.Contains(err.Error(), "not covered") {
 		t.Fatalf("scope change without candidate approval: %v", err)
 	}
 	oldInDir := fpApproval(t, f.policyPriv, &prev, prev.Rules[0], prevDigest)
-	if err := CheckCoverage(&changed, &prev, []*Approval{oldInDir}, []*Approval{ledgerApproval}, f.policyPub); !errors.Is(err, ErrInvalid) {
+	if err := CheckCoverage(&changed, &prev, []*Approval{oldInDir}, []*LedgerRecord{ledgerApproval}, f.policyPub); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("stale approval in approvals directory accepted: %v", err)
 	}
 	changedDigest, _ := changed.Digest()
-	newApproval := fpApproval(t, f.policyPriv, &changed, changed.Rules[0], changedDigest)
-	if err := CheckCoverage(&changed, &prev, []*Approval{newApproval}, []*Approval{ledgerApproval}, f.policyPub); err != nil {
-		t.Fatalf("scope change with new approval refused: %v", err)
+	newApproval := fpApprovalChallenge(t, f.policyPriv, &changed, changed.Rules[0], changedDigest, "challenge-2")
+	if err := CheckCoverage(&changed, &prev, []*Approval{newApproval}, []*LedgerRecord{ledgerApproval, fpLedgerRecord(t, newApproval)}, f.policyPub); err != nil {
+		t.Fatalf("scope change with new approval and ledger record refused: %v", err)
+	}
+	// A fresh approval must have its own ledger record.
+	if err := CheckCoverage(&changed, &prev, []*Approval{newApproval}, []*LedgerRecord{ledgerApproval}, f.policyPub); !errors.Is(err, ErrInvalid) ||
+		!strings.Contains(err.Error(), "ledger") {
+		t.Fatalf("new approval without ledger record accepted: %v", err)
 	}
 	_, otherPriv2 := fpNewKey(t)
 	badDir := fpApproval(t, otherPriv2, &changed, changed.Rules[0], changedDigest)
 	if err := CheckCoverage(&changed, &prev, []*Approval{badDir}, nil, f.policyPub); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("approval signed by wrong key accepted: %v", err)
+	}
+}
+
+func TestCheckCoverageThreePolicyRotation(t *testing.T) {
+	f := fpNewFixture(t)
+	p1 := f.policyCopy()
+	p1Digest, err := p1.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	approval := fpApproval(t, f.policyPriv, &p1, p1.Rules[0], p1Digest)
+	ledger := []*LedgerRecord{fpLedgerRecord(t, approval)}
+
+	p2 := f.policyCopy()
+	p2.Seq = 2
+	p2.Prev = p1Digest
+	pub2, _ := fpNewKey(t)
+	p2.Rules[0].IssuerKey = fpKeyStr(pub2)
+	if err := CheckCoverage(&p2, &p1, nil, ledger, f.policyPub); err != nil {
+		t.Fatalf("P2 rotation refused: %v", err)
+	}
+	p2Digest, err := p2.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p3 := f.policyCopy()
+	p3.Seq = 3
+	p3.Prev = p2Digest
+	pub3, _ := fpNewKey(t)
+	p3.Rules[0].IssuerKey = fpKeyStr(pub3)
+	if err := CheckCoverage(&p3, &p2, nil, ledger, f.policyPub); err != nil {
+		t.Fatalf("P3 rotation refused without a P2 approval: %v", err)
 	}
 }
 
@@ -726,18 +952,46 @@ func TestCheckCoverageMixedRules(t *testing.T) {
 	next.Prev = prevDigest
 	next.Rules = append(next.Rules, f.secondRule())
 	nextDigest, _ := next.Digest()
-	ledgerApproval := fpApproval(t, f.policyPriv, &prev, prev.Rules[0], prevDigest)
-	newApproval := fpApproval(t, f.policyPriv, &next, next.Rules[1], nextDigest)
-	if err := CheckCoverage(&next, &prev, []*Approval{newApproval}, []*Approval{ledgerApproval}, f.policyPub); err != nil {
+	ledgerApproval := fpLedgerRecord(t, fpApproval(t, f.policyPriv, &prev, prev.Rules[0], prevDigest))
+	newApproval := fpApprovalChallenge(t, f.policyPriv, &next, next.Rules[1], nextDigest, "challenge-2")
+	ledger := []*LedgerRecord{ledgerApproval, fpLedgerRecord(t, newApproval)}
+	if err := CheckCoverage(&next, &prev, []*Approval{newApproval}, ledger, f.policyPub); err != nil {
 		t.Fatalf("mixed predecessor/new coverage refused: %v", err)
 	}
 	// Historical ledger approvals not referenced by any candidate rule are not unused.
 	extraRule := prev.Rules[0]
 	extraRule.RuleID = "old-rule"
-	extraLedger := fpApproval(t, f.policyPriv, &prev, extraRule, prevDigest)
-	if err := CheckCoverage(&next, &prev, []*Approval{newApproval}, []*Approval{extraLedger, ledgerApproval}, f.policyPub); err != nil {
+	extraLedger := fpLedgerRecord(t, fpApprovalChallenge(t, f.policyPriv, &prev, extraRule, prevDigest, "challenge-extra"))
+	if err := CheckCoverage(&next, &prev, []*Approval{newApproval}, append(ledger, extraLedger), f.policyPub); err != nil {
 		t.Fatalf("unused historical ledger approval refused: %v", err)
 	}
+}
+
+func TestCheckRosterPins(t *testing.T) {
+	f := fpNewFixture(t)
+	raw, err := json.Marshal(f.roster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := roster.Hash(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := f.policyCopy()
+	p.RosterSeq = int64(f.roster.Seq)
+	p.RosterDigest = digest
+	if err := CheckRosterPins(&p, raw, f.roster); err != nil {
+		t.Fatalf("matching roster pins refused: %v", err)
+	}
+	badSeq := p
+	badSeq.RosterSeq++
+	fpExpectRefused(t, "roster seq", CheckRosterPins(&badSeq, raw, f.roster), "roster_seq")
+	badDigest := p
+	badDigest.RosterDigest = fpDigest("ef")
+	fpExpectRefused(t, "roster digest", CheckRosterPins(&badDigest, raw, f.roster), "roster_digest")
+	fpExpectRefused(t, "nil policy", CheckRosterPins(nil, raw, f.roster), "required")
+	fpExpectRefused(t, "nil roster", CheckRosterPins(&p, raw, nil), "required")
+	fpExpectRefused(t, "empty roster", CheckRosterPins(&p, nil, f.roster), "required")
 }
 
 func TestScopeDigestExactMembersAndStability(t *testing.T) {

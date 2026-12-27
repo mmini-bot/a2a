@@ -3,7 +3,9 @@ package cli
 import (
 	"bytes"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/mmini-bot/a2a/internal/delegationfirstprofile"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
+	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/roster"
 )
@@ -211,6 +214,29 @@ func protectedWriteFile(t *testing.T, path string, raw []byte) {
 	}
 }
 
+func protectedLedgerLine(t *testing.T, a *delegationfirstprofile.Approval, rawApproval []byte) []byte {
+	t.Helper()
+	rec := delegationfirstprofile.LedgerRecord{
+		ChallengeID:   a.ChallengeID,
+		ScopeDigest:   a.ScopeDigest,
+		ApprovalBytes: base64.StdEncoding.EncodeToString(rawApproval),
+	}
+	line, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(line, '\n')
+}
+
+func protectedWriteLedger(t *testing.T, path string, lines ...[]byte) {
+	t.Helper()
+	var raw []byte
+	for _, line := range lines {
+		raw = append(raw, line...)
+	}
+	protectedWriteFile(t, path, raw)
+}
+
 func protectedRunSign(t *testing.T, f *protectedFixture, p delegationpolicy.Policy, extra ...string) (int, string, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -352,6 +378,7 @@ func TestProtectedKeygenNamesAndModes(t *testing.T) {
 		{"protected", "keygen", "--purpose", "caller", "--dir", dir},
 		{"protected", "keygen", "--purpose", "status", "--stage", "--dir", dir},
 		{"protected", "keygen", "--purpose", "policy", "--dir", dir, "--stage"},
+		{"protected", "keygen", "--purpose", "caller", "--agent", "alice.next", "--dir", dir},
 	} {
 		if code, _, _ := runCLI(t, args...); code != ExitUsage {
 			t.Errorf("keygen %v exit = %d, want usage", args, code)
@@ -457,14 +484,16 @@ func TestProtectedPolicySignVerifyHappyPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	approvalsDir := t.TempDir()
-	_, rawApproval := protectedNewApproval(t, f.policyPriv, &f.candidate, f.candidate.Rules[0], digest, "challenge-1")
+	approval, rawApproval := protectedNewApproval(t, f.policyPriv, &f.candidate, f.candidate.Rules[0], digest, "challenge-1")
 	protectedWriteFile(t, filepath.Join(approvalsDir, "caller-approval.json"), rawApproval)
 	work := t.TempDir()
+	ledgerPath := filepath.Join(work, "ledger.jsonl")
+	protectedWriteLedger(t, ledgerPath, protectedLedgerLine(t, approval, rawApproval))
 	signedPath := filepath.Join(work, "policy.json")
 	code, out, errs := runCLI(t, "protected", "policy", "sign",
 		"--in", f.candidatePath, "--key", f.policyKeyPath,
 		"--roster", f.rosterPath, "--roster-trust", f.trustPath,
-		"--approvals", approvalsDir, "--out", signedPath)
+		"--approvals", approvalsDir, "--ledger", ledgerPath, "--out", signedPath)
 	if code != ExitOK {
 		t.Fatalf("policy sign: exit %d, stdout %q, stderr %q", code, out, errs)
 	}
@@ -489,7 +518,7 @@ func TestProtectedPolicySignVerifyHappyPath(t *testing.T) {
 	code, stdout, errs := runCLI(t, "protected", "policy", "sign",
 		"--in", f.candidatePath, "--key", f.policyKeyPath,
 		"--roster", f.rosterPath, "--roster-trust", f.trustPath,
-		"--approvals", approvalsDir)
+		"--approvals", approvalsDir, "--ledger", ledgerPath)
 	if code != ExitOK {
 		t.Fatalf("policy sign stdout: exit %d, stderr %q", code, errs)
 	}
@@ -515,13 +544,19 @@ func TestProtectedPolicySignVerifyHappyPath(t *testing.T) {
 		t.Fatalf("verify result = %+v", res)
 	}
 	code, out, errs = runCLI(t, "protected", "policy", "verify",
-		"--in", signedPath, "--policy-key", identity.SignKeyString(f.policyPub))
+		"--in", signedPath, "--policy-key", identity.SignKeyString(f.policyPub),
+		"--roster", f.rosterPath, "--roster-trust", f.trustPath)
 	if code != ExitOK || !strings.Contains(out, "OK seq=1") {
 		t.Fatalf("policy verify inline key: exit %d, out %q, stderr %q", code, out, errs)
 	}
+	if code, _, _ := runCLI(t, "protected", "policy", "verify",
+		"--in", signedPath, "--policy-key", f.policyPubPath); code != ExitUsage {
+		t.Fatalf("policy verify without roster flags exit = %d, want usage", code)
+	}
 	wrongPub, _ := signKey(t)
 	if code, _, _ := runCLI(t, "protected", "policy", "verify",
-		"--in", signedPath, "--policy-key", identity.SignKeyString(wrongPub)); code == ExitOK {
+		"--in", signedPath, "--policy-key", identity.SignKeyString(wrongPub),
+		"--roster", f.rosterPath, "--roster-trust", f.trustPath); code == ExitOK {
 		t.Fatal("policy verify accepted a wrong policy key")
 	}
 	code, out, errs = runCLI(t, "protected", "policy", "verify",
@@ -623,9 +658,11 @@ func TestProtectedPolicySignRefusals(t *testing.T) {
 			t.Fatal(err)
 		}
 		approvalsDir := t.TempDir()
-		_, raw := protectedNewApproval(t, f.policyPriv, &p, p.Rules[0], digest, "challenge-1")
+		approval, raw := protectedNewApproval(t, f.policyPriv, &p, p.Rules[0], digest, "challenge-1")
 		protectedWriteFile(t, filepath.Join(approvalsDir, "rule-text.json"), raw)
-		code, _, errs := protectedRunSign(t, f, p, "--approvals", approvalsDir)
+		ledgerPath := filepath.Join(t.TempDir(), "ledger.jsonl")
+		protectedWriteLedger(t, ledgerPath, protectedLedgerLine(t, approval, raw))
+		code, _, errs := protectedRunSign(t, f, p, "--approvals", approvalsDir, "--ledger", ledgerPath)
 		if code == ExitOK || !strings.Contains(errs, "rule-two") {
 			t.Fatalf("omitted approval: exit %d stderr %q", code, errs)
 		}
@@ -643,9 +680,9 @@ func TestProtectedPolicySignRefusals(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, ledgerRaw := protectedNewApproval(t, f.policyPriv, &prev, prev.Rules[0], prevDigest, "challenge-prev")
+		prevApproval, ledgerRaw := protectedNewApproval(t, f.policyPriv, &prev, prev.Rules[0], prevDigest, "challenge-prev")
 		ledgerPath := filepath.Join(t.TempDir(), "ledger.jsonl")
-		protectedWriteFile(t, ledgerPath, append(append([]byte{}, ledgerRaw...), '\n'))
+		protectedWriteLedger(t, ledgerPath, protectedLedgerLine(t, prevApproval, ledgerRaw))
 		next := protectedPolicyCopy(f.candidate)
 		next.Seq = 2
 		next.Prev = prevDigest
@@ -664,13 +701,15 @@ func TestProtectedPolicySignRefusals(t *testing.T) {
 			t.Fatal(err)
 		}
 		approvalsDir := t.TempDir()
-		_, good := protectedNewApproval(t, f.policyPriv, &p, p.Rules[0], digest, "challenge-1")
+		goodApproval, good := protectedNewApproval(t, f.policyPriv, &p, p.Rules[0], digest, "challenge-1")
 		protectedWriteFile(t, filepath.Join(approvalsDir, "good.json"), good)
 		other := p.Rules[0]
 		other.RuleID = "rule-other"
 		_, extra := protectedNewApproval(t, f.policyPriv, &p, other, digest, "challenge-2")
 		protectedWriteFile(t, filepath.Join(approvalsDir, "extra.json"), extra)
-		code, _, errs := protectedRunSign(t, f, p, "--approvals", approvalsDir)
+		ledgerPath := filepath.Join(t.TempDir(), "ledger.jsonl")
+		protectedWriteLedger(t, ledgerPath, protectedLedgerLine(t, goodApproval, good))
+		code, _, errs := protectedRunSign(t, f, p, "--approvals", approvalsDir, "--ledger", ledgerPath)
 		if code == ExitOK || !strings.Contains(errs, "unused") {
 			t.Fatalf("unused approval: exit %d stderr %q", code, errs)
 		}
@@ -695,9 +734,9 @@ func TestProtectedPolicyIssuerRotationLedgerAndSuccessorVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, ledgerRaw := protectedNewApproval(t, f.policyPriv, &prev, prev.Rules[0], prevDigest, "challenge-prev")
+	prevApproval, ledgerRaw := protectedNewApproval(t, f.policyPriv, &prev, prev.Rules[0], prevDigest, "challenge-prev")
 	ledgerPath := filepath.Join(work, "ledger.jsonl")
-	protectedWriteFile(t, ledgerPath, append(append([]byte{}, ledgerRaw...), '\n'))
+	protectedWriteLedger(t, ledgerPath, protectedLedgerLine(t, prevApproval, ledgerRaw))
 
 	newIssuerPub, _ := signKey(t)
 	succ := protectedPolicyCopy(f.candidate)
@@ -768,9 +807,14 @@ func TestProtectedPolicyIssuerRotationLedgerAndSuccessorVerify(t *testing.T) {
 		t.Fatalf("successor verify result = %+v, want seq 2 digest %s", res, succDigest)
 	}
 	code, out, errs = runCLI(t, "protected", "policy", "verify",
-		"--in", signedPath, "--policy-key", f.policyPubPath)
+		"--in", signedPath, "--policy-key", f.policyPubPath,
+		"--roster", f.rosterPath, "--roster-trust", f.trustPath)
 	if code != ExitOK || !strings.Contains(out, "OK seq=2") {
-		t.Fatalf("verify successor without optional flags: exit %d out %q stderr %q", code, out, errs)
+		t.Fatalf("verify successor without --prev: exit %d out %q stderr %q", code, out, errs)
+	}
+	if code, _, _ := runCLI(t, "protected", "policy", "verify",
+		"--in", signedPath, "--policy-key", f.policyPubPath, "--prev", prevPath); code != ExitUsage {
+		t.Fatalf("verify successor without roster flags exit = %d, want usage", code)
 	}
 	if code, _, _ := runCLI(t, "protected", "policy", "sign",
 		"--in", succPath, "--key", f.policyKeyPath,
@@ -803,15 +847,17 @@ func TestProtectedPolicySuccessorWithNewApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	approvalsDir := t.TempDir()
-	_, rawApproval := protectedNewApproval(t, f.policyPriv, &next, next.Rules[0], nextDigest, "challenge-next")
+	approval, rawApproval := protectedNewApproval(t, f.policyPriv, &next, next.Rules[0], nextDigest, "challenge-next")
 	protectedWriteFile(t, filepath.Join(approvalsDir, "approval.json"), rawApproval)
+	ledgerPath := filepath.Join(work, "ledger.jsonl")
+	protectedWriteLedger(t, ledgerPath, protectedLedgerLine(t, approval, rawApproval))
 	nextPath := filepath.Join(work, "next.json")
 	protectedWriteCandidate(t, nextPath, next)
 	signedPath := filepath.Join(work, "next.signed.json")
 	code, out, errs := runCLI(t, "protected", "policy", "sign",
 		"--in", nextPath, "--key", f.policyKeyPath,
 		"--roster", f.rosterPath, "--roster-trust", f.trustPath,
-		"--approvals", approvalsDir, "--prev", prevPath, "--out", signedPath)
+		"--approvals", approvalsDir, "--ledger", ledgerPath, "--prev", prevPath, "--out", signedPath)
 	if code != ExitOK {
 		t.Fatalf("successor with new approval sign: exit %d stdout %q stderr %q", code, out, errs)
 	}
@@ -820,5 +866,321 @@ func TestProtectedPolicySuccessorWithNewApproval(t *testing.T) {
 		"--prev", prevPath, "--roster", f.rosterPath, "--roster-trust", f.trustPath)
 	if code != ExitOK || !strings.Contains(out, "OK seq=2") {
 		t.Fatalf("successor with new approval verify: exit %d out %q stderr %q", code, out, errs)
+	}
+}
+
+func TestProtectedKeygenRejectsCallerNextAgent(t *testing.T) {
+	for _, extra := range [][]string{{}, {"--stage"}} {
+		dir := t.TempDir()
+		args := []string{"protected", "keygen", "--purpose", "caller", "--agent", "alice.next", "--dir", dir}
+		args = append(args, extra...)
+		code, _, errs := runCLI(t, args...)
+		if code != ExitUsage {
+			t.Fatalf("keygen caller .next %v exit = %d, want usage", extra, code)
+		}
+		if !strings.Contains(errs, ".next") || !strings.Contains(errs, "alice") {
+			t.Fatalf("keygen caller .next refusal unclear: %q", errs)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("keygen caller .next left files: %v", entries)
+		}
+	}
+}
+
+func TestProtectedKeygenCleansUpPublicFailure(t *testing.T) {
+	dir := t.TempDir()
+	privPath := filepath.Join(dir, "delegation-status.ed25519")
+	pubPath := filepath.Join(dir, "delegation-status.ed25519.pub")
+	orig := protectedCreateFileExclusive
+	defer func() { protectedCreateFileExclusive = orig }()
+	protectedCreateFileExclusive = func(path string, data []byte, perm os.FileMode) (fsutil.Durability, error) {
+		if path == pubPath {
+			if err := os.WriteFile(path, data, perm); err != nil {
+				return fsutil.DurabilityFull, err
+			}
+			return fsutil.DurabilityFull, errors.New("injected public write failure")
+		}
+		return orig(path, data, perm)
+	}
+	code, _, errs := runCLI(t, "protected", "keygen", "--purpose", "status", "--dir", dir)
+	if code == ExitOK {
+		t.Fatal("keygen succeeded with injected public write failure")
+	}
+	if !strings.Contains(errs, "injected public write failure") {
+		t.Fatalf("keygen failure did not report injected error: %q", errs)
+	}
+	for _, path := range []string{privPath, pubPath} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("keygen failure left %s behind: %v", path, err)
+		}
+	}
+}
+
+func TestProtectedPolicySignLedgerCases(t *testing.T) {
+	f := protectedNewFixture(t)
+	digest, err := f.candidate.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	approval, rawApproval := protectedNewApproval(t, f.policyPriv, &f.candidate, f.candidate.Rules[0], digest, "challenge-1")
+	approvalsDir := t.TempDir()
+	protectedWriteFile(t, filepath.Join(approvalsDir, "caller-approval.json"), rawApproval)
+
+	t.Run("missing entry", func(t *testing.T) {
+		emptyLedger := filepath.Join(t.TempDir(), "ledger.jsonl")
+		protectedWriteFile(t, emptyLedger, nil)
+		code, _, errs := protectedRunSign(t, f, f.candidate, "--approvals", approvalsDir, "--ledger", emptyLedger)
+		if code == ExitOK || !strings.Contains(errs, "ledger") {
+			t.Fatalf("missing ledger entry: exit %d stderr %q", code, errs)
+		}
+	})
+
+	t.Run("mismatched record fields", func(t *testing.T) {
+		bad := protectedLedgerLine(t, approval, rawApproval)
+		raw := strings.Replace(string(bad), approval.ScopeDigest, "sha256:"+strings.Repeat("cd", 32), 1)
+		ledgerPath := filepath.Join(t.TempDir(), "ledger.jsonl")
+		protectedWriteFile(t, ledgerPath, []byte(raw))
+		code, _, errs := protectedRunSign(t, f, f.candidate, "--approvals", approvalsDir, "--ledger", ledgerPath)
+		if code == ExitOK || !strings.Contains(errs, "scope_digest") || !strings.Contains(errs, "ledger") {
+			t.Fatalf("mismatched ledger record: exit %d stderr %q", code, errs)
+		}
+	})
+
+	t.Run("mismatched approval", func(t *testing.T) {
+		other, otherRaw := protectedNewApproval(t, f.policyPriv, &f.candidate, f.candidate.Rules[0], digest, "challenge-2")
+		ledgerPath := filepath.Join(t.TempDir(), "ledger.jsonl")
+		protectedWriteLedger(t, ledgerPath, protectedLedgerLine(t, other, otherRaw))
+		code, _, errs := protectedRunSign(t, f, f.candidate, "--approvals", approvalsDir, "--ledger", ledgerPath)
+		if code == ExitOK || !strings.Contains(errs, "ledger") {
+			t.Fatalf("mismatched ledger approval: exit %d stderr %q", code, errs)
+		}
+	})
+
+	t.Run("conflicting records", func(t *testing.T) {
+		other := *approval
+		other.RequestDigest = "sha256:" + strings.Repeat("22", 32)
+		_, otherRaw := func() (*delegationfirstprofile.Approval, []byte) {
+			raw, err := delegationfirstprofile.SignApproval(&other, f.policyPriv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return &other, raw
+		}()
+		ledgerPath := filepath.Join(t.TempDir(), "ledger.jsonl")
+		protectedWriteLedger(t, ledgerPath,
+			protectedLedgerLine(t, approval, rawApproval),
+			protectedLedgerLine(t, &other, otherRaw))
+		code, _, errs := protectedRunSign(t, f, f.candidate, "--approvals", approvalsDir, "--ledger", ledgerPath)
+		if code == ExitOK || !strings.Contains(errs, "conflict") {
+			t.Fatalf("conflicting ledger records: exit %d stderr %q", code, errs)
+		}
+	})
+}
+
+func TestProtectedPolicyThreePolicyRotationLedger(t *testing.T) {
+	f := protectedNewFixture(t)
+	work := t.TempDir()
+	emptyApprovals := t.TempDir()
+
+	p1 := protectedPolicyCopy(f.candidate)
+	p1Digest, err := p1.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	approval, rawApproval := protectedNewApproval(t, f.policyPriv, &p1, p1.Rules[0], p1Digest, "challenge-p1")
+	p1Approvals := t.TempDir()
+	protectedWriteFile(t, filepath.Join(p1Approvals, "caller-approval.json"), rawApproval)
+	ledgerPath := filepath.Join(work, "ledger.jsonl")
+	protectedWriteLedger(t, ledgerPath, protectedLedgerLine(t, approval, rawApproval))
+	p1Path := filepath.Join(work, "p1.json")
+	protectedWriteCandidate(t, p1Path, p1)
+	p1SignedPath := filepath.Join(work, "p1.signed.json")
+	code, out, errs := runCLI(t, "protected", "policy", "sign",
+		"--in", p1Path, "--key", f.policyKeyPath,
+		"--roster", f.rosterPath, "--roster-trust", f.trustPath,
+		"--approvals", p1Approvals, "--ledger", ledgerPath, "--out", p1SignedPath)
+	if code != ExitOK {
+		t.Fatalf("P1 sign: exit %d stdout %q stderr %q", code, out, errs)
+	}
+
+	p2 := protectedPolicyCopy(p1)
+	p2.Seq = 2
+	p2.Prev = p1Digest
+	issuer2Pub, _ := signKey(t)
+	p2.Rules[0].IssuerKey = identity.SignKeyString(issuer2Pub)
+	p2Path := filepath.Join(work, "p2.json")
+	protectedWriteCandidate(t, p2Path, p2)
+	p2SignedPath := filepath.Join(work, "p2.signed.json")
+	code, out, errs = runCLI(t, "protected", "policy", "sign",
+		"--in", p2Path, "--key", f.policyKeyPath,
+		"--roster", f.rosterPath, "--roster-trust", f.trustPath,
+		"--approvals", emptyApprovals, "--prev", p1SignedPath,
+		"--ledger", ledgerPath, "--out", p2SignedPath)
+	if code != ExitOK {
+		t.Fatalf("P2 sign: exit %d stdout %q stderr %q", code, out, errs)
+	}
+	p2Raw, err := os.ReadFile(p2SignedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2Signed, err := delegationpolicy.Verify(p2Raw, f.policyPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2Digest, err := p2Signed.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p3 := protectedPolicyCopy(p2)
+	p3.Seq = 3
+	p3.Prev = p2Digest
+	issuer3Pub, _ := signKey(t)
+	p3.Rules[0].IssuerKey = identity.SignKeyString(issuer3Pub)
+	p3Path := filepath.Join(work, "p3.json")
+	protectedWriteCandidate(t, p3Path, p3)
+	p3SignedPath := filepath.Join(work, "p3.signed.json")
+	code, out, errs = runCLI(t, "protected", "policy", "sign",
+		"--in", p3Path, "--key", f.policyKeyPath,
+		"--roster", f.rosterPath, "--roster-trust", f.trustPath,
+		"--approvals", emptyApprovals, "--prev", p2SignedPath,
+		"--ledger", ledgerPath, "--out", p3SignedPath)
+	if code != ExitOK {
+		t.Fatalf("P3 sign: exit %d stdout %q stderr %q", code, out, errs)
+	}
+	p3Raw, err := os.ReadFile(p3SignedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p3Signed, err := delegationpolicy.Verify(p3Raw, f.policyPub)
+	if err != nil {
+		t.Fatalf("P3 signed policy does not verify: %v", err)
+	}
+	p1Scope, err := delegationfirstprofile.ScopeDigest(&p1, p1.Rules[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	p3Scope, err := delegationfirstprofile.ScopeDigest(p3Signed, p3Signed.Rules[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p3Scope != p1Scope {
+		t.Fatalf("P3 scope %s != P1 scope %s", p3Scope, p1Scope)
+	}
+	code, out, errs = runCLI(t, "protected", "policy", "verify",
+		"--in", p3SignedPath, "--policy-key", f.policyPubPath,
+		"--prev", p2SignedPath, "--roster", f.rosterPath,
+		"--roster-trust", f.trustPath)
+	if code != ExitOK || !strings.Contains(out, "OK seq=3") {
+		t.Fatalf("P3 verify: exit %d out %q stderr %q", code, out, errs)
+	}
+}
+
+func TestProtectedPolicyVerifyRunsChecks(t *testing.T) {
+	f := protectedNewFixture(t)
+	work := t.TempDir()
+
+	p := protectedPolicyCopy(f.candidate)
+	p.Rules[0].Issuer = "ghost"
+	p.Rules[0].StatusNode = "ghost"
+	raw, err := delegationpolicy.Sign(&p, f.policyPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ghostPath := filepath.Join(work, "ghost.json")
+	protectedWriteFile(t, ghostPath, raw)
+	code, _, errs := runCLI(t, "protected", "policy", "verify",
+		"--in", ghostPath, "--policy-key", f.policyPubPath,
+		"--roster", f.rosterPath, "--roster-trust", f.trustPath)
+	if code == ExitOK || !strings.Contains(errs, "issuer node") || !strings.Contains(errs, "roster") {
+		t.Fatalf("verify policy with missing issuer: exit %d stderr %q", code, errs)
+	}
+
+	wrongPins := protectedPolicyCopy(f.candidate)
+	wrongPins.RosterSeq = int64(f.roster.Seq) + 1
+	wrongRaw, err := delegationpolicy.Sign(&wrongPins, f.policyPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongPath := filepath.Join(work, "wrong-pins.json")
+	protectedWriteFile(t, wrongPath, wrongRaw)
+	code, _, errs = runCLI(t, "protected", "policy", "verify",
+		"--in", wrongPath, "--policy-key", f.policyPubPath,
+		"--roster", f.rosterPath, "--roster-trust", f.trustPath)
+	if code == ExitOK || !strings.Contains(errs, "roster_seq") {
+		t.Fatalf("verify policy with wrong roster pins: exit %d stderr %q", code, errs)
+	}
+	wrongPinsSign := protectedPolicyCopy(wrongPins)
+	wrongPinsSign.Sig = ""
+	code, _, errs = protectedRunSign(t, f, wrongPinsSign, "--approvals", t.TempDir())
+	if code == ExitOK || !strings.Contains(errs, "roster_seq") {
+		t.Fatalf("sign policy with wrong roster pins: exit %d stderr %q", code, errs)
+	}
+
+	wrongDigest := protectedPolicyCopy(f.candidate)
+	wrongDigest.RosterDigest = "sha256:" + strings.Repeat("ef", 32)
+	wrongDigestRaw, err := delegationpolicy.Sign(&wrongDigest, f.policyPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongDigestPath := filepath.Join(work, "wrong-digest.json")
+	protectedWriteFile(t, wrongDigestPath, wrongDigestRaw)
+	code, _, errs = runCLI(t, "protected", "policy", "verify",
+		"--in", wrongDigestPath, "--policy-key", f.policyPubPath,
+		"--roster", f.rosterPath, "--roster-trust", f.trustPath)
+	if code == ExitOK || !strings.Contains(errs, "roster_digest") {
+		t.Fatalf("verify policy with wrong roster digest: exit %d stderr %q", code, errs)
+	}
+}
+
+func TestProtectedRejectsUnexpectedPositionalArguments(t *testing.T) {
+	for _, args := range [][]string{
+		{"protected", "keygen", "extra"},
+		{"protected", "policy", "candidate", "extra"},
+		{"protected", "policy", "sign", "extra"},
+		{"protected", "policy", "verify", "extra"},
+		{"protected", "rule", "scope-digest", "extra"},
+	} {
+		code, _, errs := runCLI(t, args...)
+		if code != ExitUsage {
+			t.Fatalf("%v exit = %d, want usage (stderr %q)", args, code, errs)
+		}
+		if !strings.Contains(errs, "unexpected positional") {
+			t.Fatalf("%v refusal unclear: %q", args, errs)
+		}
+	}
+}
+
+func TestProtectedRosterTrustStrict(t *testing.T) {
+	dir := t.TempDir()
+	capPub, _ := signKey(t)
+	matePub, _ := signKey(t)
+	coord := identity.SignKeyString(capPub)
+	mate := identity.SignKeyString(matePub)
+	valid := `{"coordinator_key":"` + coord + `","mate_key":"` + mate + `"}`
+	validPath := filepath.Join(dir, "valid.json")
+	protectedWriteFile(t, validPath, []byte(valid))
+	if _, err := protectedLoadTrust(validPath); err != nil {
+		t.Fatalf("valid trust refused: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"duplicate", `{"coordinator_key":"` + coord + `","coordinator_key":"` + coord + `","mate_key":"` + mate + `"}`},
+		{"unknown", `{"coordinator_key":"` + coord + `","mate_key":"` + mate + `","extra":"x"}`},
+		{"wrong case", `{"Coordinator_Key":"` + coord + `","Mate_Key":"` + mate + `"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(dir, tc.name+".json")
+			protectedWriteFile(t, path, []byte(tc.raw))
+			if _, err := protectedLoadTrust(path); err == nil {
+				t.Fatalf("roster trust %s accepted", tc.name)
+			}
+		})
 	}
 }

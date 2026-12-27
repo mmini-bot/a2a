@@ -23,6 +23,26 @@ func invalidf(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalid, fmt.Sprintf(format, args...))
 }
 
+// CheckRosterPins checks that p names the same roster sequence and digest as
+// the authenticated roster whose signed bytes are rosterRaw (design section
+// 7.1).
+func CheckRosterPins(p *delegationpolicy.Policy, rosterRaw []byte, r *roster.Roster) error {
+	if p == nil || r == nil || len(rosterRaw) == 0 {
+		return invalidf("a policy, raw roster and authenticated roster are required")
+	}
+	if p.RosterSeq <= 0 || uint64(p.RosterSeq) != r.Seq {
+		return invalidf("policy roster_seq %d does not match the authenticated roster seq %d", p.RosterSeq, r.Seq)
+	}
+	digest, err := roster.Hash(rosterRaw)
+	if err != nil {
+		return invalidf("roster digest: %v", err)
+	}
+	if p.RosterDigest != digest {
+		return invalidf("policy roster_digest %s does not match the authenticated roster digest %s", p.RosterDigest, digest)
+	}
+	return nil
+}
+
 // CheckPolicy checks a policy against the authenticated roster for the
 // first-deployment profile: rule shape, one enabled rule per issuer node,
 // distinct enabled selector scopes, key separation, and selector scope.
@@ -177,7 +197,13 @@ func CheckPolicy(p *delegationpolicy.Policy, r *roster.Roster) error {
 				rule.RuleID, rule.DestinationAgent, rule.AudienceNode)
 		}
 		issuer, ok := r.Lookup(rule.Issuer)
-		if ok && (nodeHosts(issuer, rule.RepresentedAgent) || nodeHosts(issuer, rule.DestinationAgent)) {
+		if !ok {
+			return invalidf("rule %q: issuer node %q is not in the roster", rule.RuleID, rule.Issuer)
+		}
+		if _, ok := r.Lookup(rule.StatusNode); !ok {
+			return invalidf("rule %q: status node %q is not in the roster", rule.RuleID, rule.StatusNode)
+		}
+		if nodeHosts(issuer, rule.RepresentedAgent) || nodeHosts(issuer, rule.DestinationAgent) {
 			return invalidf("rule %q: selector scope requires issuer node %q to host neither agent",
 				rule.RuleID, rule.Issuer)
 		}

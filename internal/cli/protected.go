@@ -9,7 +9,6 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"flag"
@@ -24,7 +23,9 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/jcs"
 	"github.com/mmini-bot/a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/secretfile"
 )
 
 func runProtected(args []string, stdout, stderr io.Writer) error {
@@ -50,6 +51,21 @@ func protectedFS(name string, stderr io.Writer) *flag.FlagSet {
 	return fs
 }
 
+var protectedCreateFileExclusive = func(path string, data []byte, perm os.FileMode) (fsutil.Durability, error) {
+	return secretfile.CreateExclusive(path, data, perm, secretfile.Key)
+}
+
+func protectedParse(fs *flag.FlagSet, args []string) error {
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return usageErr("unexpected positional argument %q", pos[0])
+	}
+	return nil
+}
+
 func runProtectedKeygen(args []string, stdout, stderr io.Writer) error {
 	fs := protectedFS("keygen", stderr)
 	purpose := fs.String("purpose", "", "policy|issuer|status|caller")
@@ -57,7 +73,7 @@ func runProtectedKeygen(args []string, stdout, stderr io.Writer) error {
 	stage := fs.Bool("stage", false, "write the staged .next key pair (issuer or caller)")
 	dir := fs.String("dir", "", "directory for the key files")
 	js := fs.Bool("json", false, "JSON output")
-	if _, err := parse(fs, args); err != nil {
+	if err := protectedParse(fs, args); err != nil {
 		return err
 	}
 	if *dir == "" {
@@ -77,6 +93,9 @@ func runProtectedKeygen(args []string, stdout, stderr io.Writer) error {
 		}
 		if !identity.ValidAgentName(*agent) {
 			return usageErr("--agent %q is not an agent name", *agent)
+		}
+		if strings.HasSuffix(*agent, ".next") {
+			return usageErr("--agent %q ends in .next; its caller key filename is ambiguous with the staged .next key of agent %q", *agent, strings.TrimSuffix(*agent, ".next"))
 		}
 	}
 	if *stage && *purpose != "issuer" && *purpose != "caller" {
@@ -123,14 +142,16 @@ func runProtectedKeygen(args []string, stdout, stderr io.Writer) error {
 	if err := os.MkdirAll(*dir, 0o700); err != nil {
 		return err
 	}
-	if _, err := fsutil.CreateFileExclusive(privPath, privPEM, 0o600); err != nil {
+	if _, err := protectedCreateFileExclusive(privPath, privPEM, 0o600); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return withCode(ExitRejected, fmt.Errorf("%s exists; refusing to overwrite", privPath))
 		}
+		_ = os.Remove(privPath)
 		return err
 	}
-	if _, err := fsutil.CreateFileExclusive(pubPath, []byte(signKey+"\n"), 0o644); err != nil {
+	if _, err := protectedCreateFileExclusive(pubPath, []byte(signKey+"\n"), 0o644); err != nil {
 		_ = os.Remove(privPath)
+		_ = os.Remove(pubPath)
 		if errors.Is(err, os.ErrExist) {
 			return withCode(ExitRejected, fmt.Errorf("%s exists; refusing to overwrite", pubPath))
 		}
@@ -183,7 +204,7 @@ func runProtectedPolicyCandidate(args []string, stdout, stderr io.Writer) error 
 	fs := protectedFS("policy candidate", stderr)
 	in := fs.String("in", "", "unsigned candidate policy JSON")
 	out := fs.String("out", "", "canonical unsigned JCS output file (default stdout)")
-	if _, err := parse(fs, args); err != nil {
+	if err := protectedParse(fs, args); err != nil {
 		return err
 	}
 	if *in == "" {
@@ -217,7 +238,7 @@ func runProtectedPolicySign(args []string, stdout, stderr io.Writer) error {
 	prevPath := fs.String("prev", "", "signed predecessor policy")
 	ledgerPath := fs.String("ledger", "", "approval ledger JSONL")
 	out := fs.String("out", "", "signed policy output file (default stdout)")
-	if _, err := parse(fs, args); err != nil {
+	if err := protectedParse(fs, args); err != nil {
 		return err
 	}
 	if *in == "" || *keyPath == "" || *rosterPath == "" || *trustPath == "" {
@@ -228,7 +249,7 @@ func runProtectedPolicySign(args []string, stdout, stderr io.Writer) error {
 		return withCode(ExitRejected, fmt.Errorf("policy key: %w", err))
 	}
 	policyPub := priv.Public().(ed25519.PublicKey)
-	r, err := protectedAuthenticateRoster(*rosterPath, *trustPath)
+	r, rosterRaw, err := protectedAuthenticateRoster(*rosterPath, *trustPath)
 	if err != nil {
 		return withCode(ExitRejected, err)
 	}
@@ -238,6 +259,9 @@ func runProtectedPolicySign(args []string, stdout, stderr io.Writer) error {
 	}
 	candidate, _, err := delegationpolicy.ParseCandidate(raw)
 	if err != nil {
+		return withCode(ExitRejected, err)
+	}
+	if err := delegationfirstprofile.CheckRosterPins(candidate, rosterRaw, r); err != nil {
 		return withCode(ExitRejected, err)
 	}
 	if err := delegationfirstprofile.CheckPolicy(candidate, r); err != nil {
@@ -292,11 +316,11 @@ func runProtectedPolicyVerify(args []string, stdout, stderr io.Writer) error {
 	trustPath := fs.String("roster-trust", "", "roster trust JSON")
 	prevPath := fs.String("prev", "", "signed predecessor policy")
 	js := fs.Bool("json", false, "JSON output")
-	if _, err := parse(fs, args); err != nil {
+	if err := protectedParse(fs, args); err != nil {
 		return err
 	}
-	if *in == "" || *keyPath == "" {
-		return usageErr("--in and --policy-key are required")
+	if *in == "" || *keyPath == "" || *rosterPath == "" || *trustPath == "" {
+		return usageErr("--in, --policy-key, --roster and --roster-trust are required")
 	}
 	policyPub, err := protectedLoadPolicyPublicKey(*keyPath)
 	if err != nil {
@@ -310,19 +334,15 @@ func runProtectedPolicyVerify(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return withCode(ExitRejected, err)
 	}
-	if *rosterPath != "" {
-		if *trustPath == "" {
-			return usageErr("--roster requires --roster-trust")
-		}
-		r, err := protectedAuthenticateRoster(*rosterPath, *trustPath)
-		if err != nil {
-			return withCode(ExitRejected, err)
-		}
-		if err := delegationfirstprofile.CheckPolicy(p, r); err != nil {
-			return withCode(ExitRejected, err)
-		}
-	} else if *trustPath != "" {
-		return usageErr("--roster-trust requires --roster")
+	r, rosterRaw, err := protectedAuthenticateRoster(*rosterPath, *trustPath)
+	if err != nil {
+		return withCode(ExitRejected, err)
+	}
+	if err := delegationfirstprofile.CheckRosterPins(p, rosterRaw, r); err != nil {
+		return withCode(ExitRejected, err)
+	}
+	if err := delegationfirstprofile.CheckPolicy(p, r); err != nil {
+		return withCode(ExitRejected, err)
 	}
 	if *prevPath != "" {
 		prevRaw, err := os.ReadFile(*prevPath)
@@ -370,7 +390,7 @@ func runProtectedRule(args []string, stdout, stderr io.Writer) error {
 	policyPath := fs.String("policy", "", "signed or unsigned policy JSON")
 	ruleID := fs.String("rule", "", "rule_id inside the policy")
 	js := fs.Bool("json", false, "JSON output")
-	if _, err := parse(fs, rest); err != nil {
+	if err := protectedParse(fs, rest); err != nil {
 		return err
 	}
 	if *policyPath == "" || *ruleID == "" {
@@ -456,7 +476,7 @@ func protectedLoadTrust(path string) (roster.Keyring, error) {
 		return roster.Keyring{}, err
 	}
 	var t protectedRosterTrust
-	if err := json.Unmarshal(raw, &t); err != nil {
+	if err := jcs.Unmarshal(raw, &t); err != nil {
 		return roster.Keyring{}, fmt.Errorf("roster trust %s: %w", path, err)
 	}
 	cfg := &config.Config{
@@ -475,20 +495,20 @@ func protectedLoadTrust(path string) (roster.Keyring, error) {
 	return kr, nil
 }
 
-func protectedAuthenticateRoster(rosterPath, trustPath string) (*roster.Roster, error) {
+func protectedAuthenticateRoster(rosterPath, trustPath string) (*roster.Roster, []byte, error) {
 	kr, err := protectedLoadTrust(trustPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	raw, err := os.ReadFile(rosterPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	r, err := roster.Verify(raw, kr)
 	if err != nil {
-		return nil, fmt.Errorf("unauthenticated roster: %w", err)
+		return nil, nil, fmt.Errorf("unauthenticated roster: %w", err)
 	}
-	return r, nil
+	return r, raw, nil
 }
 
 func protectedLoadApprovalsDir(dir string, policyKey ed25519.PublicKey) ([]*delegationfirstprofile.Approval, error) {
@@ -518,7 +538,7 @@ func protectedLoadApprovalsDir(dir string, policyKey ed25519.PublicKey) ([]*dele
 	return approvals, nil
 }
 
-func protectedLoadLedger(path string, policyKey ed25519.PublicKey) ([]*delegationfirstprofile.Approval, error) {
+func protectedLoadLedger(path string, policyKey ed25519.PublicKey) ([]*delegationfirstprofile.LedgerRecord, error) {
 	if path == "" {
 		return nil, nil
 	}
@@ -526,17 +546,17 @@ func protectedLoadLedger(path string, policyKey ed25519.PublicKey) ([]*delegatio
 	if err != nil {
 		return nil, err
 	}
-	var approvals []*delegationfirstprofile.Approval
+	var records []*delegationfirstprofile.LedgerRecord
 	for i, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		a, err := delegationfirstprofile.VerifyApproval([]byte(line), policyKey)
+		rec, _, err := delegationfirstprofile.ParseLedgerRecord([]byte(line), policyKey)
 		if err != nil {
 			return nil, fmt.Errorf("ledger line %d: %w", i+1, err)
 		}
-		approvals = append(approvals, a)
+		records = append(records, rec)
 	}
-	return approvals, nil
+	return records, nil
 }
