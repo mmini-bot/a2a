@@ -76,8 +76,25 @@ func sameJSONDocument(t *testing.T, a, b []byte) bool {
 	return reflect.DeepEqual(av, bv)
 }
 
+func ensureReceiverClock(t *testing.T, b *reachNode) {
+	t.Helper()
+	createDelegationClockForTest(t, b)
+	b.cfg.DelegationClockEnabled = true
+	if b.cfg.DelegationClockUncertaintyMS == 0 {
+		b.cfg.DelegationClockUncertaintyMS = 1000
+	}
+	forceClockSynchronized(t, true)
+	if b.delegationClock == nil {
+		if err := b.loadDelegationClock(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { _ = b.delegationClock.Close() })
+}
+
 func TestDelegationAdmissionQueryDecisions(t *testing.T) {
 	_, b, p, prepared, fresh, msgID, envelopeDigest := receiverFixture(t)
+	ensureReceiverClock(t, b)
 	now := time.Now().UTC()
 	first, err := b.admitDelegationProtected(prepared, fresh, "a", msgID, envelopeDigest, now)
 	if err != nil {
@@ -143,6 +160,7 @@ func TestDelegationAdmissionQueryDecisions(t *testing.T) {
 
 func TestDelegationAdmissionQueryRestrictsRequester(t *testing.T) {
 	_, b, p, prepared, fresh, msgID, envelopeDigest := receiverFixture(t)
+	ensureReceiverClock(t, b)
 	now := time.Now().UTC()
 	if _, err := b.admitDelegationProtected(prepared, fresh, "a", msgID, envelopeDigest, now); err != nil {
 		t.Fatal(err)
@@ -169,6 +187,7 @@ func TestDelegationAdmissionQueryRestrictsRequester(t *testing.T) {
 
 func TestDelegationAdmissionQueryBadRequests(t *testing.T) {
 	_, b, p, prepared, fresh, msgID, envelopeDigest := receiverFixture(t)
+	ensureReceiverClock(t, b)
 	if _, err := b.admitDelegationProtected(prepared, fresh, "a", msgID, envelopeDigest, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
@@ -238,6 +257,7 @@ func TestDelegationAdmissionQueryFailsClosed(t *testing.T) {
 
 func TestDelegationAdmissionExchange(t *testing.T) {
 	a, b, p, prepared, fresh, msgID, envelopeDigest := receiverFixture(t)
+	ensureReceiverClock(t, b)
 	if _, err := b.admitDelegationProtected(prepared, fresh, "a", msgID, envelopeDigest, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
@@ -321,6 +341,7 @@ func TestAdmissionResponseValidity(t *testing.T) {
 
 func TestDelegationAdmissionFetchValidity(t *testing.T) {
 	a, b, p, prepared, fresh, msgID, envelopeDigest := receiverFixture(t)
+	ensureReceiverClock(t, b)
 	if _, err := b.admitDelegationProtected(prepared, fresh, "a", msgID, envelopeDigest, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
@@ -396,16 +417,19 @@ func TestDelegationAdmissionFetchValidity(t *testing.T) {
 
 func TestDelegationAdmissionFetchClockFailsClosed(t *testing.T) {
 	a, b, p, prepared, fresh, msgID, envelopeDigest := receiverFixture(t)
+	ensureReceiverClock(t, b)
 	if _, err := b.admitDelegationProtected(prepared, fresh, "a", msgID, envelopeDigest, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	q := admissionQueryFor(p.Domain, "a", "b", prepared.Protected.Credential.RequestID, msgID,
 		prepared.ActionDigest, envelopeDigest)
+	createDelegationClockForTest(t, a)
 	a.cfg.DelegationClockEnabled = true
 	a.cfg.DelegationClockUncertaintyMS = 1000
 	if _, _, err := a.fetchDelegationAdmission(t.Context(), "b", &q); err == nil {
 		t.Fatal("accepted response without a trusted clock reading")
 	}
+	forceClockSynchronized(t, true)
 	if err := a.loadDelegationClock(); err != nil {
 		t.Fatal(err)
 	}
@@ -421,6 +445,7 @@ func TestDelegationAdmissionFetchClockFailsClosed(t *testing.T) {
 
 func TestDelegationAdmissionRecoveryAuditDecisions(t *testing.T) {
 	_, b, p, prepared, fresh, msgID, envelopeDigest := receiverFixture(t)
+	ensureReceiverClock(t, b)
 	if _, err := b.admitDelegationProtected(prepared, fresh, "a", msgID, envelopeDigest, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -501,8 +502,10 @@ func TestPrepareDelegationInboundSuccess(t *testing.T) {
 	if rc := a.storedReceipt("b", msgID, missing.Receipt); rc == nil || rc.CorrelationID != envelope.StageRejected {
 		t.Fatalf("missing clock rejection receipt: %+v", rc)
 	}
+	createDelegationClockForTest(t, a)
 	a.cfg.DelegationClockEnabled = true
 	a.cfg.DelegationClockUncertaintyMS = 1000
+	forceClockSynchronized(t, true)
 	if err := a.loadDelegationClock(); err != nil {
 		t.Fatal(err)
 	}
@@ -596,8 +599,11 @@ func TestLoadDelegationClock(t *testing.T) {
 		t.Fatalf("disabled receiver clock: %v", err)
 	}
 	a.cfg.DelegationReceiverEnabled = true
-	if err := a.loadDelegationClock(); err != nil || a.delegationClock != nil {
+	if err := a.loadDelegationClock(); err == nil || a.delegationClock != nil {
 		t.Fatalf("missing clock storage: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(a.dataDir, "state", "delegation-clock")); !os.IsNotExist(err) {
+		t.Fatalf("missing clock store was auto-created: %v", err)
 	}
 	m, err := delegationclock.Create(filepath.Join(a.dataDir, "state", "delegation-clock"),
 		filepath.Join(a.dataDir, "protected", "delegation-clock.head"), a.keys.Sign)
@@ -617,9 +623,11 @@ func TestLoadDelegationClock(t *testing.T) {
 
 func TestDelegationClockSampling(t *testing.T) {
 	_, a := capabilityPair(t, nil)
+	createDelegationClockForTest(t, a)
 	a.cfg.DelegationReceiverEnabled = true
 	a.cfg.DelegationClockEnabled = true
 	a.cfg.DelegationClockUncertaintyMS = 1000
+	forceClockSynchronized(t, true)
 	if err := a.loadDelegationClock(); err != nil {
 		t.Fatal(err)
 	}

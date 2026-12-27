@@ -79,7 +79,9 @@ func protectedSyncPair(t *testing.T) (*reachNode, *reachNode, *delegationsender.
 	a.delegationStatus = status
 	t.Cleanup(func() { _ = status.Close() })
 	initProtectedReceiver(t, b)
+	createDelegationClockForTest(t, b)
 	b.cfg.DelegationClockEnabled, b.cfg.DelegationClockUncertaintyMS = true, 100
+	forceClockSynchronized(t, true)
 	must(b.loadDelegationClock())
 	t.Cleanup(func() { _ = b.delegationClock.Close() })
 	data := []byte("protected delivery")

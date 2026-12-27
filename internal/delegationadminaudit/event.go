@@ -124,7 +124,7 @@ func (e *Event) Validate() error {
 		return invalid("sequence")
 	}
 	// Opt in to each kind-specific field group. All other groups must be empty.
-	var subject, credential, policy, transition bool
+	var subject, credential, policy, transition, lifecycle bool
 	switch e.Kind {
 	case "caller_registration", "caller_removal", "credential_issuance", "credential_revocation":
 		subject = true
@@ -148,13 +148,22 @@ func (e *Event) Validate() error {
 		if e.DetailDigest == "" {
 			return invalid("detail_digest")
 		}
+	case "lifecycle_transition":
+		lifecycle = true
+		if e.DetailDigest == "" {
+			return invalid("detail_digest")
+		}
+		if e.FromState != "" && !validText(e.FromState) || e.ToState != "" && !validText(e.ToState) {
+			return invalid("lifecycle states")
+		}
 	default:
 		return invalid("kind")
 	}
 	if !subject && (e.SubjectNode != "" || e.SubjectAgent != "") ||
 		!credential && e.CredentialID != "" ||
 		!policy && e.PolicySeq != 0 ||
-		!transition && (e.ProtectionRevision != 0 || e.FromState != "" || e.ToState != "") {
+		!transition && e.ProtectionRevision != 0 ||
+		(!transition && !lifecycle) && (e.FromState != "" || e.ToState != "") {
 		return invalid("unexpected kind-specific fields")
 	}
 	return nil

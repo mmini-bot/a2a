@@ -12,6 +12,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationavailability"
 	"github.com/mmini-bot/a2a/internal/delegationchallenge"
 	"github.com/mmini-bot/a2a/internal/delegationclock"
+	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
 	receiver "github.com/mmini-bot/a2a/internal/delegationreceiver"
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/identity"
@@ -152,34 +153,48 @@ func (n *Node) makeProtectedReceipt(peerID, msgID, envelopeDigest string, at tim
 	return raw, err
 }
 
-// loadDelegationClock opens the durable clock monitor in the background. A
-// receiver without clock storage keeps admission fail-closed until a reading is
-// available; missing files are not a startup failure.
+// readClockSynchronization is a seam over the OS clock reader so tests can
+// exercise synchronized, unsynchronized and reader-failure behavior.
+var readClockSynchronization = delegationclock.ReadOSClockSample
+
+// loadDelegationClock opens the durable clock monitor in the background. The
+// clock floor is created by `a2a protected init`; this loader never creates
+// storage, and a missing clock store is a startup refusal. A reader failure
+// yields an unsynchronized sample, which leaves the monitor without an accepted
+// reading and fails closed for admission, attestation, issuance and sending.
 func (n *Node) loadDelegationClock() error {
 	if !n.cfg.DelegationReceiverEnabled && !n.cfg.DelegationClockEnabled {
 		return nil
 	}
+	if err := delegationclock.CheckOSClockReader(); err != nil {
+		return err
+	}
+	if n.delegationClock != nil {
+		_ = n.delegationClock.Close()
+		n.delegationClock = nil
+	}
 	m, err := delegationclock.Open(filepath.Join(n.dataDir, "state", "delegation-clock"),
 		filepath.Join(n.dataDir, "protected", "delegation-clock.head"), n.keys.Sign)
-	if errors.Is(err, delegationclock.ErrMissing) && n.cfg.DelegationClockEnabled {
-		m, err = delegationclock.Create(filepath.Join(n.dataDir, "state", "delegation-clock"),
-			filepath.Join(n.dataDir, "protected", "delegation-clock.head"), n.keys.Sign)
-	}
-	if errors.Is(err, delegationclock.ErrMissing) {
-		return nil
-	}
 	if err != nil {
+		if errors.Is(err, delegationclock.ErrMissing) {
+			return fmt.Errorf("%w: delegation clock storage is missing", delegationprovisioning.ErrInconsistent)
+		}
 		return err
 	}
 	n.delegationClock = m
 	if !n.cfg.DelegationClockEnabled {
 		return nil
 	}
-	n.delegationClockUncertainty = time.Duration(n.cfg.DelegationClockUncertaintyMS) * time.Millisecond
+	ms := n.cfg.DelegationClockUncertaintyMS
+	if ms <= 0 {
+		ms = 2000
+	}
+	n.delegationClockUncertainty = time.Duration(ms) * time.Millisecond
 	n.delegationClockOrigin = time.Now()
 	s, ok := n.delegationClockSample()
 	if ok {
-		if _, err := n.delegationClock.Observe(s); err != nil && !errors.Is(err, delegationclock.ErrClockJump) {
+		if _, err := n.delegationClock.Observe(s); err != nil &&
+			!errors.Is(err, delegationclock.ErrClockJump) && !errors.Is(err, delegationclock.ErrUnsynchronized) {
 			_ = m.Close()
 			n.delegationClock = nil
 			return err
@@ -193,24 +208,59 @@ func (n *Node) delegationClockSample() (delegationclock.Sample, bool) {
 		return delegationclock.Sample{}, false
 	}
 	return delegationclock.Sample{Wall: time.Now().UTC(), Monotonic: time.Since(n.delegationClockOrigin),
-		Uncertainty: n.delegationClockUncertainty, Synchronized: true}, true
+		Uncertainty: n.delegationClockUncertainty, Synchronized: readClockSynchronization(n.delegationClockUncertainty)}, true
 }
 
 func (n *Node) trustedDelegationTime() (delegationclock.TrustedTime, error) {
-	if s, ok := n.delegationClockSample(); ok {
-		return n.delegationClock.Observe(s)
-	}
-	if n == nil || n.delegationClock == nil {
+	if n == nil || n.cfg == nil {
 		return delegationclock.TrustedTime{}, delegationclock.ErrNoReading
 	}
-	return n.delegationClock.Current()
+	if n.delegationClock != nil || n.cfg.DelegationClockEnabled || n.cfg.DelegationReceiverEnabled {
+		if n.delegationClock == nil {
+			return delegationclock.TrustedTime{}, delegationclock.ErrUnsynchronized
+		}
+		s, ok := n.delegationClockSample()
+		if !ok {
+			return delegationclock.TrustedTime{}, delegationclock.ErrUnsynchronized
+		}
+		return n.delegationClock.Observe(s)
+	}
+	return n.sampleDirectOSClock()
 }
 
-func (n *Node) recheckDelegationTime(fallback delegationclock.TrustedTime) (delegationclock.TrustedTime, error) {
-	if s, ok := n.delegationClockSample(); ok {
+func (n *Node) recheckDelegationTime(_ delegationclock.TrustedTime) (delegationclock.TrustedTime, error) {
+	if n == nil || n.cfg == nil {
+		return delegationclock.TrustedTime{}, delegationclock.ErrNoReading
+	}
+	if n.delegationClock != nil || n.cfg.DelegationClockEnabled || n.cfg.DelegationReceiverEnabled {
+		if n.delegationClock == nil {
+			return delegationclock.TrustedTime{}, delegationclock.ErrUnsynchronized
+		}
+		s, ok := n.delegationClockSample()
+		if !ok {
+			return delegationclock.TrustedTime{}, delegationclock.ErrUnsynchronized
+		}
 		return n.delegationClock.Recheck(s)
 	}
-	return fallback, nil
+	return n.sampleDirectOSClock()
+}
+
+// sampleDirectOSClock is the sender/issuer path: no durable clock floor is
+// kept, so every protected time check samples the OS reader directly with the
+// 2000 ms protocol uncertainty and fails closed with a typed error when the
+// platform or reader cannot provide a synchronized sample.
+func (n *Node) sampleDirectOSClock() (delegationclock.TrustedTime, error) {
+	if err := delegationclock.CheckOSClockReader(); err != nil {
+		return delegationclock.TrustedTime{}, err
+	}
+	if !readClockSynchronization(delegationclock.MaxUncertainty) {
+		return delegationclock.TrustedTime{}, delegationclock.ErrUnsynchronized
+	}
+	now := time.Now().UTC()
+	if now.IsZero() {
+		return delegationclock.TrustedTime{}, delegationclock.ErrUnsynchronized
+	}
+	return delegationclock.NewTrusted(now, delegationclock.MaxUncertainty)
 }
 
 // admitDelegationProtected commits a prepared request after freshness and

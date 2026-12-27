@@ -36,11 +36,16 @@ func (n *Node) loadDelegationIssuance() (*delegationissuance.Store, *delegationp
 	}
 	var found *delegationpolicy.Rule
 	for i := range p.Rules {
-		if p.Rules[i].RuleID == n.cfg.DelegationIssuerRuleID {
+		r := &p.Rules[i]
+		matches := n.cfg.DelegationIssuerRuleID != "" && r.RuleID == n.cfg.DelegationIssuerRuleID
+		if n.cfg.DelegationIssuerRuleID == "" && r.Enabled && r.Issuer == n.cfg.NodeID {
+			matches = true
+		}
+		if matches {
 			if found != nil {
 				return nil, nil, errors.New("duplicate issuance rule")
 			}
-			found = &p.Rules[i]
+			found = r
 		}
 	}
 	if found == nil {
@@ -148,7 +153,12 @@ func (n *Node) handleDelegationIssueChallenge(w http.ResponseWriter, r *http.Req
 	}
 	n.delegationAuthMu.Lock()
 	defer n.delegationAuthMu.Unlock()
-	now := time.Now().UTC()
+	trusted, terr := n.admissionQueryTime()
+	if terr != nil {
+		unavailable()
+		return
+	}
+	now := trusted.Now.UTC()
 	policyEnd, ok := n.validateIssueQuery(w, peerID, q, now, selector)
 	if !ok {
 		return
@@ -235,7 +245,11 @@ func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store
 	n.statusAPIMu.Lock()
 	defer n.statusAPIMu.Unlock()
 	unavailable := func() []byte { http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable); return nil }
-	now := time.Now().UTC()
+	trusted, terr := n.admissionQueryTime()
+	if terr != nil {
+		return unavailable()
+	}
+	now := trusted.Now.UTC()
 	end, ok := n.validateIssueQuery(w, peerID, q, now, selector)
 	if !ok {
 		return nil
