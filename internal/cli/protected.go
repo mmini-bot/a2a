@@ -6,6 +6,7 @@ package cli
 // Nothing here touches a running node or changes runtime behaviour.
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
@@ -53,6 +54,14 @@ func protectedFS(name string, stderr io.Writer) *flag.FlagSet {
 
 var protectedCreateFileExclusive = func(path string, data []byte, perm os.FileMode) (fsutil.Durability, error) {
 	return secretfile.CreateExclusive(path, data, perm, secretfile.Key)
+}
+
+// protectedRemoveOwned removes path only when it still holds the bytes this
+// invocation wrote, so cleanup never deletes a file another writer created.
+func protectedRemoveOwned(path string, want []byte) {
+	if cur, err := os.ReadFile(path); err == nil && bytes.Equal(cur, want) {
+		_ = os.Remove(path)
+	}
 }
 
 func protectedParse(fs *flag.FlagSet, args []string) error {
@@ -143,15 +152,14 @@ func runProtectedKeygen(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	if _, err := protectedCreateFileExclusive(privPath, privPEM, 0o600); err != nil {
+		protectedRemoveOwned(privPath, privPEM)
 		if errors.Is(err, os.ErrExist) {
 			return withCode(ExitRejected, fmt.Errorf("%s exists; refusing to overwrite", privPath))
 		}
-		_ = os.Remove(privPath)
 		return err
 	}
 	if _, err := protectedCreateFileExclusive(pubPath, []byte(signKey+"\n"), 0o644); err != nil {
-		_ = os.Remove(privPath)
-		_ = os.Remove(pubPath)
+		protectedRemoveOwned(privPath, privPEM)
 		if errors.Is(err, os.ErrExist) {
 			return withCode(ExitRejected, fmt.Errorf("%s exists; refusing to overwrite", pubPath))
 		}

@@ -913,10 +913,43 @@ func TestProtectedKeygenCleansUpPublicFailure(t *testing.T) {
 	if !strings.Contains(errs, "injected public write failure") {
 		t.Fatalf("keygen failure did not report injected error: %q", errs)
 	}
-	for _, path := range []string{privPath, pubPath} {
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Fatalf("keygen failure left %s behind: %v", path, err)
+	if _, err := os.Stat(privPath); !os.IsNotExist(err) {
+		t.Fatalf("keygen failure left the private key behind: %v", err)
+	}
+	if _, err := os.Stat(pubPath); err != nil {
+		t.Fatalf("keygen failure lost the public file it had already published: %v", err)
+	}
+}
+
+func TestProtectedKeygenDoesNotDeleteForeignPublicFile(t *testing.T) {
+	dir := t.TempDir()
+	privPath := filepath.Join(dir, "delegation-status.ed25519")
+	pubPath := filepath.Join(dir, "delegation-status.ed25519.pub")
+	foreign := []byte("foreign public key\n")
+	orig := protectedCreateFileExclusive
+	defer func() { protectedCreateFileExclusive = orig }()
+	protectedCreateFileExclusive = func(path string, data []byte, perm os.FileMode) (fsutil.Durability, error) {
+		if path == pubPath {
+			if err := os.WriteFile(path, foreign, perm); err != nil {
+				return fsutil.DurabilityFull, err
+			}
+			return fsutil.DurabilityFull, os.ErrExist
 		}
+		return orig(path, data, perm)
+	}
+	code, _, errs := runCLI(t, "protected", "keygen", "--purpose", "status", "--dir", dir)
+	if code != ExitRejected || !strings.Contains(errs, "exists") {
+		t.Fatalf("keygen with competing public file: exit %d stderr %q", code, errs)
+	}
+	if _, err := os.Stat(privPath); !os.IsNotExist(err) {
+		t.Fatalf("keygen refusal left its own private key behind: %v", err)
+	}
+	got, err := os.ReadFile(pubPath)
+	if err != nil {
+		t.Fatalf("competing public file vanished: %v", err)
+	}
+	if string(got) != string(foreign) {
+		t.Fatalf("competing public file was modified: %q", got)
 	}
 }
 
@@ -977,6 +1010,18 @@ func TestProtectedPolicySignLedgerCases(t *testing.T) {
 		code, _, errs := protectedRunSign(t, f, f.candidate, "--approvals", approvalsDir, "--ledger", ledgerPath)
 		if code == ExitOK || !strings.Contains(errs, "conflict") {
 			t.Fatalf("conflicting ledger records: exit %d stderr %q", code, errs)
+		}
+	})
+
+	t.Run("non-canonical approval bytes", func(t *testing.T) {
+		reformatted := append([]byte(" "), rawApproval...)
+		dir := t.TempDir()
+		protectedWriteFile(t, filepath.Join(dir, "caller-approval.json"), reformatted)
+		ledgerPath := filepath.Join(t.TempDir(), "ledger.jsonl")
+		protectedWriteLedger(t, ledgerPath, protectedLedgerLine(t, approval, rawApproval))
+		code, _, errs := protectedRunSign(t, f, f.candidate, "--approvals", dir, "--ledger", ledgerPath)
+		if code == ExitOK || !strings.Contains(errs, "canonical") {
+			t.Fatalf("non-canonical approval bytes: exit %d stderr %q", code, errs)
 		}
 	})
 }

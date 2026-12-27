@@ -1,6 +1,7 @@
 package delegationfirstprofile
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
 	"regexp"
@@ -108,6 +109,13 @@ func VerifyApproval(raw []byte, policyKey ed25519.PublicKey) (*Approval, error) 
 	}
 	if err := verifyApprovalObject(&a, policyKey); err != nil {
 		return nil, err
+	}
+	canonical, err := jcs.Marshal(&a)
+	if err != nil {
+		return nil, invalidf("%v", err)
+	}
+	if !bytes.Equal(raw, canonical) {
+		return nil, invalidf("approval bytes are not the canonical JCS encoding")
 	}
 	return &a, nil
 }
