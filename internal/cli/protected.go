@@ -148,7 +148,7 @@ func runProtectedKeygen(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	lockPath := filepath.Join(*dir, ".delegation-keygen.lock")
-	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return withCode(ExitRejected, fmt.Errorf("another keygen appears to be running (%s exists); remove it only if no keygen is running", lockPath))
