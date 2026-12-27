@@ -230,7 +230,7 @@ func writeTLSForTest(t *testing.T, certPath, keyPath, rootsPath string) {
 	}
 }
 
-func TestPublicGatewayValidEnabledReportsUnavailableWithoutListener(t *testing.T) {
+func TestPublicGatewayValidEnabledStartsListenerAndStopsCleanly(t *testing.T) {
 	rs := newRosterSigner(t)
 	a := newReachNode(t, "a", rs.pub)
 	na := withListen(a.pub, "https://"+a.listen)
@@ -274,8 +274,8 @@ func TestPublicGatewayValidEnabledReportsUnavailableWithoutListener(t *testing.T
 		Audit:      config.PublicGatewayAuditConfig{Enabled: true, EventStream: "gateway", FailClosedOnUnavailable: true},
 	}
 	status := a.evaluatePublicGateway()
-	if status.State != "unavailable" || status.Code != "listener_not_implemented" {
-		t.Fatalf("valid public_gateway status = %+v; want unavailable/listener_not_implemented", status)
+	if status.State != "listening" || status.Field != "" || status.Code != "" || status.Reason != "" {
+		t.Fatalf("valid public_gateway status = %+v; want listening with no diagnostic", status)
 	}
 	if got := a.PublicGatewayStatus(); got != status {
 		t.Fatalf("stored status = %+v; want %+v", got, status)
@@ -283,11 +283,19 @@ func TestPublicGatewayValidEnabledReportsUnavailableWithoutListener(t *testing.T
 	if a.gw != nil {
 		t.Fatalf("legacy gateway server was started from public_gateway config")
 	}
-	if !dialClosed(gwAddr) {
-		t.Fatalf("valid public_gateway config opened a listener on %s in this slice", gwAddr)
+	if dialClosed(gwAddr) {
+		t.Fatalf("valid public_gateway config did not bind a listener on its configured port")
 	}
-	audit := readIfExists(t, filepath.Join(a.dataDir, "log", "audit.log"))
-	if !strings.Contains(audit, "gateway_unavailable") || !strings.Contains(audit, "gateway-a") {
-		t.Fatalf("valid public_gateway status was not audited safely: %s", audit)
+	auditBeforeStop := readIfExists(t, filepath.Join(a.dataDir, "log", "gateway.jsonl"))
+	if !strings.Contains(auditBeforeStop, "gateway_enabled") || !strings.Contains(auditBeforeStop, "gateway_listener_started") {
+		t.Fatalf("gateway start events were not audited: %s", auditBeforeStop)
+	}
+	a.stopPublicGatewayWithTimeout(5 * time.Second)
+	if !dialClosed(gwAddr) {
+		t.Fatalf("graceful stop left the public_gateway listener bound on its configured port")
+	}
+	audit := readIfExists(t, filepath.Join(a.dataDir, "log", "gateway.jsonl"))
+	if !strings.Contains(audit, "gateway_listener_stopped") || !strings.Contains(audit, "gateway_disabled") {
+		t.Fatalf("gateway stop events were not audited: %s", audit)
 	}
 }

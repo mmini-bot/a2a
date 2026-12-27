@@ -74,51 +74,70 @@ func (p *TransportPolicy) Check(r *http.Request) (netip.Addr, error) {
 	return source, err
 }
 
+// PeerAttribution resolves only the immediate peer source address and whether
+// it matches the configured trusted-proxy allowlist in reverse-proxy mode. It
+// does not evaluate Host, Origin, headers, or TLS, so refusal audit events can
+// retain attribution whenever the peer address is parseable.
+func (p *TransportPolicy) PeerAttribution(r *http.Request) (netip.Addr, bool) {
+	var zero netip.Addr
+	if p == nil || r == nil {
+		return zero, false
+	}
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil || peer.Addr().Zone() != "" {
+		return zero, false
+	}
+	source := peer.Addr().Unmap()
+	if !source.IsValid() {
+		return zero, false
+	}
+	return source, p.proxy && p.trustedIP(source)
+}
+
 // CheckRequest is Check with the derived trusted-proxy flag: the returned
 // boolean is true only when the immediate source matched the configured
 // trusted proxy allowlist in reverse-proxy mode. It never trusts a header for
 // identity and never rewrites Host or Origin.
 func (p *TransportPolicy) CheckRequest(r *http.Request) (netip.Addr, bool, error) {
-	var zero netip.Addr
-	peer, err := netip.ParseAddrPort(r.RemoteAddr)
-	if err != nil || peer.Addr().Zone() != "" || !slices.Contains(p.hosts, r.Host) {
-		return zero, false, ErrTransport
+	peerSource, peerTrusted := p.PeerAttribution(r)
+	if r == nil || !peerSource.IsValid() || !slices.Contains(p.hosts, r.Host) {
+		return peerSource, peerTrusted, ErrTransport
 	}
-	source := peer.Addr().Unmap()
+	source := peerSource
 	if p.proxy {
-		if !p.trustedIP(source) {
-			return zero, false, ErrTransport
+		if !peerTrusted {
+			return peerSource, false, ErrTransport
 		}
 		if local, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok && !local.IP.IsLoopback() && !local.IP.IsPrivate() {
-			return zero, false, ErrTransport
+			return peerSource, peerTrusted, ErrTransport
 		}
 	} else if r.TLS == nil || !r.TLS.HandshakeComplete || r.TLS.Version < p.minTLS {
-		return zero, false, ErrTransport
+		return peerSource, false, ErrTransport
 	}
 	var forwarded, forList, proto, host string
 	seen := map[string]bool{}
 	budget := p.maxHeaders - len("Host: ") - len(r.Host) - 2
 	if budget < 0 {
-		return zero, false, ErrTransport
+		return peerSource, peerTrusted, ErrTransport
 	}
 	for name, values := range r.Header {
 		if len(values) == 0 {
-			return zero, false, ErrTransport
+			return peerSource, peerTrusted, ErrTransport
 		}
 		for _, v := range values {
 			budget -= len(name) + len(v) + 4
 			if budget < 0 {
-				return zero, false, ErrTransport
+				return peerSource, peerTrusted, ErrTransport
 			}
 		}
 		name = strings.ToLower(name)
 		if name == "host" || seen[name] {
-			return zero, false, ErrTransport
+			return peerSource, peerTrusted, ErrTransport
 		}
 		seen[name] = true
 		if name == "origin" {
 			if len(values) != 1 || !slices.Contains(p.origins, values[0]) {
-				return zero, false, ErrTransport
+				return peerSource, peerTrusted, ErrTransport
 			}
 			continue
 		}
@@ -128,7 +147,7 @@ func (p *TransportPolicy) CheckRequest(r *http.Request) (netip.Addr, bool, error
 			continue
 		}
 		if !p.proxy || len(values) != 1 || values[0] == "" {
-			return zero, false, ErrTransport
+			return peerSource, peerTrusted, ErrTransport
 		}
 		switch name {
 		case "forwarded":
@@ -140,28 +159,28 @@ func (p *TransportPolicy) CheckRequest(r *http.Request) (netip.Addr, bool, error
 		case "x-forwarded-host":
 			host = values[0]
 		default:
-			return zero, false, ErrTransport
+			return peerSource, peerTrusted, ErrTransport
 		}
 	}
 	if !p.proxy {
 		return source, p.proxy, nil
 	}
 	if forwarded != "" && (forList != "" || proto != "" || host != "") {
-		return zero, false, ErrTransport
+		return peerSource, peerTrusted, ErrTransport
 	}
 	hops, ok := parseHops(forwarded, forList, proto, host)
 	if !ok {
-		return zero, false, ErrTransport
+		return peerSource, peerTrusted, ErrTransport
 	}
 	for i := len(hops) - 1; i >= 0; i-- {
 		hop := hops[i]
 		if (hop.proto != "" && hop.proto != "https") || (p.requireHTTPS && hop.proto == "") ||
 			(hop.host != "" && hop.host != r.Host) {
-			return zero, false, ErrTransport
+			return peerSource, peerTrusted, ErrTransport
 		}
 		if !hop.ip.IsValid() {
 			if len(hops) > 1 || p.trustFor {
-				return zero, false, ErrTransport
+				return peerSource, peerTrusted, ErrTransport
 			}
 			return source, p.proxy, nil
 		}
@@ -173,7 +192,7 @@ func (p *TransportPolicy) CheckRequest(r *http.Request) (netip.Addr, bool, error
 		}
 	}
 	// No client boundary in an all-proxy chain.
-	return zero, false, ErrTransport
+	return peerSource, peerTrusted, ErrTransport
 }
 
 type hop struct {

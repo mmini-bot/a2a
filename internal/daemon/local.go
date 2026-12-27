@@ -1372,7 +1372,12 @@ func (n *Node) apiHealth(r *http.Request) (any, error) {
 		// rotation_pending is non-null while the signed roster still names an
 		// encryption key this node retains but no longer holds as current
 		// (SPEC 9): enc_key, since (the rotation's start) and deadline.
-		"rotation_pending": n.RotationPending()}
+		"rotation_pending": n.RotationPending(),
+		// public_gateway reports only the safe local gateway state: disabled,
+		// unavailable with a stable code/field, or listening. It carries no
+		// configuration values, addresses, or internal error text.
+		"public_gateway":        n.PublicGatewayStatus(),
+		"public_gateway_health": n.PublicGatewayHealth()}
 	for k, v := range n.queueObservability(now) {
 		health[k] = v
 	}

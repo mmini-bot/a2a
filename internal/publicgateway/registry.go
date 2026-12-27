@@ -322,6 +322,20 @@ func (r *Registry) Ready() error {
 	return err
 }
 
+// Revision reports the revision of the live registry snapshot. It returns
+// false when no live snapshot is available, and is used by local lifecycle
+// diagnostics and administrative audit events.
+func (r *Registry) Revision() (uint64, bool) {
+	if r == nil {
+		return 0, false
+	}
+	s, err := r.live(r.now())
+	if err != nil {
+		return 0, false
+	}
+	return s.revision, true
+}
+
 func (r *Registry) live(now time.Time) (*snapshot, error) {
 	s := r.current.Load()
 	if s == nil || now.Before(s.loaded) || now.Sub(s.loaded) >= r.maxAge {
