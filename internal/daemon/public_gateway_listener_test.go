@@ -845,8 +845,12 @@ func TestPublicGatewayTLSRefusesPlaintextAndManagementRoutes(t *testing.T) {
 	_, _ = io.WriteString(conn, "POST /rpc HTTP/1.1\r\nHost: gw.example.test\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
 	reply, _ := io.ReadAll(io.LimitReader(conn, 4096))
 	_ = conn.Close()
-	if strings.Contains(string(reply), " 200 ") && strings.HasPrefix(string(reply), "HTTP/1.1 200") {
-		t.Fatalf("plaintext HTTP request was accepted on the TLS listener: %q", reply)
+	// The only acceptable response is Go's fixed HTTP/1.0 400 plaintext
+	// rejection from the TLS server; any successful or application-level
+	// protocol response means the public gateway handled the plaintext request.
+	const plaintextRefusal = "HTTP/1.0 400 Bad Request\r\n\r\nClient sent an HTTP request to an HTTPS server.\n"
+	if len(reply) > 0 && string(reply) != plaintextRefusal {
+		t.Fatalf("plaintext HTTP request received a protocol response on the TLS listener: %q", reply)
 	}
 	if rows := gatewayOutboxRows(f.gw, true); len(rows) != 0 {
 		t.Fatalf("plaintext attempt created %d outbox row(s)", len(rows))
@@ -992,6 +996,107 @@ func TestPublicGatewayAuditUnavailableFailsClosedBeforeOutbox(t *testing.T) {
 	}
 	if rows := gatewayOutboxRows(f.gw, true); len(rows) != 0 {
 		t.Fatalf("audit-unavailable send created %d outbox row(s)", len(rows))
+	}
+}
+
+func TestPublicGatewayPreAuthRejectionsAreRateLimitedAndAggregated(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		allowedStatus int
+		request       func(t *testing.T) *http.Request
+	}{
+		{
+			name: "transport refusal", allowedStatus: http.StatusForbidden,
+			request: func(t *testing.T) *http.Request {
+				body := gatewayRequestBody("pre-auth transport burst", "11111111-1111-4111-8111-111111111111")
+				req, err := http.NewRequest(http.MethodPost, "https://evil.example.test/rpc", bytes.NewReader(body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Host = "evil.example.test"
+				req.Header.Set("Content-Type", "application/json")
+				return req
+			},
+		},
+		{
+			name: "contract refusal", allowedStatus: http.StatusBadRequest,
+			request: func(t *testing.T) *http.Request {
+				body := gatewayRequestBody("pre-auth contract burst", "22222222-2222-4222-8222-222222222222")
+				req, err := http.NewRequest(http.MethodPost, "https://gw.example.test/rpc", bytes.NewReader(body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Host = "gw.example.test"
+				return req
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGatewayTestFixture(t)
+			limits := f.cfg.Limits
+			limits.RateUnauthenticatedPerSourcePerMin = 2
+			limits.BurstUnauthenticatedPerSource = 2
+			f.cfg.Limits = limits
+			f.gw.cfg.PublicGateway = f.cfg
+			if status := f.gw.evaluatePublicGateway(); status.State != "listening" {
+				t.Fatalf("start status = %+v", status)
+			}
+			const attempts = 20
+			allowed, throttled := 0, 0
+			for i := 0; i < attempts; i++ {
+				code, resp := f.do(t, tc.request(t))
+				switch code {
+				case tc.allowedStatus:
+					allowed++
+				case http.StatusTooManyRequests:
+					throttled++
+				default:
+					t.Fatalf("attempt %d status = %d (%s), want %d or 429", i, code, resp, tc.allowedStatus)
+				}
+			}
+			if allowed != 2 || throttled != attempts-2 {
+				t.Fatalf("pre-auth burst allowed=%d throttled=%d, want allowed=2 throttled=%d", allowed, throttled, attempts-2)
+			}
+			if rows := gatewayOutboxRows(f.gw, true); len(rows) != 0 {
+				t.Fatalf("pre-auth burst created %d outbox row(s)", len(rows))
+			}
+
+			f.gw.stopPublicGatewayWithTimeout(5 * time.Second)
+			raw := readIfExists(t, filepath.Join(f.gw.dataDir, "log", "gateway.jsonl"))
+			decisions := 0
+			var total uint64
+			aggregated := false
+			for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+				if line == "" {
+					continue
+				}
+				var ev publicgateway.AuditEvent
+				if err := json.Unmarshal([]byte(line), &ev); err != nil {
+					t.Fatalf("decode gateway audit line: %v", err)
+				}
+				if ev.Event != publicgateway.AuditEventRequestDecision {
+					continue
+				}
+				decisions++
+				total += ev.Count
+				if ev.Count > 1 {
+					aggregated = true
+				}
+				if ev.SourceAddress != "127.0.0.1" {
+					t.Fatalf("pre-auth refusal missing peer attribution: %+v", ev)
+				}
+				if ev.Count == 0 || ev.FirstEventTime == "" || ev.LastEventTime == "" {
+					t.Fatalf("pre-auth refusal missing aggregate metadata: %+v", ev)
+				}
+			}
+			if decisions == 0 || decisions >= attempts/2 || !aggregated {
+				t.Fatalf("pre-auth burst produced %d durable decision records for %d attempts (aggregated=%v)",
+					decisions, attempts, aggregated)
+			}
+			if total != attempts {
+				t.Fatalf("aggregated pre-auth refusal count = %d, want %d", total, attempts)
+			}
+		})
 	}
 }
 
