@@ -33,11 +33,26 @@ const maxCheckpointBytes = 4 * 1024
 const GenesisLink = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 
 var (
-	ErrCorrupt  = fmt.Errorf("%w: corrupt audit stream", ErrInvalid)
-	ErrRollback = fmt.Errorf("%w: audit rollback", ErrInvalid)
-	ErrMissing  = fmt.Errorf("%w: missing audit storage", ErrInvalid)
-	ErrConflict = fmt.Errorf("%w: duplicate audit event ID", ErrInvalid)
+	ErrCorrupt      = fmt.Errorf("%w: corrupt audit stream", ErrInvalid)
+	ErrRollback     = fmt.Errorf("%w: audit rollback", ErrInvalid)
+	ErrMissing      = fmt.Errorf("%w: missing audit storage", ErrInvalid)
+	ErrConflict     = fmt.Errorf("%w: duplicate audit event ID", ErrInvalid)
+	ErrJournalAhead = fmt.Errorf("%w: admin audit journal ahead of checkpoint", ErrCorrupt)
 )
+
+// faultAfterJournalSync is a test seam simulating a process crash after an
+// append has made its journal record durable but before the checkpoint is
+// published. Nothing in production installs it.
+var faultAfterJournalSync func(Record) error
+
+// InjectFaultAfterJournalSync installs a fault seam that runs after a journal
+// record is synced and before its checkpoint is published. The returned
+// function restores the previous seam.
+func InjectFaultAfterJournalSync(fn func(Record) error) (restore func()) {
+	prev := faultAfterJournalSync
+	faultAfterJournalSync = fn
+	return func() { faultAfterJournalSync = prev }
+}
 
 type Record struct {
 	Seq   uint64
@@ -173,6 +188,7 @@ type Stream struct {
 	events                           map[string]eventIndexEntry
 	cpSeq                            uint64
 	cpLink                           string
+	records                          []Record
 }
 
 // Create initializes a new journal and signed genesis checkpoint.
@@ -326,6 +342,7 @@ func (s *Stream) replay(cp checkpoint) error {
 			return ErrCorrupt
 		}
 		s.head = Record{w.Seq, w.Prev, *e, w.Link}
+		s.records = append(s.records, s.head)
 		s.events[e.EventID] = eventIndexEntry{eventDigest, e.Reason}
 		s.prefix.Write(line)
 		s.size += int64(len(line))
@@ -449,9 +466,15 @@ func (s *Stream) Append(e Event) (Record, error) {
 		return Record{}, err
 	}
 	s.head = Record{seq, prev, e, link}
+	s.records = append(s.records, s.head)
 	s.prefix.Write(line.Bytes())
 	s.size += int64(line.Len())
 	s.events[e.EventID] = eventIndexEntry{eventDigest, e.Reason}
+	if faultAfterJournalSync != nil {
+		if ferr := faultAfterJournalSync(s.head); ferr != nil {
+			return Record{}, ferr
+		}
+	}
 	if err = s.writeCheckpoint(false); err != nil {
 		return Record{}, err
 	}
@@ -477,6 +500,18 @@ func (s *Stream) SyncCheckpoint() error {
 		return err
 	}
 	return s.writeCheckpoint(false)
+}
+
+// Records returns a snapshot of every committed record in journal order.
+func (s *Stream) Records() ([]Record, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlock, err := s.lockCurrent()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	return append([]Record(nil), s.records...), nil
 }
 
 // LookupDigest returns the canonical event digest for an exact event ID.

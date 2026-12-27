@@ -378,6 +378,9 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	if err != nil {
 		return cfgErr(fmt.Errorf("keys: %w", err))
 	}
+	if err := checkDelegationProvisioning(dataDir, cfg, keys, logger); err != nil {
+		return cfgErr(err)
+	}
 	protection, err := loadProtection(dataDir, cfg, keys)
 	if err != nil {
 		return cfgErr(fmt.Errorf("protection: %w", err))
@@ -409,6 +412,9 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	}
 	rs, err := roster.OpenStore(dataDir, keyring)
 	if err != nil {
+		return cfgErr(err)
+	}
+	if err := checkDelegationRosterBinding(dataDir, cfg, keys, rs, delegationStore); err != nil {
 		return cfgErr(err)
 	}
 	st, err := store.Open(dataDir)

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"time"
 
 	"github.com/mmini-bot/a2a/internal/auth"
 	"github.com/mmini-bot/a2a/internal/delegationclock"
@@ -47,7 +46,12 @@ func (n *Node) handleDelegationAdmission(w http.ResponseWriter, r *http.Request,
 		}
 		rawReceipt = json.RawMessage(bytes.Clone(receipt))
 	}
-	now := time.Now().UTC()
+	trusted, terr := n.admissionQueryTime()
+	if terr != nil {
+		unavailable()
+		return
+	}
+	now := trusted.Now.UTC()
 	if err := n.recordDelegationRecovery(q, decision, now); err != nil {
 		unavailable()
 		return
@@ -139,18 +143,16 @@ func (n *Node) fetchDelegationAdmissionAt(ctx context.Context, peerID string, q 
 	return raw, resp, nil
 }
 
-// admissionQueryTime samples the time used to judge a fetched admission
-// response. When the delegation clock is enabled, a fresh observation is
-// required and a failed or missing reading fails closed. Otherwise the local
-// UTC wall clock is used with zero uncertainty.
+// admissionQueryTime samples the trusted delegation time used by every
+// protected check. There is no zero-uncertainty wall-clock fallback: a node
+// with a durable clock floor observes the durable monitor with a fresh OS
+// sample, and sender/issuer nodes sample the OS reader directly at 2000 ms.
+// A missing, unsynchronized or failed reader fails closed with a typed error.
 func (n *Node) admissionQueryTime() (delegationclock.TrustedTime, error) {
-	if n != nil && n.cfg != nil && n.cfg.DelegationClockEnabled {
-		return n.trustedDelegationTime()
-	}
-	if n == nil {
+	if n == nil || n.cfg == nil {
 		return delegationclock.TrustedTime{}, errors.New("missing node")
 	}
-	return delegationclock.NewTrusted(time.Now().UTC(), 0)
+	return n.trustedDelegationTime()
 }
 
 // checkAdmissionResponseValidity applies the bounded response window used for

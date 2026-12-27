@@ -40,11 +40,16 @@ func (n *Node) loadDelegationStatus() (*delegationstatus.Store, error) {
 	}
 	var rule *delegationpolicy.Rule
 	for i := range p.Rules {
-		if p.Rules[i].RuleID == n.cfg.DelegationStatusRuleID {
+		r := &p.Rules[i]
+		matches := n.cfg.DelegationStatusRuleID != "" && r.RuleID == n.cfg.DelegationStatusRuleID
+		if n.cfg.DelegationStatusRuleID == "" && r.Enabled && r.StatusNode == n.cfg.NodeID && r.Issuer == r.StatusNode {
+			matches = true
+		}
+		if matches {
 			if rule != nil {
 				return nil, errors.New("duplicate status rule")
 			}
-			rule = &p.Rules[i]
+			rule = r
 		}
 	}
 	if rule == nil {
@@ -112,7 +117,8 @@ func (n *Node) releaseAuthority() { <-n.authoritySem }
 func callAuthority[Q, R any](ctx context.Context, n *Node, query Q,
 	call func(context.Context, *Q, time.Time) (*R, error), cloneSlices func(*R),
 ) *R {
-	if !n.acquireAuthority(ctx) {
+	trusted, terr := n.admissionQueryTime()
+	if terr != nil || !n.acquireAuthority(ctx) {
 		return nil
 	}
 	result := make(chan *R, 1)
@@ -124,7 +130,7 @@ func callAuthority[Q, R any](ctx context.Context, n *Node, query Q,
 				result <- nil
 			}
 		}()
-		answer, err := call(ctx, &query, time.Now().UTC())
+		answer, err := call(ctx, &query, trusted.Now.UTC())
 		if err != nil || answer == nil {
 			result <- nil
 			return

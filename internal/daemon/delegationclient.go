@@ -136,7 +136,11 @@ func verifyFetchedIssueResponse(raw []byte, req *dx.IssueRequest, key ed25519.Pu
 }
 
 func (n *Node) fetchDelegationIssueChallenge(ctx context.Context, peerID string, q *dx.IssueQuery) ([]byte, *dx.IssueChallenge, error) {
-	return n.fetchDelegationIssueChallengeAt(ctx, peerID, q, time.Now().UTC())
+	trusted, err := n.admissionQueryTime()
+	if err != nil {
+		return nil, nil, err
+	}
+	return n.fetchDelegationIssueChallengeAt(ctx, peerID, q, trusted.Now.UTC())
 }
 
 func (n *Node) fetchDelegationIssueChallengeAt(ctx context.Context, peerID string, q *dx.IssueQuery, now time.Time) ([]byte, *dx.IssueChallenge, error) {
@@ -173,7 +177,11 @@ func (n *Node) fetchDelegationIssueChallengeAt(ctx context.Context, peerID strin
 }
 
 func (n *Node) fetchDelegationIssue(ctx context.Context, peerID string, req *dx.IssueRequest) ([]byte, *dx.IssueResponse, error) {
-	return n.fetchDelegationIssueAt(ctx, peerID, req, time.Now().UTC())
+	trusted, err := n.admissionQueryTime()
+	if err != nil {
+		return nil, nil, err
+	}
+	return n.fetchDelegationIssueAt(ctx, peerID, req, trusted.Now.UTC())
 }
 
 func (n *Node) fetchDelegationIssueAt(ctx context.Context, peerID string, req *dx.IssueRequest, now time.Time) ([]byte, *dx.IssueResponse, error) {

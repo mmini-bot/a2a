@@ -20,8 +20,10 @@ import (
 	"strings"
 
 	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/delegationclock"
 	"github.com/mmini-bot/a2a/internal/delegationfirstprofile"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
+	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
 	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/jcs"
@@ -31,7 +33,7 @@ import (
 
 func runProtected(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return usageErr("usage: a2a protected keygen | policy candidate|sign|verify | rule scope-digest ...")
+		return usageErr("usage: a2a protected keygen | policy candidate|sign|verify | rule scope-digest | init ...")
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
@@ -41,8 +43,10 @@ func runProtected(args []string, stdout, stderr io.Writer) error {
 		return runProtectedPolicy(rest, stdout, stderr)
 	case "rule":
 		return runProtectedRule(rest, stdout, stderr)
+	case "init":
+		return runProtectedInit(rest, stdout, stderr)
 	default:
-		return usageErr("unknown protected subcommand %q (only: keygen, policy, rule)", sub)
+		return usageErr("unknown protected subcommand %q (only: keygen, policy, rule, init)", sub)
 	}
 }
 
@@ -69,6 +73,132 @@ func protectedParse(fs *flag.FlagSet, args []string) error {
 		return usageErr("unexpected positional argument %q", pos[0])
 	}
 	return nil
+}
+
+func runProtectedInit(args []string, stdout, stderr io.Writer) error {
+	fs := protectedFS("init", stderr)
+	rolesArg := fs.String("roles", "", "comma-separated roles: sender, issuer, receiver")
+	expect := fs.String("expect-policy-kid", "", "required expected policy-key fingerprint recorded in begin")
+	policyPath := fs.String("policy", "", "required signed policy document")
+	defDir := os.Getenv("A2A_DATA_DIR")
+	if defDir == "" {
+		defDir = config.Current()
+	}
+	dd := fs.String("data-dir", defDir, "data directory")
+	js := fs.Bool("json", false, "JSON output")
+	if err := protectedParse(fs, args); err != nil {
+		return err
+	}
+	if *dd == "" {
+		return usageErr("--data-dir is required")
+	}
+	if *rolesArg == "" {
+		return usageErr("--roles is required")
+	}
+	if strings.TrimSpace(*expect) == "" {
+		return usageErr("--expect-policy-kid is required for initial provisioning")
+	}
+	if *policyPath == "" {
+		return usageErr("--policy is required")
+	}
+	policyRaw, err := os.ReadFile(*policyPath)
+	if err != nil {
+		return err
+	}
+	roles, err := delegationprovisioning.ParseRoleList(*rolesArg)
+	if err != nil {
+		return withCode(ExitUsage, err)
+	}
+	if err := delegationclock.CheckOSClockReader(); err != nil {
+		return withCode(ExitRejected, fmt.Errorf("protected delegation initialization requires an OS clock reader: %w", err))
+	}
+	cfg, err := config.Load(*dd)
+	if err != nil {
+		return err
+	}
+	policyPub, err := cfg.PolicyPublicKey()
+	if err != nil {
+		return withCode(ExitRejected, fmt.Errorf("%w: config delegation_policy_key: %v", delegationprovisioning.ErrPolicyKeyChanged, err))
+	}
+	keys, err := identity.Load(*dd)
+	if err != nil {
+		return withCode(ExitRejected, fmt.Errorf("keys: %w", err))
+	}
+	if err := os.MkdirAll(filepath.Join(*dd, "run"), 0o700); err != nil {
+		return err
+	}
+	lock, err := config.AcquireLock(filepath.Join(*dd, "run", "daemon.lock"))
+	if err != nil {
+		if errors.Is(err, config.ErrLocked) {
+			return withCode(ExitRejected, fmt.Errorf("another a2a daemon holds the data-directory lock; stop it before protected init"))
+		}
+		return err
+	}
+	defer lock.Release()
+	res, err := delegationprovisioning.Init(delegationprovisioning.InitOptions{
+		DataDir: *dd, NodeID: cfg.NodeID, NodeKey: keys.Sign, PolicyPublicKey: policyPub,
+		PolicyRaw: policyRaw, ExpectPolicyKID: *expect, Roles: roles,
+		Switches:     delegationprovisioning.SwitchesFromConfig(cfg),
+		StatusRuleID: cfg.DelegationStatusRuleID, IssuerRuleID: cfg.DelegationIssuerRuleID,
+		Warn: func(w string) { fmt.Fprintf(stderr, "warning: %s\n", w) },
+	})
+	if err != nil {
+		return withCode(ExitRejected, err)
+	}
+	if *js {
+		type entryOut struct {
+			Kind   string `json:"kind"`
+			Digest string `json:"digest"`
+			Prev   string `json:"prev"`
+		}
+		out := struct {
+			Mode    string     `json:"mode"`
+			Roles   []string   `json:"roles"`
+			Stores  []string   `json:"stores"`
+			Entries []entryOut `json:"entries"`
+		}{Mode: string(res.Mode)}
+		for _, r := range res.Roles {
+			out.Roles = append(out.Roles, string(r))
+		}
+		for _, s := range res.Stores {
+			out.Stores = append(out.Stores, string(s))
+		}
+		for _, e := range res.Entries {
+			d, err := e.Digest()
+			if err != nil {
+				return err
+			}
+			out.Entries = append(out.Entries, entryOut{Kind: string(e.Kind), Digest: d, Prev: e.Prev})
+		}
+		return printJSON(stdout, out)
+	}
+	fmt.Fprintf(stdout, "mode: %s\n", res.Mode)
+	fmt.Fprintf(stdout, "roles: %s\n", strings.Join(roleNames(res.Roles), ","))
+	fmt.Fprintf(stdout, "stores: %s\n", strings.Join(storeNames(res.Stores), ","))
+	for _, e := range res.Entries {
+		d, err := e.Digest()
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "entry: %s %s\n", e.Kind, d)
+	}
+	return nil
+}
+
+func roleNames(roles []delegationprovisioning.Role) []string {
+	out := make([]string, len(roles))
+	for i, r := range roles {
+		out[i] = string(r)
+	}
+	return out
+}
+
+func storeNames(stores []delegationprovisioning.StoreName) []string {
+	out := make([]string, len(stores))
+	for i, s := range stores {
+		out[i] = string(s)
+	}
+	return out
 }
 
 func runProtectedKeygen(args []string, stdout, stderr io.Writer) error {

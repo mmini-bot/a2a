@@ -168,8 +168,10 @@ func TestProtectedAdmissionReusedCredentialWithNewProofIsReplay(t *testing.T) {
 // signed rejection receipt and leave no queued or visible work.
 func TestProtectedInboundEntryRejectionsFailClosed(t *testing.T) {
 	a, b, _, _, _, _, _ := receiverFixture(t)
+	createDelegationClockForTest(t, b)
 	b.cfg.DelegationClockEnabled = true
 	b.cfg.DelegationClockUncertaintyMS = 1000
+	forceClockSynchronized(t, true)
 	if err := b.loadDelegationClock(); err != nil {
 		t.Fatal(err)
 	}
