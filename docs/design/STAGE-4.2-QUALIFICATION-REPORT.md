@@ -51,7 +51,13 @@ What the wiring does:
   authentication and replay reservation, strict parsing, authorization,
   admission, durable authorization audit, narrow submission, and bounded
   response. Accepted requests create at most one native outbox row per
-  validated idempotency key; rejected requests create none.
+  validated idempotency key; requests rejected before submission create none.
+  A failure of the pre-submission decision audit also creates no outbox row,
+  while a failure of the terminal submission-outcome audit after the native
+  row was created returns a sanitized 503 with the accepted row retained (the
+  message may still be delivered, and an idempotent retry with the same
+  message id and a new nonce resolves to the retained row rather than a
+  second one).
 - The listener serves only `POST /rpc`, `OPTIONS /rpc`, and the optional
   `GET /.well-known/agent-card.json`. No local API, management, roster,
   credential, inbox, ack, stop, or legacy route is reachable.

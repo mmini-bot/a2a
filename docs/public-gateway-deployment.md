@@ -644,10 +644,11 @@ Alert on at least:
   re-run the plaintext rejection and valid HTTPS request probes, and record the
   verification. Never weaken TLS to plaintext during renewal.
 - **Registry reload expectations.** The caller registry is the local
-  authoritative source. Each reload requires a strictly higher revision; a
-  rollback, same-revision content change, unreadable file, permission change,
-  or expired staleness fails closed. Audit records include the registry
-  revision for accepted decisions.
+  authoritative source. A reload requires a higher revision for changed
+  content; an unchanged file with the same revision and digest is accepted and
+  refreshes the load timestamp. A rollback, same-revision content change,
+  unreadable file, permission change, or expired staleness fails closed. Audit
+  records include the registry revision for accepted decisions.
 - **Queued-row handling.** Revoking a caller or disabling the gateway stops new
   admissions within the window; it does **not** delete or recall native outbox
   rows already accepted before revocation. Inspect queued rows through the
@@ -710,9 +711,14 @@ Alert on at least:
 - Replay-store unavailability, corruption, permissions, or unsupported
   platform durability fail closed for authenticated requests. Check health
   `replay_failures`/reason and the protected replay directory/anchor.
-- Audit fail-closed behavior returns a sanitized `503` with no outbox row when
-  the durable stream is unavailable. Fix storage permissions/space, restart
-  only after validation, and verify a denied and accepted probe.
+- Audit fail-closed behavior distinguishes two cases. A failure of the
+  pre-submission decision audit returns a sanitized `503` and creates no
+  outbox row. After the native row has been created, a failure of the terminal
+  submission-outcome audit also returns a sanitized `503`, but the accepted
+  row is retained: the message may still be delivered, and an idempotent retry
+  with the same message id and a new nonce resolves to the retained row rather
+  than creating a second one. Fix storage permissions/space, restart only after
+  validation, and verify a denied and accepted probe.
 - A revoked caller is denied within the reload/revocation window; requests
   accepted before revocation remain queued as documented. Registry errors fail
   closed instead of serving stale policy.

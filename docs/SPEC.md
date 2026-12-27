@@ -637,8 +637,13 @@ type/size/deadline tuple, then applies admission/rate/concurrency/pending and
 gateway queue-share budgets, then durably records the authorization decision,
 then submits through the narrow sink, and finally writes a bounded sanitized
 response. No native side effect occurs before every gate passes; rejected,
-unauthenticated, replayed, unauthorized, throttled, malformed, or
-audit-unavailable requests create no outbox row.
+unauthenticated, replayed, unauthorized, throttled, or malformed requests
+create no outbox row. A failure of the pre-submission decision audit also
+creates no outbox row. After the native row has been created, a failure of the
+terminal submission-outcome audit returns a sanitized 503 with the accepted
+row retained; the message may therefore still be delivered, and an idempotent
+retry with the same message id and a new nonce resolves to the retained row
+rather than creating a second one.
 
 The listener serves only the public contract routes: authenticated `POST /rpc`
 for `message/send`, `OPTIONS /rpc` CORS preflight only for an exact allowed
