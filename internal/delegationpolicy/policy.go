@@ -135,6 +135,67 @@ func Parse(raw []byte) (*Policy, error) {
 	return &p, nil
 }
 
+// ParseCandidate parses and validates an unsigned policy candidate. The sig
+// member must be absent or the empty string. It returns the policy and the
+// canonical unsigned JCS bytes that policy sign will sign.
+func ParseCandidate(raw []byte) (*Policy, []byte, error) {
+	x, err := jcs.Decode(raw)
+	if err != nil {
+		return nil, nil, invalidf("%v", err)
+	}
+	doc, ok := x.(map[string]any)
+	if !ok {
+		return nil, nil, invalidf("expected a JSON object")
+	}
+	for name := range doc {
+		known := false
+		for _, member := range policyMembers {
+			if member == name {
+				known = true
+				break
+			}
+		}
+		if !known {
+			return nil, nil, invalidf("policy: unknown member %q", name)
+		}
+	}
+	if err := requireMembers(doc, "policy", policyMembers[:len(policyMembers)-1]); err != nil {
+		return nil, nil, err
+	}
+	if v, ok := doc["sig"]; ok {
+		s, isString := v.(string)
+		if !isString || s != "" {
+			return nil, nil, invalidf("candidate policy sig must be absent or empty")
+		}
+	}
+	rules, ok := doc["rules"].([]any)
+	if !ok {
+		return nil, nil, invalidf("policy: rules must be an array")
+	}
+	for i, r := range rules {
+		obj, ok := r.(map[string]any)
+		if !ok {
+			return nil, nil, invalidf("policy: rule %d must be an object", i)
+		}
+		if err := requireMembers(obj, fmt.Sprintf("policy: rule %d", i), ruleMembers); err != nil {
+			return nil, nil, err
+		}
+	}
+	var p Policy
+	if err := jcs.Unmarshal(raw, &p); err != nil {
+		return nil, nil, invalidf("%v", err)
+	}
+	p.Sig = ""
+	if err := p.validateBody(); err != nil {
+		return nil, nil, err
+	}
+	body, err := jcs.Marshal(p)
+	if err != nil {
+		return nil, nil, invalidf("%v", err)
+	}
+	return &p, body, nil
+}
+
 // Verify parses the document and authenticates its signature with the pinned
 // policy signing key. Whether that key is the trusted policy anchor is the
 // caller's decision.

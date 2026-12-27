@@ -95,6 +95,7 @@ var Commands = []Command{
 	{"delegation", "7", "show <message-id>: the chain a message's data moved under", runDelegation},
 	{"access", "7", "request --to <node> --dataset <d> --purpose <p>: ask a holder for a dataset (slice 2)", runAccess},
 	{"approve", "7", "approve <request_id> --decision grant|refuse: a human answers an escalation (slice 2)", runApprove},
+	{"protected", "4.1", "offline protected delegation tooling: keygen, policy candidate|sign|verify, rule scope-digest", runProtected},
 	{"roster", "2", "keygen | sign | install | rebaseline | show | verify", runRoster},
 	{"audit", "5", "verify | trace | export", runAudit},
 	{"health", "3", "exit non-zero if no peer has observed this host recently", runHealth},
