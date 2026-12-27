@@ -708,8 +708,10 @@ func (h *publicGatewayHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	}
 	defer h.recoverPanic(w, r)
 
+	peerSource, peerTrusted := h.transport.PeerAttribution(r)
 	source, trusted, terr := h.transport.CheckRequest(r)
 	if terr != nil {
+		source, trusted = peerSource, peerTrusted
 		h.rejectPreAuth(w, r, source, trusted, publicgateway.APIErrorFrom(terr))
 		return
 	}
@@ -767,6 +769,11 @@ func (h *publicGatewayHandler) recoverPanic(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *publicGatewayHandler) rejectPreAuth(w http.ResponseWriter, r *http.Request, source netip.Addr, trusted bool, apiErr *publicgateway.APIError) {
+	if h.admission != nil && source.IsValid() {
+		if admitErr := h.admission.AdmitUnauthenticatedAddr(source); admitErr != nil {
+			apiErr = admitErr
+		}
+	}
 	h.rejectWithRoute(w, r, source, trusted, publicGatewayAuditRoute(r), apiErr)
 }
 
@@ -781,33 +788,11 @@ func publicGatewayAuditRoute(r *http.Request) string {
 	return ""
 }
 
-// emitErrorDecision records one terminal rejection event with the stable API
-// error category and allowlisted reason code.
-func (h *publicGatewayHandler) emitErrorDecision(ctx context.Context, r *http.Request, source netip.Addr, trusted bool, route string, apiErr *publicgateway.APIError) {
-	decision := publicGatewayDecisionForCode(apiErr.Code)
-	ev := publicgateway.AuditEvent{
-		Side: "gateway", Event: publicgateway.AuditEventRequestDecision,
-		GatewayID: h.cfg.GatewayID, GatewayRequestID: "gw-" + ids.Random(16),
-		Decision: decision, Outcome: "refused", HTTPStatus: apiErr.Status,
-		ErrorCode: apiErr.Code, Reason: apiErr.Reason, ConfigRevision: h.configRevision,
-		TrustedProxy: trusted,
-	}
-	if source.IsValid() {
-		ev.SourceAddress = source.String()
-	}
-	if r != nil {
-		ev.Method = r.Method
-		if route != "" {
-			ev.Route = route
-			if route == publicgateway.GatewayRPCPath {
-				ev.Operation = publicgateway.GatewayOperationSend
-			}
-		}
-	}
-	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-	defer cancel()
-	if err := publicgateway.EmitAuditSafely(actx, h.audit, ev); err != nil && h.metrics != nil {
-		h.metrics.IncAuditFailure()
+// emitErrorDecision routes one terminal rejection event through the bounded
+// aggregation shared with authentication failures.
+func (h *publicGatewayHandler) emitErrorDecision(_ context.Context, r *http.Request, source netip.Addr, trusted bool, route string, apiErr *publicgateway.APIError) {
+	if h.authenticator != nil {
+		h.authenticator.RecordPreAuthRejection(r, source, trusted, route, apiErr)
 	}
 }
 

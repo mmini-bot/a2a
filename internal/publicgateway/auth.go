@@ -166,11 +166,47 @@ func (a *Authenticator) emitAuthenticationFailure(r *http.Request, err error) {
 		if source, trusted, perr := a.policy.CheckRequest(r); perr == nil {
 			event.SourceAddress = source.String()
 			event.TrustedProxy = trusted
+		} else if peer, peerTrusted := a.policy.PeerAttribution(r); peer.IsValid() {
+			event.SourceAddress = peer.String()
+			event.TrustedProxy = peerTrusted
 		}
 		event.Method = r.Method
 		if r.URL != nil && (r.URL.Path == GatewayRPCPath || r.URL.Path == GatewayCardPath) {
 			event.Route = r.URL.Path
 			if r.URL.Path == GatewayRPCPath {
+				event.Operation = GatewayOperationSend
+			}
+		}
+	}
+	if a.auditAgg != nil {
+		a.auditAgg.Record(event)
+	}
+}
+
+// RecordPreAuthRejection routes a pre-authentication refusal (transport,
+// request contract, or preflight/card admission) through the same bounded
+// aggregation used for authentication failures. The caller resolves the peer
+// attribution independently of whether the transport policy accepted the
+// request.
+func (a *Authenticator) RecordPreAuthRejection(r *http.Request, source netip.Addr, trusted bool, route string, apiErr *APIError) {
+	if a == nil || apiErr == nil || a.currentAuditHook() == nil {
+		return
+	}
+	apiErr = canonicalAPIError(apiErr)
+	event := AuditEvent{
+		Side: "gateway", Event: AuditEventRequestDecision, GatewayID: a.gateway,
+		GatewayRequestID: "gw-" + ids.Random(16), Decision: auditDecisionForError(apiErr.Code),
+		Outcome: "refused", HTTPStatus: apiErr.Status, ErrorCode: apiErr.Code, Reason: apiErr.Reason,
+		ConfigRevision: a.configRevision, TrustedProxy: trusted, EventTime: timestampNow(a.now()),
+	}
+	if source.IsValid() {
+		event.SourceAddress = source.String()
+	}
+	if r != nil {
+		event.Method = r.Method
+		if route != "" {
+			event.Route = route
+			if route == GatewayRPCPath {
 				event.Operation = GatewayOperationSend
 			}
 		}
