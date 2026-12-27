@@ -1,330 +1,399 @@
 # Stage 4.1 operator enablement for protected delegation
 
-Status: design proposal, revision 2. No code in this document is implemented yet.
+Status: design proposal, revision 3. No code in this document is implemented yet.
 
 Companion to `docs/design/STAGE-4.1-DELEGATED-CREDENTIALS.md` (cited as "the protocol design").
 
 ## 1. Problem, scope, goals, non-goals
 
-Protected delegation is implemented but cannot be turned on: startup refuses missing stores, only the clock store is created automatically (`internal/daemon/delegationreceiver.go:158-189`), and the `Create*` APIs and the send path have no callers outside tests.
+Protected delegation is implemented but cannot be turned on: startup refuses missing stores, only the clock store is created automatically (`internal/daemon/delegationreceiver.go:158-189`), and the send path has no callers outside tests.
 
-Goals: (G1) provision every role from files and the `a2a` binary without writing Go; (G2) send one protected `send.text` action, observe its outcome and retry safely; (G3) enforce the protocol design Section 9.3 boundary at every ingress; (G4) leave verifiable, redacted, integrity-protected evidence for every administrative action; (G5) never silently recreate security state.
+Goals: provision every role from files and the `a2a` binary; send one protected `send.text`, observe it and retry without duplicate transmission; enforce the protocol design Section 9.3 boundary wherever policy authority becomes effective; leave verifiable evidence for every administrative mutation; never silently recreate or reset security state.
 
 Topology: S is the sender (subject node), I the issuer and status authority with distinct issuer and status keys, R the receiver with the clock enabled.
 
-Non-goals: new peer listeners, endpoints or wire formats; bounded freshness, `send.task`, `send.reply`, relay, multi-rule issuers; rotation of the policy, node or status key (Section 10 defines containment instead). Config edits, file transfer and daemon restarts stay manual.
+Scope is the first-deployment boundary: fresh, depth-zero `send.text` under `required-fresh`, `max_lifetime_seconds <= 120`. Non-goals: bounded freshness, `send.task`, `send.reply`, onward delegation, new peer listeners or wire formats, multi-rule issuers, rotation of the policy, node or status key, and reprovisioning after containment (Section 10.3). Every new command and endpoint is local (CLI or loopback API).
 
-## 2. Artifact inventory and corrected facts
+## 2. Artifacts and roles
 
-### 2.1 Configuration switches (`internal/config/config.go`)
+Switches are those of `internal/config/config.go`; `delegation_receiver_enabled` requires `protection_enabled` and `delegation_policy_enabled` (`config.go:263`), and `delegation_policy_key` is parsed only when `delegation_policy_enabled` is on. Checkpoints (CP) live at `protected/<name>.head`. "Protected artifacts" means `protected/`, `state/protection` and `state/delegation-*`; staging (Section 4.1) is not one.
 
-| Switch | Load-time validation |
-|---|---|
-| `protection_enabled` | none; when false `loadProtection` (`internal/daemon/protection.go:49`) does not open the store |
-| `delegation_policy_enabled`, `delegation_policy_key` | key parsed only when the switch is on |
-| `delegation_status_enabled`, `delegation_status_rule_id` | rule id 1..128 bytes in ASCII `!`..`~` (`config.go:253`) |
-| `delegation_issuer_enabled`, `delegation_issuer_rule_id` | same subset |
-| `delegation_receiver_enabled` | requires `protection_enabled` and `delegation_policy_enabled` (`config.go:263`) |
-| `delegation_clock_enabled`, `delegation_clock_uncertainty_ms` | 1..2000 ms; today a missing clock store is created (changed in Section 4.3) |
+| Artifact | Path | S | I | R |
+|---|---|---|---|---|
+| Pre-provisioning staging (new) | `staging/delegation/` | yes | - | - |
+| Provisioning manifest (new) | `protected/provisioning.json` | yes | yes | yes |
+| Pending administrative operations (new) | `protected/admin-pending/` | yes | yes | yes |
+| Admin audit stream | `state/delegation-admin-audit` | yes | yes | yes |
+| Policy store (one signed document per seq) | `state/delegation-policy` | yes | yes | yes |
+| Send intent journal (new) | `state/delegation-intents` | yes | - | - |
+| Protection store | `state/protection` | - | yes | yes |
+| Status store, issuance store | `state/delegation-status`, `-issuance` | - | yes | - |
+| Receiver audit, availability, admission, clock floor | `state/delegation-audit`, `-availability`, `-admission`, `-clock` | - | - | yes |
+| Issuer and status keys | `keys/delegation-issuer.ed25519`, `keys/delegation-status.ed25519` | - | yes | - |
+| Caller key (active; staged `.next`) | `keys/delegation-caller-<agent>.ed25519` | yes | - | - |
 
-### 2.2 Durable artifacts
+The manifest records the role set. Every role-dependent rule below (startup, readiness, retirement, containment, check) reads the role set from the manifest, never from switches.
 
-| Artifact | Path (CP is `protected/<name>.head`) | Roles |
-|---|---|---|
-| Provisioning manifest (new, Section 4) | `protected/provisioning.json` | S, I, R |
-| Admin audit stream | `state/delegation-admin-audit` | S, I, R |
-| Protection store | `state/protection` | I, R |
-| Policy store (signed document chain) | `state/delegation-policy` | S, I, R |
-| Status store (header pins status `Config`) | `state/delegation-status` | I |
-| Issuance store | `state/delegation-issuance` | I |
-| Receiver audit, availability, admission | `state/delegation-audit`, `-availability`, `-admission` | R |
-| Clock store (floor file, not a journal) | `state/delegation-clock` | R |
-| Issuer and status keys (plaintext PKCS8) | `keys/delegation-issuer.ed25519`, `keys/delegation-status.ed25519` | I |
-| Caller key (new, 0600, staged `.next`) | `keys/delegation-caller-<agent>.ed25519` | S |
+## 3. First-deployment profile
 
-Receiver startup reports `stale policy or roster heads` when the policy does not match the roster.
+### 3.1 One validator wherever authority becomes effective
 
-## 3. First-deployment profile and scope
+A pure function `firstprofile.Check(policy, roster, protection, node, roles)` runs at `policy sign`, `policy verify`, `caller approve`, `init`, `policy install`, daemon startup, every accepted roster change, `protection apply` and the daemon protection endpoint. While the manifest says `profile: first` the daemon enforces it, so externally signed artifacts cannot bypass it. The library is wider (`policy.go:361-369`, `selector.go:43-56`). It requires:
 
-### 3.1 One validator at every ingress
+- Rules: `operation=send.text`, `message_kind=msg.text`, `freshness=fresh`, `max_depth=0`, `max_lifetime_seconds<=120`, `issuer==status_node`, `subject_agent==represented_agent`, rule ids valid for `delegation_*_rule_id`; at most one enabled rule per issuer node.
+- Protection: `default_state=disabled`; only `send.text`/`msg.text` tuples in `disabled`, `observe` or `required-fresh`; every non-disabled tuple matches an enabled rule for which this node is the audience (R) or issuer (I), except under the containment state of Section 10.3. On R, `required-fresh` additionally requires `delegation_receiver_enabled` and `delegation_clock_enabled`; on I it requires `delegation_issuer_enabled`.
+- Key separation against the authenticated roster (Section 7.3).
+- Scope (Section 3.2).
 
-A single pure function `firstprofile.Check(policy, roster, protection, nodeID)` is called by `policy sign`, `policy verify`, `init`, `policy install`, `caller approve`, `protection apply` (CLI side) and the daemon protection endpoint. The manifest records `profile: first`, and while it is set the daemon endpoint rejects failing changes, so externally signed artifacts cannot bypass the CLI. The library is wider than the profile: `delegationpolicy` accepts `bounded` for eligible operations (`policy.go:361-369`), and `delegationprotection` accepts `required-bounded`, task and reply tuples and any default state (`selector.go:43-56`). The profile requires:
+The status API's direct credential registration (`apiStatusCredential`, `delegationstatusapi.go:63-79`) bypasses issuance. Under `profile: first` it returns 403 `disabled_by_profile`; issuance registers credentials internally. The revoke and rule endpoints remain, with the audit of Section 5.
 
-- Policy rules: `operation=send.text`, `message_kind=msg.text`, `freshness=fresh`, `max_depth=0`, `max_lifetime_seconds<=120`, `issuer==status_node`, `subject_agent==represented_agent`, and rule ids of 1..128 bytes within ASCII `!`..`~` so that they are valid in `delegation_*_rule_id`. The parser accepts a wider identity vocabulary.
-- At most one enabled rule per issuer node.
-- Protection changes: `default_state=disabled`; rules only for `send.text`/`msg.text` with states `disabled`, `observe` or `required-fresh`; every non-disabled tuple must match an enabled policy rule for which this node is the audience (R) or the issuer (I).
+### 3.2 Selector scope and live roster changes
 
-### 3.2 Actual selector scope
+The selector tuple is `(operation, message_kind, represented_agent, destination_agent)` (`selector.go:25`); it names no subject node. On R an enforced tuple applies to every inbound `msg.text` with matching `FromAgent` and `ToAgent` from any node. `Check` therefore requires, in the accepted roster, the represented agent to be hosted only by the subject node, the destination agent only by the audience node, and the issuer node to host neither.
 
-The selector tuple is `(operation, message_kind, represented_agent, destination_agent)` (`selector.go:25`); it names no subject node or subject agent. On R an enforced tuple applies to every inbound `msg.text` with matching `FromAgent` and `ToAgent` from any node, and on I to messages I receives under those names. `firstprofile.Check` therefore rejects a deployment unless, in the accepted roster, the represented agent name is hosted only by the subject node, the destination agent name only by the audience node, and the issuer node hosts neither. Roster changes can break this, so the check repeats at `policy install` and at every start (a readiness failure that keeps protected operations unavailable), and `check` reports it.
+Live roster changes fail closed: every protected path requires `policyRosterCurrent()` (`capability.go:46-54`), which compares roster seq and digest with the policy's pins, so any accepted roster change makes capability, issuance, admission and protected send unavailable (`stale_heads`) until a policy bound to the new roster is installed, which runs `Check`. The roster-change hook also runs `Check` and publishes `profile_violation` in `run/ready.json`. Enforced tuples keep refusing matching ordinary messages; a collision can only over-block.
 
 ## 4. Provisioning lifecycle
 
-### 4.1 Manifest
+### 4.1 Staging
 
-`protected/provisioning.json` is an append-only list of entries, each signed by the node key and chained by `prev` digest. Kinds: `begin` (profile, roles, policy-key fingerprint, intended stores), `store_created` (store and genesis head digest), `established` (all stores present, policy installed and audited), `retired` (Section 9) and `quarantine` (Section 10). The manifest digest after `established` is printed and must be recorded in the off-node deployment checklist.
+`staging/delegation/` holds only node-signed pending caller requests (Section 6.1); the staged `.next` key is in `keys/`. It never holds a store, checkpoint or manifest. `init` verifies every staged file with the node key (failure refuses), lists the request digests in `begin`, then moves the files to `protected/caller-requests/`; a resumed `init` finishes moving listed files, and an unlisted staged file after `begin` refuses. Staging is outside `protected/`, so it cannot be confused with established state.
 
-### 4.2 Init and startup rules
+### 4.2 Manifest
 
-`a2a protected init` holds `run/daemon.lock` and refuses while the daemon runs. It and the daemon classify the node as follows:
+`protected/provisioning.json` is an append-only list, each entry signed by the node key and chained by `prev` digest. Kinds: `begin` (profile, roles, policy-key fingerprint, staged request digests, intended stores), `store_created` (store, genesis head digest), `established`, `containment` and `containment_released` (Section 10.3), and `retired` (Section 9.3). Appends write `provisioning.json.next`, sync and rename. At open, a `.next` equal to the current file plus exactly one valid entry replaces it; any other `.next` is removed with a warning; an unverifiable current file refuses. The `begin` policy-key fingerprint is compared with `delegation_policy_key` at every start and `policy install`; a mismatch refuses (`policy_key_changed`).
+
+### 4.3 Init and startup states
+
+`a2a protected init --roles ...` holds `run/daemon.lock` and refuses while the daemon runs.
 
 | Observed state | Meaning | `init` | Daemon start |
 |---|---|---|---|
-| No manifest, no `protected/` directory, no `state/protection` or `state/delegation-*`, every delegation switch off | never provisioned | writes `begin` and creates the stores | ordinary start |
-| Manifest at `begin` | incomplete provisioning | creates only the listed stores that are missing and not yet recorded as `store_created`, then installs the policy | refuses: "protected provisioning incomplete" |
-| Manifest `established` | established deployment | refuses | every listed store must open; missing means refuse |
-| No manifest but any protected artifact or switch present | lost lifecycle evidence | refuses with `storage_integrity_failure` | refuses |
-| Manifest names a store recorded as `store_created` that is now missing | lost store | refuses | refuses |
+| No manifest, no protected artifact, delegation switches off (staging allowed) | never provisioned | writes `begin`, creates stores | ordinary |
+| Manifest at `begin` | incomplete provisioning | resumes (below) | refuses `provisioning_incomplete` |
+| `established` | established | refuses | role stores must open |
+| latest entry `containment` | contained | refuses | Section 10.3 rules |
+| `retired` | retired | refuses | ordinary; stores retained read-only |
+| No manifest but any protected artifact or switch | lost lifecycle evidence | refuses `storage_integrity_failure` | refuses |
+| Store recorded as `store_created` now missing | lost store | refuses | refuses |
 
-A store with only a journal or only a checkpoint is never completed by `init` ("Never reinitialize a lost store"). An empty policy store with a `begin` manifest is incomplete provisioning; `init` resumes with the audited install of Section 5.
+Resumption: an intended store without `store_created` is created if absent; if present it is accepted only as a complete genesis (journal and checkpoint, exactly the genesis head for its kind, signed by this node key, nothing further) and then recorded. Anything else, such as only a journal or only a checkpoint, refuses. An empty policy store resumes with the audited install (Section 5.2). `established` follows only when every store is recorded and the genesis policy event is durable.
 
-The startup check runs before any switch is consulted. A node therefore cannot bypass it by deleting `state/protection` and clearing switches while the manifest or any checkpoint remains.
+The startup check precedes any switch, so deleting `state/protection` and clearing switches while the manifest or a checkpoint remains is refused.
 
-### 4.3 Clock store
+### 4.4 Clock
 
-`init --roles receiver` creates the clock floor file and `loadDelegationClock` no longer does (`delegationreceiver.go:164-166`). A missing clock store, or `delegation_clock_enabled` without a manifest, refuses start.
+`init` with role `receiver` creates the clock floor file; `loadDelegationClock` no longer creates it (`delegationreceiver.go:164-166`). A missing clock store, or `delegation_clock_enabled` without a manifest, refuses start.
 
-### 4.4 Limits
+### 4.5 Limits and off-node anchors
 
-If the manifest, every checkpoint, every store and the switches are all lost, the node is locally indistinguishable from a fresh node. Only off-node evidence detects that case: the checklist manifest digest, the policy authority's record of provisioned nodes, and peers' audit referencing this node. The runbook requires comparing the checklist before any `init`. A node with a recorded manifest digest may be provisioned again only through the reviewed `--reprovision` path (Section 10).
+A signed hash chain cannot prove that later entries did not exist. Restoring an older valid manifest with older stores and checkpoints, or losing everything, is locally undetectable. Detection is off-node: the checklist records the manifest digest after every entry, each audit export head and the policy seq. Before any destructive recovery, `init` or retirement, the operator compares `check --offline --json` with the checklist; a node behind it is treated as rolled back and contained (Section 10.3), never re-provisioned.
 
-## 5. Crash-consistent policy installation
+## 5. Administrative operations
 
-`delegationpolicy.Store.InstallAudited(audit, raw, reason)` follows `ApplyAudited` (`delegationprotection/audit.go:215`): check audit health (`audit.Head()`) before mutating; verify the policy and the profile; `Install`; then append `policy_installation` (`detail_digest` = policy digest) unless an event with the same id and digest exists (sync only) or with a different digest (`ErrConflict`). Like `transitionEventID`, the event id is a UUIDv7 whose millisecond field is the policy `issued_at` and whose other bits come from SHA-256 of `delegation-policy-admin-event-v1\n<domain>\n<node>\n<seq>\n<policy digest>`.
+### 5.1 Write-ahead events
 
-At restart, `VerifyPolicyHeadAudit` runs in `loadDelegationPolicy` before `VerifiedHead()` is used (`capability.go:27-44` does not check today). A head without its exact event refuses start; startup never manufactures events. The operator repairs by rerunning `policy install` with the same file: `Install` is a no-op for the current head and the event is appended. `init` uses the same function for the genesis policy and writes `established` only after the event is durable.
+Every administrative mutation on every role uses one pattern:
 
-Fault injection at four points (after journal append, after checkpoint publication, after audit append before its checkpoint sync, before the manifest update) must show: restart refuses exactly while the event is absent, and a rerun completes with exactly one event.
+1. Under the operation's lock, build every event completely (deterministic `event_id`, `event_time`, `actor_kid`, `reason`, `detail_digest`); refuse if `audit.Head()` fails.
+2. Write and sync a node-signed pending record `protected/admin-pending/<event_id>.json` with the canonical event bytes and a mutation locator.
+3. Perform the mutation in idempotent steps.
+4. Append each event unless its id exists. Existing events are compared by the digest of the canonical event bytes, never by `detail_digest` alone; a mismatch (for example another reason) is `ErrConflict`, appends `integrity_failure` and fails.
+5. Remove the pending record.
+
+Recovery, at daemon start or offline via `a2a protected recover --admin` (lock held): if the located mutation is present, the recorded bytes are appended (completing an event fixed before the mutation, not manufacturing one); if absent, the record is discarded and logged; if a multi-step operation is partially applied (Section 6.3), start refuses `admin_operation_incomplete` naming the command to rerun. A mutation with neither event nor pending record is `storage_integrity_failure`. An unwritable audit stream refuses start.
+
+### 5.2 Policy installation
+
+`delegationpolicy.Store.InstallAudited(audit, raw, reason)`:
+
+- Event: `kind=policy_installation`, `event_time` = policy `issued_at`, `actor_kid` = node key, `policy_seq`, `detail_digest` = policy digest, `reason`; `event_id` is a UUIDv7 with millisecond field `issued_at` and other bits from SHA-256 of `delegation-policy-admin-event-v1\n<domain>\n<node>\n<seq>\n<policy digest>`. The policy digest identifies the document; the event digest the complete event, including the reason.
+- Before installing seq N+1, every installed seq must have its exact event (`VerifyPolicyChainAudit`); otherwise install refuses `predecessor_unaudited`, so an unaudited head cannot be superseded. Startup runs the same check in `loadDelegationPolicy` before `VerifiedHead()` (`capability.go:27-44`).
+
+Fault points: after document write, after checkpoint publication, after event append before audit checkpoint, before pending removal.
+
+| Case | Restart | Rerun of the command |
+|---|---|---|
+| Genesis (manifest `begin`) | always refuses `provisioning_incomplete`, even once the event is durable | `init` completes the event from the pending record, then writes `established` |
+| Successor (manifest `established`) | completes the event from the pending record and starts; if the document is absent, discards the record | no-op with exactly one event |
+| Same file, different reason | - | `ErrConflict` |
 
 ## 6. Caller registration (protocol design Section 2.4)
 
-Registration is an administrative workflow over files and the loopback API. It adds no peer endpoint.
+### 6.1 Request on S
 
-1. **Request on S.** `a2a protected caller request --agent A --rule RULE_ID --reason CODE` runs under the daemon lock and requires the operator token (`run/api.token`); an agent token is refused, since a local bearer alone must not establish a caller key. It verifies that A is hosted by S in the accepted roster, generates `keys/delegation-caller-A.next.ed25519` (exclusive, 0600), and records a node-signed pending request in `protected/caller-requests/`. The challenge (32 random bytes, 15-minute expiry) binds domain, subject node and agent, proposed public key, intended rule, challenge id and expiry. The caller key signs it under context `delegation-caller-registration-v1` (proof of possession) and the node key countersigns. The output `registration-request.json` holds public material only.
-2. **Approval on the policy workstation.** `a2a protected caller approve --request F --roster signed-roster.json --roster-trust KEYFILE --policy-key K` authenticates the roster (Section 7), verifies the node countersignature against S's roster key, the proof of possession and the expiry, checks key purpose (Section 7.3) and the profile, displays subject, represented agent, operation and destination, and requires `--confirm <request digest>`. It then writes `caller-approval.json`, signed by the policy key, and appends the challenge id to the workstation's approval ledger. A second approval of the same challenge id is refused. `policy sign --approvals DIR` refuses any `caller_key` that has no matching approval.
-3. **Activation on S.** `a2a protected caller activate --approval F` runs with the daemon stopped. It verifies the approval against `delegation_policy_key`, checks that the challenge is unexpired and matches the pending request and that the installed policy names the key, renames `.next` to the active path, and appends `caller_registration` with an event id derived from the challenge id. An existing event with that id means a replay, which is refused. `caller remove --agent A --reason CODE` appends `caller_removal` and moves the key to `keys/retired/`. Removal is effective only after a policy successor drops the key.
+`a2a protected caller request --agent A --rule RULE_ID --reason CODE` is offline: it holds `run/daemon.lock` and needs read access to `keys/node.ed25519`; no loopback path exists, so no bearer token can trigger it. It checks that A is hosted by S in the authenticated roster, creates `keys/delegation-caller-A.next.ed25519` (exclusive, 0600), and writes a node-signed pending request to `staging/delegation/` (never provisioned) or `protected/caller-requests/`. The challenge (32 random bytes, 15-minute expiry) binds domain, subject node, agent, public key, rule, challenge id and expiry; the caller key signs it under `delegation-caller-registration-v1` and the node key countersigns. `registration-request.json` holds public material only.
 
-The sender loads the caller key before `NewQuery`, which requires the private key. It selects the key file whose public key equals the rule's `caller_key`, and refuses if none matches.
+### 6.2 Approval on the policy workstation
+
+`a2a protected caller approve --request F --roster R --roster-trust K --policy-key P` authenticates the roster, verifies countersignature, proof of possession and expiry, runs `Check`, displays subject, agent, operation and destination, and requires `--confirm <request digest>`. Under an exclusive lock on the workstation's append-only approval ledger it then:
+
+1. If the challenge id is in the ledger with the same request digest, re-emits the stored approval bytes (recovery); with another digest, refuses `replay`.
+2. Otherwise signs the approval and appends and syncs `{challenge_id, request_digest, approval_bytes}`: reservation and approval are one record.
+3. Writes `caller-approval.json` atomically from that entry.
+
+A crash before step 2 leaves no approval; after it, a rerun re-emits identical bytes. Concurrent approvals serialize on the lock. `policy sign --approvals DIR` refuses any `caller_key` without a ledger entry.
+
+### 6.3 Activation on S
+
+`a2a protected caller activate --approval F --reason CODE` runs offline after the policy naming the key is installed. It verifies the approval with the manifest's policy-key fingerprint, the pending request, the challenge expiry (first attempt only) and that the rule's `caller_key` equals the staged key. Steps, under Section 5.1:
+
+1. Pending record with `caller_registration` (id from the challenge id, `detail_digest` = approval digest) and, if A has an active key, `key_rotation`.
+2. Rename the old active key to `keys/retired/<fingerprint>.ed25519`, then `.next` to the active path.
+3. Append the events; remove the pending record and the request.
+
+A rerun with a pending record resumes at the first incomplete step, determined from the record and the key files. A rerun with the event present and no pending record is a replayed approval, refused `already_activated`.
+
+Use requires activation: the sender selects the active key whose fingerprint equals the rule's `caller_key` and that has a `caller_registration` event with that approval digest, verified at startup; otherwise protected send is unavailable (`caller_key_not_activated`). A `.next` key is never loaded.
+
+`caller remove --agent A --reason CODE` refuses while the installed policy names the key, then writes the pending record, moves the key to `keys/retired/`, and appends `caller_removal`.
+
+### 6.4 Key access on I
+
+One daemon process on I loads the issuer and status keys: a shared failure boundary in which compromise of the process or its OS account exposes both, as Section 10.3 assumes. The loaders refuse key files that are not regular, have more than one link, have group or other permission bits, or are not owned by the daemon user; `keys/` must be 0700. Process-level separation is not provided (Section 14).
 
 ## 7. Policy trust bootstrap and key separation
 
 ### 7.1 Pin before init
 
-The policy key is generated offline, its fingerprint is recorded in the checklist, and the public key is distributed out of band. On each node the operator sets `delegation_policy_key` while `delegation_policy_enabled` stays false, which is inert because the key is parsed only when the switch is on, and then runs `init`. `init` parses the configured key itself, requires `--expect-policy-kid` to equal its fingerprint, and verifies the policy against it. The config fragment printed afterwards then enables only switches.
+The policy key is generated offline and its fingerprint recorded in the checklist. On each node the operator sets `delegation_policy_key` with `delegation_policy_enabled` still false (inert) and runs `init --expect-policy-kid`, which parses the key, requires the fingerprint to match and records it in `begin`.
 
 ### 7.2 Authenticated roster
 
-`roster.Hash` only computes a digest. `policy sign` and `caller approve` require `--roster-trust` (the coordinator key, and the mate key for two-signature rosters) and verify the roster with the same verification that `a2a roster install` uses. On every node, `init` and `policy install` also require the policy's `roster_seq` and `roster_digest` to equal the node's installed, already authenticated roster. Placement checks require the subject agent on `subject_node`, the destination agent on `audience_node`, the issuer, status and audience nodes in the roster, and the Section 3.2 scope rules.
+`roster.Hash` only computes a digest. `policy sign` and `caller approve` require `--roster-trust` and verify the roster as `a2a roster install` does. `init`, `policy install` and startup require the policy's `roster_seq` and `roster_digest` to equal the installed, authenticated roster. Placement: subject agent on `subject_node`, destination agent on `audience_node`, issuer, status and audience nodes present, plus Section 3.2.
 
-### 7.3 Key separation: what is enforced where
+### 7.3 Key separation
 
 | Boundary | Comparison |
 |---|---|
-| Library `Policy.Validate` (`policy.go:342-356`) | issuer, caller and status keys are pairwise distinct by purpose; issuer key differs from the policy key. Nothing else. |
-| `policy sign`, `caller approve` (offline) | caller, issuer and status keys differ from the policy key and from every node signing key and agent key in the authenticated roster |
-| `init`, `policy install`, `keygen` on the node | local issuer, status and caller key files differ from `keys/node.ed25519`, every `keys/agent-*.ed25519`, and each other; the issuer and status files match the rule's public keys |
-| Policy keygen | none possible; it cannot see node key directories |
+| Library `Policy.Validate` (`policy.go:342-356`) | issuer, caller and status keys pairwise distinct by purpose; issuer key differs from policy key. Nothing else. |
+| `firstprofile.Check` on every ingress of Section 3.1, including on the node for externally signed policies | caller, issuer and status keys each differ from the policy key, from each other, from every node signing key and every enrolled agent key in the authenticated roster |
+| `init`, `policy install`, `keygen` on the node | local issuer, status and caller files differ from `keys/node.ed25519`, every `keys/agent-*.ed25519` and each other; issuer and status files match the rule's public keys |
 
 ## 8. Protected send, status and retry
 
-### 8.1 Handler
+### 8.1 Identities
 
-`POST /local/v1/protected/send` takes `{rule_id, request_id, text, deadline_seconds}`. Authorization is the operator bearer or an agent bearer whose scope equals `rule.subject_agent`. The handler:
+`ActionDigest` (`delegationsender.BuildAction`) binds the request id. The logical-operation digest identifies the same send under any id: SHA-256 of `delegation-logical-operation-v1\n`, the JCS action with `request_id` and `idempotency_key` set to the empty string, and `\n<rule_id>`. It covers `payload_digest` (the text), domain, principals, audience, destination, operation, message kind and the full `Parameters` (`action.go:40-67`).
 
-1. Checks preconditions: the policy is current, the rule is enabled with `subject_node == node_id`, and the rule passes the profile. Otherwise it returns `refused` with reason `policy_stale` or `rule_not_enabled`.
-2. Builds the canonical action with `delegationsender.BuildAction`. The action contains no timestamps, so the same `request_id` and text always yield the same `ActionDigest`.
-3. Takes a per-`request_id` lock and, in the same critical section, a per-(rule, params digest) lock.
-4. Looks up idempotency in the outbox and the new intent table (Section 8.3). A protected row matches if `Protected.ActionDigest` equals the computed digest and `RuleID`, `Issuer`, `SubjectAgent`, `Operation`, `MessageKind`, `Peer`, `FromAgent` and `ToAgent` all match the rule. A match returns that row's state. A row with the same `request_id` but any other binding returns 409 `request_conflict`. `PayloadHash` is never compared, because it covers credential and proof (`protectedoutbox.go:83`).
-5. Writes a durable intent `{request_id, msg_id, rule_id, action_digest, params_digest, state=issuing, created_at}` before any network call.
-6. Issues with the corrected client (Section 8.2), prepares the envelope (deadline at or before credential `not_after`; policy bytes pinned by a round-trip test) and enqueues it.
-7. Marks the intent `queued` and returns `msg_id`, `request_id`, `envelope_digest`, `credential_reference` and the deadline.
+### 8.2 Handler
 
-The locks are held until the intent is durable and marked terminal or `queued`, so a concurrent identical request waits and then returns the same `msg_id` and state; two issuances for one action cannot start. Intents are cleared only after their outbox row is terminal.
+`POST /local/v1/protected/send` takes `{rule_id, request_id, text, deadline_seconds}`; authorization is the operator bearer or an agent bearer whose scope equals `rule.subject_agent`.
 
-### 8.2 Issuance timing correction
+1. Preconditions: policy current, rule enabled with `subject_node == node_id`, `Check` passes, caller key activated, OS clock synchronized (Section 9.6). Failure returns `refused`.
+2. Build the action and both digests.
+3. Lock the request id and the logical-operation digest.
+4. Idempotency: a protected outbox row or intent matches if `Protected.ActionDigest` and `RuleID`, `Issuer`, `SubjectAgent`, `Operation`, `MessageKind`, `Peer`, `FromAgent`, `ToAgent` all match; it returns that state. Same request id with any other binding is 409 `request_conflict`. `PayloadHash` is never compared (`protectedoutbox.go:83`). A different request id with the same logical digest and a non-final intent returns `prior_attempt_unresolved`.
+5. Append intent `{request_id, msg_id, rule_id, action_digest, logical_digest, subject_agent, state=preparing}` to the intent journal.
+6. Request the challenge. On success, append `{state=requested, challenge_not_after}` before sending the issue request.
+7. Issue (Section 8.3), prepare, and `PutOutDurable` the row under the reserved `msg_id`.
+8. Append `state=queued`.
 
-Today `issueDelegationCredential` passes one `now` (`delegationclient.go:217-229`) and `client.Issue` uses it for both exchanges. It rejects `now.Before(NotBefore)` (`client.go:197`), while the issuer sets `NotBefore` to its own issuance instant (`delegationissuance.go:316-329`). A successful issuance after a few milliseconds of latency can therefore be rejected after the issuer has committed it.
+### 8.3 Pre-issuance eligibility and timing
 
-Correction: `Issue` takes `clock func() time.Time` (the sender's trusted time). It reads `t0` for query validation, `t1` after the challenge reply (challenge validity and request `CreatedAt`), and `t2` after the issue reply (response time and credential validity). The credential is accepted when `NotBefore <= t2 + 5s` (the bound already used for challenge `IssuedAt`), `t2 < NotAfter`, and the lifetime and policy bounds hold. If `NotBefore > t2`, the sender waits until its clock reaches `NotBefore` (at most 5 s and never past the deadline) before calling `Prepare`. Prepared envelopes therefore never predate the credential.
+The challenge handler (`delegationissuance.go:136`) gains the status eligibility that today only the issue path applies (`authority.go:219-224`): under `delegationAuthMu` and `statusAPIMu` it checks rule enabled, caller and issuer KID not revoked, and subject, represented and destination agents not disabled, and returns 403 `delegation_ineligible` without recording a challenge. `commitIssue` returns the same 403 when `CheckIssuance` fails before `delegationissuance.Issue`; after `Issue` commits, failures stay 503.
 
-Test: a real-time integration test with separate sender and issuer clocks, a transport that adds 50 ms and 1500 ms delays, and the issuer 800 ms ahead must succeed. With the issuer 6 s ahead, the result must be classified `issuance_outcome_unknown`, never `refused`.
+S classifies only what it observes: 403 at either stage and any challenge-stage failure (including the issuer's query-time check, `delegationissuance.go:125-127`) are `refused`; any other failure after the issue request is sent is `issuance_outcome_unknown`. An unauthenticated 403 can at worst mislabel a committed credential that S never received. That is safe: without an outbox row nothing can be transmitted, a same-id retry gets 409 (`issue.go:74-78`) and is reclassified unknown, and the logical-digest gate applies.
 
-### 8.3 Outcome states
+Timing: `Issue` takes `clock func() time.Time` (Section 9.6) and reads `t0` for the query, `t1` after the challenge, `t2` after the issue reply (today one `now` is used, `client.go:157,197`, while the issuer sets `NotBefore` at commit, `delegationissuance.go:316-329`). It accepts when `NotBefore <= t2 + 5s`, `t2 < NotAfter` and the bounds hold, and waits until `NotBefore` (at most 5 s, never past the deadline) before `Prepare`.
 
-| State | When | Credential | Row | Operator guidance |
-|---|---|---|---|---|
-| `refused` | precondition failure, challenge refused, or local validation failure before the issue request is sent | none issued | none | fix the cause; the same `request_id` may be retried |
-| `issuance_outcome_unknown` | failure or 503 after the issue request was sent; unverifiable response; crash while `issuing` | may be committed | none | reissue is impossible: a new challenge changes the request digest and the issuer returns `ErrConflict` (`issue.go:46-76`). Nothing was transmitted. After `max_lifetime_seconds` plus clock uncertainty, `protected send --abandon REQUEST_ID` marks the intent `abandoned`. |
-| `committed_unregistered` (issuer) | `RegisterCredential` failed after commit (`delegationissuance.go:271-290`) | unknown to status | none | fails closed at fresh status; `check` on I reports it and `integrity_failure` is appended |
-| `queued`, then `admission_not_confirmed` | deadline passed without a receipt | used | yes | never retry under a new id; late receipts still apply (`applyExpiredProtectedAnswer`) |
+### 8.4 States, reconciliation and abandonment
 
-A new `request_id` for the same rule and `params_digest` is refused with `prior_attempt_unresolved` while an earlier intent is `issuing`, `issuance_outcome_unknown` or `queued`. It is allowed only after that intent is terminal or `abandoned`. A new id is therefore never advertised as universally safe.
+| Intent state | Meaning | Next |
+|---|---|---|
+| `preparing` | no issue request sent | crash or failure: `refused`; same id may retry |
+| `requested` | issue request may have been sent | reconcile |
+| `queued` | outbox row exists | follows the row |
+| `issuance_outcome_unknown` | no row; issuer may have committed | abandon after window |
+| `admission_unresolved` | row reached `Expired` without receipt | late receipt or resolution |
+| final: `accepted`, `rejected`, `undeliverable`, `refused`, `abandoned`, `resolved_not_admitted` | settled | new id allowed |
 
-### 8.4 Protected status
+Reconciliation runs at startup before the send endpoint opens, and in-process whenever step 7 or 8 fails: a row under the reserved `msg_id` with matching `Protected.ActionDigest` makes the intent `queued` whatever its state, including `Expired`. Only without a row does `requested` become `issuance_outcome_unknown`. The row always takes precedence over abandonment.
 
-`GET /local/v1/protected/status?msg_id=|request_id=` reads the outbox and intent table directly. It does not use `ordinaryOut` (`local.go:1217-1250`), which excludes protected rows through `OrdinaryEnvelope` (`store.go:747-750`). Authorization uses the operator bearer or an agent scope equal to `Protected.SubjectAgent`. `FromAgent` is not used, because it is the represented agent. Unauthorized and unknown lookups return the same 404.
+`protected send --abandon REQUEST_ID --reason CODE` applies only to `issuance_outcome_unknown` after reconciliation. The issuer cannot commit after `challenge_not_after` (`commitIssue`), so any credential expires by `challenge_not_after + max_lifetime_seconds`. Abandonment requires a synchronized OS clock reading later than that plus 5 s skew plus 2 s uncertainty; an unsynchronized or failed reader refuses. It appends `send_resolution`.
 
-The response carries state, ids, rule, envelope and action digests, `credential_reference`, deadline, expiry and receipt digest; never the envelope, plaintext, credential, proof or receipt body. Terminal mapping:
+`admission_unresolved` (from `Expired`) is not final: a receipt signed before the deadline still applies (`protectedanswer.go:102-115`). Without a receipt, `a2a protected admission attest --credential-ref X` on R issues a node-signed statement of whether R's admission store holds that credential, only once R's trusted time is past the credential `not_after` plus uncertainty, when no later admission is possible. `send --resolve REQUEST_ID --attestation F --reason CODE` verifies it with R's roster key and yields `resolved_not_admitted` or `accepted`. Outbox purge skips rows whose intent is non-final; intents are retained for the journal's life.
 
-| Outbox state | Reported state |
-|---|---|
-| `Accepted` with a verified `delegation.v1 <digest>` receipt | `accepted` |
-| `Rejected` | `rejected` |
-| `FailedUndelivered` (`protectedanswer.go:148`) | `undeliverable` |
-| `Expired` | `admission_not_confirmed` |
+### 8.5 Protected status
 
-`--wait` polls this endpoint.
+`GET /local/v1/protected/status?msg_id=|request_id=` reads the outbox and intent journal directly, not `ordinaryOut` (`local.go:1217-1250`). Authorization: operator bearer, or agent scope equal to `Protected.SubjectAgent` or, for intent-only lookups, the intent's `subject_agent`. Unauthorized and unknown lookups return the same 404. Responses carry state, ids, digests, `credential_reference`, deadline and receipt digest, never envelope, text, credential, proof or receipt body. Mapping: verified `Accepted` is `accepted`, `Rejected` is `rejected`, `FailedUndelivered` is `undeliverable`, `Expired` is `admission_unresolved`.
 
-## 9. Protection changes, rollback and readiness
+## 9. Protection changes, role predicates and recovery
 
 ### 9.1 Apply with an expected predecessor
 
-`GET /local/v1/protected/summary` returns the signed current protection change bytes and digest, so the CLI can verify the node signature and build the successor. `protection apply --in rules.json --expect-prev DIGEST --reason CODE` prints the effective-rule diff, requires `--confirm <diff digest>`, and sends `{change, reason, expected_prev_digest}`. The endpoint compares `expected_prev_digest` with `p.digest` under `p.mu` before `applyProtectionChange`. The single 409 of `protectionapi.go:59-60` is split:
+`GET /local/v1/protected/summary` returns the signed current protection change. `protection apply --in rules.json --expect-prev DIGEST --reason CODE` prints the effective-rule diff, requires `--confirm <diff digest>` and sends `{change, reason, expected_prev_digest}`, compared under `p.mu` before `applyProtectionChange`; rules outside the diff are carried unchanged. The 409 of `protectionapi.go:59-60` is split: predecessor mismatch or `ErrStaleRevision` is 409 `stale_predecessor`, `ErrConflict` 409 `revision_conflict`, `ErrSuccessor` 400 `invalid_successor`, audit `ErrConflict` 500 `integrity_failure`. No automatic retry; after a 409 the operator reviews a new diff.
 
-| Cause | Response | Meaning |
+### 9.2 Role predicates
+
+| Predicate | S | I | R |
+|---|---|---|---|
+| Stores opened at start | manifest, admin audit, policy, intents | plus protection, status, issuance | plus protection, receiver audit, availability, admission, clock |
+| Ready | policy current, caller key activated, OS clock synchronized | issuer and status loaded, protection audited, OS clock synchronized | receiver loaded, protection audited, clock reading accepted and synchronized |
+| Retire allowed | no non-final intent, no pending record | protection head all-disabled and audited, no pending record | same as I |
+| Switches cleared at retirement | policy | issuer, status, protection, policy | receiver, clock, protection, policy |
+
+Protection state at start (I and R only; S never opens a protection store):
+
+| Head | `protection_enabled` on | off |
 |---|---|---|
-| predecessor mismatch, `ErrStaleRevision` | 409 `stale_predecessor` | ordinary concurrency |
-| `ErrConflict` (same revision, different digest) | 409 `revision_conflict` | possible fork; investigate |
-| `ErrSuccessor` after the predecessor matched | 400 `invalid_successor` | malformed change |
-| `delegationadminaudit.ErrConflict` | 500 `integrity_failure` | appends `integrity_failure` when writable; protected admission stays fail-closed |
-
-There is no automatic rebuild or retry. After any 409 the operator re-reads the summary and reviews a new diff.
-
-### 9.2 Startup protection-state table
-
-The sentinel opens the protection store read-only whenever the manifest exists, whether or not `protection_enabled` is set.
-
-| Head state | `protection_enabled` on | `protection_enabled` off |
-|---|---|---|
-| absent, no manifest | refuse (provision first) | ordinary |
 | all-disabled, audited | start | start |
-| observe present, audited | start | refuse: downgrade to disabled first |
-| enforced present, audited | start | refuse |
-| unaudited head (`VerifyHeadAudit` fails) | refuse | refuse |
-| partially missing or corrupt | refuse | refuse |
-| manifest `retired` | refuse until re-provisioned | ordinary; stores retained, never reopened for writing |
+| observe or enforced, audited | start | refuse: downgrade first |
+| unaudited (`VerifyHeadAudit` fails) or corrupt | refuse | refuse |
+| manifest `containment` | Section 10.3 | refuse |
 
 ### 9.3 Rollback order
 
-After an optional emergency stop, `protection apply` to `disabled` on R and I (audited `protection_downgrade`), then stop the daemons. Clear switches in one edit per node, because validation applies to the final file and clearing `protection_enabled` alone on R fails `config.go:263`: on R the receiver, clock, protection and policy switches; on I the issuer, status, protection and policy switches; on S the policy switch. Run `a2a protected retire --reason CODE`, which requires an all-disabled audited head and writes `retired`, then start. Never delete stores.
+Optional emergency stop; `protection apply` to disabled on R and I (audited downgrade); stop daemons; clear the role's switches in one edit (clearing `protection_enabled` alone on R fails `config.go:263`); `a2a protected retire --reason CODE`, which checks the role's predicate and writes `retired`; start. Stores are never deleted.
 
-### 9.4 Store-specific checkpoint expectations
+### 9.4 Per-store recovery
 
-- A valid journal ahead of its checkpoint is an interrupted publication, not a rollback. Policy recovery re-verifies every document with the policy key (`checkpoint.go:287-314`); journal stores and audit streams republish. The daemon or `protected recover` appends `storage_recovery` when this happens.
-- A journal shorter than, or different from, its checkpoint is refused (`ErrStorageRollback`, or `ErrRollback` in admission, the audit streams and status; status refuses any disagreement).
-- Restoring journal and checkpoint together is undetectable locally (Section 4.4).
+| Store | Journal ahead of CP | Shorter | Conflicting at CP | Partial tail | Missing |
+|---|---|---|---|---|---|
+| Policy | every document re-verified with the policy key, CP republished (`checkpoint.go:288-316`) | `ErrStorageRollback` | `ErrStorageRollback` | unverifiable document: `ErrCorrupt` | refuse |
+| Protection, issuance, availability | republish (`journal.go:358-364` and peers) | `ErrStorageRollback` | `ErrCorrupt` | `ErrCorrupt` | refuse |
+| Status | republish after verifying each node-signed entry (`journal.go:116-155`) | `ErrRollback` | `ErrRollback` | incomplete trailing line truncated | refuse |
+| Admission | republish | `ErrRollback` | `ErrCorrupt` | torn tail truncated, missing newline restored (`store.go:561-590`) | refuse |
+| Admin and receiver audit | republish | `ErrRollback` | `ErrCorrupt` | `ErrCorrupt` | refuse |
+| Clock floor | only seq = CP+1, authenticated by `.previous` (or the fixed genesis); a cleared pending flag without a new CP is restored (`storage.go:232-280`) | `ErrStorageRollback` | `ErrCorrupt` | `ErrCorrupt` | refuse |
+| Intents (new) | as issuance | `ErrStorageRollback` | `ErrCorrupt` | `ErrCorrupt` | refuse |
 
-Tests pin each store separately; there is no blanket "older checkpoint refused" expectation.
+A read-only `Inspect*` pass detects each republication first and writes a pending `storage_recovery` event (id from store, seq and head digest). Restoring journal and checkpoint together is undetectable locally (Section 4.5). Tests pin each cell.
 
-### 9.5 Check and readiness
+### 9.5 Check
 
-- `check --offline` holds the lock and uses new `Inspect*` functions that open files read-only and never advance a checkpoint (as `delegationpolicy/checkpoint.go:288-314` does today), create or truncate. A journal ahead of its checkpoint is reported `recovery_pending`; a missing clock reading before first start is `expected_before_start`, not a failure. Recovery happens only at daemon start or via `protected recover --store NAME` under the lock.
-- `check --live` uses the summary and requires an accepted clock reading, clock assurance `synchronized`, current heads and, on I, a reachable status store.
-- Readiness uses the signals in `docs/operations.md`: `run/ready.json`, `run/config_refusal.json`, and exit code 78 on a refused start.
+`check --offline` holds the lock and uses `Inspect*` functions that open files read-only and never advance a checkpoint, create or truncate; a journal ahead is `recovery_pending`, a pending record is `admin_pending`, a missing clock reading before first start is `expected_before_start`. Recovery happens only at start or via `protected recover --store NAME|--admin`. `check --live` evaluates the role predicate of Section 9.2. Readiness uses `run/ready.json`, `run/config_refusal.json` and exit code 78.
 
-### 9.6 Ongoing clock assurance
+### 9.6 Clock assurance
 
-`delegationClockSample` hard-codes `Synchronized: true` (`delegationreceiver.go:195-196`). It is replaced by an OS reader (Linux `adjtimex`): `Synchronized` only when `STA_UNSYNC` is clear and `maxerror` is within `delegation_clock_uncertainty_ms`, sampled at every observation, so lost synchronization blocks admission (protocol design Section 4). The summary reports `clock_assurance`. Platforms without a reader cannot enable the receiver under the first profile. Manual verification remains only a precondition.
+`delegationClockSample` hard-codes `Synchronized: true` (`delegationreceiver.go:195-196`). It is replaced by an OS reader (Linux `adjtimex`): synchronized only when `STA_UNSYNC` is clear and `maxerror` is within the configured uncertainty (2000 ms on S and I). S uses it for issuance and abandonment, I for challenge and commit, R at every observation. Reader failure is a non-synchronized reading, never "no sample": `trustedDelegationTime` and `recheckDelegationTime` (`delegationreceiver.go:199-213`) must not fall back to `Current()` or the supplied fallback, so admission is refused; on S and I the operation is refused before any commit. Platforms without a reader cannot be initialized with any role.
 
-## 10. Rotation and incident recovery
+## 10. Rotation and incident containment
 
-- **Caller key.** Run the Section 6 ceremony for a `.next` key. Install a policy successor naming it on S, I and R. The sender selects the key by fingerprint match with the installed rule, so it has no switch-over window. `caller activate` retires the old file and appends `key_rotation`.
-- **Issuer key.** `keygen --purpose issuer --stage` creates `delegation-issuer.next.ed25519`. The daemon loads both and signs with the one matching the installed rule's `issuer_key`, so the policy successor is the activation point. Sequence: emergency stop, install everywhere, wait `max_lifetime_seconds`, clear the stop. The first start that activates the staged key appends `key_rotation`.
-- **Compromised status signer.** It cannot enforce its own revocations, so containment does not depend on it. (1) On R, stop, clear `delegation_receiver_enabled` and start: protected admission becomes impossible while the enforced tuple keeps ordinary messages refused. (2) Install a policy successor disabling the rule, signed offline, on R, S and I. (3) Preserve evidence with `audit export` from I and R and copies of the status and issuance stores. (4) `protected quarantine --reason CODE` on I appends `integrity_failure`, writes `quarantine`, and moves the stores to `state/quarantine/<manifest digest>/`. (5) Reprovision only through `init --reprovision --previous-manifest DIGEST`, which requires a reviewed policy with a new status key and a new rule id or domain, and appends `storage_recovery` and `status_authority_reassignment`. Plain `init` never creates fresh stores over a recorded manifest.
-- Policy-key and node-key rotation remain out of scope and block expansion.
+### 10.1 Caller key
+
+Request and approve a `.next` key (Section 6). Install the successor policy on I and R, then on S stop, `policy install`, `caller activate`, start. Between the I and S installs protected sends are refused (`stale_heads` or `caller_key_not_activated`), never sent with an unregistered key.
+
+### 10.2 Issuer key
+
+`keygen --purpose issuer --stage` creates `delegation-issuer.next.ed25519`. Emergency stop; install the successor everywhere; wait `max_lifetime_seconds`; offline `a2a protected issuer activate --reason CODE` on I (Section 5.1: pending `key_rotation`, retire old key, rename `.next`, append); clear the stop. `.next` is never loaded.
+
+### 10.3 Containment of a compromised I
+
+Because issuer and status keys share I's boundary (Section 6.4), containment assumes both are compromised and does not rely on I. `a2a protected contain --rule RULE_ID --reason CODE` runs offline on each node and appends a manifest `containment` entry plus an `integrity_failure` event. Transitions:
+
+| Role | Config | Effect |
+|---|---|---|
+| R (first) | clear `delegation_receiver_enabled`; protection and clock stay | no protected admission; the enforced tuple keeps refusing ordinary messages |
+| I | clear `delegation_issuer_enabled` and `delegation_status_enabled` | no challenge, issuance or status; avoids the disabled-rule startup refusal (`delegationissuance.go:50-52`) |
+| S | none | protected send refused `contained` |
+
+Then a policy successor disabling the rule is installed on all three. In containment, `Check` accepts an enforced tuple whose rule is disabled, and startup requires the receiver and issuer switches off. Evidence is preserved by `audit export` and copies; stores are never moved.
+
+Leaving containment is an explicit reviewed decision: the rollback of Section 9.3 (downgrade on R and I, `contain --release` writing `containment_released`, `retire`), or a future reprovisioning design. Reprovisioning (new status key, chain continuation, revocation preservation, store replacement) is out of scope; `init` refuses a contained node, so no reset path exists.
 
 ## 11. Audit coverage and evidence
 
-### 11.1 Coverage of protocol design Section 7.7
+### 11.1 Coverage
 
-Every kind below exists in `delegationadminaudit/event.go:128-150`, but only protection changes write them; issuer and status handlers use `n.audit`, which merely warns on failure (`net.go:275-279`).
+Today issuer and status handlers use `n.audit`, which only warns (`net.go:275-279`). Every row uses Section 5.1. `event.go:128-150` gains `status_change` and `send_resolution` (subject group plus `detail_digest`).
 
-| Requirement | Durable record | Node | Status |
+| Mutation | Event | Node | Detail digest |
 |---|---|---|---|
-| Caller registration, removal | `caller_registration`, `caller_removal` | S | new (Section 6) |
-| Credential issuance | `credential_issuance` (event id from the credential id), appended before the response is signed; append failure returns 503, which is `issuance_outcome_unknown` | I | new; replaces the best-effort line |
-| Credential or caller revocation | `credential_revocation`; caller-kid and rule revocations as `caller_removal` with the revocation digest. Revocation commits first; restart refuses until a missing event is repaired by rerunning the identical revoke | I | new |
-| Policy installation | `policy_installation` | S, I, R | new (Section 5) |
-| Protection change, downgrade | existing `ApplyAudited` | I, R | exists |
-| Key rotation | `key_rotation` | S, I | new (Section 10) |
-| Status authority reassignment | `status_authority_reassignment` | I | new (reprovision only) |
-| Storage recovery | `storage_recovery` | any | new (Section 9.4) |
-| Integrity failures | `integrity_failure`, appended when the stream is writable; otherwise the refused start and `config_refusal.json` are the evidence | any | new |
-| Admission decisions and reasons | receiver audit stream (`delegationaudit`) | R | exists |
+| Caller registration, removal | `caller_registration`, `caller_removal` | S | approval digest |
+| Caller or issuer key rotation | `key_rotation` | S, I | new key fingerprint record |
+| Credential issuance | `credential_issuance`, pending written before `Issue` | I | credential digest |
+| Revoke credential id | `credential_revocation` | I | status entry digest |
+| Revoke KID, disable agent, rule disable, rule re-enable | `status_change` | I | status entry digest |
+| Policy installation | `policy_installation` | S, I, R | policy digest |
+| Protection change or downgrade | existing `ApplyAudited` | I, R | change digest |
+| Storage recovery | `storage_recovery` | any | recovered head |
+| Containment, integrity failure | `integrity_failure` | any | manifest entry or failure record |
+| Abandon, resolve | `send_resolution` | S | intent and attestation digest |
+| Admission decisions | receiver audit stream | R | existing |
 
-### 11.2 Retrieval and verification
+Status mutations take the pending record under `statusAPIMu` before the store call; a `RegisterCredential` failure after commit still appends `credential_issuance` and adds `integrity_failure` (`committed_unregistered`, fail-closed at status).
 
-`a2a protected audit show --stream admin|receiver [--event-id|--kind|--msg-id|--credential-ref] --json` prints whitelisted fields, record sequence, record digest and chain link. `audit verify` recomputes the chain to the checkpoint and checks its signature against the node key in the roster. `audit export` writes the redacted chain so a third party can verify a specific decision, reason or downgrade; a head digest and count alone are not evidence.
+### 11.2 Retrieval, export and verification
+
+`audit show --stream admin|receiver [filters] --json` prints events with seq and link. `audit export` writes the stored wire records from seq 1 through the checkpoint seq, the signed checkpoint verbatim, and a node-signed attestation under `delegation-audit-export-v1` binding node, stream, seq, link and time. Events are redacted by construction (`event.go:31-33`), so no bytes are removed and every link is recomputable (`stream.go:56-60`). `audit verify --export F --roster R --roster-trust K` runs anywhere without node data: it authenticates the roster, verifies both signatures, recomputes every digest and link and parses every event strictly. A modified byte, missing record or tail, or substituted checkpoint fails; an older valid export is detected only against checklist heads.
 
 ### 11.3 Redaction
 
-Private keys, passphrases, bearer tokens, complete credentials, caller proofs, challenges, status responses, raw envelopes and application text never appear in output, logs or arguments. Negative tests inject unique sentinel values into each secret and scan stderr, structured logs, API error bodies, `--json` output and errors returned by peer transports.
+Private keys, passphrases, bearer tokens, complete credentials, issuance challenges, status responses, raw envelopes and application text never appear in output, logs, arguments or API errors. The public registration request, proof and approval of Section 6 are intentionally transferred and written only to their named files, never to logs or diagnostics. Sentinel tests scan stderr, logs, API errors, `--json` output and peer transport errors.
 
 ## 12. Runbook outline
 
 Published as `docs/protected-delegation-deployment.md`, with a checklist.
 
-1. **Prepare.** Upgrade S, I and R. `a2a protected probe --peer R` runs the existing authenticated capability exchange (`qualifyProtected`) and must show that disabled R does not qualify, without Go code or hand-built envelopes.
-2. **Pin and keys.** Set the policy pin (Section 7.1), generate issuer and status keys on I, register the caller (Section 6), then `policy sign --approvals`.
-3. **Init.** `init --expect-policy-kid` on each node; record manifest digests; `caller activate` on S; `check --offline` clean; apply the fragment.
-4. **Start.** Confirm `run/ready.json` and run `check --live`.
-5. **Observe, enforce, verify.** `protection apply --expect-prev` to `observe`, then `required-fresh`, on I and R; run the slice 10 and 12 cases.
-6. **Evidence.** Attach `audit export` and `check --json` from all nodes to the checklist.
+1. **Prepare.** Upgrade S, I and R with every delegation switch off.
+2. **Pin and keys.** Set the policy pin (Section 7.1); `keygen` issuer and status keys on I; `caller request` on S (staging); `caller approve`; `policy sign --approvals`.
+3. **Init.** `init --expect-policy-kid --roles ...` on each node (staged requests move into `protected/`); `caller activate` on S; `check --offline`; record manifest digests; enable only the role's switches with R's protection all-disabled.
+4. **Start and probe.** Confirm `run/ready.json` and `check --live`. `a2a protected probe --rule RULE_ID` on S uses a loopback operator endpoint that builds a `CapabilityQuery` from the installed rule and calls `fetchDelegationCapability` (`capability.go:135-166`; existing exchange, no outbox row). Prerequisites: S has a current policy with the rule's `subject_node == S`; R has protection and policy loaded (`capability.go:60`). Results: `qualified` (verified, `required-fresh`, matching heads); `not_qualified` (verified, other state or heads, reported); `peer_unavailable` (unsigned error such as 503 `delegation_unavailable` or `stale_heads`); `unreachable`; `local_prerequisite_missing`. Here: `not_qualified`, `disabled`.
+5. **Observe, enforce, verify.** `protection apply --expect-prev` to `observe`, then `required-fresh`, on I and R; probe reports `qualified`; run the slice 10 and 12 cases.
+6. **Evidence.** Attach `audit export`, `check --json` and head digests from all nodes.
 
-The emergency stop is `status rule --enabled=false` on I. Under an honest, synchronized status authority, a revocation committed before status evaluation of a fresh challenge prevents an active response. A revocation committed after evaluation may race with admission, bounded by the 5-second exchange deadline, the 10-second response lifetime and the recheck before commit (protocol design Section 4.7). Containment of a dishonest authority follows Section 10.
+Emergency stop is `status rule --enabled=false` on I. Under an honest, synchronized authority a revocation committed before eligibility evaluation yields `refused`; a later one may race with admission within the bounds of protocol design Section 4.7. A dishonest authority is handled by Section 10.3.
 
 ## 13. Slices and acceptance tests
 
 | # | Slice | Depends on |
 |---|---|---|
-| 1 | Offline tooling: keygen, `policy sign` and `verify` with roster trust and `firstprofile.Check` | none |
-| 2 | Provisioning lifecycle: manifest, `init`, startup rules, clock auto-create removal | 1 |
-| 3 | Audited policy install (`InstallAudited`, restart verification) | 2 |
-| 4 | Caller registration ceremony | 1, 3 |
-| 5 | Sentinel state table, `retire`, `recover`, `quarantine` | 2, 3 |
-| 6 | Non-mutating `Inspect*`, `check --offline` and `--live`, summary, clock assurance | 2 |
-| 7 | `protection apply` with expected predecessor and split errors; endpoint profile check | 6 |
-| 8 | Audit integration: issuance and revocation events, `audit show`, `verify`, `export` | 3 |
-| 9 | Issuance timing fix in `delegationissuanceclient` | none |
-| 10 | Protected send, intents, idempotency, protected status | 3, 9 |
-| 11 | Staged caller and issuer rotation | 4, 8 |
-| 12 | Three-node loopback qualification, probe, operator guide | all |
+| 1 | Offline tooling: keygen, `policy sign`/`verify`, roster trust, `firstprofile.Check`, key separation | none |
+| 2 | Manifest, staging, `init`, startup states, clock auto-create removal, OS clock reader | 1 |
+| 3 | Write-ahead admin operations, `recover --admin`, `InstallAudited` | 2 |
+| 4 | Caller request, approval ledger, activation | 1, 3 |
+| 5 | Role predicates, `retire`, `contain` | 2, 3 |
+| 6 | `Inspect*`, `check`, summary, readiness | 2, 5 |
+| 7 | `protection apply` with expected predecessor; endpoint `Check` | 3, 6 |
+| 8 | Status and issuance audit, new kinds, `audit show`/`export`/`verify` | 3 |
+| 9 | Issuance timing and pre-issuance eligibility | 2 |
+| 10 | Protected send, intents, reconciliation, abandonment, resolution, status | 4, 8, 9 |
+| 11 | Caller and issuer rotation | 4, 8, 10 |
+| 12 | Probe, three-node loopback qualification, operator guide | all |
 
-| Slice | Positive | Negative | Restart / fault / rollback |
+| Slice | Positive | Negative | Restart, fault, rollback |
 |---|---|---|---|
-| 1 | signed policy verifies; successor chain | bounded, task, depth > 0, lifetime > 120, rule id outside `!`..`~`, scope collision, unauthenticated roster; no key bytes in any output | n/a |
-| 2 | fresh node provisions each role | `init` on established node; lost manifest with artifacts; deleted store plus cleared switches refuses | crash after each `store_created` resumes; clock missing refuses |
-| 3 | install appends one event | audit unavailable refuses before mutation; different reason conflicts | the four Section 5 fault points: restart refuses while the event is absent; rerun leaves exactly one event |
-| 4 | request, approve, activate | agent bearer; agent not on S; substituted key; expired challenge; replayed challenge; approval without confirm | restart keeps approval and event; sign without approval refused |
-| 5 | audited all-disabled, flags cleared, starts | observe or enforced with flag off; unaudited head | every state-table row; full rollback order passes config validation |
-| 6 | offline check leaves byte-identical files | stale roster; sync lost blocks admission | journal ahead reported `recovery_pending` and unchanged |
-| 7 | revisions 2 and 3 audited | stale predecessor; same-revision fork; audit conflict is 500 | selector persists after restart |
-| 8 | each matrix row produces its event; export verifies | issuance audit failure returns 503 and no response; redaction sentinels absent | revocation without event refuses start until rerun |
-| 9 | 50 ms and 1500 ms delays, issuer +800 ms | issuer +6 s classified unknown | n/a |
-| 10 | accepted; same `request_id` returns same `msg_id`; concurrent identical requests share one issuance | cross-agent status lookup is 404; new text with the same id is 409; `prior_attempt_unresolved`; revoke before issuance gives `refused` with no row; revoke after issuance and before status evaluation gives denied admission (`rejected`) | restart with intent `issuing` gives unknown; queued row delivers; expiry then a late receipt gives `accepted`; undeliverable maps correctly |
-| 11 | caller and issuer rotation without failed sends after drain | unmatched key file refused | crash between install and activation |
-| 12 | runbook run literally | probe reports disabled R; ordinary send refused under enforcement | containment procedure; full rollback |
+| 1 | policy and successor verify | bounded, task, depth > 0, lifetime > 120, bad rule id, scope collision, unauthenticated roster; externally signed policy reusing a roster node or agent key or the policy key | n/a |
+| 2 | each role provisions with staged requests | `init` on established node; lost manifest; artifacts outside staging; deleted store plus cleared switches; policy-key change | unrecorded genesis store accepted, non-genesis refused; manifest `.next` recovered or discarded; missing clock refuses |
+| 3 | one event per install | audit unavailable; different reason conflicts; install over unaudited head | four fault points, genesis and successor separately; `recover --admin` when start fails |
+| 4 | request, approve, activate | agent not on S; substituted key; expired challenge; replayed approval; concurrent approvals | crash after ledger append re-emits identical approval; crash after each activation step resumes |
+| 5 | each role retires; contain each role | S retire with non-final intent; enforced with flag off | every state row; contained node refuses `init` |
+| 6 | offline check leaves files byte-identical | sync loss or reader failure blocks R admission and S and I issuance, no fallback | journal ahead `recovery_pending`; S ready without protection store |
+| 7 | revisions 2 and 3 audited | stale predecessor; fork; audit conflict 500; `required-fresh` on R without receiver | concurrent predecessor change; unrelated rules preserved |
+| 8 | every matrix row; export verifies on another machine | status credential registration 403; tampered, omitted, truncated export; sentinels | crash after each mutation completes the event at restart |
+| 9 | 50 ms and 1500 ms delays, issuer +800 ms | issuer +6 s is `refused`; revocation before challenge is `refused`, no challenge recorded; revocation between challenge and issue is `refused`, no issuance record | response loss after commit and +6 s step after commit are unknown; same id then gets 409; I holds one record |
+| 10 | accepted; same id same `msg_id`; concurrent identical requests share one issuance | cross-agent status 404; new text same id 409; `prior_attempt_unresolved`; early or unsynchronized abandon | crash after row write reconciles to `queued`, transmits once; `requested` without row is unknown; expiry then late receipt is `accepted`; attestation resolution; purge keeps unresolved rows |
+| 11 | rotations without failed sends after drain | `.next` never loaded; unmatched key | crash between install and activation keeps sends refused |
+| 12 | literal runbook | probe `not_qualified`, `peer_unavailable`, `unreachable`; ordinary send refused under enforcement | containment; full rollback; default-off |
 
-## 14. Open-question decisions
+Default-off regression: with every delegation switch off and no manifest, ordinary transport, credential version 1 handling and revocation, the local API and the on-disk layout are unchanged, and no delegation store, staging directory or manifest is created.
 
-The review verdicts are adopted with their conditions: questions 2, 3, 6, 7, 8, 9 and 10 are satisfied by Sections 7.1, 6, 5, 8.4, 3.1, 10 and 9.6 respectively.
+## 14. Decisions and residual limits
 
-## 15. Changes since the previous draft
+Open-question verdicts 2, 3, 6, 7, 8, 9 and 10 are satisfied by Sections 7.1, 6, 5, 8.5, 3.1, 10 and 9.6. Residual limits accepted for the first deployment: co-located issuer and status keys share one process boundary (Section 6.4); local rollback of all state together is detectable only off-node (Section 4.5); reprovisioning after containment is deferred.
 
-| Blocker | Change |
+## 15. Changes since previous drafts
+
+| Blocker | Resolution |
 |---|---|
-| 1 Registration | Section 6 ceremony with proof of possession, replay guard and approval record; slice 4 |
-| 2 Lost state | Section 4 manifest, state table, clock auto-create removed, limits; slice 2 |
-| 3 Issuance timing | Section 8.2 fresh readings, bounded wait, delayed real-time test; slice 9 |
-| 4 Crash consistency | Section 5 `InstallAudited`, deterministic event id, restart verification, fault points; slice 3 |
-| 5 Status | Section 8.4 protected status with subject-agent authorization and redaction; slice 10 |
-| 6 Idempotency | Section 8.1 action-digest comparison, binding checks, locks and intents |
-| 7 Outcomes | Section 8.3 outcome states; new id gated by `prior_attempt_unresolved` |
-| 8 Revocation | slice 10 split cases; Section 12 race qualification |
-| 9 Profile scope | Section 3 validator at every ingress, selector scope rules |
-| 10 Trust bootstrap | Section 7 pin before init, roster trust, placement, key-separation table |
-| 11 Check and clock | Sections 9.5 and 9.6 offline and live checks, `Inspect*`, OS clock assurance |
-| 12 Audit | Section 11 matrix, new events, retrieval and verification; slice 8 |
-| 13 Rollback | Sections 9.2 to 9.4 state table, switch order, per-store expectations |
-| 14 Conflicts | Section 9.1 expected predecessor, split errors, reviewed diff |
-| 15 Rotation | Section 10 staged keys and independent containment; slice 11 |
+| First review 1 registration, 15 rotation | 6, 10 |
+| 2 lost state, 13 rollback | 4, 9.2-9.4 |
+| 3 timing, 6 idempotency, 7 outcomes, 8 revocation, 5 status | 8.1-8.5, 12 |
+| 4 crash consistency, 12 audit | 5, 11 |
+| 9 profile, 10 trust bootstrap, 11 check and clock, 14 conflicts | 3, 7, 9.5-9.6, 9.1 |
+| C1 | Staging outside `protected/` accepted by `init` (4.1, 4.3); approval and replay reservation are one synced ledger record with idempotent re-emission (6.2) |
+| C2 | Reserved `msg_id`, `requested` state, mandatory outbox reconciliation before classification, row precedence (8.2, 8.4); slice 10 test corrected |
+| C3 | Challenge-stage eligibility and pre-commit 403; observable classification with safety argument; +6 s is `refused`; post-commit loss and skew cases (8.3, slice 9) |
+| C4 | Manifest `containment` state with per-role transitions and profile exception; reprovisioning deferred, no reset path (10.3) |
+| H1 | Full event digest vs policy digest, chain-wide predecessor verification, write-ahead event bytes, separate genesis and successor table (5.2) |
+| H2 | Logical-operation digest (8.1); `admission_unresolved` not final, attestation resolution, purge exemption; abandonment from `challenge_not_after` with synchronized clock (8.4) |
+| H3 | Status credential API disabled under profile; roster changes fail closed via head pins plus hook; full key separation on node install (3.1, 3.2, 7.3) |
+| H4 | Activation transaction, replay vs resume, use only after `caller_registration` (6.3); key access and shared boundary (6.4) |
+| H5 | Write-ahead events for every mutation incl. issuance, agent disable and rule re-enable; offline `recover --admin`; verifiable complete export (5.1, 11) |
+| H6 | Role predicates, S has no protection store, OS clock on S and I, no fallback on reader failure (9.2, 9.6) |
+| H7 | Standalone probe after init with prerequisites and four distinguished results (12) |
+| M1 | Per-store recovery table (9.4) |
+| M2 | Genesis acceptance for unrecorded stores, manifest `.next` publication, containment replaces quarantine, policy-key fingerprint check, prefix rollback limits (4) |
+| M3 | Slice dependencies and acceptance rows updated (13) |
+| Notes | Default-off regression (13); redaction permits public registration artifacts (11.3); reprovisioning deferred with containment-only path (10.3) |
