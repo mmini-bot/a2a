@@ -6,8 +6,10 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/ids"
 )
 
 const gatewayResponseContentType = "application/json; charset=utf-8"
@@ -80,10 +82,12 @@ type rpcErrorData struct {
 // Oversized or invalid success construction becomes a bounded safe error and
 // emits an audit event through the configured hook.
 type ResponseWriter struct {
-	limits    config.PublicGatewayLimitsConfig
-	maxBytes  int
-	gatewayID string
-	audit     AuditHook
+	limits         config.PublicGatewayLimitsConfig
+	maxBytes       int
+	gatewayID      string
+	configRevision uint64
+	audit          AuditHook
+	now            func() time.Time
 }
 
 func NewResponseWriter(cfg config.PublicGatewayConfig, audit AuditHook) (*ResponseWriter, error) {
@@ -92,10 +96,12 @@ func NewResponseWriter(cfg config.PublicGatewayConfig, audit AuditHook) (*Respon
 	}
 	limits := effectiveLimits(cfg.Limits)
 	return &ResponseWriter{
-		limits:    limits,
-		maxBytes:  limits.MaxResponseBytes,
-		gatewayID: cfg.GatewayID,
-		audit:     audit,
+		limits:         limits,
+		maxBytes:       limits.MaxResponseBytes,
+		gatewayID:      cfg.GatewayID,
+		configRevision: ConfigRevision(cfg),
+		audit:          audit,
+		now:            time.Now,
 	}, nil
 }
 
@@ -106,13 +112,21 @@ func (w *ResponseWriter) emitRefusal(ctx context.Context, reason, code string) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	_ = w.audit.Emit(ctx, AuditEvent{
-		Side:      "gateway",
-		Event:     AuditEventResponseRefused,
-		GatewayID: w.gatewayID,
-		Decision:  AuditDecisionRejected,
-		ErrorCode: code,
-		Reason:    reason,
+	now := time.Now()
+	if w.now != nil {
+		now = w.now()
+	}
+	_ = EmitAuditSafely(ctx, w.audit, AuditEvent{
+		Side:           "gateway",
+		Event:          AuditEventResponseRefused,
+		EventTime:      timestampNow(now),
+		EventID:        ids.UUIDv7(),
+		GatewayID:      w.gatewayID,
+		ConfigRevision: w.configRevision,
+		Decision:       AuditDecisionRejected,
+		Outcome:        "refused",
+		ErrorCode:      code,
+		Reason:         reason,
 	})
 }
 

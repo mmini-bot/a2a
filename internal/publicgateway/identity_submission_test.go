@@ -29,6 +29,14 @@ func (s *recordingSink) Submit(_ context.Context, sub Submission) (SubmissionRes
 	return s.result, s.err
 }
 
+func (s *recordingSink) PreflightSubmission(_ context.Context, _ Submission) (SubmissionDisposition, error) {
+	d, ok := s.result.effectiveDisposition()
+	if !ok {
+		return "", nil
+	}
+	return d, nil
+}
+
 func testRoster(pinned string) RosterSnapshot {
 	node := RosterNode{Agents: []string{"gateway"}}
 	if pinned != "" {

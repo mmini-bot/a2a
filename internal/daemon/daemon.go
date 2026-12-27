@@ -48,6 +48,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/peerview"
 	"github.com/mmini-bot/a2a/internal/policy"
 	"github.com/mmini-bot/a2a/internal/probe"
+	"github.com/mmini-bot/a2a/internal/publicgateway"
 	"github.com/mmini-bot/a2a/internal/quota"
 	"github.com/mmini-bot/a2a/internal/roster"
 	"github.com/mmini-bot/a2a/internal/service"
@@ -208,6 +209,13 @@ type Node struct {
 	// pubGwMu guards pubGwStatus, the safe last-evaluated public_gateway state.
 	pubGwMu     sync.Mutex
 	pubGwStatus PublicGatewayStatus
+	// Native outbox queue admission shared by direct/local sends and gateway
+	// submissions. Guarded by outboxQueueMu.
+	outboxQueueMu       sync.Mutex
+	outboxQueue         *publicgateway.QueueAdmission
+	outboxQueueTokens   map[string]string
+	outboxPendingTokens map[string]*publicgateway.PendingReservation
+	outboxQueueCapacity int
 	// lastSweep is the previous sweeper tick, used to notice a wake from sleep
 	// in this same process.
 	lastSweep time.Time
@@ -437,6 +445,7 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 		l3:     nodeL3Policy(logger),
 		attach: nodeAttachPolicy(logger),
 	}
+	n.ensureOutboxQueue()
 	n.conns.log = logger
 	cs, err := credential.Open(filepath.Join(dataDir, "state", "credentials"))
 	if err != nil {

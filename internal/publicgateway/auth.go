@@ -1,10 +1,12 @@
 package publicgateway
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/ids"
 )
 
 const (
@@ -25,24 +28,32 @@ const (
 )
 
 var (
-	ErrUnauthorized = errors.New("gateway authentication failed")
-	ErrBodyTooLarge = errors.New("gateway request body too large")
+	ErrUnauthorized          = errors.New("gateway authentication failed")
+	ErrBodyTooLarge          = errors.New("gateway request body too large")
+	ErrRateLimited           = errors.New("gateway rate limit exceeded")
+	errLifecycleCloseTimeout = errors.New("public gateway lifecycle close timed out")
 )
 
 // Authenticator owns the transport and replay policy for one validated
 // gateway. The lifecycle owner runs Registry.Run and may call Registry.Reload
 // on an authenticated local signal. Construction starts no goroutines.
 type Authenticator struct {
-	Registry *Registry
-	policy   *TransportPolicy
-	replay   *ReplayStore
-	pinned   *pinnedRoot
-	gateway  string
-	skew     time.Duration
-	maxBody  int64
-	now      func() time.Time
-	life     sync.RWMutex
-	closed   bool
+	Registry       *Registry
+	policy         *TransportPolicy
+	replay         *ReplayStore
+	pinned         *pinnedRoot
+	gateway        string
+	skew           time.Duration
+	maxBody        int64
+	now            func() time.Time
+	configRevision uint64
+	auditMu        sync.RWMutex
+	audit          AuditHook
+	auditAgg       *auditAggregator
+	metricsMu      sync.RWMutex
+	metrics        *Metrics
+	life           sync.RWMutex
+	closed         bool
 }
 
 func NewAuthenticator(root string, cfg config.PublicGatewayConfig, now func() time.Time) (*Authenticator, error) {
@@ -68,22 +79,113 @@ func NewAuthenticator(root string, cfg config.PublicGatewayConfig, now func() ti
 		_ = pinned.Close()
 		return nil, err
 	}
-	return &Authenticator{
-		Registry: registry,
-		policy:   policy,
-		replay:   replay,
-		pinned:   pinned,
-		gateway:  cfg.GatewayID,
-		skew:     time.Duration(cfg.Auth.MaxClockSkewSeconds) * time.Second,
-		maxBody:  int64(cfg.Limits.MaxBodyBytes),
-		now:      clockOrDefault(now),
-	}, nil
+	a := &Authenticator{
+		Registry:       registry,
+		policy:         policy,
+		replay:         replay,
+		pinned:         pinned,
+		gateway:        cfg.GatewayID,
+		skew:           time.Duration(cfg.Auth.MaxClockSkewSeconds) * time.Second,
+		maxBody:        int64(cfg.Limits.MaxBodyBytes),
+		now:            clockOrDefault(now),
+		configRevision: ConfigRevision(cfg),
+	}
+	a.auditAgg = newAuditAggregator(a.now, a.currentAuditHook, a.currentMetrics)
+	return a, nil
+}
+
+// SetAuditHook attaches an optional terminal audit sink for authentication,
+// replay and pre-auth rate rejections. Successful authentication emits no
+// event here; the processor records the request's authorization and
+// submission events. A nil hook restores the silent behavior.
+func (a *Authenticator) SetAuditHook(hook AuditHook) {
+	if a == nil {
+		return
+	}
+	a.auditMu.Lock()
+	a.audit = hook
+	a.auditMu.Unlock()
+}
+
+func (a *Authenticator) currentAuditHook() AuditHook {
+	if a == nil {
+		return nil
+	}
+	a.auditMu.RLock()
+	defer a.auditMu.RUnlock()
+	return a.audit
+}
+
+// SetMetrics attaches shared counters used when aggregated audit writes fail.
+func (a *Authenticator) SetMetrics(m *Metrics) {
+	if a == nil {
+		return
+	}
+	a.metricsMu.Lock()
+	a.metrics = m
+	a.metricsMu.Unlock()
+}
+
+func (a *Authenticator) currentMetrics() *Metrics {
+	if a == nil {
+		return nil
+	}
+	a.metricsMu.RLock()
+	defer a.metricsMu.RUnlock()
+	return a.metrics
+}
+
+// FlushAudit drains aggregated rejection audit events using ctx. Request paths
+// never call it; it exists for orderly shutdown and deterministic diagnostics.
+func (a *Authenticator) FlushAudit(ctx context.Context) error {
+	if a == nil || a.auditAgg == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.auditAgg.Flush(ctx)
+}
+
+func (a *Authenticator) emitAuthenticationFailure(r *http.Request, err error) {
+	hook := a.currentAuditHook()
+	if hook == nil {
+		return
+	}
+	apiErr := APIErrorFrom(err)
+	if apiErr == nil {
+		return
+	}
+	event := AuditEvent{
+		Side: "gateway", Event: AuditEventRequestDecision, GatewayID: a.gateway,
+		GatewayRequestID: "gw-" + ids.Random(16), Decision: auditDecisionForError(apiErr.Code),
+		Outcome: "refused", HTTPStatus: apiErr.Status, ErrorCode: apiErr.Code, Reason: apiErr.Reason,
+		ConfigRevision: a.configRevision, EventTime: timestampNow(a.now()),
+	}
+	if r != nil {
+		if source, trusted, perr := a.policy.CheckRequest(r); perr == nil {
+			event.SourceAddress = source.String()
+			event.TrustedProxy = trusted
+		}
+		event.Method = r.Method
+		if r.URL != nil && (r.URL.Path == GatewayRPCPath || r.URL.Path == GatewayCardPath) {
+			event.Route = r.URL.Path
+			if r.URL.Path == GatewayRPCPath {
+				event.Operation = GatewayOperationSend
+			}
+		}
+	}
+	if a.auditAgg != nil {
+		a.auditAgg.Record(event)
+	}
 }
 
 type AuthenticatedRequest struct {
-	Caller   Caller
-	ClientIP netip.Addr
-	Body     []byte
+	Caller        Caller
+	ClientIP      netip.Addr
+	TrustedProxy  bool
+	ReplayOutcome string
+	Body          []byte
 }
 
 type evidence struct {
@@ -304,14 +406,45 @@ func (a *Authenticator) current(e evidence, now time.Time) bool {
 // Authenticate consumes the bounded raw body. Only the returned bytes may
 // proceed to parsing. Authentication confers no authorization to submit.
 func (a *Authenticator) Authenticate(r *http.Request) (*AuthenticatedRequest, error) {
+	return a.authenticate(r, nil)
+}
+
+// AuthenticateWithAdmission applies the cheap pre-authentication per-source
+// rate and burst budget after the transport policy resolves the source and
+// before the body is read. A nil admission controller behaves like
+// Authenticate. The final listener calls this method without opening any
+// listener in this package.
+func (a *Authenticator) AuthenticateWithAdmission(r *http.Request, admission *AdmissionController) (*AuthenticatedRequest, error) {
+	return a.authenticate(r, admission)
+}
+
+// AuthenticateAdmitted is an alias for AuthenticateWithAdmission.
+func (a *Authenticator) AuthenticateAdmitted(r *http.Request, admission *AdmissionController) (*AuthenticatedRequest, error) {
+	return a.authenticate(r, admission)
+}
+
+func (a *Authenticator) authenticate(r *http.Request, admission *AdmissionController) (*AuthenticatedRequest, error) {
+	req, err := a.authenticateInner(r, admission)
+	if err != nil {
+		a.emitAuthenticationFailure(r, err)
+	}
+	return req, err
+}
+
+func (a *Authenticator) authenticateInner(r *http.Request, admission *AdmissionController) (*AuthenticatedRequest, error) {
 	a.life.RLock()
 	defer a.life.RUnlock()
 	if a.closed {
 		return nil, ErrReplayUnavailable
 	}
-	source, err := a.policy.Check(r)
+	source, trustedProxy, err := a.policy.CheckRequest(r)
 	if err != nil {
 		return nil, err
+	}
+	if admission != nil {
+		if apiErr := admission.AdmitUnauthenticatedAddr(source); apiErr != nil {
+			return nil, fmt.Errorf("%w: %w", ErrRateLimited, apiErr)
+		}
 	}
 	e, ok := requestEvidence(r)
 	if !ok || !a.current(e, a.now()) || r.Body == nil || r.ContentLength < -1 {
@@ -354,7 +487,7 @@ func (a *Authenticator) Authenticate(r *http.Request) (*AuthenticatedRequest, er
 		d := *caller.DefaultDestination
 		caller.DefaultDestination = &d
 	}
-	return &AuthenticatedRequest{Caller: caller, ClientIP: source, Body: body}, nil
+	return &AuthenticatedRequest{Caller: caller, ClientIP: source, TrustedProxy: trustedProxy, ReplayOutcome: "reserved", Body: body}, nil
 }
 
 // Close releases the authenticator's lifecycle resources. The registry and
@@ -364,13 +497,20 @@ func (a *Authenticator) Close() error {
 	if a == nil {
 		return nil
 	}
-	a.life.Lock()
+	ctx, cancel := context.WithTimeout(context.Background(), auditAdminTimeout)
+	defer cancel()
+	if !lockRWMutexContext(&a.life, ctx) {
+		return errLifecycleCloseTimeout
+	}
 	defer a.life.Unlock()
 	if a.closed {
 		return nil
 	}
 	a.closed = true
 	var err error
+	if a.auditAgg != nil {
+		a.auditAgg.Close()
+	}
 	if a.replay != nil {
 		err = errors.Join(err, a.replay.Close())
 	}

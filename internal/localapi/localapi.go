@@ -27,6 +27,7 @@ const (
 	CodeUnknownPeer   = "UNKNOWN_PEER"
 	CodeTooLarge      = "TOO_LARGE"
 	CodeDiskLow       = "DISK_LOW"
+	CodeQueueFull     = "QUEUE_FULL"
 	CodeBadRequest    = "BAD_REQUEST"
 	// CodeAgentScope: the bearer token is scoped to one agent and the request
 	// would act as another one (SPEC 3, review finding 19).

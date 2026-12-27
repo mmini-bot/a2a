@@ -70,46 +70,55 @@ func (p *TransportPolicy) trustedIP(ip netip.Addr) bool {
 // Check runs before reading a body. Its only derived attribute is an address
 // for audit and rate limiting. Host and Origin are never rewritten.
 func (p *TransportPolicy) Check(r *http.Request) (netip.Addr, error) {
+	source, _, err := p.CheckRequest(r)
+	return source, err
+}
+
+// CheckRequest is Check with the derived trusted-proxy flag: the returned
+// boolean is true only when the immediate source matched the configured
+// trusted proxy allowlist in reverse-proxy mode. It never trusts a header for
+// identity and never rewrites Host or Origin.
+func (p *TransportPolicy) CheckRequest(r *http.Request) (netip.Addr, bool, error) {
 	var zero netip.Addr
 	peer, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil || peer.Addr().Zone() != "" || !slices.Contains(p.hosts, r.Host) {
-		return zero, ErrTransport
+		return zero, false, ErrTransport
 	}
 	source := peer.Addr().Unmap()
 	if p.proxy {
 		if !p.trustedIP(source) {
-			return zero, ErrTransport
+			return zero, false, ErrTransport
 		}
 		if local, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok && !local.IP.IsLoopback() && !local.IP.IsPrivate() {
-			return zero, ErrTransport
+			return zero, false, ErrTransport
 		}
 	} else if r.TLS == nil || !r.TLS.HandshakeComplete || r.TLS.Version < p.minTLS {
-		return zero, ErrTransport
+		return zero, false, ErrTransport
 	}
 	var forwarded, forList, proto, host string
 	seen := map[string]bool{}
 	budget := p.maxHeaders - len("Host: ") - len(r.Host) - 2
 	if budget < 0 {
-		return zero, ErrTransport
+		return zero, false, ErrTransport
 	}
 	for name, values := range r.Header {
 		if len(values) == 0 {
-			return zero, ErrTransport
+			return zero, false, ErrTransport
 		}
 		for _, v := range values {
 			budget -= len(name) + len(v) + 4
 			if budget < 0 {
-				return zero, ErrTransport
+				return zero, false, ErrTransport
 			}
 		}
 		name = strings.ToLower(name)
 		if name == "host" || seen[name] {
-			return zero, ErrTransport
+			return zero, false, ErrTransport
 		}
 		seen[name] = true
 		if name == "origin" {
 			if len(values) != 1 || !slices.Contains(p.origins, values[0]) {
-				return zero, ErrTransport
+				return zero, false, ErrTransport
 			}
 			continue
 		}
@@ -119,7 +128,7 @@ func (p *TransportPolicy) Check(r *http.Request) (netip.Addr, error) {
 			continue
 		}
 		if !p.proxy || len(values) != 1 || values[0] == "" {
-			return zero, ErrTransport
+			return zero, false, ErrTransport
 		}
 		switch name {
 		case "forwarded":
@@ -131,40 +140,40 @@ func (p *TransportPolicy) Check(r *http.Request) (netip.Addr, error) {
 		case "x-forwarded-host":
 			host = values[0]
 		default:
-			return zero, ErrTransport
+			return zero, false, ErrTransport
 		}
 	}
 	if !p.proxy {
-		return source, nil
+		return source, p.proxy, nil
 	}
 	if forwarded != "" && (forList != "" || proto != "" || host != "") {
-		return zero, ErrTransport
+		return zero, false, ErrTransport
 	}
 	hops, ok := parseHops(forwarded, forList, proto, host)
 	if !ok {
-		return zero, ErrTransport
+		return zero, false, ErrTransport
 	}
 	for i := len(hops) - 1; i >= 0; i-- {
 		hop := hops[i]
 		if (hop.proto != "" && hop.proto != "https") || (p.requireHTTPS && hop.proto == "") ||
 			(hop.host != "" && hop.host != r.Host) {
-			return zero, ErrTransport
+			return zero, false, ErrTransport
 		}
 		if !hop.ip.IsValid() {
 			if len(hops) > 1 || p.trustFor {
-				return zero, ErrTransport
+				return zero, false, ErrTransport
 			}
-			return source, nil
+			return source, p.proxy, nil
 		}
 		if !p.trustedIP(hop.ip) {
 			if p.trustFor {
-				return hop.ip, nil
+				return hop.ip, p.proxy, nil
 			}
-			return source, nil
+			return source, p.proxy, nil
 		}
 	}
 	// No client boundary in an all-proxy chain.
-	return zero, ErrTransport
+	return zero, false, ErrTransport
 }
 
 type hop struct {

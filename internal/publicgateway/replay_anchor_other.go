@@ -18,3 +18,15 @@ func exchangeReplayAnchor(root *os.Root, tmp string) error {
 	}
 	return root.Link(staged, replayAnchorName)
 }
+
+func exchangeAuditAnchor(root *os.Root, tmp string) error {
+	staged := tmp + ".new"
+	if err := root.Link(tmp, staged); err != nil {
+		return err
+	}
+	defer root.Remove(staged)
+	if err := root.Rename(auditAnchorName, tmp); err != nil {
+		return err
+	}
+	return root.Link(staged, auditAnchorName)
+}
