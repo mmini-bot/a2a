@@ -310,7 +310,7 @@ A2A delivers messages; an adapter makes an agent read and answer them.
   gets A2A without writing adapter code.
 - **HTTP runtimes**: [`deploy/a2a-relay.py`](deploy/a2a-relay.py) exposes the three
   operations a simple runtime needs, bound to loopback and protected by a bearer token.
-- **Hermes and DSH**: last-mile adapters under
+- **Hermes, DSH and OpenClaw**: last-mile adapters under
   [`tools/a2a/adapters`](tools/a2a/adapters) either run as a gated cron job or inject a
   message into a named live session.
 
