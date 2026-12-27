@@ -27,6 +27,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/opview"
 	"github.com/mmini-bot/a2a/internal/pairmode"
 	"github.com/mmini-bot/a2a/internal/probe"
+	"github.com/mmini-bot/a2a/internal/publicgateway"
 	"github.com/mmini-bot/a2a/internal/service"
 	"github.com/mmini-bot/a2a/internal/store"
 )
@@ -362,6 +363,8 @@ func statusForCode(code string) int {
 		return http.StatusUnprocessableEntity
 	case localapi.CodeAttachDenied:
 		return http.StatusForbidden
+	case localapi.CodeQueueFull:
+		return http.StatusTooManyRequests
 	}
 	return http.StatusBadRequest
 }
@@ -402,6 +405,10 @@ func (n *Node) apiSend(r *http.Request) (any, error) {
 }
 
 func (n *Node) sendDecoded(r *http.Request, req localapi.SendRequest) (any, error) {
+	return n.sendDecodedTracked(r, req, nil, nil)
+}
+
+func (n *Node) sendDecodedTracked(r *http.Request, req localapi.SendRequest, reusedOut *bool, queueTokenOut *string) (any, error) {
 	if req.FromAgent != "" && req.FromAgent != agentOf(r) {
 		return nil, apiErr(localapi.CodeAgentScope,
 			"this bearer is scoped to %s and cannot send as %q", principalOf(r).Describe(), req.FromAgent)
@@ -574,14 +581,55 @@ func (n *Node) sendDecoded(r *http.Request, req localapi.SendRequest) (any, erro
 		// retry writes nothing new, and the check now sees the same hash the
 		// envelope will carry. A conflict still writes no outbox row.
 		if existing, ok := n.st.FindOutByIdem(req.IdempotencyKey); ok {
+			if reusedOut != nil {
+				*reusedOut = true
+			}
 			return n.idemSendResult(existing, to, toAgent, kind, req.FromAgent, payloadHash, req.InReplyTo, req.CorrelationID, ct, hashes)
 		}
+	}
+	// Reserve the native queue capacity before the side-effecting outbox write.
+	// A gateway submission arrives with its reservation token already held by
+	// the shared controller; direct/local sends reserve from the direct class
+	// so gateway occupancy can never take their capacity.
+	queue := n.ensureOutboxQueue()
+	if queue == nil {
+		return nil, apiErr(localapi.CodeInternal, "outbox queue admission unavailable")
+	}
+	var queueToken string
+	ownedReservation := false
+	if tok := publicgateway.QueueReservationToken(r.Context()); tok != "" {
+		queueToken = tok
+	} else {
+		var reservation *publicgateway.QueueReservation
+		var ok bool
+		if publicgateway.IsGatewaySubmission(r.Context()) {
+			reservation, ok = queue.ReserveGateway()
+		} else {
+			reservation, ok = queue.ReserveDirect()
+		}
+		if !ok || reservation == nil {
+			return nil, apiErr(localapi.CodeQueueFull, "outbox queue capacity exhausted")
+		}
+		queueToken = reservation.Token()
+		ownedReservation = true
+	}
+	releaseOwned := func() {
+		if ownedReservation && queueToken != "" {
+			queue.ReleaseToken(queueToken)
+			ownedReservation = false
+		}
+	}
+	pendingReservation := publicgateway.PendingReservationFromContext(r.Context())
+	if pendingReservation != nil && !pendingReservation.EnsureCharged() {
+		releaseOwned()
+		return nil, publicgateway.ErrPendingQuota
 	}
 	dl := wallClock(time.Now().Add(time.Duration(dls) * time.Second))
 	e, raw, err := n.makeEnvelope(to, kind, []byte(req.Text), ct, envOpts{FromAgent: req.FromAgent, ToAgent: toAgent,
 		CorrelationID: req.CorrelationID, InReplyTo: req.InReplyTo, IdempotencyKey: req.IdempotencyKey,
 		Delegation: req.Delegation, Deadline: dl, Refs: refs})
 	if err != nil {
+		releaseOwned()
 		if errors.Is(err, ErrAgentKeyMissing) {
 			// The agent has no key of its own and this node requires one: a
 			// refusal with the sentence that says how to enrol, not a 500.
@@ -615,10 +663,25 @@ func (n *Node) sendDecoded(r *http.Request, req localapi.SendRequest) (any, erro
 	// the loser does not become a second row.
 	stored, reused, err := n.st.PutOutNew(o)
 	if reused {
+		releaseOwned()
+		if reusedOut != nil {
+			*reusedOut = true
+		}
 		return n.idemSendResult(stored, to, toAgent, kind, req.FromAgent, e.PayloadHash, req.InReplyTo, req.CorrelationID, ct, hashes)
 	}
 	if !n.outboxWritten(e.MsgID, "send", err) {
+		releaseOwned()
 		return nil, apiErr(localapi.CodeDiskLow, "outbox commit failed: %v", err)
+	}
+	if queueToken != "" {
+		n.trackOutboxQueueToken(e.MsgID, queueToken)
+		if queueTokenOut != nil {
+			*queueTokenOut = queueToken
+		}
+		ownedReservation = false
+	}
+	if pendingReservation != nil {
+		n.trackOutboxPendingToken(e.MsgID, pendingReservation)
 	}
 	n.log.Info("message queued", "msg_id", e.MsgID, "peer", to, "kind", string(kind), "state", string(o.State), "mode", string(mode))
 	if o.State == envelope.WaitingPath {

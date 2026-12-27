@@ -106,6 +106,7 @@ type AuthorizationDecision struct {
 	DeadlineSeconds  int64
 	ValidatedAt      time.Time
 	RegistryRevision uint64
+	Limits           CallerLimits
 	Rule             string
 	authorized       bool
 }
@@ -358,6 +359,7 @@ func (a *Authorizer) Authorize(ctx context.Context, caller Caller, req *SendRequ
 		DeadlineSeconds:  deadlineSeconds,
 		ValidatedAt:      now,
 		RegistryRevision: registryRevision,
+		Limits:           fresh.Limits,
 		Rule:             rule,
 		authorized:       true,
 	}, nil

@@ -597,7 +597,11 @@ func (s *ReplayStore) Close() error {
 	if s == nil {
 		return nil
 	}
-	s.life.Lock()
+	ctx, cancel := context.WithTimeout(context.Background(), auditAdminTimeout)
+	defer cancel()
+	if !lockRWMutexContext(&s.life, ctx) {
+		return errLifecycleCloseTimeout
+	}
 	defer s.life.Unlock()
 	if s.closed {
 		return nil

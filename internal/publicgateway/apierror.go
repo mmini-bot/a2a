@@ -61,6 +61,21 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("%s: %s", e.Code, e.Message)
 }
 
+// Is lets callers identify the stable rate-limited and unavailable sentinel
+// classes without inspecting internal reason text.
+func (e *APIError) Is(target error) bool {
+	if e == nil {
+		return false
+	}
+	if target == ErrRateLimited {
+		return e.Code == ErrorCodeRateLimited
+	}
+	if target == ErrAuditUnavailable {
+		return e.Code == ErrorCodeUnavailable && e.Reason == "audit_unavailable"
+	}
+	return false
+}
+
 func newAPIError(code, reason string) *APIError {
 	spec, ok := apiErrorSpecs[code]
 	if !ok {
@@ -147,6 +162,10 @@ func APIErrorFrom(err error) *APIError {
 		return errPayloadTooLarge("body_too_large")
 	case errors.Is(err, ErrReplay):
 		return errUnauthorized("replay_detected")
+	case errors.Is(err, ErrRateLimited):
+		return errRateLimited("rate_limited", 1)
+	case errors.Is(err, ErrAuditUnavailable):
+		return errUnavailable("audit_unavailable")
 	case errors.Is(err, ErrUnauthorized):
 		return errUnauthorized("unauthenticated")
 	case errors.Is(err, ErrTransport):

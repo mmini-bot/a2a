@@ -278,9 +278,10 @@ type Store struct {
 	// jr is the per-peer append-only journal (Windows only, SPEC 5). It is
 	// the authority for the acceptance record, its idempotency claim and the
 	// receipt this node owes; the JSON row is a rebuildable view.
-	jr        *journal
-	journaled map[string]bool // keys the journal replayed
-	warnings  []string        // journal problems, logged at start-up
+	jr             *journal
+	journaled      map[string]bool // keys the journal replayed
+	warnings       []string        // journal problems, logged at start-up
+	outboxTerminal func(*OutRecord)
 }
 
 // ErrNotFound is returned for unknown records.
@@ -797,27 +798,47 @@ func (s *Store) GetOut(id string) (*OutRecord, bool) {
 	return cloneOut(r), true
 }
 
+// SetOutboxTerminalHook installs a callback invoked once when an outbox row
+// first reaches a terminal state. The callback runs with the store lock held
+// and must not call back into Store methods.
+func (s *Store) SetOutboxTerminalHook(fn func(*OutRecord)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.outboxTerminal = fn
+	s.mu.Unlock()
+}
+
 // UpdateOut applies fn to an outbox row and persists it if fn returns nil.
 func (s *Store) UpdateOut(id string, fn func(r *OutRecord) error) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	cur, ok := s.out[id]
 	if !ok {
+		s.mu.Unlock()
 		return ErrNotFound
 	}
 	c := cloneOut(cur)
 	before := c.State
 	if err := fn(c); err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	werr := s.writeChecked(s.outPath(id), c)
 	if werr != nil && !errors.Is(werr, ErrNotDurable) {
+		s.mu.Unlock()
 		return werr
 	}
 	s.out[id] = c // memory follows the disk, as in PutOut
+	terminal := !cur.Final() && c.Final()
+	hook := s.outboxTerminal
 	if c.State != before {
 		_ = s.Audit(map[string]any{"side": "sender", "event": "state", "msg_id": id, "peer": c.Peer,
 			"from_state": before, "state": c.State, "attempts": c.Attempts})
+	}
+	s.mu.Unlock()
+	if terminal && hook != nil {
+		hook(cloneOut(c))
 	}
 	return werr
 }

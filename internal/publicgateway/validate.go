@@ -553,7 +553,25 @@ func (v *validator) validateAudit() {
 		v.add("audit.event_stream", "invalid_event_stream", "audit.event_stream must be a canonical bounded stream name")
 	} else if err := checkAuditWritable(filepath.Join(v.deps.DataDir, "log")); err != nil {
 		v.add("audit.event_stream", "audit_stream_unavailable", err.Error())
+	} else if err := checkAuditProtected(filepath.Join(v.deps.DataDir, "log")); err != nil {
+		v.add("audit.event_stream", "audit_stream_unavailable", err.Error())
 	}
+}
+
+func checkAuditProtected(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return errors.New("audit stream directory must be readable")
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.IsDir() {
+		return errors.New("audit stream directory must be a directory")
+	}
+	if err := checkDirectoryProtection(f, info); err != nil {
+		return errors.New("audit stream directory must be owner-only with mode 0700")
+	}
+	return nil
 }
 
 func checkAuditWritable(dir string) error {
