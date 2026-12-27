@@ -6,10 +6,10 @@ package cli
 // Nothing here touches a running node or changes runtime behaviour.
 
 import (
-	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"flag"
@@ -56,13 +56,9 @@ var protectedCreateFileExclusive = func(path string, data []byte, perm os.FileMo
 	return secretfile.CreateExclusive(path, data, perm, secretfile.Key)
 }
 
-// protectedRemoveOwned removes path only when it still holds the bytes this
-// invocation wrote, so cleanup never deletes a file another writer created.
-func protectedRemoveOwned(path string, want []byte) {
-	if cur, err := os.ReadFile(path); err == nil && bytes.Equal(cur, want) {
-		_ = os.Remove(path)
-	}
-}
+// protectedLink publishes a file by hard link so an existing path is never
+// replaced; the caller owns the source and any path it linked itself.
+var protectedLink = os.Link
 
 func protectedParse(fs *flag.FlagSet, args []string) error {
 	pos, err := parse(fs, args)
@@ -151,15 +147,27 @@ func runProtectedKeygen(args []string, stdout, stderr io.Writer) error {
 	if err := os.MkdirAll(*dir, 0o700); err != nil {
 		return err
 	}
-	if _, err := protectedCreateFileExclusive(privPath, privPEM, 0o600); err != nil {
-		protectedRemoveOwned(privPath, privPEM)
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return err
+	}
+	tmpPath := filepath.Join(*dir, "."+base+".ed25519.tmp-"+hex.EncodeToString(suffix[:]))
+	if _, err := protectedCreateFileExclusive(tmpPath, privPEM, 0o600); err != nil {
+		return err
+	}
+	if err := protectedLink(tmpPath, privPath); err != nil {
+		_ = os.Remove(tmpPath)
 		if errors.Is(err, os.ErrExist) {
 			return withCode(ExitRejected, fmt.Errorf("%s exists; refusing to overwrite", privPath))
 		}
 		return err
 	}
+	if err := os.Remove(tmpPath); err != nil {
+		_ = os.Remove(privPath)
+		return err
+	}
 	if _, err := protectedCreateFileExclusive(pubPath, []byte(signKey+"\n"), 0o644); err != nil {
-		protectedRemoveOwned(privPath, privPEM)
+		_ = os.Remove(privPath)
 		if errors.Is(err, os.ErrExist) {
 			return withCode(ExitRejected, fmt.Errorf("%s exists; refusing to overwrite", pubPath))
 		}

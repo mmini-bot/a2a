@@ -953,6 +953,49 @@ func TestProtectedKeygenDoesNotDeleteForeignPublicFile(t *testing.T) {
 	}
 }
 
+func TestProtectedKeygenDoesNotReplaceCompetingPrivateFile(t *testing.T) {
+	dir := t.TempDir()
+	privPath := filepath.Join(dir, "delegation-status.ed25519")
+	pubPath := filepath.Join(dir, "delegation-status.ed25519.pub")
+	foreign := []byte("foreign private key\n")
+	orig := protectedLink
+	defer func() { protectedLink = orig }()
+	protectedLink = func(oldname, newname string) error {
+		if newname == privPath {
+			if err := os.WriteFile(newname, foreign, 0o600); err != nil {
+				return err
+			}
+			return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: os.ErrExist}
+		}
+		return orig(oldname, newname)
+	}
+	code, _, errs := runCLI(t, "protected", "keygen", "--purpose", "status", "--dir", dir)
+	if code != ExitRejected || !strings.Contains(errs, "exists") {
+		t.Fatalf("keygen with competing private file: exit %d stderr %q", code, errs)
+	}
+	got, err := os.ReadFile(privPath)
+	if err != nil {
+		t.Fatalf("competing private file vanished: %v", err)
+	}
+	if string(got) != string(foreign) {
+		t.Fatalf("competing private file was modified: %q", got)
+	}
+	if _, err := os.Stat(pubPath); !os.IsNotExist(err) {
+		t.Fatalf("keygen refusal left a public file behind: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != filepath.Base(privPath) {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("keygen refusal left temporary files: %v", names)
+	}
+}
+
 func TestProtectedPolicySignLedgerCases(t *testing.T) {
 	f := protectedNewFixture(t)
 	digest, err := f.candidate.Digest()
