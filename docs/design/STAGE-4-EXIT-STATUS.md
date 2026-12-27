@@ -100,16 +100,16 @@ items in `docs/design/STAGE-4.2-QUALIFICATION-REPORT.md` Section 2.
 
 ## Qualification evidence
 
-- Every Stage 4 slice passed the repository gates locally (formatting, vet,
-  build, English-only scan, targeted race tests) and the ten CI checks, and
-  received an independent review approval on its final head before merge.
-- 4.1 conformance: protected admission test matrix covers credential binding,
-  replay, restart persistence, revocation recovery, downgrade resistance, and
-  unsupported-operation rejection. The step 11-14 pilot ran three rounds of
-  four event drills in a real daemon and passed; `required-bounded` stays off.
-- 4.2 qualification: `docs/design/STAGE-4.2-QUALIFICATION-REPORT.md` maps the
-  design Section 10 acceptance matrix to tests, and lists the items that are
-  manual or structural.
+- 4.2 qualification: `docs/design/STAGE-4.2-QUALIFICATION-REPORT.md`
+  Section 3 records the test commands and observed results for the listener
+  wiring: package tests and targeted race runs for `internal/publicgateway`,
+  `internal/daemon`, `internal/doctor`, and `internal/cli`, plus `go vet` and
+  `go build`, passed on Linux amd64, and the loopback tests ran rather than
+  skipping. Section 2 maps the design Section 10 acceptance matrix to tests,
+  and Section 4 lists the items that are manual or structural.
+- 4.1 conformance: protected admission tests cover credential binding, replay,
+  restart persistence, revocation recovery, downgrade resistance, and
+  unsupported-operation rejection; `required-bounded` stays off.
 - Limits of the evidence: all 4.2 tests are component, in-process, or loopback
   tests. There has been no real public deployment, no production caller, and
   no production protected node pair.
@@ -148,8 +148,8 @@ performed:
    (GW-ISO-01).
 7. The signed emergency disablement and queue-decision drill in the operator
    checklist Part B (GW-ISO-02).
-8. Public agent-card exposure and production rate-limit observation
-   (GW-CARD-01).
+8. Public agent-card exposure, card content review, and production
+   rate-limit observation (GW-CARD-01).
 9. Independent security review sign-off and operator enablement sign-off
    (GW-AC-7, GW-DOC-01). No agent can self-approve this gate.
 
@@ -170,9 +170,9 @@ performed:
   purge native outbox rows queued before revocation; the operator records an
   explicit queue decision.
 - Gateway isolation is in-process; a separate process or account profile for
-  the gateway listener remains future work (4.2 design open decision OD-17).
+  the gateway listener remains future work (4.2 design decision record OD-17).
 - Protected delegation envelopes through the gateway are out of scope
-  (4.2 design open decision OD-20); the baseline gateway emits ordinary
+  (4.2 design decision record OD-20); the baseline gateway emits ordinary
   `msg.text` only.
 - Application-level budgets do not replace upstream network or proxy
   volumetric defense.
