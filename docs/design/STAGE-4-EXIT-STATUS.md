@@ -102,11 +102,12 @@ items in `docs/design/STAGE-4.2-QUALIFICATION-REPORT.md` Section 2.
 
 - 4.2 qualification: `docs/design/STAGE-4.2-QUALIFICATION-REPORT.md`
   Section 3 records the test commands and observed results for the listener
-  wiring: package tests and targeted race runs for `internal/publicgateway`,
-  `internal/daemon`, `internal/doctor`, and `internal/cli`, plus `go vet` and
-  `go build`, passed on Linux amd64, and the loopback tests ran rather than
-  skipping. Section 2 maps the design Section 10 acceptance matrix to tests,
-  and Section 4 lists the items that are manual or structural.
+  wiring on Linux amd64: package tests for `internal/publicgateway`,
+  `internal/daemon`, `internal/doctor`, and `internal/cli`; targeted race runs
+  for `internal/publicgateway` and `internal/daemon`; and `go vet` on the
+  touched packages plus `go build`, all passed, and the loopback tests ran
+  rather than skipping. Section 2 maps the design Section 10 acceptance matrix
+  to tests, and Section 4 lists the items that are manual or structural.
 - 4.1 conformance: protected admission tests cover credential binding, replay,
   restart persistence, revocation recovery, downgrade resistance, and
   unsupported-operation rejection; `required-bounded` stays off.
