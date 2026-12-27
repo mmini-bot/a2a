@@ -147,6 +147,18 @@ func runProtectedKeygen(args []string, stdout, stderr io.Writer) error {
 	if err := os.MkdirAll(*dir, 0o700); err != nil {
 		return err
 	}
+	lockPath := filepath.Join(*dir, ".delegation-keygen.lock")
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return withCode(ExitRejected, fmt.Errorf("another keygen appears to be running (%s exists); remove it only if no keygen is running", lockPath))
+		}
+		return err
+	}
+	defer func() {
+		_ = lock.Close()
+		_ = os.Remove(lockPath)
+	}()
 	var suffix [8]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
 		return err
@@ -155,23 +167,32 @@ func runProtectedKeygen(args []string, stdout, stderr io.Writer) error {
 	if _, err := protectedCreateFileExclusive(tmpPath, privPEM, 0o600); err != nil {
 		return err
 	}
+	if _, err := protectedCreateFileExclusive(pubPath, []byte(signKey+"\n"), 0o644); err != nil {
+		_ = os.Remove(tmpPath)
+		if errors.Is(err, os.ErrExist) {
+			return withCode(ExitRejected, fmt.Errorf("%s exists; refusing to overwrite", pubPath))
+		}
+		return err
+	}
+	pubInfo, err := os.Lstat(pubPath)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
 	if err := protectedLink(tmpPath, privPath); err != nil {
 		_ = os.Remove(tmpPath)
+		if cur, lerr := os.Lstat(pubPath); lerr == nil && os.SameFile(pubInfo, cur) {
+			if rerr := os.Remove(pubPath); rerr != nil {
+				return fmt.Errorf("%w; cleanup of %s failed: %v", err, pubPath, rerr)
+			}
+		}
 		if errors.Is(err, os.ErrExist) {
 			return withCode(ExitRejected, fmt.Errorf("%s exists; refusing to overwrite", privPath))
 		}
 		return err
 	}
 	if err := os.Remove(tmpPath); err != nil {
-		_ = os.Remove(privPath)
-		return err
-	}
-	if _, err := protectedCreateFileExclusive(pubPath, []byte(signKey+"\n"), 0o644); err != nil {
-		_ = os.Remove(privPath)
-		if errors.Is(err, os.ErrExist) {
-			return withCode(ExitRejected, fmt.Errorf("%s exists; refusing to overwrite", pubPath))
-		}
-		return err
+		return fmt.Errorf("%w; temporary file %s may remain", err, tmpPath)
 	}
 	keyID := identity.Fingerprint(pub)
 	if *js {
