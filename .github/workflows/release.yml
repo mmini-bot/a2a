@@ -41,7 +41,7 @@ jobs:
           ldflags="-s -w -X github.com/mmini-bot/a2a/internal/cli.Commit=${GITHUB_SHA} -X github.com/mmini-bot/a2a/internal/cli.Version=${version}"
           go build -buildvcs=false -trimpath -ldflags "$ldflags" -o "$out" ./cmd/a2a
           sha256sum "$out" | awk '{print $1}' > "$out.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: a2a-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/*
