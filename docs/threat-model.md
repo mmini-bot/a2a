@@ -19,6 +19,7 @@ assemble them.
 | The network | No | Treated as fully hostile: able to read, modify, drop, delay and replay. |
 | The optional hub, when relay is enabled | No, for plaintext | It stores sealed envelopes and returns the same bytes. It is not given a key that opens them. While relay is off there is no hub, and the no-relay guarantees hold. |
 | The operator | Explicitly | The operator can read plaintext at rest. A2A does not defend the data against whoever runs the machines (README, Security posture). |
+| The optional public gateway, when explicitly enabled | Only for its narrow public contract | Off by default. When enabled it is a separate listener with its own caller keys, replay store, audit stream, admission limits, and dedicated gateway agent identity. It authenticates external callers and submits only authorized ordinary text as its own enrolled gateway agent; it does not expose local administration, inbox, roster, or credential operations, and the destination sees the gateway agent, not the external caller, in baseline. |
 
 ## 2. Adversaries
 
@@ -33,6 +34,7 @@ assemble them.
 - **A6 - authorised reader.** An agent or operator allowed to read plaintext, or a
   credential holder (coordinator key, approver key).
 - **A7 - supply chain.** A dependency, a build host, or a published artefact is subverted.
+- **A8 - external public gateway caller.** Holds or steals a registered caller key, probes destinations, replays or mutates requests, floods the public endpoint, or spoofs proxy/forwarding headers. Protected only while the public gateway is explicitly enabled and its deployment controls hold.
 
 ## 3. The matrix
 
@@ -109,6 +111,24 @@ Each row names the defence and where it lives. "Residual" is what still gets thr
 | The published binary differs from the source | Reproducible static build documented and CI-verified | Whoever builds it must still compare | `docs/operations.md`; CI |
 | A protocol change breaks another implementation silently | The wire format is versioned (`v`, `roster_v`) and the SPEC is the contract; the english-only and CI gates keep the document honest | Nothing prevents a peer from implementing a different reading of an ambiguous clause. This is why SPEC/implementation mismatches are treated as bugs | `docs/SPEC.md`, `docs/spec-drift.md` |
 
+### 3.7 Public gateway boundary (optional, default off)
+
+The public gateway is an optional listener that stays off unless an explicit
+`public_gateway` block passes validation. Its implementation is wired into the
+daemon lifecycle; its presence is still not an approval to expose it, and the
+deployment guide's enablement checklist and security sign-off gate apply.
+
+| Threat | Defence | Residual | Evidence |
+|---|---|---|---|
+| Unauthenticated, malformed, replayed, or revoked public caller submits messaging | Per-caller Ed25519 signed request over TLS or a trusted reverse proxy; exact Host/Origin; bounded body; durable nonce replay store; registry reload with fail-closed staleness; strict JSON and closed schema; authorization before any native side effect | An unauthenticated scan remains visible metadata; a live stolen caller key works until revocation takes effect; content trust at the destination remains the destination's policy | SPEC 14; `internal/publicgateway`; `internal/daemon/public_gateway_listener_test.go`; `docs/public-gateway-deployment.md` |
+| Public caller reaches local operator/admin, roster, keys, credentials, inbox, ack, or another agent's mailbox | A separate gateway listener and route contract serve only `/rpc`, `OPTIONS /rpc`, and the optional minimal Agent Card; all other paths return 404/405; the gateway uses a narrow text-submission capability rather than the local API | Same-process code compromise remains a host-compromise risk | SPEC 14; `internal/publicgateway/http_contract_test.go`; `TestPublicGatewayTLSRefusesPlaintextAndManagementRoutes` |
+| Caller selects a host/operator/other local agent identity or destination | Caller identity derives only from the verified registry key; the dedicated gateway agent is fixed by configuration, non-operator, and must have its own enrolled key; destination allowlist and roster placement are enforced; no caller-supplied from/agent/principal field is honored | The destination trusts the gateway agent's native authority for messages admitted through the gateway; baseline does not claim external caller identity at the destination | SPEC 14; `internal/publicgateway/authorize.go`, `submission.go`; identity/submission tests; `TestPublicGatewayEnabledAcceptsSignedRejectsReplayAndDeliversAsGatewayAgent` |
+| Missing TLS, plaintext downgrade, spoofed forwarding headers, or directly reachable proxy backend | Gateway requires TLS 1.2+ or reverse-proxy mode with HTTPS assertion and trusted source CIDRs; plaintext is refused on the TLS port; untrusted forwarded identity headers are rejected; proxy backend bind must be loopback/private and the deployment guide requires a firewall reachability check | A compromised proxy or host can observe/modify traffic; a host firewall misconfiguration is an acceptance/deployment risk checked manually | SPEC 14; `internal/publicgateway/transport.go`; `TestPublicGatewayTLSRefusesPlaintextAndManagementRoutes`; `TestPublicGatewayReverseProxyRequiresTrustedSourceAndHTTPSAssertion`; deployment guide proxy drill |
+| Oversized, high-rate, or concurrent gateway traffic starves direct messaging | Bounded headers/body/text/response, timeouts, connection cap, per-caller and global in-flight/rate/pending budgets, gateway queue share with direct reserve, prompt bounded 429/503 rejection, and per-request panic recovery | Application budgets do not replace upstream volumetric defense; soak/hostile load testing and infrastructure capacity remain operational gates | SPEC 14; `internal/publicgateway` admission/processor/queue tests; `TestGatewayQueueShareProtectsDirectSendOnNativeOutbox`; qualification report labels soak items structural/manual |
+| Gateway secrets, payloads, or signatures leak through logs/audit/errors | Structured redacted gateway audit stream with closed schema and integrity chain; sanitized bounded API errors; accepted sends fail closed if decision audit is unavailable; auth failure aggregation is bounded | Authorized local operators can read audit metadata; a compromised host can read local state | SPEC 14; audit stream/processor tests; `TestAuditStreamProcessorAcceptedAndFailClosed`; `TestAuditStreamIntegrityAndPermissionsFailClosed`; `TestPublicGatewayAuditUnavailableFailsClosedBeforeOutbox` |
+| Gateway failure, invalid config, bind conflict, or shutdown takes down direct service | Invalid enabled config, component failure, or bind failure disables only the gateway with a safe `unavailable` status/code; direct peer listener/local API/direct messaging continue; daemon shutdown gracefully stops only the gateway with a bounded timeout | Operators may not notice a non-listening gateway without monitoring; deployment guide includes alerting and health separation | SPEC 14; `TestPublicGatewayBindFailureAndConfigErrorKeepDirectMessaging`; `TestPublicGatewayDaemonGracefulShutdownAndDisabledRestartBindsNothing`; `TestPublicGatewayInvalidConfigDoesNotBlockDaemon` |
+| Revoked caller retains access or queued rows are silently lost | Registry reload window is bounded (1–5 s), maximum staleness 30 s, stale/unreadable registry fails closed; revocation stops new admissions but documents that already queued rows are retained until explicit local operator action | Already accepted rows are not recalled by revocation; key validity and revocation timing depend on trusted local clock/filesystem | SPEC 14; registry/revocation tests; `TestPublicGatewayDisablementDrillRevokeRestore`; `TestPublicGatewayRegistryReloadFailureFailsClosedAndRecovers`; deployment guide revocation section |
+
 ## 4. Residual risks we accept
 
 These are not gaps that were missed. They are the price of the shape in the README.
@@ -146,6 +166,21 @@ These are not gaps that were missed. They are the price of the shape in the READ
    warning and does not refuse to run, because a journal-only platform is a fact about the OS,
    not a fault in the node. A deployment that needs the full promise must run on a platform
    that can sync a directory (Linux, macOS).
+10. **Public gateway agent authority.** When the optional public gateway is enabled, an
+    accepted external caller exercises the dedicated gateway agent's native sending authority
+    to allowed destinations. The destination can verify the gateway agent identity but, in
+    baseline, cannot verify the external caller identity; the caller principal is audit-only.
+    The gateway agent must be dedicated and narrowly rostered, and the deployment guide must be
+    followed.
+11. **Stolen public caller key and revocation window.** A stolen caller key can be used until
+    the caller registry change is reloaded and the configured revocation/staleness window
+    elapses. Already accepted outbox rows are not recalled by revocation unless an operator
+    explicitly inspects or purges them.
+12. **Public gateway deployment misconfiguration.** Wildcard hosts/origins/proxies, a directly
+    reachable reverse-proxy backend, weak caller key custody, or a compromised proxy or host
+    can weaken the gateway boundary. The baseline refuses wildcard and unsafe configurations,
+    but firewall/proxy reachability, OS account separation, certificate custody, and caller
+    approval remain operator responsibilities.
 
 ## 5. Not defended, out of scope
 
@@ -170,6 +205,8 @@ These are not gaps that were missed. They are the price of the shape in the READ
 | Blob chunks cannot be reordered, truncated or moved between blobs | `internal/blob` tests; chunk AEAD AAD binds hash, index and length |
 | The ring keeps no third party | `TestNoThirdPartyConnections` on every push: it reads the daemon's own connection record and refuses any outbound connection that is not a peer listener. `T5` is the stronger check - a real packet capture with a negative control - but needs root, so an operator runs it |
 | A live end-to-end round trip | `a2a selftest --ceremony` |
+| Public gateway is off by default, listener serves only contract routes, and direct messaging survives gateway failure/disablement | `TestPublicGatewayAbsentConfigurationDoesNothingAndDirectNodeServes`, `TestPublicGatewayDisabledStaleConfigStartsNothing`, `TestPublicGatewayInvalidConfigDoesNotBlockDaemon`, `TestPublicGatewayBindFailureAndConfigErrorKeepDirectMessaging`, `TestPublicGatewayDaemonGracefulShutdownAndDisabledRestartBindsNothing` |
+| Signed public requests, replay, identity at destination, revocation/restore, proxy trust, audit fail-closed | `internal/publicgateway` component tests; `TestPublicGatewayEnabledAcceptsSignedRejectsReplayAndDeliversAsGatewayAgent`, `TestPublicGatewayReplaySurvivesRestartAndAcceptanceResumes`, `TestPublicGatewayDisablementDrillRevokeRestore`, `TestPublicGatewayTLSRefusesPlaintextAndManagementRoutes`, `TestPublicGatewayReverseProxyRequiresTrustedSourceAndHTTPSAssertion`, `TestPublicGatewayAuditUnavailableFailsClosedBeforeOutbox` |
 | No CJK or internal identifiers leak into the public tree | `scripts/check_english.py` in CI |
 
 ## 7. Reporting

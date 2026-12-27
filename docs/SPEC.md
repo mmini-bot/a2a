@@ -605,13 +605,68 @@ reply, and the daemon does not fan a received message out again.
 
 ## 14. Public A2A gateway
 
-A separate HTTP listener, off unless `google_a2a.listen` is set, serves an
-Agent Card at `/.well-known/agent-card.json` and JSON-RPC `message/send`.
-`message/send` is translated into one native signed envelope through the
-local send path. Any other method, and any non-text part, returns a
-JSON-RPC error that names `message/send` as the only implemented method.
-The gateway does not replace the native peer protocol, and the daemon's
-default listeners are unchanged when the gateway is off.
+The optional public gateway is off by default. An absent `public_gateway`
+block, or a block with `enabled: false`, opens no listener, creates no replay
+or audit state, starts no registry reload loop, serves no Agent Card, and adds
+no gateway audit events. The direct peer listener, local operator API, and
+ordinary direct messaging are unchanged when the gateway is off, invalid,
+failed, or overloaded.
+
+When `public_gateway` is explicitly enabled and validation succeeds, the
+daemon starts one separate HTTP(S) server composing the validated gateway
+components: TLS loading in gateway TLS mode or trusted reverse-proxy policy,
+transport/source and forwarded-header trust policy, the HTTP request contract,
+per-caller Ed25519 signed-request authentication with a durable replay store,
+the caller registry and its bounded reload loop, authorization against the
+caller principal and destination allowlist, resource admission and queue-share
+control, a narrow submission capability backed by the daemon's native send
+path, the strict processor, bounded sanitized response writer, durable
+redacted gateway audit stream, and metrics. Accepted sends fail closed when
+the decision audit cannot be recorded. The gateway signs and submits only as
+its own dedicated enrolled, non-operator gateway agent using that agent's own
+key; it never falls back to the host key or another agent's key, and the
+destination verifies the gateway agent identity from the roster, not an
+external caller identity in baseline.
+
+Per request the pipeline rejects cheaply before the body is read (connection
+cap, TLS/source/trusted-proxy checks, exact Host/Origin, route/method/header
+and declared-size contract), then authenticates the signed request and
+consumes the bounded body, then strictly parses and validates the closed
+JSON-RPC/message schema, then authorizes the caller/destination/kind/content
+type/size/deadline tuple, then applies admission/rate/concurrency/pending and
+gateway queue-share budgets, then durably records the authorization decision,
+then submits through the narrow sink, and finally writes a bounded sanitized
+response. No native side effect occurs before every gate passes; rejected,
+unauthenticated, replayed, unauthorized, throttled, malformed, or
+audit-unavailable requests create no outbox row.
+
+The listener serves only the public contract routes: authenticated `POST /rpc`
+for `message/send`, `OPTIONS /rpc` CORS preflight only for an exact allowed
+origin, and the optional minimal `GET /.well-known/agent-card.json` when
+`card.enabled` is true. Query strings, aliases, legacy routes, local API
+paths, operator routes, roster/credential/key/inbox/ack/complete/stop/blob/
+relay/status/test routes, and all other methods or paths are refused with a
+bounded sanitized error and are never routed to local management. A gateway
+request never invokes the legacy `google_a2a` compatibility adapter, which
+remains default-off, loopback-only, and deprecated for development
+compatibility; non-loopback legacy use is refused with migration guidance to
+`public_gateway`.
+
+Configuration validation failures, TLS material failures, registry/replay/
+audit storage failures, bind failures, or listener serve failures disable only
+the gateway and record a safe local status and administrative audit event;
+they do not stop the daemon, peer listener, local API, or direct message
+delivery, and there is no plaintext fallback. Safe local status states are
+`disabled`, `unavailable` with a stable field/code, or `listening`; status and
+local health carry no configuration values, listener addresses, or internal
+error text. Daemon context cancellation gracefully shuts down the gateway
+server with a bounded timeout, stops the registry reload loop, closes the
+audit stream, and releases admission state; shutdown is idempotent and safe
+when the gateway never started. The deployment guide, operator checklist and
+disablement/direct-messaging-continuity drill are in
+`docs/public-gateway-deployment.md` and
+`docs/public-gateway-operator-checklist.md`; acceptance evidence is mapped in
+`docs/design/STAGE-4.2-QUALIFICATION-REPORT.md`.
 
 ## 15. Agent access credentials
 
