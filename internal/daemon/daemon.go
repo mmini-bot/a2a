@@ -206,9 +206,11 @@ type Node struct {
 	creds *credential.Store
 	// gw is the legacy google_a2a gateway. Nil unless google_a2a.listen is set.
 	gw *http.Server
-	// pubGwMu guards pubGwStatus, the safe last-evaluated public_gateway state.
+	// pubGwMu guards pubGwStatus (the safe last-evaluated public_gateway
+	// state) and pubGwRT (the running optional public gateway runtime).
 	pubGwMu     sync.Mutex
 	pubGwStatus PublicGatewayStatus
+	pubGwRT     *publicGatewayRuntime
 	// Native outbox queue admission shared by direct/local sends and gateway
 	// submissions. Guarded by outboxQueueMu.
 	outboxQueueMu       sync.Mutex
@@ -621,9 +623,9 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	// listener. The CLI idem test exposed it under load (ARCH-341 S5c).
 	n.ensurePeers()
 
-	// The public gateway is evaluated before readiness but never refuses the
-	// daemon: invalid configuration disables only the gateway (OD-12). This
-	// slice records its status and does not bind a public listener.
+	// The public gateway is evaluated and bound before readiness but never
+	// refuses the daemon: invalid configuration, component failure, or a bind
+	// failure disables only the gateway and records a safe status (OD-12).
 	n.evaluatePublicGateway()
 
 	// The legacy public gateway is bound before the start is published. A bad
@@ -672,6 +674,7 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	cancel()
 	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer scancel()
+	n.stopPublicGateway(sctx)
 	apiSrv.Shutdown(sctx)
 	if peerSrv != nil {
 		peerSrv.Shutdown(sctx)

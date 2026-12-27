@@ -111,6 +111,7 @@ func run(dataDir, version string, inDaemon bool) *Report {
 	checkBearerScope(rep, cfg, dataDir, rs)
 	checkSecretFiles(rep, dataDir)
 	checkAgentKeys(rep, cfg, dataDir, rs)
+	checkPublicGateway(rep, cfg, dataDir, rs)
 	checkRosterChain(rep, rs)
 	checkEndpoints(rep, dataDir, rs)
 	if cfg != nil && cfg.Listen != "" {
