@@ -1,0 +1,96 @@
+package delegationissuance
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+)
+
+// RecoveryInspection is the read-only recovery view of an issuance store.
+type RecoveryInspection struct {
+	CheckpointSeq    uint64
+	CheckpointDigest string
+	HeadSeq          uint64
+	HeadDigest       string
+	Ahead            bool
+	PrefixDigests    []string
+	GenesisDigest    string
+}
+
+// InspectRecovery verifies the issuance journal and checkpoint read-only,
+// allowing a verified journal ahead of its checkpoint.
+func InspectRecovery(dir, checkpointPath string, priv ed25519.PrivateKey) (*RecoveryInspection, error) {
+	if len(priv) != ed25519.PrivateKeySize || !bytes.Equal(priv, ed25519.NewKeyFromSeed(priv.Seed())) {
+		return nil, ErrInvalid
+	}
+	if err := checkDirectory(dir, false); err != nil {
+		return nil, err
+	}
+	if err := checkFile(checkpointPath); err != nil {
+		return nil, errors.Join(ErrCheckpoint, err)
+	}
+	raw, err := os.ReadFile(checkpointPath)
+	if err != nil {
+		return nil, err
+	}
+	cp, err := verifyIssuanceCheckpointRaw(raw, priv)
+	if err != nil {
+		return nil, err
+	}
+	journal := filepath.Join(dir, "issuance.journal")
+	if err := checkFile(journal); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(journal)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	reader := bufio.NewReaderSize(f, maxLine+1)
+	var seq uint64
+	prefix := []string{}
+	for {
+		line, rerr := reader.ReadSlice('\n')
+		if rerr == io.EOF && len(line) == 0 {
+			break
+		}
+		if rerr == io.EOF || rerr == bufio.ErrBufferFull || len(line) > maxLine || line[len(line)-1] != '\n' {
+			return nil, fmt.Errorf("%w: incomplete issuance journal", ErrCorrupt)
+		}
+		if rerr != nil {
+			return nil, rerr
+		}
+		seq++
+		h.Write(line)
+		prefix = append(prefix, fmt.Sprintf("sha256:%x", h.Sum(nil)))
+	}
+	emptyDigest := fmt.Sprintf("sha256:%x", sha256.Sum256(nil))
+	if seq < cp.Seq {
+		return nil, ErrStorageRollback
+	}
+	var cpPrefix string
+	if cp.Seq == 0 {
+		cpPrefix = emptyDigest
+	} else {
+		cpPrefix = prefix[cp.Seq-1]
+	}
+	if cpPrefix != cp.Digest {
+		return nil, ErrCorrupt
+	}
+	headDigest := emptyDigest
+	if seq > 0 {
+		headDigest = prefix[seq-1]
+	}
+	return &RecoveryInspection{
+		CheckpointSeq: cp.Seq, CheckpointDigest: cp.Digest,
+		HeadSeq: seq, HeadDigest: headDigest, Ahead: seq > cp.Seq,
+		PrefixDigests: prefix, GenesisDigest: emptyDigest,
+	}, nil
+}

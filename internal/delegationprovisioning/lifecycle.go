@@ -66,7 +66,6 @@ func planLifecycleAudit(m *Manifest, opts StoreOptions) (*lifecyclePlan, error) 
 	}
 	pendingByID := make(map[string]*pendingOnDisk, len(pendingDisk))
 	pendingByEntry := make(map[int]*pendingOnDisk)
-	var policyPending []*pendingOnDisk
 	for i := range pendingDisk {
 		p := &pendingDisk[i]
 		p.entryIndex = -1
@@ -120,35 +119,11 @@ func planLifecycleAudit(m *Manifest, opts StoreOptions) (*lifecyclePlan, error) 
 				return nil, fmt.Errorf("%w: pending lifecycle record %s names manifest sequence %d",
 					ErrStorageIntegrityFailure, p.rec.EventID, seq)
 			}
-		case pendingLocatorPolicyInit:
-			if opts.Policy == nil {
-				return nil, fmt.Errorf("%w: pending policy record without policy", ErrStorageIntegrityFailure)
-			}
-			policyDigest := opts.PolicyDigest
-			if policyDigest == "" {
-				var derr error
-				policyDigest, derr = opts.Policy.Digest()
-				if derr != nil {
-					return nil, fmt.Errorf("%w: policy digest: %v", ErrStorageIntegrityFailure, derr)
-				}
-			}
-			if p.rec.Locator.PolicySeq != uint64(opts.Policy.Seq) || p.rec.Locator.PolicyDigest != policyDigest {
-				return nil, fmt.Errorf("%w: pending policy record %s does not match the genesis policy", ErrStorageIntegrityFailure, p.rec.EventID)
-			}
-			actor := identity.Fingerprint(opts.NodeKey.Public().(ed25519.PublicKey))
-			want, werr := PolicyInstallationEvent(opts.Policy, m.NodeID(), actor, policyDigest, "bootstrap")
-			if werr != nil {
-				return nil, fmt.Errorf("%w: policy event: %v", ErrStorageIntegrityFailure, werr)
-			}
-			wantRaw, cerr := want.Canonical()
-			if cerr != nil {
-				return nil, fmt.Errorf("%w: policy event: %v", ErrStorageIntegrityFailure, cerr)
-			}
-			if !bytes.Equal(wantRaw, p.raw) {
-				return nil, fmt.Errorf("%w: %w: pending policy event %s does not match the genesis policy",
-					ErrStorageIntegrityFailure, delegationadminaudit.ErrConflict, p.rec.EventID)
-			}
-			policyPending = append(policyPending, p)
+		case pendingLocatorPolicyInit, pendingLocatorRecovery, pendingLocatorIssuance, pendingLocatorActivation:
+			// Policy, storage recovery, issuance and activation operations are
+			// resolved by their own administrative paths, not by the lifecycle
+			// audit plan. They still remain in pendingByID above so an admin
+			// audit checkpoint lag authorized by their record can be settled.
 		}
 	}
 
@@ -210,15 +185,6 @@ func planLifecycleAudit(m *Manifest, opts StoreOptions) (*lifecyclePlan, error) 
 				return nil, fmt.Errorf("%w: pending lifecycle event %s is outside the admin audit prefix",
 					ErrStorageIntegrityFailure, p.rec.EventID)
 			}
-		}
-	}
-	for _, p := range policyPending {
-		if p.eventPresent {
-			plan.removePending = append(plan.removePending, p)
-		} else {
-			plan.appends = append(plan.appends, lifecycleAppend{
-				entryIndex: -1, event: p.event, raw: p.raw, pending: p, policyInstall: true,
-			})
 		}
 	}
 	for i := existing; i < len(m.entries); i++ {
@@ -363,6 +329,13 @@ func reconcileLifecycleAudit(m *Manifest, opts StoreOptions) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// ResolvePendingLifecycleAudit resolves lifecycle_transition pending records
+// and verifies the admin audit lifecycle prefix. It is shared by init recovery
+// and recovery phase P4. Pending records of other locator types are ignored.
+func ResolvePendingLifecycleAudit(m *Manifest, opts StoreOptions) (bool, error) {
+	return reconcileLifecycleAudit(m, opts)
 }
 
 func publishLifecycleTransition(m *Manifest, opts StoreOptions, e Entry) (Entry, error) {

@@ -38,6 +38,18 @@ var (
 	keyIDRe            = regexp.MustCompile(`^sha256:[0-9a-f]{32}$`)
 )
 
+// Fault-injection seam for tests: it fires after one journal checkpoint is
+// published during replay/settle and before the next journal is settled.
+var faultAfterJournalCheckpointWrite func(name string) error
+
+// InjectFaultAfterJournalCheckpointPublication installs the seam and returns
+// a function restoring the previous one. Nothing in production calls it.
+func InjectFaultAfterJournalCheckpointPublication(fn func(name string) error) func() {
+	prev := faultAfterJournalCheckpointWrite
+	faultAfterJournalCheckpointWrite = fn
+	return func() { faultAfterJournalCheckpointWrite = prev }
+}
+
 // Heads identifies the roster and policy used at admission.
 type Heads struct {
 	RosterSeq    uint64 `json:"roster_seq"`
@@ -563,7 +575,13 @@ func (s *journalState) settle() error {
 		return err
 	}
 	if s.seq > s.cpSeq {
-		return s.writeCheckpoint(false)
+		if err := s.writeCheckpoint(false); err != nil {
+			return err
+		}
+		if faultAfterJournalCheckpointWrite != nil {
+			return faultAfterJournalCheckpointWrite(s.name)
+		}
+		return nil
 	}
 	// Settle the checkpoint entry itself before trusting an equal checkpoint.
 	if _, err := fsutil.SyncDir(filepath.Dir(s.checkpointPath)); err != nil {

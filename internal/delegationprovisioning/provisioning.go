@@ -16,15 +16,18 @@ import (
 
 	"github.com/mmini-bot/a2a/internal/config"
 	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
+	"github.com/mmini-bot/a2a/internal/delegationwriteahead"
 )
 
 var (
-	ErrInvalid                 = errors.New("invalid provisioning state")
-	ErrStorageIntegrityFailure = errors.New("storage_integrity_failure")
-	ErrInconsistent            = errors.New("inconsistent")
-	ErrProvisioningIncomplete  = errors.New("provisioning_incomplete")
-	ErrPolicyKeyChanged        = errors.New("policy_key_changed")
-	ErrConflict                = delegationadminaudit.ErrConflict
+	ErrInvalid                  = errors.New("invalid provisioning state")
+	ErrStorageIntegrityFailure  = delegationwriteahead.ErrStorageIntegrityFailure
+	ErrAdminOperationIncomplete = errors.New("admin_operation_incomplete")
+	ErrUnsupportedLocator       = delegationwriteahead.ErrUnsupportedLocator
+	ErrInconsistent             = errors.New("inconsistent")
+	ErrProvisioningIncomplete   = errors.New("provisioning_incomplete")
+	ErrPolicyKeyChanged         = errors.New("policy_key_changed")
+	ErrConflict                 = delegationadminaudit.ErrConflict
 	// ErrCallerRequestVerifierUnavailable refuses a nonempty staging/delegation
 	// directory until slice 4 implements the strict caller registration verifier.
 	ErrCallerRequestVerifierUnavailable = errors.New("caller_request_verifier_unavailable")

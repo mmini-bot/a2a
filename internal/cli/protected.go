@@ -33,7 +33,7 @@ import (
 
 func runProtected(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return usageErr("usage: a2a protected keygen | policy candidate|sign|verify | rule scope-digest | init ...")
+		return usageErr("usage: a2a protected keygen | policy candidate|sign|verify | rule scope-digest | init | recover --admin ...")
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
@@ -45,8 +45,10 @@ func runProtected(args []string, stdout, stderr io.Writer) error {
 		return runProtectedRule(rest, stdout, stderr)
 	case "init":
 		return runProtectedInit(rest, stdout, stderr)
+	case "recover":
+		return runProtectedRecover(rest, stdout, stderr)
 	default:
-		return usageErr("unknown protected subcommand %q (only: keygen, policy, rule, init)", sub)
+		return usageErr("unknown protected subcommand %q (only: keygen, policy, rule, init, recover)", sub)
 	}
 }
 

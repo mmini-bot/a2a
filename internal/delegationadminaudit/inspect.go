@@ -16,10 +16,12 @@ import (
 // Inspection is the read-only result of inspecting an administrative audit
 // journal against its signed checkpoint.
 type Inspection struct {
-	Records       []Record
-	CheckpointSeq uint64
-	HeadSeq       uint64
-	Ahead         bool
+	Records          []Record
+	CheckpointSeq    uint64
+	CheckpointDigest string
+	HeadSeq          uint64
+	HeadDigest       string
+	Ahead            bool
 }
 
 // Inspect verifies an existing administrative audit stream read-only and
@@ -125,10 +127,10 @@ func inspectStream(dir, checkpointPath string, priv ed25519.PrivateKey) (*Inspec
 		return nil, ErrRollback
 	}
 	if head.Seq > cp.Seq {
-		return &Inspection{Records: records, CheckpointSeq: cp.Seq, HeadSeq: head.Seq, Ahead: true}, nil
+		return &Inspection{Records: records, CheckpointSeq: cp.Seq, CheckpointDigest: cp.Link, HeadSeq: head.Seq, HeadDigest: head.Link, Ahead: true}, nil
 	}
 	if head.Link != cp.Link {
 		return nil, ErrCorrupt
 	}
-	return &Inspection{Records: records, CheckpointSeq: cp.Seq, HeadSeq: head.Seq}, nil
+	return &Inspection{Records: records, CheckpointSeq: cp.Seq, CheckpointDigest: cp.Link, HeadSeq: head.Seq, HeadDigest: head.Link}, nil
 }
