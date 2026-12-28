@@ -504,15 +504,54 @@ func (n *Node) reconcilePendingIssuanceForNew(requestID string, status *delegati
 		if err := n.checkStatusAuditReader(); err != nil {
 			return err
 		}
-		credEvent, committedUnregistered, err := n.issuanceAuditState(pending.Event.CredentialID, pending.Event.DetailDigest)
+		credEvent, committedUnregistered, conflict, err := n.issuanceAuditEvidence(pending)
 		if err != nil {
 			return err
+		}
+		if conflict {
+			return errors.New("conflicting credential_issuance evidence in the admin audit stream")
 		}
 		if credEvent || committedUnregistered {
 			return errors.New("pending issuance evidence already exists in the admin audit stream")
 		}
 	}
 	return delegationwriteahead.Remove(pending.Path)
+}
+
+// issuanceAuditEvidence compares the admin audit stream against a pending
+// issuance record. An event sharing the pending event id or credential id but
+// carrying different canonical bytes is a conflict and must be refused rather
+// than treated as absent.
+func (n *Node) issuanceAuditEvidence(pending *delegationwriteahead.Pending) (credentialEvent bool, committedUnregistered bool, conflict bool, err error) {
+	recs, err := delegationadminaudit.Inspect(
+		filepath.Join(n.dataDir, "state", "delegation-admin-audit"),
+		filepath.Join(n.dataDir, "protected", "delegation-admin-audit.head"), n.keys.Sign)
+	if err != nil {
+		return false, false, false, err
+	}
+	credentialEvent, committedUnregistered, err = n.issuanceAuditState(pending.Event.CredentialID, pending.Event.DetailDigest)
+	if err != nil {
+		return false, false, false, err
+	}
+	for i := range recs {
+		ev := &recs[i].Event
+		if ev.Kind != "credential_issuance" {
+			continue
+		}
+		if ev.EventID != pending.Event.EventID && ev.CredentialID != pending.Event.CredentialID {
+			continue
+		}
+		evDigest, cerr := ev.Digest()
+		if cerr != nil {
+			return false, false, false, cerr
+		}
+		if pending.Digest != "" && evDigest != pending.Digest {
+			conflict = true
+			continue
+		}
+		credentialEvent = true
+	}
+	return credentialEvent, committedUnregistered, conflict, nil
 }
 
 // issuanceAuditState reads the strict admin audit stream and reports whether
