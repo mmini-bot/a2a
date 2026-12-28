@@ -535,3 +535,16 @@ func CleanupAbandonedTemps(dataDir string) error {
 	}
 	return nil
 }
+
+// Inspect is the uniform read-only pending-record inspection entry point. It
+// is an alias for ReadAll: invalid records fail closed, abandoned atomic-write
+// temporary files are reported/ignored without removal, and nothing is written,
+// locked or repaired.
+func Inspect(dataDir string, priv ed25519.PrivateKey) ([]Pending, error) {
+	return ReadAll(dataDir, priv)
+}
+
+// InspectPending is an alias for Inspect.
+func InspectPending(dataDir string, priv ed25519.PrivateKey) ([]Pending, error) {
+	return ReadAll(dataDir, priv)
+}

@@ -53,6 +53,10 @@ type ServiceOptions struct {
 	Name string
 	// Log receives one line per decision (never stdout; a service has none).
 	Log io.Writer
+	// UpdateRefusal annotates the refusal record with the supervisor's exit
+	// code and stop-loop action. Nil uses SetRefusalService directly; the daemon
+	// supplies a callback that holds the exclusive daemon lock while writing.
+	UpdateRefusal func(service string, code int, loop string) error
 }
 
 func (o ServiceOptions) logf(format string, args ...any) {
@@ -172,7 +176,13 @@ func (o ServiceOptions) refuse(rep Reporter, err error) int {
 			o.logf("the service could not be disabled after the refusal: %v", derr)
 		}
 	}
-	if werr := SetRefusalService(o.DataDir, o.Name, ExitConfigError, loop); werr != nil {
+	update := o.UpdateRefusal
+	if update == nil {
+		update = func(serviceName string, code int, loop string) error {
+			return SetRefusalService(o.DataDir, serviceName, code, loop)
+		}
+	}
+	if werr := update(o.Name, ExitConfigError, loop); werr != nil {
 		o.logf("the refusal record could not be given the service exit code: %v", werr)
 	}
 	note := RefusalNote(err.Error())

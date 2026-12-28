@@ -315,3 +315,57 @@ func (s *Store) ApplyAudited(audit *delegationadminaudit.Stream, raw []byte, rea
 		AuditRecords: records,
 	}, errors.Join(applyErr, auditErr)
 }
+
+// VerifyHeadAuditRecords is the read-only form of VerifyHeadAudit over an
+// already inspected administrative audit record list. It never opens or
+// checkpoints a stream and never mutates storage.
+func VerifyHeadAuditRecords(prev, next *Change, digest string, records []delegationadminaudit.Record) error {
+	if prev == nil { // Genesis has no predecessor.
+		return nil
+	}
+	if next == nil || records == nil {
+		return ErrInvalid
+	}
+	transitions := Transitions(prev, next)
+	if len(transitions) == 0 {
+		return ErrInvalid
+	}
+	byID := make(map[string]string, len(records))
+	for i := range records {
+		ev := &records[i].Event
+		d, err := ev.Digest()
+		if err != nil {
+			return err
+		}
+		byID[ev.EventID] = d
+	}
+	first, err := transitionEventID(next, digest, transitions[0])
+	if err != nil {
+		return err
+	}
+	if _, ok := byID[first]; !ok {
+		return delegationadminaudit.ErrMissing
+	}
+	var reason string
+	for i := range records {
+		if records[i].Event.EventID == first {
+			reason = records[i].Event.Reason
+			break
+		}
+	}
+	events, err := buildAuditEvents(prev, next, digest, transitions, reason)
+	if err != nil {
+		return err
+	}
+	for i := range events {
+		want, err := events[i].Digest()
+		if err != nil {
+			return err
+		}
+		got, ok := byID[events[i].EventID]
+		if !ok || got != want {
+			return delegationadminaudit.ErrCorrupt
+		}
+	}
+	return nil
+}

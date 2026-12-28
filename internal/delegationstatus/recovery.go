@@ -24,6 +24,8 @@ type RecoveryInspection struct {
 	NeedsRecovery    bool
 	PrefixDigests    []string
 	GenesisDigest    string
+	// Config is the store configuration authenticated by the genesis header.
+	Config Config
 }
 
 // InspectRecovery verifies the status journal and checkpoint read-only. A
@@ -135,7 +137,7 @@ func InspectRecovery(dir, checkpointPath string, priv ed25519.PrivateKey) (*Reco
 		CheckpointSeq: cp.Count, CheckpointDigest: cp.Digest,
 		HeadSeq: head.Count, HeadDigest: head.Digest,
 		Ahead: head.Count > cp.Count, PartialTail: partial,
-		PrefixDigests: prefix, GenesisDigest: "",
+		PrefixDigests: prefix, GenesisDigest: "", Config: g.Config,
 	}
 	out.NeedsRecovery = out.Ahead || out.PartialTail
 	return out, nil

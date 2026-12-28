@@ -1482,6 +1482,7 @@ func attachRefusal(err error) string {
 }
 
 func (n *Node) registerDelegationOperatorRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /local/v1/protected/summary", n.local(n.apiProtectedSummary))
 	mux.HandleFunc("POST /local/v1/delegation/protection", n.local(n.apiDelegationProtection))
 	mux.HandleFunc("POST /local/v1/delegation/status/credential", n.local(n.statusOperator("register delegation credential", n.apiStatusCredential)))
 	mux.HandleFunc("POST /local/v1/delegation/status/revoke", n.local(n.statusOperator("revoke delegation", n.apiStatusRevoke)))
