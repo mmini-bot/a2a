@@ -1,9 +1,12 @@
 package delegationprovisioning
 
 import (
+	"crypto/ed25519"
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/mmini-bot/a2a/internal/identity"
 )
 
 // HasProtectedArtifact reports whether any protected delegation artifact
@@ -117,4 +120,51 @@ func DeriveMode(m *Manifest, dataDir string, switches Switches) (Mode, error) {
 		return "", fmt.Errorf("%w: unknown manifest state", ErrStorageIntegrityFailure)
 	}
 	return mode, nil
+}
+
+// InspectMode derives the lifecycle mode from persistent markers, manifest and
+// switches without modifying any storage. It never renames or removes a
+// manifest or .next file, and fails closed (storage_integrity_failure) when
+// manifest recovery is pending rather than skipping validation.
+func InspectMode(dataDir, nodeID string, priv ed25519.PrivateKey, switches Switches) (Mode, error) {
+	if dataDir == "" || !identity.ValidNodeID(nodeID) || len(priv) != ed25519.PrivateKeySize {
+		return "", ErrInvalid
+	}
+	curPath, nextPath := ManifestPath(dataDir), ManifestNextPath(dataDir)
+	_, curErr := os.Lstat(curPath)
+	curExists := curErr == nil
+	if curErr != nil && !os.IsNotExist(curErr) {
+		return "", fmt.Errorf("%w: current manifest: %v", ErrStorageIntegrityFailure, curErr)
+	}
+	_, nextErr := os.Lstat(nextPath)
+	nextExists := nextErr == nil
+	if nextErr != nil && !os.IsNotExist(nextErr) {
+		return "", fmt.Errorf("%w: provisioning.json.next: %v", ErrStorageIntegrityFailure, nextErr)
+	}
+	if !curExists {
+		if nextExists {
+			return "", fmt.Errorf("%w: provisioning manifest recovery pending", ErrStorageIntegrityFailure)
+		}
+		return DeriveMode(nil, dataDir, switches)
+	}
+	raw, err := readManifestFile(curPath)
+	if err != nil {
+		return "", fmt.Errorf("%w: current manifest: %v", ErrStorageIntegrityFailure, err)
+	}
+	entries, err := parseManifest(raw, nodeID, priv)
+	if err != nil {
+		return "", fmt.Errorf("%w: current manifest unverifiable: %v", ErrStorageIntegrityFailure, err)
+	}
+	if nextExists {
+		nextRaw, nerr := readManifestFile(nextPath)
+		if nerr != nil {
+			return "", fmt.Errorf("%w: provisioning.json.next: %v", ErrStorageIntegrityFailure, nerr)
+		}
+		next, perr := parseManifest(nextRaw, nodeID, priv)
+		if perr != nil || len(next) != len(entries)+1 || !prefixEntriesEqual(next[:len(entries)], entries) {
+			return "", fmt.Errorf("%w: provisioning.json.next requires recovery", ErrStorageIntegrityFailure)
+		}
+		entries = next
+	}
+	return DeriveMode(&Manifest{entries: entries}, dataDir, switches)
 }

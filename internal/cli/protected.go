@@ -34,7 +34,7 @@ import (
 
 func runProtected(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return usageErr("usage: a2a protected keygen | policy candidate|sign|verify|install | rule scope-digest | caller request|approve|activate | init | recover --admin ...")
+		return usageErr("usage: a2a protected keygen | policy candidate|sign|verify|install | rule scope-digest | caller request|approve|activate | init | recover --admin | contain | retire | issuer activate ...")
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
@@ -50,8 +50,14 @@ func runProtected(args []string, stdout, stderr io.Writer) error {
 		return runProtectedInit(rest, stdout, stderr)
 	case "recover":
 		return runProtectedRecover(rest, stdout, stderr)
+	case "contain":
+		return runProtectedContain(rest, stdout, stderr)
+	case "retire":
+		return runProtectedRetire(rest, stdout, stderr)
+	case "issuer":
+		return runProtectedIssuer(rest, stdout, stderr)
 	default:
-		return usageErr("unknown protected subcommand %q (only: keygen, policy, rule, caller, init, recover)", sub)
+		return usageErr("unknown protected subcommand %q (only: keygen, policy, rule, caller, init, recover, contain, retire, issuer)", sub)
 	}
 }
 
@@ -260,8 +266,40 @@ func runProtectedKeygen(args []string, stdout, stderr io.Writer) error {
 	if *stage {
 		pubName = base + ".pub"
 	}
-	privPath := filepath.Join(*dir, privName)
-	pubPath := filepath.Join(*dir, pubName)
+	// Resolve symlinks and identify the node data directory by its persistent
+	// contents (manifest, lock, config, identity markers, protected artifacts),
+	// never by a lexical "keys" basename. Inspect mode read-only before taking
+	// run/daemon.lock so an invalid lifecycle state refuses without creating or
+	// modifying persistent state; then lock and re-check before publishing.
+	dirPath, nodeDir, hasNode, err := resolveKeygenNodeDir(*dir)
+	if err != nil {
+		return withCode(ExitRejected, err)
+	}
+	var mode delegationprovisioning.Mode
+	if hasNode {
+		inspectMode, inerr := protectedKeygenInspectMode(nodeDir)
+		if inerr != nil {
+			return withCode(ExitRejected, inerr)
+		}
+		if err := refuseKeygenMode(inspectMode); err != nil {
+			return withCode(ExitRejected, err)
+		}
+		release, lerr := protectedAcquireDaemonLock(nodeDir, "protected keygen")
+		if lerr != nil {
+			return withCode(ExitRejected, lerr)
+		}
+		defer release()
+		var merr error
+		mode, merr = protectedKeygenInspectMode(nodeDir)
+		if merr != nil {
+			return withCode(ExitRejected, merr)
+		}
+		if err := refuseKeygenMode(mode); err != nil {
+			return withCode(ExitRejected, err)
+		}
+	}
+	privPath := filepath.Join(dirPath, privName)
+	pubPath := filepath.Join(dirPath, pubName)
 	for _, path := range []string{privPath, pubPath} {
 		if _, err := os.Lstat(path); err == nil {
 			return withCode(ExitRejected, fmt.Errorf("%s exists; refusing to overwrite", path))
@@ -279,26 +317,25 @@ func runProtectedKeygen(args []string, stdout, stderr io.Writer) error {
 	}
 	privPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
 	signKey := identity.SignKeyString(pub)
-	if err := os.MkdirAll(*dir, 0o700); err != nil {
-		return err
-	}
-	lockPath := filepath.Join(*dir, ".delegation-keygen.lock")
-	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return withCode(ExitRejected, fmt.Errorf("another keygen appears to be running (%s exists); remove it only if no keygen is running", lockPath))
+	if hasNode && mode == delegationprovisioning.ModeNormal {
+		isNodeKeys, kerr := isKeygenNodeKeysDir(nodeDir, dirPath)
+		if kerr != nil {
+			return withCode(ExitRejected, kerr)
 		}
+		if isNodeKeys {
+			if err := protectedKeygenValidateLocal(nodeDir, *purpose, *stage, priv); err != nil {
+				return withCode(ExitRejected, err)
+			}
+		}
+	}
+	if err := os.MkdirAll(dirPath, 0o700); err != nil {
 		return err
 	}
-	defer func() {
-		_ = lock.Close()
-		_ = os.Remove(lockPath)
-	}()
 	var suffix [8]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
 		return err
 	}
-	tmpPath := filepath.Join(*dir, "."+base+".ed25519.tmp-"+hex.EncodeToString(suffix[:]))
+	tmpPath := filepath.Join(dirPath, "."+base+".ed25519.tmp-"+hex.EncodeToString(suffix[:]))
 	if _, err := protectedCreateFileExclusive(tmpPath, privPEM, 0o600); err != nil {
 		return err
 	}

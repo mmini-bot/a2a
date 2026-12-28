@@ -3,6 +3,7 @@ package daemon
 import (
 	"bytes"
 	"crypto/ed25519"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -69,10 +70,184 @@ func TestLoadProtection(t *testing.T) {
 		t.Fatal(err)
 	}
 	fail()
+	// A corrupt head refuses even when the protection switch is off.
 	b.cfg.ProtectionEnabled = false
-	if s, err := loadProtection(b.dataDir, b.cfg, nil); s != nil || err != nil {
-		t.Fatal(s, err)
+	if s, err := loadProtection(b.dataDir, b.cfg, b.keys); s != nil || err == nil {
+		t.Fatalf("corrupt head with protection off = %v, %v; want refusal", s, err)
 	}
+}
+
+func TestLoadProtectionAuditIndependentOfSwitch(t *testing.T) {
+	t.Run("audited observe head requires protection_enabled", func(t *testing.T) {
+		_, b, _, _ := receiptNodes(t)
+		installProtection(t, b, dp.RequiredFresh)
+		initAdminAudit(t, b)
+		s, err := dp.OpenStore(filepath.Join(b.dataDir, "state", "protection"),
+			filepath.Join(b.dataDir, "protected", "protection.head"), b.keys.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur, _, err := s.Current()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prevDigest, err := cur.Digest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		next := &dp.Change{
+			V: 1, Type: dp.ChangeType, Domain: cur.Domain, ReceiverNode: b.cfg.NodeID, Revision: 2,
+			PrevDigest: prevDigest, DefaultState: dp.Disabled, Rules: []dp.Rule{{
+				Operation: "send.text", MessageKind: "msg.text", RepresentedAgent: "operator", DestinationAgent: "worker", State: dp.Observe,
+			}}, IssuedAt: ids.Now(), KeyID: identity.Fingerprint(b.keys.Sign.Public().(ed25519.PublicKey)),
+		}
+		raw, err := dp.Sign(next, b.keys.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		audit, err := delegationadminaudit.Open(filepath.Join(b.dataDir, "state", "delegation-admin-audit"),
+			filepath.Join(b.dataDir, "protected", "delegation-admin-audit.head"), b.keys.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.ApplyAudited(audit, raw, "explicit_downgrade")
+		err = errors.Join(err, audit.Close(), s.Close())
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.cfg.ProtectionEnabled = false
+		if p, err := loadProtection(b.dataDir, b.cfg, b.keys); p != nil || err == nil {
+			t.Fatalf("audited observe head with protection off = %v, %v; want refusal", p, err)
+		}
+		b.cfg.ProtectionEnabled = true
+		if p, err := loadProtection(b.dataDir, b.cfg, b.keys); err != nil || p == nil {
+			t.Fatalf("audited observe head with protection on = %v, %v", p, err)
+		}
+	})
+	t.Run("audited all-disabled head starts with protection off", func(t *testing.T) {
+		_, b, _, _ := receiptNodes(t)
+		installProtection(t, b, dp.Disabled)
+		initAdminAudit(t, b)
+		s, err := dp.OpenStore(filepath.Join(b.dataDir, "state", "protection"),
+			filepath.Join(b.dataDir, "protected", "protection.head"), b.keys.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur, _, err := s.Current()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prevDigest, err := cur.Digest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Add an audited revision so the head is not just the genesis entry.
+		next := &dp.Change{
+			V: 1, Type: dp.ChangeType, Domain: cur.Domain, ReceiverNode: b.cfg.NodeID, Revision: 2,
+			PrevDigest: prevDigest, DefaultState: dp.Disabled, Rules: []dp.Rule{{
+				Operation: "send.text", MessageKind: "msg.text", RepresentedAgent: "operator", DestinationAgent: "worker", State: dp.Observe,
+			}}, IssuedAt: ids.Now(), KeyID: identity.Fingerprint(b.keys.Sign.Public().(ed25519.PublicKey)),
+		}
+		raw, err := dp.Sign(next, b.keys.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		audit, err := delegationadminaudit.Open(filepath.Join(b.dataDir, "state", "delegation-admin-audit"),
+			filepath.Join(b.dataDir, "protected", "delegation-admin-audit.head"), b.keys.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ApplyAudited(audit, raw, "enable_observation"); err != nil {
+			t.Fatal(err)
+		}
+		cur, _, err = s.Current()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prevDigest, err = cur.Digest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		next.Revision = 3
+		next.PrevDigest = prevDigest
+		next.Rules[0].State = dp.Disabled
+		next.IssuedAt = ids.Now()
+		raw, err = dp.Sign(next, b.keys.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.ApplyAudited(audit, raw, "withdraw_rule")
+		err = errors.Join(err, audit.Close(), s.Close())
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.cfg.ProtectionEnabled = false
+		if p, err := loadProtection(b.dataDir, b.cfg, b.keys); err != nil || p != nil {
+			t.Fatalf("audited all-disabled head with protection off = %v, %v; want nil, nil", p, err)
+		}
+	})
+	t.Run("unaudited head refuses", func(t *testing.T) {
+		_, b, _, _ := receiptNodes(t)
+		installProtection(t, b, dp.Disabled)
+		initAdminAudit(t, b)
+		s, err := dp.OpenStore(filepath.Join(b.dataDir, "state", "protection"),
+			filepath.Join(b.dataDir, "protected", "protection.head"), b.keys.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur, _, err := s.Current()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prevDigest, err := cur.Digest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Apply writes the journal without appending its audit events, ending
+		// on an all-disabled head whose revisions are unaudited.
+		next := &dp.Change{
+			V: 1, Type: dp.ChangeType, Domain: cur.Domain, ReceiverNode: b.cfg.NodeID, Revision: 2,
+			PrevDigest: prevDigest, DefaultState: dp.Disabled, Rules: []dp.Rule{{
+				Operation: "send.text", MessageKind: "msg.text", RepresentedAgent: "operator", DestinationAgent: "worker", State: dp.Disabled,
+			}}, IssuedAt: ids.Now(), KeyID: identity.Fingerprint(b.keys.Sign.Public().(ed25519.PublicKey)),
+		}
+		next.Rules[0].State = dp.Observe
+		raw, err := dp.Sign(next, b.keys.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Apply(raw); err != nil {
+			t.Fatal(err)
+		}
+		cur, _, err = s.Current()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prevDigest, err = cur.Digest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		next.Revision = 3
+		next.PrevDigest = prevDigest
+		next.Rules[0].State = dp.Disabled
+		next.IssuedAt = ids.Now()
+		raw, err = dp.Sign(next, b.keys.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Apply(raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for _, enabled := range []bool{false, true} {
+			b.cfg.ProtectionEnabled = enabled
+			if p, err := loadProtection(b.dataDir, b.cfg, b.keys); p != nil || err == nil {
+				t.Fatalf("unaudited head with protection=%v = %v, %v; want refusal", enabled, p, err)
+			}
+		}
+	})
 }
 
 func signedProtectionText(t *testing.T, a *reachNode) (*envelope.Envelope, envelope.Wrapper) {

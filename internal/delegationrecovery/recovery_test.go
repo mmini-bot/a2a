@@ -1951,3 +1951,59 @@ func TestPreflightAdminAuditTotalLossLeavesStorageByteIdentical(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckOutstandingEvaluatesIntentAfterEvidence(t *testing.T) {
+	conflict := false
+	var order []string
+	opts := Options{Hooks: P6Hooks{
+		EvidenceReconciliation: func(*P6Context) (bool, error) {
+			order = append(order, "E")
+			conflict = true
+			return false, nil
+		},
+		IntentOutstanding: func(*P6Context) (bool, error) {
+			order = append(order, "intent")
+			return conflict, nil
+		},
+	}}
+	err := CheckOutstanding(opts, &P6Context{})
+	if !errors.Is(err, ErrIntentUnresolved) {
+		t.Fatalf("CheckOutstanding = %v, want intent_unresolved", err)
+	}
+	if len(order) != 2 || order[0] != "E" || order[1] != "intent" {
+		t.Fatalf("hook order = %v, want E then intent", order)
+	}
+}
+
+func TestP6LoopOrderAndPostEvidenceStability(t *testing.T) {
+	var order []string
+	pass := 0
+	opts := Options{Hooks: P6Hooks{
+		AutomaticMutations: func(*P6Context) (bool, error) {
+			order = append(order, "auto")
+			return false, nil
+		},
+		IntentReconciliation: func(ctx *P6Context) (bool, error) {
+			order = append(order, "intent")
+			return pass == 0, nil
+		},
+		EvidenceReconciliation: func(*P6Context) (bool, error) {
+			order = append(order, "E")
+			pass++
+			return false, nil
+		},
+	}}
+	st := &state{mode: delegationprovisioning.ModeNormal, result: &Result{}}
+	if err := p6(&opts, st); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"auto", "intent", "E", "auto", "intent", "E"}
+	if len(order) != len(want) {
+		t.Fatalf("P6 hook order = %v, want %v", order, want)
+	}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Fatalf("P6 hook order = %v, want %v", order, want)
+		}
+	}
+}

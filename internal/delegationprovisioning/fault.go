@@ -20,3 +20,12 @@ func InjectFaultAfterManifestAppend(fn func(Entry) error) (restore func()) {
 	faultAfterManifestAppend = fn
 	return func() { faultAfterManifestAppend = prev }
 }
+
+// InjectFaultAfterLifecycleEvent installs a fault seam that runs after the
+// primary lifecycle_transition event is durable, before any accompanying
+// extra event such as containment's integrity_failure event.
+func InjectFaultAfterLifecycleEvent(fn func(Entry) error) (restore func()) {
+	prev := faultAfterLifecycleEvent
+	faultAfterLifecycleEvent = fn
+	return func() { faultAfterLifecycleEvent = prev }
+}

@@ -267,6 +267,14 @@ func Init(opts InitOptions) (*InitResult, error) {
 		if len(roles) == 0 {
 			return nil, fmt.Errorf("%w: --roles is required", ErrInvalid)
 		}
+		if err := CheckNode(NodeCheckOptions{
+			DataDir: opts.DataDir, NodeID: opts.NodeID, NodeKey: opts.NodeKey,
+			Policy: policy, Roster: r, RosterRaw: rosterRaw, Mode: ModeNormal, Roles: roles,
+			Switches: opts.Switches, StatusRuleID: opts.StatusRuleID, IssuerRuleID: opts.IssuerRuleID,
+			Warn: opts.Warn,
+		}); err != nil {
+			return nil, err
+		}
 		storeOpts := StoreOptions{
 			DataDir: opts.DataDir, NodeID: opts.NodeID, NodeKey: opts.NodeKey,
 			PolicyPublicKey: opts.PolicyPublicKey, PolicyRaw: policyRaw, Policy: policy,
@@ -347,6 +355,21 @@ func Init(opts InitOptions) (*InitResult, error) {
 		mode, derr := DeriveMode(m, opts.DataDir, opts.Switches)
 		if derr != nil {
 			return nil, derr
+		}
+		if mode == ModeProvisioning || mode == ModeNormal {
+			prot, perr := LoadProtectionHead(opts.DataDir, opts.NodeKey)
+			if perr != nil {
+				return nil, fmt.Errorf("%w: %w: protection head: %w", ErrInconsistent, ErrStorageIntegrityFailure, perr)
+			}
+			if err := CheckNode(NodeCheckOptions{
+				DataDir: opts.DataDir, NodeID: opts.NodeID, NodeKey: opts.NodeKey,
+				Policy: policy, Roster: r, RosterRaw: rosterRaw, Mode: ModeNormal, Roles: roles,
+				Protection: prot, Switches: opts.Switches,
+				StatusRuleID: opts.StatusRuleID, IssuerRuleID: opts.IssuerRuleID,
+				Warn: opts.Warn,
+			}); err != nil {
+				return nil, fmt.Errorf("%w: %w: %w", ErrInconsistent, ErrStorageIntegrityFailure, err)
+			}
 		}
 		switch mode {
 		case ModeProvisioning:

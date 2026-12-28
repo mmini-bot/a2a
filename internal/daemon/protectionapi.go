@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
 	dp "github.com/mmini-bot/a2a/internal/delegationprotection"
+	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
 	"github.com/mmini-bot/a2a/internal/jcs"
 	"github.com/mmini-bot/a2a/internal/localapi"
 )
@@ -49,6 +51,67 @@ func (n *Node) apiDelegationProtection(r *http.Request) (any, error) {
 	// Local bearers can also fit the reason-code alphabet and length.
 	if _, credential := n.agents.Scope(req.Reason); credential {
 		return nil, apiErr(localapi.CodeBadRequest, "invalid delegation protection reason")
+	}
+	mode, containedRule, merr := n.currentDelegationMode()
+	if merr != nil {
+		return nil, apiErr(localapi.CodeInternal, "delegation mode unavailable: %v", merr)
+	}
+	if mode != "" && mode != delegationprovisioning.ModeUnprovisioned {
+		if mode == delegationprovisioning.ModeReleased || mode == delegationprovisioning.ModeRetired ||
+			mode == delegationprovisioning.ModeProvisioning {
+			return nil, apiErr(localapi.CodeConflict, "protected delegation refused in %s mode", mode)
+		}
+		candidate, verr := dp.Verify(req.Change, n.keys.Sign.Public().(ed25519.PublicKey))
+		if verr != nil {
+			return nil, apiErr(localapi.CodeBadRequest, "invalid delegation protection change")
+		}
+		prev, perr := delegationprovisioning.LoadProtectionHead(n.dataDir, n.keys.Sign)
+		if perr != nil {
+			return nil, apiErr(localapi.CodeInternal, "delegation protection storage unavailable")
+		}
+		if mode == delegationprovisioning.ModeContained {
+			if prev == nil {
+				return nil, apiErr(localapi.CodeInternal, "delegation protection storage unavailable")
+			}
+			pd, derr1 := prev.Digest()
+			cd, derr2 := candidate.Digest()
+			if derr1 != nil || derr2 != nil {
+				return nil, apiErr(localapi.CodeInternal, "delegation protection digest unavailable")
+			}
+			if pd != cd && dp.Downgrade(prev, candidate) == nil {
+				return nil, apiErr(localapi.CodeConflict, "contained mode accepts only protection downgrades")
+			}
+		}
+		policy := n.delegationPolicy
+		if policy == nil {
+			var lerr error
+			policy, _, lerr = loadStartupPolicy(n.dataDir, n.keys, n.cfg)
+			if lerr != nil {
+				return nil, apiErr(localapi.CodeInternal, "delegation policy unavailable: %v", lerr)
+			}
+		}
+		if n.rs == nil {
+			return nil, apiErr(localapi.CodeInternal, "roster unavailable")
+		}
+		r, raw := n.rs.Current()
+		if r == nil || len(raw) == 0 {
+			return nil, apiErr(localapi.CodeInternal, "roster unavailable")
+		}
+		roles := n.delegationRoles
+		if len(roles) == 0 {
+			if m, oerr := delegationprovisioning.Open(n.dataDir, n.cfg.NodeID, n.keys.Sign); oerr == nil && m != nil {
+				roles, _ = delegationprovisioning.RolesOf(m)
+			}
+		}
+		if err := delegationprovisioning.CheckNode(delegationprovisioning.NodeCheckOptions{
+			DataDir: n.dataDir, NodeID: n.cfg.NodeID, NodeKey: n.keys.Sign,
+			Policy: policy, Roster: r, RosterRaw: raw, Mode: mode, Roles: roles,
+			Protection: candidate, Switches: delegationprovisioning.SwitchesFromConfig(n.cfg),
+			ContainedRuleID: containedRule,
+			StatusRuleID:    n.cfg.DelegationStatusRuleID, IssuerRuleID: n.cfg.DelegationIssuerRuleID,
+		}); err != nil {
+			return nil, apiErr(localapi.CodeConflict, "delegation protection change violates %s profile: %v", mode, err)
+		}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()

@@ -90,10 +90,48 @@ func runProtectedPolicyInstall(args []string, stdout, stderr io.Writer) error {
 	if err := delegationfirstprofile.CheckPolicy(p, r); err != nil {
 		return withCode(ExitRejected, err)
 	}
+	roles, rerr := delegationprovisioning.RolesOf(m)
+	if rerr != nil {
+		return withCode(ExitRejected, rerr)
+	}
+	prot, perr := delegationprovisioning.LoadProtectionHead(*dd, keys.Sign)
+	if perr != nil {
+		return withCode(ExitRejected, perr)
+	}
+	containedRule := ""
+	if mode == delegationprovisioning.ModeContained {
+		containedRule = delegationprovisioning.ContainedRuleID(m)
+		if containedRule == "" {
+			return withCode(ExitRejected, fmt.Errorf("%w: contained manifest has no containment rule", delegationprovisioning.ErrProfileViolation))
+		}
+		found := false
+		for i := range p.Rules {
+			if p.Rules[i].RuleID == containedRule {
+				found = true
+				if p.Rules[i].Enabled {
+					return withCode(ExitRejected, fmt.Errorf("%w: contained rule %q must be disabled in a successor policy", delegationprovisioning.ErrProfileViolation, containedRule))
+				}
+				break
+			}
+		}
+		if !found {
+			return withCode(ExitRejected, fmt.Errorf("%w: contained rule %q is missing from the successor policy", delegationprovisioning.ErrProfileViolation, containedRule))
+		}
+	}
+	if err := delegationprovisioning.CheckNode(delegationprovisioning.NodeCheckOptions{
+		DataDir: *dd, NodeID: cfg.NodeID, NodeKey: keys.Sign, Policy: p, Roster: r, RosterRaw: rosterRaw,
+		Mode: mode, Roles: roles, Protection: prot, Switches: delegationprovisioning.SwitchesFromConfig(cfg),
+		ContainedRuleID: containedRule, StatusRuleID: cfg.DelegationStatusRuleID, IssuerRuleID: cfg.DelegationIssuerRuleID,
+		Warn: func(w string) { fmt.Fprintf(stderr, "warning: %s\n", w) },
+	}); err != nil {
+		return withCode(ExitRejected, err)
+	}
 	// Verify every existing activation record against the candidate policy
 	// before installing, so a mismatched record cannot be accepted silently.
-	if err := delegationcaller.VerifyInstalledActivations(*dd, cfg.NodeID, keys.Sign, policyPub, p); err != nil {
-		return withCode(ExitRejected, fmt.Errorf("activation verification: %w", err))
+	if mode == delegationprovisioning.ModeNormal {
+		if err := delegationcaller.VerifyInstalledActivations(*dd, cfg.NodeID, keys.Sign, policyPub, p); err != nil {
+			return withCode(ExitRejected, fmt.Errorf("activation verification: %w", err))
+		}
 	}
 	ps, err := delegationpolicy.OpenStore(
 		filepath.Join(*dd, "state", "delegation-policy"),
@@ -119,9 +157,19 @@ func runProtectedPolicyInstall(args []string, stdout, stderr io.Writer) error {
 	if closeErr != nil {
 		return withCode(ExitRejected, closeErr)
 	}
-	// P5 activation verification runs after every successful policy install.
-	if err := delegationcaller.VerifyInstalledActivations(*dd, cfg.NodeID, keys.Sign, policyPub, installed); err != nil {
-		return withCode(ExitRejected, fmt.Errorf("activation verification: %w", err))
+	// P5 activation verification runs after every successful normal-mode
+	// policy install; contained key files are not evaluated and may be absent.
+	if mode == delegationprovisioning.ModeNormal {
+		if err := delegationcaller.VerifyInstalledActivations(*dd, cfg.NodeID, keys.Sign, policyPub, installed); err != nil {
+			return withCode(ExitRejected, fmt.Errorf("activation verification: %w", err))
+		}
+		if err := delegationprovisioning.CheckNode(delegationprovisioning.NodeCheckOptions{
+			DataDir: *dd, NodeID: cfg.NodeID, NodeKey: keys.Sign, Policy: installed, Roster: r, RosterRaw: rosterRaw,
+			Mode: mode, Roles: roles, Protection: prot, Switches: delegationprovisioning.SwitchesFromConfig(cfg),
+			StatusRuleID: cfg.DelegationStatusRuleID, IssuerRuleID: cfg.DelegationIssuerRuleID,
+		}); err != nil {
+			return withCode(ExitRejected, err)
+		}
 	}
 	digest, err := installed.Digest()
 	if err != nil {

@@ -16,6 +16,10 @@ func (n *Node) statusOperator(action string, handle func(*http.Request, *ds.Stor
 		if err := operatorOnly(r, action); err != nil {
 			return nil, err
 		}
+		if mode, _, merr := n.currentDelegationMode(); merr == nil && mode != "" &&
+			mode != "unprovisioned" && mode != "normal" {
+			return nil, apiErr(localapi.CodeNotFound, "delegation status authority is unavailable in %s mode", mode)
+		}
 		s, _ := n.delegationStatus.(*ds.Store)
 		if s == nil {
 			return nil, apiErr(localapi.CodeNotFound, "delegation status authority not enabled")
@@ -61,6 +65,10 @@ func statusStoreError(err error) error {
 }
 
 func (n *Node) apiStatusCredential(r *http.Request, s *ds.Store) (any, error) {
+	if n.currentDelegationProfile() == "first" {
+		return nil, &localapi.Error{Code: localapi.CodeDisabledByProfile,
+			Message: "direct status credential registration is disabled by profile first; issuance registers credentials internally"}
+	}
 	var req localapi.DelegationStatusCredentialRequest
 	if err := decodeStatusRequest(r, &req, "credential"); err != nil {
 		return nil, err

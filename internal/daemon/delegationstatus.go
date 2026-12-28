@@ -222,7 +222,7 @@ func fetchAuthorityResponse[
 }
 
 func (n *Node) handleDelegationStatus(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
-	if n.protection == nil || n.delegationStatus == nil {
+	if !n.delegationAllowsNormalEndpoint() || n.protection == nil || n.delegationStatus == nil {
 		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -270,7 +270,7 @@ func (n *Node) fetchDelegationStatus(ctx context.Context, peerID string, q *dx.S
 }
 
 func (n *Node) handleDelegationSnapshot(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
-	if n.protection == nil || n.delegationStatus == nil {
+	if !n.delegationAllowsNormalEndpoint() || n.protection == nil || n.delegationStatus == nil {
 		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}

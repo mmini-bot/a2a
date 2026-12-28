@@ -23,7 +23,7 @@ const delegationAdmissionPath = "/v1/delegation/admission"
 func (n *Node) handleDelegationAdmission(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
 	unavailable := func() { http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable) }
 	badQuery := func() { http.Error(w, "bad_query", http.StatusBadRequest) }
-	if n == nil || n.cfg == nil || n.protection == nil || n.delegationPolicy == nil ||
+	if n == nil || n.cfg == nil || !n.delegationAllowsNormalEndpoint() || n.protection == nil || n.delegationPolicy == nil ||
 		n.delegationAdmission == nil || !n.cfg.DelegationReceiverEnabled {
 		unavailable()
 		return

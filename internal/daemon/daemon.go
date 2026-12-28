@@ -35,6 +35,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationclock"
 	"github.com/mmini-bot/a2a/internal/delegationissuance"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
+	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
 	"github.com/mmini-bot/a2a/internal/delegationstatus"
 	"github.com/mmini-bot/a2a/internal/enckeys"
 	"github.com/mmini-bot/a2a/internal/envelope"
@@ -105,6 +106,10 @@ type Node struct {
 	keys                       *identity.Keys
 	protection                 *runtimeProtection
 	delegationPolicy           *delegationpolicy.Policy
+	delegationMode             delegationprovisioning.Mode
+	delegationProfile          string
+	delegationContainedRule    string
+	delegationRoles            []delegationprovisioning.Role
 	capabilities               delegationcapability.Cache
 	delegationStatus           DelegationStatusAuthority
 	statusSigningKey           ed25519.PrivateKey
@@ -378,16 +383,21 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	if err != nil {
 		return cfgErr(fmt.Errorf("keys: %w", err))
 	}
-	if err := checkDelegationProvisioning(dataDir, cfg, keys, logger); err != nil {
+	startupState, err := prepareDelegationProvisioning(dataDir, cfg, keys, logger)
+	if err != nil {
 		return cfgErr(err)
 	}
-	protection, err := loadProtection(dataDir, cfg, keys)
-	if err != nil {
-		return cfgErr(fmt.Errorf("protection: %w", err))
-	}
-	delegationStore, err := loadDelegationPolicy(dataDir, cfg, keys)
-	if err != nil {
-		return cfgErr(fmt.Errorf("delegation policy: %w", err))
+	var protection *runtimeProtection
+	var delegationStore *delegationpolicy.Policy
+	if startupState.Mode != delegationprovisioning.ModeRetired {
+		protection, err = loadProtection(dataDir, cfg, keys)
+		if err != nil {
+			return cfgErr(fmt.Errorf("protection: %w", err))
+		}
+		delegationStore, err = loadDelegationPolicy(dataDir, cfg, keys)
+		if err != nil {
+			return cfgErr(fmt.Errorf("delegation policy: %w", err))
+		}
 	}
 	enc, err := enckeys.Open(dataDir, keys.Enc)
 	if err != nil {
@@ -444,9 +454,12 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	}
 	n := &Node{
 		dataDir: dataDir, version: version, cfg: cfg, keys: keys, rs: rs, st: st, log: logger, enc: enc, agents: agents,
-		protection:       protection,
-		delegationPolicy: delegationStore,
-		verifier:         verifier, start: time.Now(), incarnation: ids.Random(8),
+		protection:              protection,
+		delegationPolicy:        delegationStore,
+		delegationMode:          startupState.Mode,
+		delegationProfile:       startupState.Profile,
+		delegationContainedRule: startupState.ContainedRuleID,
+		verifier:                verifier, start: time.Now(), incarnation: ids.Random(8),
 		outSem: make(chan struct{}, exchange.MaxOutboundSessions), inSem: make(chan struct{}, exchange.MaxInboundSessions),
 		fatal: make(chan error, 4), peers: map[string]*peer{}, conns: newConnTracker(),
 		blobs: newBlobState(), xlog: newExchangeLog(), probes: &probeWatch{first: map[string]bool{}},
@@ -505,20 +518,24 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 		defer status.Close()
 		n.delegationStatus = status
 	}
-	issuanceStore, rule, err := n.loadDelegationIssuance()
-	if err != nil {
-		return cfgErr(fmt.Errorf("delegation issuance: %w", err))
+	if n.delegationNormalOrUnprovisioned() {
+		issuanceStore, rule, err := n.loadDelegationIssuance()
+		if err != nil {
+			return cfgErr(fmt.Errorf("delegation issuance: %w", err))
+		}
+		if issuanceStore != nil {
+			defer issuanceStore.Close()
+			n.delegationIssuance = issuanceStore
+			n.issuanceRule = rule
+		}
+		if err := n.loadDelegationReceiver(); err != nil {
+			return cfgErr(fmt.Errorf("delegation receiver: %w", err))
+		}
 	}
-	if issuanceStore != nil {
-		defer issuanceStore.Close()
-		n.delegationIssuance = issuanceStore
-		n.issuanceRule = rule
-	}
-	if err := n.loadDelegationReceiver(); err != nil {
-		return cfgErr(fmt.Errorf("delegation receiver: %w", err))
-	}
-	if err := n.loadDelegationClock(); err != nil {
-		return cfgErr(fmt.Errorf("delegation clock: %w", err))
+	if n.delegationMode != delegationprovisioning.ModeRetired {
+		if err := n.loadDelegationClock(); err != nil {
+			return cfgErr(fmt.Errorf("delegation clock: %w", err))
+		}
 	}
 	if n.delegationClock != nil {
 		defer n.delegationClock.Close()
@@ -1409,9 +1426,13 @@ func (n *Node) startupRosterAndStatus() (*roster.Roster, *delegationstatus.Store
 		return nil, nil, cfgErr(fmt.Errorf("this node's loaded identity does not match roster seq %d:\n  %s",
 			r.Seq, strings.Join(problems, "\n  ")))
 	}
-	status, err := n.loadDelegationStatus()
-	if err != nil {
-		return nil, nil, cfgErr(fmt.Errorf("delegation status: %w", err))
+	var status *delegationstatus.Store
+	if n.delegationNormalOrUnprovisioned() {
+		var err error
+		status, err = n.loadDelegationStatus()
+		if err != nil {
+			return nil, nil, cfgErr(fmt.Errorf("delegation status: %w", err))
+		}
 	}
 	return r, status, nil
 }
@@ -1452,6 +1473,7 @@ func (n *Node) installRoster(raw []byte, fetch func(uint64) ([]byte, error), sou
 		if n.ctx != nil {
 			n.ensurePeers()
 		}
+		n.publishProfileViolationCheck()
 	case errors.Is(err, roster.ErrFork):
 		// Both branch tips are logged as their own fields as well as inside
 		// the sentence: an operator reconciling two branches greps for the
@@ -1482,6 +1504,7 @@ func (n *Node) installRoster(raw []byte, fetch func(uint64) ([]byte, error), sou
 		if n.ctx != nil {
 			n.ensurePeers()
 		}
+		n.publishProfileViolationCheck()
 	}
 }
 
@@ -1727,4 +1750,23 @@ func scopeNames(scopes []agenttok.Scope) []string {
 		out = append(out, s.Principal())
 	}
 	return out
+}
+
+// delegationNormalOrUnprovisioned reports whether the normal-mode delegation
+// endpoints and loaders are active. Legacy nodes built without a manifest
+// keep the historical loader behavior.
+func (n *Node) delegationNormalOrUnprovisioned() bool {
+	if n == nil {
+		return false
+	}
+	switch n.delegationMode {
+	case "", delegationprovisioning.ModeUnprovisioned, delegationprovisioning.ModeNormal:
+		return true
+	}
+	return false
+}
+
+// delegationNormalOnly reports whether protected delegation services run.
+func (n *Node) delegationNormalOnly() bool {
+	return n == nil || n.delegationMode == "" || n.delegationMode == delegationprovisioning.ModeUnprovisioned || n.delegationMode == delegationprovisioning.ModeNormal
 }

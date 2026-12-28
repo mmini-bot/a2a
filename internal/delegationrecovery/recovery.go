@@ -5,6 +5,7 @@ package delegationrecovery
 
 import (
 	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,13 +36,29 @@ type P6Context struct {
 	Pass    int
 }
 
+// OutstandingReporter is the explicit hook interface later slices implement
+// to report outstanding intent or evidence work to release/retirement.
+type OutstandingReporter interface {
+	Outstanding(ctx *P6Context) (outstanding bool, err error)
+}
+
+// ErrIntentUnresolved is the refusal code for outstanding sender intent or
+// evidence work that blocks release or retirement (including an open conflict
+// that requires `a2a send --close-conflict`). Later-slice hooks return this
+// error or an outstanding boolean to exercise the refusal path.
+var ErrIntentUnresolved = errors.New("intent_unresolved")
+
 // P6Hooks are the pluggable P6 pass hooks of design section 5.2. The real
 // automatic-mutation, intent and evidence subsystems arrive in later slices;
 // nil hooks report no work, so the pass loop stabilizes after one pass.
+// IntentOutstanding is evaluated by release/retirement predicates after the E
+// pass; it reports non-final or conflict intents without inventing a
+// reconciliation implementation here.
 type P6Hooks struct {
 	AutomaticMutations     func(ctx *P6Context) (changed bool, err error)
 	IntentReconciliation   func(ctx *P6Context) (transitioned bool, err error)
 	EvidenceReconciliation func(ctx *P6Context) (outstanding bool, err error)
+	IntentOutstanding      func(ctx *P6Context) (outstanding bool, err error)
 }
 
 // Options configures recovery for one node.
@@ -283,7 +300,9 @@ func p6(opts *Options, st *state) error {
 		st.result.P6Passes = pass
 		changedIntent := false
 		outstanding := false
-		if opts.Hooks.AutomaticMutations != nil {
+		// Automatic mutations (status SetHeads/SetRuleEnabled) are part of
+		// normal-mode P6 only (design sections 5.2 and 11.2).
+		if st.mode == delegationprovisioning.ModeNormal && opts.Hooks.AutomaticMutations != nil {
 			if _, err := opts.Hooks.AutomaticMutations(ctx); err != nil {
 				return err
 			}
@@ -306,6 +325,60 @@ func p6(opts *Options, st *state) error {
 			return nil
 		}
 	}
+}
+
+// RunEvidencePass runs one evidence reconciliation E pass through the P6 hook.
+// It is used by offline release and retirement after P1-P5. A nil hook reports
+// no outstanding work.
+func RunEvidencePass(opts Options, ctx *P6Context) (bool, error) {
+	if ctx == nil {
+		ctx = &P6Context{DataDir: opts.DataDir, NodeID: opts.NodeID, NodeKey: opts.NodeKey}
+	}
+	if opts.Hooks.EvidenceReconciliation == nil {
+		return false, nil
+	}
+	outstanding, err := opts.Hooks.EvidenceReconciliation(ctx)
+	if err != nil {
+		if errors.Is(err, ErrIntentUnresolved) {
+			return true, err
+		}
+		return true, err
+	}
+	return outstanding, nil
+}
+
+// CheckOutstanding refuses when the later-slice intent/evidence hooks report
+// outstanding work. Any refusal wraps ErrIntentUnresolved so callers get the
+// intent_unresolved code used by release and retirement. Evidence
+// reconciliation E runs to completion first because it can move an intent to
+// conflict; the final intent-state gate therefore reflects the post-E state.
+func CheckOutstanding(opts Options, ctx *P6Context) error {
+	if ctx == nil {
+		ctx = &P6Context{DataDir: opts.DataDir, NodeID: opts.NodeID, NodeKey: opts.NodeKey}
+	}
+	outstanding, err := RunEvidencePass(opts, ctx)
+	if err != nil {
+		if errors.Is(err, ErrIntentUnresolved) {
+			return err
+		}
+		return fmt.Errorf("%w: %v", ErrIntentUnresolved, err)
+	}
+	if outstanding {
+		return fmt.Errorf("%w: evidence reconciliation reports outstanding work", ErrIntentUnresolved)
+	}
+	if opts.Hooks.IntentOutstanding != nil {
+		out, err := opts.Hooks.IntentOutstanding(ctx)
+		if err != nil {
+			if errors.Is(err, ErrIntentUnresolved) {
+				return err
+			}
+			return fmt.Errorf("%w: %v", ErrIntentUnresolved, err)
+		}
+		if out {
+			return fmt.Errorf("%w: non-final or conflicting intents remain", ErrIntentUnresolved)
+		}
+	}
+	return nil
 }
 
 // Run executes P1-P6 and is used by daemon startup.

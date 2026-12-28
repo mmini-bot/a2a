@@ -25,6 +25,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/audit"
 	"github.com/mmini-bot/a2a/internal/config"
 	"github.com/mmini-bot/a2a/internal/daemon"
+	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
 	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/localapi"
@@ -289,9 +290,47 @@ func runSend(args []string, stdout, stderr io.Writer) error {
 	fs.StringVar(&req.Attach, "attach", "", "file to send as a blob (kind defaults to file)")
 	fs.StringVar(&req.DataClass, "data-class", "", "declared payload class: L0, L1, L2 or L3 (L3 sends a reference document only)")
 	fs.BoolVar(&req.AllowLongText, "allow-long-text", false, "send text over 8 KiB inline (last-mile receivers may truncate it; prefer --attach or a short text with a pointer)")
+	attestRequest := fs.String("attest-request", "", "request admission attestation for a protected send request id (slice 11)")
+	abandon := fs.String("abandon", "", "abandon an issuance_outcome_unknown protected send request id (slice 11)")
+	resolveID := fs.String("resolve", "", "resolve a protected send request id with an admission attestation (slice 11)")
+	resolveAtt := fs.String("resolve-attestation", "", "attestation file for --resolve (slice 11)")
+	closeConflict := fs.String("close-conflict", "", "close a protected send conflict after review (slice 11)")
 	deadline := fs.Duration("deadline", 24*time.Hour, "deadline, e.g. 60s, 2h")
 	if _, err := parse(fs, args); err != nil {
 		return err
+	}
+	action := ""
+	switch {
+	case *attestRequest != "":
+		action = "attest-request"
+	case *abandon != "":
+		action = "abandon"
+	case *resolveID != "":
+		action = "resolve"
+	case *closeConflict != "":
+		action = "close-conflict"
+	}
+	_ = resolveAtt
+	if action != "" {
+		mode, merr := protectedModeForDataDir(*dd)
+		if merr != nil {
+			return withCode(ExitRejected, merr)
+		}
+		switch mode {
+		case delegationprovisioning.ModeContained:
+		case delegationprovisioning.ModeReleased:
+			if action != "close-conflict" {
+				return withCode(ExitRejected, &delegationprovisioning.ModeRefusal{Mode: mode})
+			}
+		case delegationprovisioning.ModeRetired:
+			return withCode(ExitRejected, &delegationprovisioning.ModeRefusal{Mode: mode})
+		case delegationprovisioning.ModeProvisioning:
+			return withCode(ExitRejected, &delegationprovisioning.ModeRefusal{Mode: mode})
+		case delegationprovisioning.ModeUnprovisioned, delegationprovisioning.ModeNormal, "":
+		default:
+			return withCode(ExitRejected, &delegationprovisioning.ModeRefusal{Mode: mode})
+		}
+		return withCode(ExitRejected, fmt.Errorf("send --%s is not implemented in this slice", action))
 	}
 	if req.To == "" && !req.Broadcast {
 		return usageErr("--to is required (or --broadcast)")
@@ -1843,6 +1882,7 @@ func rosterInstall(dataDir, file string, bootstrapSeq uint64, stdout io.Writer) 
 	if ok && errors.Is(err, roster.ErrNotDurable) {
 		// Installed, and what the daemon will load; only durability is in doubt.
 		fmt.Fprintln(stdout, "installed roster seq", rs.Seq(), "but its durability could not be confirmed (a crash now may bring back the previous roster):", err)
+		rosterProfileViolationCheck(dataDir, cfg, rs, stdout)
 		return nil
 	}
 	if err != nil {
@@ -1853,6 +1893,7 @@ func rosterInstall(dataDir, file string, bootstrapSeq uint64, stdout io.Writer) 
 		return nil
 	}
 	fmt.Fprintln(stdout, "installed roster seq", rs.Seq())
+	rosterProfileViolationCheck(dataDir, cfg, rs, stdout)
 	return nil
 }
 

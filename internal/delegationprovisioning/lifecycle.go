@@ -3,6 +3,7 @@ package delegationprovisioning
 import (
 	"bytes"
 	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
 	"fmt"
 
@@ -16,12 +17,19 @@ var (
 	faultAfterPendingWrite func(Entry) error
 )
 
+type lifecycleExtra struct {
+	event *delegationadminaudit.Event
+	raw   []byte
+}
+
 type lifecycleAppend struct {
 	entryIndex    int
 	event         *delegationadminaudit.Event
 	raw           []byte
+	extras        []lifecycleExtra
 	pending       *pendingOnDisk
 	policyInstall bool
+	skipPrimary   bool
 }
 
 type lifecyclePlan struct {
@@ -211,7 +219,27 @@ func planLifecycleAudit(m *Manifest, opts StoreOptions) (*lifecyclePlan, error) 
 					return nil, fmt.Errorf("%w: pending lifecycle event %s is missing from the admin audit prefix",
 						ErrStorageIntegrityFailure, p.rec.EventID)
 				}
-				plan.removePending = append(plan.removePending, p)
+				var missing []lifecycleExtra
+				for _, ev := range p.events {
+					if ev.event == nil || ev.event.EventID == p.rec.EventID {
+						continue
+					}
+					if recRaw, found := recordRaw[ev.event.EventID]; found {
+						if !bytes.Equal(recRaw, ev.raw) {
+							return nil, fmt.Errorf("%w: %w: conflicting admin audit bytes for event %s",
+								ErrStorageIntegrityFailure, delegationadminaudit.ErrConflict, ev.event.EventID)
+						}
+						continue
+					}
+					missing = append(missing, lifecycleExtra{event: ev.event, raw: ev.raw})
+				}
+				if len(missing) > 0 {
+					plan.appends = append(plan.appends, lifecycleAppend{
+						entryIndex: p.entryIndex, extras: missing, pending: p, skipPrimary: true,
+					})
+				} else {
+					plan.removePending = append(plan.removePending, p)
+				}
 			} else if p.eventPresent {
 				return nil, fmt.Errorf("%w: pending lifecycle event %s is outside the admin audit prefix",
 					ErrStorageIntegrityFailure, p.rec.EventID)
@@ -220,8 +248,14 @@ func planLifecycleAudit(m *Manifest, opts StoreOptions) (*lifecyclePlan, error) 
 	}
 	for i := existing; i < len(m.entries); i++ {
 		if p := pendingByEntry[i]; p != nil {
+			var extras []lifecycleExtra
+			for _, ev := range p.events {
+				if ev.event != nil && ev.event.EventID != p.rec.EventID {
+					extras = append(extras, lifecycleExtra{event: ev.event, raw: ev.raw})
+				}
+			}
 			plan.appends = append(plan.appends, lifecycleAppend{
-				entryIndex: i, event: p.event, raw: p.raw, pending: p,
+				entryIndex: i, event: p.event, raw: p.raw, extras: extras, pending: p,
 			})
 			continue
 		}
@@ -308,7 +342,18 @@ func applyLifecyclePlan(m *Manifest, opts StoreOptions, plan *lifecyclePlan) err
 				Type: pendingLocatorLifecycle, Kind: string(e.Kind),
 				Sequence: int64(ap.entryIndex + 1), Prev: e.Prev, EntryDigest: d,
 			}
-			rec, recRaw, perr := newPendingRecord(ap.raw, loc, opts.NodeKey)
+			var rec pendingRecord
+			var recRaw []byte
+			var perr error
+			if len(ap.extras) > 0 {
+				raws := [][]byte{ap.raw}
+				for _, x := range ap.extras {
+					raws = append(raws, x.raw)
+				}
+				rec, recRaw, perr = newPendingRecordEvents(raws, loc, opts.NodeKey)
+			} else {
+				rec, recRaw, perr = newPendingRecord(ap.raw, loc, opts.NodeKey)
+			}
 			if perr != nil {
 				return perr
 			}
@@ -316,12 +361,20 @@ func applyLifecyclePlan(m *Manifest, opts StoreOptions, plan *lifecyclePlan) err
 				return werr
 			}
 		}
-		if aerr := appendAuditEventIdempotent(s, ap.event, ap.raw); aerr != nil {
-			return aerr
+		toAppend := make([]lifecycleExtra, 0, len(ap.extras)+1)
+		if !ap.skipPrimary && ap.event != nil {
+			toAppend = append(toAppend, lifecycleExtra{event: ap.event, raw: ap.raw})
 		}
-		if !ap.policyInstall && ap.entryIndex >= 0 && faultAfterLifecycleEvent != nil {
-			if ferr := faultAfterLifecycleEvent(m.entries[ap.entryIndex]); ferr != nil {
-				return ferr
+		toAppend = append(toAppend, ap.extras...)
+		for i, x := range toAppend {
+			if aerr := appendAuditEventIdempotent(s, x.event, x.raw); aerr != nil {
+				return aerr
+			}
+			primary := i == 0 && !ap.skipPrimary && ap.event != nil
+			if primary && !ap.policyInstall && ap.entryIndex >= 0 && faultAfterLifecycleEvent != nil {
+				if ferr := faultAfterLifecycleEvent(m.entries[ap.entryIndex]); ferr != nil {
+					return ferr
+				}
 			}
 		}
 		path := ""
@@ -370,6 +423,33 @@ func ResolvePendingLifecycleAudit(m *Manifest, opts StoreOptions) (bool, error) 
 }
 
 func publishLifecycleTransition(m *Manifest, opts StoreOptions, e Entry) (Entry, error) {
+	return publishLifecycleTransitionWithEvents(m, opts, e, nil)
+}
+
+// PublishLifecycleTransition appends one manifest entry using the write-ahead
+// lifecycle_transition protocol. Optional extra admin audit events (currently
+// a single integrity_failure event for containment) are carried by the same
+// pending record and appended atomically after the lifecycle event.
+func PublishLifecycleTransition(m *Manifest, opts StoreOptions, e Entry, extras ...*delegationadminaudit.Event) (Entry, error) {
+	return publishLifecycleTransitionWithEvents(m, opts, e, extras)
+}
+
+// PrepareLifecycleEntry fills and signs the entry header without publishing it,
+// so callers can derive deterministic audit events from the exact entry bytes.
+func PrepareLifecycleEntry(m *Manifest, e Entry) (Entry, error) {
+	prepared, err := m.prepareEntry(e)
+	if err != nil {
+		return Entry{}, err
+	}
+	body, err := entryBody(prepared)
+	if err != nil {
+		return Entry{}, err
+	}
+	prepared.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(m.priv, body))
+	return prepared, nil
+}
+
+func publishLifecycleTransitionWithEvents(m *Manifest, opts StoreOptions, e Entry, extras []*delegationadminaudit.Event) (Entry, error) {
 	prepared, err := m.prepareEntry(e)
 	if err != nil {
 		return Entry{}, err
@@ -390,11 +470,22 @@ func publishLifecycleTransition(m *Manifest, opts StoreOptions, e Entry) (Entry,
 	if err != nil {
 		return Entry{}, fmt.Errorf("%w: lifecycle event: %v", ErrStorageIntegrityFailure, err)
 	}
+	raws := [][]byte{raw}
+	for _, x := range extras {
+		if x == nil {
+			return Entry{}, fmt.Errorf("%w: nil lifecycle audit event", ErrStorageIntegrityFailure)
+		}
+		xr, cerr := x.Canonical()
+		if cerr != nil {
+			return Entry{}, fmt.Errorf("%w: lifecycle extra event: %v", ErrStorageIntegrityFailure, cerr)
+		}
+		raws = append(raws, xr)
+	}
 	loc := pendingLocator{
 		Type: pendingLocatorLifecycle, Kind: string(prepared.Kind),
 		Sequence: int64(len(m.entries) + 1), Prev: prepared.Prev, EntryDigest: entryDigest,
 	}
-	rec, recRaw, err := newPendingRecord(raw, loc, opts.NodeKey)
+	rec, recRaw, err := newPendingRecordEvents(raws, loc, opts.NodeKey)
 	if err != nil {
 		return Entry{}, err
 	}
@@ -418,7 +509,7 @@ func publishLifecycleTransition(m *Manifest, opts StoreOptions, e Entry) (Entry,
 	if err != nil {
 		return Entry{}, err
 	}
-	if err := appendAuditEventIdempotent(s, ev, raw); err != nil {
+	if err := appendAuditEventIdempotent(s, ev, raws[0]); err != nil {
 		_ = s.Close()
 		return Entry{}, err
 	}
@@ -426,6 +517,12 @@ func publishLifecycleTransition(m *Manifest, opts StoreOptions, e Entry) (Entry,
 		if ferr := faultAfterLifecycleEvent(entry); ferr != nil {
 			_ = s.Close()
 			return Entry{}, ferr
+		}
+	}
+	for i, x := range extras {
+		if err := appendAuditEventIdempotent(s, x, raws[i+1]); err != nil {
+			_ = s.Close()
+			return Entry{}, err
 		}
 	}
 	if err := s.Close(); err != nil {
