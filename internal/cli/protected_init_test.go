@@ -26,6 +26,8 @@ type protectedInitFixture struct {
 	dir        string
 	policyPath string
 	policyPub  ed25519.PublicKey
+	policyPriv ed25519.PrivateKey
+	policy     *delegationpolicy.Policy
 }
 
 func newProtectedInitFixture(t *testing.T) *protectedInitFixture {
@@ -143,7 +145,7 @@ func newProtectedInitFixture(t *testing.T) *protectedInitFixture {
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return &protectedInitFixture{dir: dd, policyPath: path, policyPub: policyPub}
+	return &protectedInitFixture{dir: dd, policyPath: path, policyPub: policyPub, policyPriv: policyPriv, policy: p}
 }
 
 func TestProtectedInitRolesAndManifest(t *testing.T) {

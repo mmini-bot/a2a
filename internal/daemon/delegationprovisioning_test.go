@@ -298,9 +298,11 @@ func TestCheckDelegationProvisioningContainedReleasedRetired(t *testing.T) {
 				t.Fatal(err)
 			}
 			err = n.check()
-			var mr *delegationprovisioning.ModeRefusal
-			if !errors.As(err, &mr) || mr.Mode != tc.mode || !strings.Contains(err.Error(), string(tc.mode)) {
-				t.Fatalf("check = %v, want ModeRefusal(%s)", err, tc.mode)
+			// Slice 5 replaces the slice-2 mode refusal with mode-correct
+			// startup; a synthetic manifest entry without its lifecycle event is
+			// now a storage integrity failure.
+			if !errors.Is(err, delegationprovisioning.ErrStorageIntegrityFailure) {
+				t.Fatalf("check = %v, want storage_integrity_failure for incomplete %s history", err, tc.mode)
 			}
 		})
 	}
@@ -364,12 +366,8 @@ func TestDaemonRunRefusesProvisioningAndContained(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = Run(ctx, n.dir, "test", io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "contained") {
-		t.Fatalf("contained daemon Run = %v", err)
-	}
-	var mr *delegationprovisioning.ModeRefusal
-	if !errors.As(err, &mr) || mr.Mode != delegationprovisioning.ModeContained {
-		t.Fatalf("contained daemon Run lacks ModeRefusal: %v", err)
+	if !errors.Is(err, delegationprovisioning.ErrStorageIntegrityFailure) {
+		t.Fatalf("contained daemon Run with incomplete lifecycle history = %v, want storage_integrity_failure", err)
 	}
 }
 

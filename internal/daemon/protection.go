@@ -3,6 +3,8 @@ package daemon
 import (
 	"crypto/ed25519"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -11,6 +13,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
 	"github.com/mmini-bot/a2a/internal/delegationpath"
 	"github.com/mmini-bot/a2a/internal/delegationprotection"
+	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/identity"
 )
@@ -47,26 +50,56 @@ func openProtectionAudit(dataDir string, keys *identity.Keys) (*delegationadmina
 }
 
 func loadProtection(dataDir string, cfg *config.Config, keys *identity.Keys) (*runtimeProtection, error) {
-	if !cfg.ProtectionEnabled {
+	dir := filepath.Join(dataDir, "state", "protection")
+	cp := filepath.Join(dataDir, "protected", "protection.head")
+	_, dirErr := os.Lstat(dir)
+	_, cpErr := os.Lstat(cp)
+	dirExists := dirErr == nil
+	cpExists := cpErr == nil
+	if dirErr != nil && !os.IsNotExist(dirErr) {
+		return nil, dirErr
+	}
+	if cpErr != nil && !os.IsNotExist(cpErr) {
+		return nil, cpErr
+	}
+	if !dirExists && !cpExists {
+		if cfg.ProtectionEnabled {
+			return nil, delegationprotection.ErrMissing
+		}
 		return nil, nil
 	}
-	s, err := delegationprotection.OpenStore(filepath.Join(dataDir, "state", "protection"), filepath.Join(dataDir, "protected", "protection.head"), keys.Sign)
+	if keys == nil || len(keys.Sign) != ed25519.PrivateKeySize {
+		return nil, errors.New("missing node signing key for protection head")
+	}
+	s, err := delegationprotection.OpenStore(dir, cp, keys.Sign)
 	if err != nil {
 		return nil, err
 	}
 	change, selector, err := s.Current()
-	if err == nil && change.Revision > 1 {
+	if err == nil && change != nil && change.Revision > 1 {
 		var audit *delegationadminaudit.Stream
 		audit, err = openProtectionAudit(dataDir, keys)
 		if err == nil {
 			err = errors.Join(s.VerifyHeadAudit(audit), audit.Close())
 		}
 	}
+	if err != nil {
+		err = fmt.Errorf("%w: protection head audit: %w", delegationprovisioning.ErrStorageIntegrityFailure, err)
+	}
 	if err = errors.Join(err, s.Close()); err != nil {
 		return nil, err
 	}
 	if !identity.ValidNodeID(change.ReceiverNode) || change.ReceiverNode != cfg.NodeID {
 		return nil, errors.New("invalid protection receiver for this node")
+	}
+	// A non-disabled protection head is never honored with protection off: the
+	// audited head must first be downgraded to all-disabled. An audited
+	// all-disabled head starts with protection off.
+	if !cfg.ProtectionEnabled && !delegationprovisioning.IsAllDisabled(change) {
+		return nil, errors.New("protection head is not all-disabled and protection_enabled is false")
+	}
+	if !cfg.ProtectionEnabled {
+		return nil, nil
 	}
 	digest, err := change.Digest()
 	if err != nil {
@@ -107,6 +140,9 @@ func applyProtectionChange(dataDir string, cfg *config.Config, keys *identity.Ke
 	}
 	if change.PrevDigest != activeDigest && digest != activeDigest {
 		return nil, delegationprotection.ErrConflict
+	}
+	if err := checkProtectionChangeProfile(dataDir, cfg, keys, change); err != nil {
+		return nil, err
 	}
 	auditStream, err := openProtectionAudit(dataDir, keys)
 	if err != nil {
@@ -162,6 +198,11 @@ func inboundPath(path string) delegationpath.Path {
 }
 
 func (n inboundOperation) protectionReason(e *envelope.Envelope, p delegationpath.Path) string {
+	if n.Node != nil && n.delegationMode == delegationprovisioning.ModeRetired {
+		// Retired nodes do not honor delegation switches: ordinary transport
+		// runs without protection and protected envelopes stay refused.
+		return ""
+	}
 	var op string
 	switch e.Kind {
 	case envelope.KindText:
@@ -202,4 +243,64 @@ func (n inboundOperation) protectionReason(e *envelope.Envelope, p delegationpat
 	default:
 		return "protection_invalid"
 	}
+}
+
+// checkProtectionChangeProfile wires firstprofile.Check into direct protection
+// changes (including calls that bypass the local API handler).
+func checkProtectionChangeProfile(dataDir string, cfg *config.Config, keys *identity.Keys, change *delegationprotection.Change) error {
+	if change == nil || cfg == nil || keys == nil {
+		return errProtectionInput
+	}
+	m, err := delegationprovisioning.Open(dataDir, cfg.NodeID, keys.Sign)
+	if err != nil {
+		return err
+	}
+	if m == nil {
+		return nil
+	}
+	switches := delegationprovisioning.SwitchesFromConfig(cfg)
+	mode, err := delegationprovisioning.DeriveMode(m, dataDir, switches)
+	if err != nil {
+		return err
+	}
+	if mode == delegationprovisioning.ModeUnprovisioned || mode == "" {
+		return nil
+	}
+	if mode == delegationprovisioning.ModeContained {
+		if mode == delegationprovisioning.ModeContained {
+			prev, perr := delegationprovisioning.LoadProtectionHead(dataDir, keys.Sign)
+			if perr != nil || prev == nil {
+				return fmt.Errorf("%w: containment predecessor unavailable", delegationprovisioning.ErrProfileViolation)
+			}
+			pd, e1 := prev.Digest()
+			cd, e2 := change.Digest()
+			if e1 != nil || e2 != nil {
+				return delegationprotection.ErrInvalid
+			}
+			if pd != cd && delegationprotection.Downgrade(prev, change) == nil {
+				return fmt.Errorf("%w: contained mode accepts only protection downgrades", delegationprovisioning.ErrProfileViolation)
+			}
+		}
+	} else if mode != delegationprovisioning.ModeNormal {
+		return &delegationprovisioning.ModeRefusal{Mode: mode}
+	}
+	policy, _, perr := loadStartupPolicy(dataDir, keys, cfg)
+	if perr != nil {
+		return perr
+	}
+	r, raw, rerr := loadStartupRoster(dataDir, cfg)
+	if rerr != nil {
+		return rerr
+	}
+	roles, rerr := delegationprovisioning.RolesOf(m)
+	if rerr != nil {
+		return rerr
+	}
+	return delegationprovisioning.CheckNode(delegationprovisioning.NodeCheckOptions{
+		DataDir: dataDir, NodeID: cfg.NodeID, NodeKey: keys.Sign,
+		Policy: policy, Roster: r, RosterRaw: raw, Mode: mode, Roles: roles,
+		Protection: change, Switches: switches,
+		ContainedRuleID: delegationprovisioning.ContainedRuleID(m),
+		StatusRuleID:    cfg.DelegationStatusRuleID, IssuerRuleID: cfg.DelegationIssuerRuleID,
+	})
 }

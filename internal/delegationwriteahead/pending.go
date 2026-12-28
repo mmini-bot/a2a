@@ -238,15 +238,23 @@ func ValidateLocatorEvents(loc Locator, events []*delegationadminaudit.Event) er
 		return fmt.Errorf("%w: unknown pending locator type %q", ErrStorageIntegrityFailure, loc.Type)
 	}
 	if len(events) > 1 {
-		if loc.Type != LocatorActivation || len(events) != 2 || events[1] == nil ||
-			ev.Kind != "caller_registration" || events[1].Kind != "key_rotation" {
-			return fmt.Errorf("%w: invalid multi-event pending locator", ErrStorageIntegrityFailure)
-		}
-		extra := events[1]
-		if extra.EventID == ev.EventID || extra.ReceiverNode != ev.ReceiverNode ||
-			extra.ActorKID != ev.ActorKID || extra.SubjectAgent != ev.SubjectAgent ||
-			extra.Domain != ev.Domain {
-			return fmt.Errorf("%w: pending event set does not describe one activation", ErrStorageIntegrityFailure)
+		if loc.Type == LocatorLifecycle && len(events) == 2 && ev.Kind == "lifecycle_transition" && events[1] != nil && events[1].Kind == "integrity_failure" {
+			extra := events[1]
+			if extra.EventID == ev.EventID || extra.ReceiverNode != ev.ReceiverNode ||
+				extra.ActorKID != ev.ActorKID || extra.Domain != ev.Domain {
+				return fmt.Errorf("%w: pending event set does not describe one containment transition", ErrStorageIntegrityFailure)
+			}
+		} else {
+			if loc.Type != LocatorActivation || len(events) != 2 || events[1] == nil ||
+				ev.Kind != "caller_registration" || events[1].Kind != "key_rotation" {
+				return fmt.Errorf("%w: invalid multi-event pending locator", ErrStorageIntegrityFailure)
+			}
+			extra := events[1]
+			if extra.EventID == ev.EventID || extra.ReceiverNode != ev.ReceiverNode ||
+				extra.ActorKID != ev.ActorKID || extra.SubjectAgent != ev.SubjectAgent ||
+				extra.Domain != ev.Domain {
+				return fmt.Errorf("%w: pending event set does not describe one activation", ErrStorageIntegrityFailure)
+			}
 		}
 	}
 	return nil

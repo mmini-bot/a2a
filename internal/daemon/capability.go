@@ -85,7 +85,7 @@ func (n *Node) handleDelegationCapabilities(w http.ResponseWriter, r *http.Reque
 	const maxSeq = 1<<53 - 1
 	unavailable := func() { http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable) }
 	badQuery := func() { http.Error(w, "bad_query", http.StatusBadRequest) }
-	if n.protection == nil || n.delegationPolicy == nil {
+	if !n.delegationAllowsNormalEndpoint() || n.protection == nil || n.delegationPolicy == nil {
 		unavailable()
 		return
 	}

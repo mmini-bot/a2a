@@ -139,7 +139,7 @@ func (n *Node) validateIssueQuery(w http.ResponseWriter, peerID string, q *deleg
 }
 
 func (n *Node) handleDelegationIssueChallenge(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
-	if !n.issuanceReady() {
+	if !n.delegationAllowsNormalEndpoint() || !n.issuanceReady() {
 		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -215,7 +215,7 @@ func (n *Node) handleDelegationIssueChallenge(w http.ResponseWriter, r *http.Req
 
 func (n *Node) handleDelegationIssue(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
 	status, _ := n.delegationStatus.(*delegationstatus.Store)
-	if status == nil || !n.issuanceReady() {
+	if !n.delegationAllowsNormalEndpoint() || status == nil || !n.issuanceReady() {
 		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}

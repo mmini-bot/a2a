@@ -19,6 +19,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/agenttok"
 	"github.com/mmini-bot/a2a/internal/attach"
 	"github.com/mmini-bot/a2a/internal/blob"
+	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
 	"github.com/mmini-bot/a2a/internal/doctor"
 	"github.com/mmini-bot/a2a/internal/envelope"
 	"github.com/mmini-bot/a2a/internal/ids"
@@ -350,7 +351,7 @@ func apiErr(code, format string, a ...any) error {
 // refused by policy, which an adapter can tell apart.
 func statusForCode(code string) int {
 	switch code {
-	case localapi.CodeAgentScope:
+	case localapi.CodeAgentScope, localapi.CodeDisabledByProfile:
 		return http.StatusForbidden
 	case localapi.CodeUnroutable, localapi.CodeNoCurrentPath, localapi.CodeConflict,
 		localapi.CodeAlreadyCompleted:
@@ -418,6 +419,11 @@ func (n *Node) sendDecodedTracked(r *http.Request, req localapi.SendRequest, reu
 	kind := envelope.Kind(req.Kind)
 	if kind == "" {
 		kind = envelope.KindText
+	}
+	if mode, _, merr := n.currentDelegationMode(); merr == nil &&
+		(mode == delegationprovisioning.ModeContained || mode == delegationprovisioning.ModeReleased) &&
+		n.hasDelegationRole(delegationprovisioning.RoleSender) {
+		return nil, apiErr(localapi.CodeConflict, "sends are refused in %s mode", mode)
 	}
 	switch {
 	case envelope.IsProtectedKind(kind):

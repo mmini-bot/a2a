@@ -51,6 +51,10 @@ func newPendingRecord(rawEvent []byte, loc pendingLocator, priv ed25519.PrivateK
 	return delegationwriteahead.NewRecord(rawEvent, loc, priv)
 }
 
+func newPendingRecordEvents(rawEvents [][]byte, loc pendingLocator, priv ed25519.PrivateKey) (pendingRecord, []byte, error) {
+	return delegationwriteahead.NewRecordWithEvents(rawEvents, loc, priv)
+}
+
 func writePendingRecord(dataDir string, eventID string, raw []byte) error {
 	return delegationwriteahead.Write(dataDir, eventID, raw)
 }

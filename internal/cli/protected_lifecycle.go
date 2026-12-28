@@ -1,0 +1,558 @@
+package cli
+
+import (
+	"crypto/ed25519"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
+	"github.com/mmini-bot/a2a/internal/delegationfirstprofile"
+	"github.com/mmini-bot/a2a/internal/delegationlifecycle"
+	"github.com/mmini-bot/a2a/internal/delegationpolicy"
+	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
+	"github.com/mmini-bot/a2a/internal/delegationrecovery"
+	"github.com/mmini-bot/a2a/internal/identity"
+	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/roster"
+)
+
+// protectedLifecycleHooks lets tests inject later-slice P6/outstanding hooks.
+var protectedLifecycleHooks delegationrecovery.P6Hooks
+
+func runProtectedContain(args []string, stdout, stderr io.Writer) error {
+	fs := protectedFS("contain", stderr)
+	rule := fs.String("rule", "", "contained rule id (required with --rule)")
+	release := fs.Bool("release", false, "release existing containment (requires --reason)")
+	reason := fs.String("reason", "", "administrative reason code")
+	defDir := os.Getenv("A2A_DATA_DIR")
+	if defDir == "" {
+		defDir = config.Current()
+	}
+	dd := fs.String("data-dir", defDir, "data directory")
+	js := fs.Bool("json", false, "JSON output")
+	if err := protectedParse(fs, args); err != nil {
+		return err
+	}
+	if *dd == "" {
+		return usageErr("--data-dir is required")
+	}
+	if *reason == "" || !isReasonCode(*reason) {
+		return usageErr("--reason must match [a-z0-9_]{1,64}")
+	}
+	if *release {
+		if *rule != "" {
+			return usageErr("--rule cannot be combined with --release")
+		}
+	} else if *rule == "" {
+		return usageErr("--rule RULE_ID is required (or pass --release)")
+	}
+	releaseLock, err := protectedAcquireDaemonLock(*dd, "protected contain")
+	if err != nil {
+		return withCode(ExitRejected, err)
+	}
+	defer releaseLock()
+	cfg, keys, policyPub, err := protectedLifecycleNode(*dd)
+	if err != nil {
+		return withCode(ExitRejected, err)
+	}
+	opts := delegationlifecycle.Options{
+		DataDir: *dd, NodeID: cfg.NodeID, NodeKey: keys.Sign, PolicyPublicKey: policyPub,
+		Config: cfg, Reason: *reason, RuleID: *rule, Hooks: protectedLifecycleHooks,
+		Warn: func(w string) { fmt.Fprintf(stderr, "warning: %s\n", w) },
+	}
+	var res *delegationlifecycle.Result
+	if *release {
+		res, err = delegationlifecycle.Release(opts)
+	} else {
+		res, err = delegationlifecycle.Contain(opts)
+	}
+	if err != nil {
+		return withCode(ExitRejected, err)
+	}
+	return printLifecycleResult(stdout, *js, res, *reason)
+}
+
+func runProtectedRetire(args []string, stdout, stderr io.Writer) error {
+	fs := protectedFS("retire", stderr)
+	reason := fs.String("reason", "", "administrative reason code")
+	defDir := os.Getenv("A2A_DATA_DIR")
+	if defDir == "" {
+		defDir = config.Current()
+	}
+	dd := fs.String("data-dir", defDir, "data directory")
+	js := fs.Bool("json", false, "JSON output")
+	if err := protectedParse(fs, args); err != nil {
+		return err
+	}
+	if *dd == "" {
+		return usageErr("--data-dir is required")
+	}
+	if *reason == "" || !isReasonCode(*reason) {
+		return usageErr("--reason must match [a-z0-9_]{1,64}")
+	}
+	releaseLock, err := protectedAcquireDaemonLock(*dd, "protected retire")
+	if err != nil {
+		return withCode(ExitRejected, err)
+	}
+	defer releaseLock()
+	cfg, keys, policyPub, err := protectedLifecycleNode(*dd)
+	if err != nil {
+		return withCode(ExitRejected, err)
+	}
+	res, err := delegationlifecycle.Retire(delegationlifecycle.Options{
+		DataDir: *dd, NodeID: cfg.NodeID, NodeKey: keys.Sign, PolicyPublicKey: policyPub,
+		Config: cfg, Reason: *reason, Hooks: protectedLifecycleHooks,
+		Warn: func(w string) { fmt.Fprintf(stderr, "warning: %s\n", w) },
+	})
+	if err != nil {
+		return withCode(ExitRejected, err)
+	}
+	return printLifecycleResult(stdout, *js, res, *reason)
+}
+
+func printLifecycleResult(stdout io.Writer, js bool, res *delegationlifecycle.Result, reason string) error {
+	if js {
+		out := struct {
+			Mode        string `json:"mode"`
+			EntryKind   string `json:"entry_kind,omitempty"`
+			EntryDigest string `json:"entry_digest,omitempty"`
+			Reason      string `json:"reason"`
+		}{res.Mode, res.EntryKind, res.EntryDigest, reason}
+		return printJSON(stdout, out)
+	}
+	fmt.Fprintf(stdout, "mode: %s\n", res.Mode)
+	if res.EntryKind != "" {
+		fmt.Fprintf(stdout, "entry: %s %s\n", res.EntryKind, res.EntryDigest)
+	}
+	return nil
+}
+
+func protectedLifecycleNode(dataDir string) (*config.Config, *identity.Keys, ed25519.PublicKey, error) {
+	cfg, err := config.Load(dataDir)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	keys, err := identity.Load(dataDir)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("keys: %w", err)
+	}
+	policyPub, err := cfg.PolicyPublicKey()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("%w: config delegation_policy_key: %v", delegationprovisioning.ErrPolicyKeyChanged, err)
+	}
+	return cfg, keys, policyPub, nil
+}
+
+func isReasonCode(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// protectedModeForDataDir derives the lifecycle mode for an offline command.
+// A nil manifest is still routed through DeriveMode so surviving protected
+// artifacts or enabled switches refuse as storage_integrity_failure instead
+// of being treated as unprovisioned.
+func protectedModeForDataDir(dataDir string) (delegationprovisioning.Mode, error) {
+	cfg, err := config.Load(dataDir)
+	if err != nil {
+		return "", err
+	}
+	keys, err := identity.Load(dataDir)
+	if err != nil {
+		return "", fmt.Errorf("keys: %w", err)
+	}
+	m, err := delegationprovisioning.Open(dataDir, cfg.NodeID, keys.Sign)
+	if err != nil {
+		return "", err
+	}
+	return delegationprovisioning.DeriveMode(m, dataDir, delegationprovisioning.SwitchesFromConfig(cfg))
+}
+
+// protectedKeygenInspectMode derives the lifecycle mode read-only for keygen
+// preflight. It neither creates the daemon lock nor repairs manifest storage.
+func protectedKeygenInspectMode(dataDir string) (delegationprovisioning.Mode, error) {
+	cfg, err := config.Load(dataDir)
+	if err != nil {
+		return "", err
+	}
+	keys, err := identity.Load(dataDir)
+	if err != nil {
+		return "", fmt.Errorf("keys: %w", err)
+	}
+	return delegationprovisioning.InspectMode(dataDir, cfg.NodeID, keys.Sign, delegationprovisioning.SwitchesFromConfig(cfg))
+}
+
+// protectedKeygenValidateLocal validates a proposed key together with the
+// existing local key set against section 7.2 separation and the installed
+// policy binding. The caller holds run/daemon.lock and has not published any
+// key files yet. Policy store access is inspect-only: validation never
+// advances a lagging checkpoint or modifies any persistent state.
+func protectedKeygenValidateLocal(nodeDir, purpose string, stage bool, priv ed25519.PrivateKey) error {
+	cfg, keys, policyPub, err := protectedLifecycleNode(nodeDir)
+	if err != nil {
+		return err
+	}
+	insp, err := delegationpolicy.Inspect(
+		filepath.Join(nodeDir, "state", "delegation-policy"),
+		filepath.Join(nodeDir, "protected", "delegation-policy.head"),
+		keys.Sign, policyPub)
+	if err != nil {
+		return fmt.Errorf("%w: policy store: %w", delegationprovisioning.ErrInconsistent, err)
+	}
+	policy := insp.Head
+	if policy == nil {
+		return fmt.Errorf("%w: installed policy head is missing", delegationprovisioning.ErrInconsistent)
+	}
+	if err := delegationfirstprofile.CheckLocalKeys(policy, delegationfirstprofile.CheckOptions{
+		Mode: "normal", NodeID: cfg.NodeID, DataDir: nodeDir, NodeKey: keys.Sign,
+		StatusRuleID: cfg.DelegationStatusRuleID, IssuerRuleID: cfg.DelegationIssuerRuleID,
+		ProposedLocalKey: &delegationfirstprofile.LocalKeyProposal{
+			Purpose: purpose, Stage: stage, PrivateKey: priv,
+		},
+	}); err != nil {
+		return fmt.Errorf("%w: %w", delegationprovisioning.ErrProfileViolation, err)
+	}
+	return nil
+}
+
+// isKeygenNodeKeysDir reports whether dir identifies nodeDir/keys. Existing
+// directories are compared by file identity so a case variant or alias on a
+// case-insensitive filesystem cannot bypass local validation; non-existing
+// paths fall back to a normalized absolute comparison.
+func isKeygenNodeKeysDir(nodeDir, dir string) (bool, error) {
+	keysDir := filepath.Join(nodeDir, "keys")
+	dirInfo, dirErr := os.Stat(dir)
+	keysInfo, keysErr := os.Stat(keysDir)
+	if dirErr == nil && keysErr == nil {
+		return os.SameFile(keysInfo, dirInfo), nil
+	}
+	if dirErr != nil && !os.IsNotExist(dirErr) {
+		return false, dirErr
+	}
+	if keysErr != nil && !os.IsNotExist(keysErr) {
+		return false, keysErr
+	}
+	if dirErr == nil || keysErr == nil {
+		return false, nil
+	}
+	norm := func(p string) string {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return filepath.Clean(p)
+		}
+		return filepath.Clean(abs)
+	}
+	return norm(dir) == norm(keysDir), nil
+}
+
+// resolveKeygenDestination resolves symlinks in the keygen destination,
+// including the longest existing prefix when the directory does not exist yet.
+func resolveKeygenDestination(dir string) (string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	var tail []string
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			parts := append([]string{resolved}, tail...)
+			return filepath.Join(parts...), nil
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+	}
+}
+
+// keygenNodeMarkerPresent reports whether dir carries persistent markers of an
+// initialized node: a provisioning manifest (current or scratch), lifecycle
+// lock, config file, init marker, identity key files, or surviving protected
+// artifacts. Enabled delegation switches are covered because they live in the
+// config file, which is itself a marker. Errors fail closed instead of being
+// treated as absence.
+func keygenNodeMarkerPresent(dir string) (bool, error) {
+	markers := []string{
+		delegationprovisioning.ManifestPath(dir),
+		delegationprovisioning.ManifestNextPath(dir),
+		filepath.Join(dir, "run", "daemon.lock"),
+		filepath.Join(dir, "config.json"),
+		filepath.Join(dir, "a2a.marker"),
+		filepath.Join(dir, "keys", "node.ed25519"),
+		filepath.Join(dir, "keys", "node.x25519"),
+		filepath.Join(dir, "keys", "node.id"),
+		filepath.Join(dir, "keys", "tls.pem"),
+	}
+	for _, marker := range markers {
+		if _, err := os.Lstat(marker); err == nil {
+			return true, nil
+		} else if !os.IsNotExist(err) {
+			return false, err
+		}
+	}
+	for _, path := range []string{filepath.Join(dir, "protected"), filepath.Join(dir, "state", "protection")} {
+		if _, err := os.Lstat(path); err == nil {
+			if delegationprovisioning.HasProtectedArtifact(dir) {
+				return true, nil
+			}
+		} else if !os.IsNotExist(err) {
+			return false, err
+		}
+	}
+	stateDir := filepath.Join(dir, "state")
+	entries, err := os.ReadDir(stateDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, "delegation-") && len(name) > len("delegation-") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// findKeygenNodeDataDir identifies a node data directory by its persistent
+// contents walking up from the resolved destination. Symlinked aliases
+// therefore resolve to their real node directory, and initialized nodes are
+// recognized even before their first daemon start or when the manifest is
+// missing.
+func findKeygenNodeDataDir(resolved string) (string, bool, error) {
+	cur := filepath.Clean(resolved)
+	for {
+		found, err := keygenNodeMarkerPresent(cur)
+		if err != nil {
+			return "", false, err
+		}
+		if found {
+			return cur, true, nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false, nil
+		}
+		cur = parent
+	}
+}
+
+// protectedModeForKeygenDir finds a node data directory by contents for a
+// keygen --dir and derives its lifecycle mode.
+func protectedModeForKeygenDir(dir string) (delegationprovisioning.Mode, error) {
+	resolved, err := resolveKeygenDestination(dir)
+	if err != nil {
+		return "", err
+	}
+	nodeDir, hasNode, err := findKeygenNodeDataDir(resolved)
+	if err != nil {
+		return "", err
+	}
+	if !hasNode {
+		return delegationprovisioning.ModeUnprovisioned, nil
+	}
+	return protectedModeForDataDir(nodeDir)
+}
+
+func refuseProtectedMode(mode delegationprovisioning.Mode, allowed ...delegationprovisioning.Mode) error {
+	for _, a := range allowed {
+		if mode == a {
+			return nil
+		}
+	}
+	if mode == "" || mode == delegationprovisioning.ModeUnprovisioned {
+		return nil
+	}
+	return &delegationprovisioning.ModeRefusal{Mode: mode}
+}
+
+func refuseKeygenMode(mode delegationprovisioning.Mode) error {
+	switch mode {
+	case delegationprovisioning.ModeContained, delegationprovisioning.ModeReleased,
+		delegationprovisioning.ModeRetired, delegationprovisioning.ModeProvisioning:
+		return &delegationprovisioning.ModeRefusal{Mode: mode}
+	}
+	return nil
+}
+
+func runProtectedIssuer(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		return usageErr("usage: a2a protected issuer activate --reason CODE [--data-dir D] [--json]")
+	}
+	sub, rest := args[0], args[1:]
+	if sub != "activate" {
+		return usageErr("unknown protected issuer subcommand %q (only: activate)", sub)
+	}
+	fs := protectedFS("issuer activate", stderr)
+	reason := fs.String("reason", "", "administrative reason code")
+	defDir := os.Getenv("A2A_DATA_DIR")
+	if defDir == "" {
+		defDir = config.Current()
+	}
+	dd := fs.String("data-dir", defDir, "data directory")
+	js := fs.Bool("json", false, "JSON output")
+	_ = js
+	if err := protectedParse(fs, rest); err != nil {
+		return err
+	}
+	if *dd == "" {
+		return usageErr("--data-dir is required")
+	}
+	if *reason == "" || !isReasonCode(*reason) {
+		return usageErr("--reason must match [a-z0-9_]{1,64}")
+	}
+	releaseLock, err := protectedAcquireDaemonLock(*dd, "protected issuer activate")
+	if err != nil {
+		return withCode(ExitRejected, err)
+	}
+	defer releaseLock()
+	mode, err := protectedModeForDataDir(*dd)
+	if err != nil {
+		return withCode(ExitRejected, err)
+	}
+	if err := refuseProtectedMode(mode, delegationprovisioning.ModeNormal); err != nil {
+		return withCode(ExitRejected, err)
+	}
+	return withCode(ExitRejected, errors.New("issuer activate is not available in this slice"))
+}
+
+// rosterProfileViolationCheck is the offline roster-change hook: after a
+// roster install it re-evaluates Check for the node's lifecycle mode and
+// publishes a profile_violation warning/audit event when it fails.
+func rosterProfileViolationCheck(dataDir string, cfg *config.Config, rs *roster.Store, stdout io.Writer) {
+	fail := func(stage string, err error) {
+		if stdout != nil {
+			fmt.Fprintf(stdout, "profile_check_failed: %s: %v\n", stage, err)
+		}
+	}
+	if cfg == nil || rs == nil {
+		return
+	}
+	keys, err := identity.Load(dataDir)
+	if err != nil {
+		fail("keys", err)
+		return
+	}
+	m, err := delegationprovisioning.Open(dataDir, cfg.NodeID, keys.Sign)
+	if err != nil || m == nil {
+		if err != nil {
+			fail("manifest", err)
+		}
+		return
+	}
+	switches := delegationprovisioning.SwitchesFromConfig(cfg)
+	mode, err := delegationprovisioning.DeriveMode(m, dataDir, switches)
+	if err != nil || (mode != delegationprovisioning.ModeNormal && mode != delegationprovisioning.ModeContained && mode != delegationprovisioning.ModeReleased) {
+		if err != nil {
+			fail("mode", err)
+		}
+		return
+	}
+	policyPub, err := cfg.PolicyPublicKey()
+	if err != nil {
+		fail("policy_key", err)
+		return
+	}
+	ps, err := delegationpolicy.OpenStore(
+		filepath.Join(dataDir, "state", "delegation-policy"),
+		filepath.Join(dataDir, "protected", "delegation-policy.head"), keys.Sign, policyPub)
+	if err != nil {
+		fail("policy_store", err)
+		return
+	}
+	ps.SetNodeID(cfg.NodeID)
+	policy, err := ps.VerifiedHead()
+	_ = ps.Close()
+	if err != nil || policy == nil {
+		if err != nil {
+			fail("policy_head", err)
+		}
+		return
+	}
+	roles, err := delegationprovisioning.RolesOf(m)
+	if err != nil {
+		fail("roles", err)
+		return
+	}
+	r, raw := rs.Current()
+	if r == nil || len(raw) == 0 {
+		fail("roster", fmt.Errorf("no roster installed"))
+		return
+	}
+	prot, err := delegationprovisioning.LoadProtectionHead(dataDir, keys.Sign)
+	if err != nil {
+		fail("protection", err)
+		return
+	}
+	checkErr := delegationprovisioning.CheckNode(delegationprovisioning.NodeCheckOptions{
+		DataDir: dataDir, NodeID: cfg.NodeID, NodeKey: keys.Sign,
+		Policy: policy, Roster: r, RosterRaw: raw, Mode: mode, Roles: roles,
+		Protection: prot, Switches: switches,
+		ContainedRuleID: delegationprovisioning.ContainedRuleID(m),
+		StatusRuleID:    cfg.DelegationStatusRuleID, IssuerRuleID: cfg.DelegationIssuerRuleID,
+	})
+	if checkErr == nil {
+		if stdout != nil {
+			fmt.Fprintf(stdout, "profile_check_ok: %s\n", mode)
+		}
+		return
+	}
+	if stdout != nil {
+		fmt.Fprintf(stdout, "profile_violation: %v\n", checkErr)
+	}
+	digest, derr := roster.Hash(raw)
+	if derr != nil {
+		fail("roster_hash", derr)
+		return
+	}
+	ev, eerr := delegationadminaudit.NewIntegrityFailureEvent(cfg.NodeID, keys.KeyID(), "protected-delegation",
+		"profile_violation", digest, ids.Now(), "profile_violation\n"+digest)
+	if eerr != nil {
+		fail("audit_event", eerr)
+		return
+	}
+	stream, serr := delegationadminaudit.Open(
+		filepath.Join(dataDir, "state", "delegation-admin-audit"),
+		filepath.Join(dataDir, "protected", "delegation-admin-audit.head"), keys.Sign)
+	if serr != nil {
+		fail("audit_open", serr)
+		return
+	}
+	if _, _, lerr := stream.LookupDigest(ev.EventID); lerr == nil {
+		if _, aerr := stream.Append(*ev); aerr != nil {
+			fail("audit_append", aerr)
+		}
+	} else {
+		fail("audit_lookup", lerr)
+	}
+	if cerr := stream.Close(); cerr != nil {
+		fail("audit_close", cerr)
+	}
+}

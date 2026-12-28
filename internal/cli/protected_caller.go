@@ -372,10 +372,6 @@ func runProtectedCallerActivate(args []string, stdout, stderr io.Writer) error {
 		return withCode(ExitRejected, err)
 	}
 	defer release()
-	approvalRaw, err := os.ReadFile(*approvalPath)
-	if err != nil {
-		return err
-	}
 	cfg, err := config.Load(*dd)
 	if err != nil {
 		return err
@@ -404,6 +400,10 @@ func runProtectedCallerActivate(args []string, stdout, stderr io.Writer) error {
 	}
 	if mode != delegationprovisioning.ModeNormal {
 		return withCode(ExitRejected, &delegationprovisioning.ModeRefusal{Mode: mode})
+	}
+	approvalRaw, err := os.ReadFile(*approvalPath)
+	if err != nil {
+		return err
 	}
 	var r *roster.Roster
 	if rr, _, rerr := protectedLoadNodeRoster(*dd, cfg, cfg.NodeID, keys.Sign); rerr == nil {
