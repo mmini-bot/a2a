@@ -86,7 +86,7 @@ func TestNewQueryAndPreflight(t *testing.T) {
 	transport := func(context.Context, string, []byte) ([]byte, error) { calls++; return nil, context.DeadlineExceeded }
 	check := func(q *dx.IssueQuery, key ed25519.PublicKey, want error) {
 		t.Helper()
-		if got, err := Issue(t.Context(), q, &p, &r, caller, key, now, transport); got != nil || !errors.Is(err, want) {
+		if got, err := Issue(t.Context(), q, &p, &r, caller, key, func() time.Time { return now }, transport); got != nil || !errors.Is(err, want) {
 			t.Fatal("issue", err)
 		}
 	}

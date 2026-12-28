@@ -27,9 +27,11 @@ var (
 	ErrInvalid  = errors.New("invalid delegation status input")
 	ErrConflict = errors.New("conflicting delegation status state")
 	// Unknown and revoked are wire decisions, not exchange failures.
-	ErrUnknown  = errors.New("unknown credential")
-	ErrRevoked  = errors.New("revoked credential")
-	ErrTooLarge = errors.New("snapshot exceeds size limit")
+	ErrUnknown         = errors.New("unknown credential")
+	ErrRevoked         = errors.New("revoked credential")
+	ErrStaleHeads      = errors.New("stale_heads")
+	ErrOutsideValidity = errors.New("outside_validity")
+	ErrTooLarge        = errors.New("snapshot exceeds size limit")
 
 	kidPattern    = regexp.MustCompile(`^sha256:[0-9a-f]{32}$`)
 	digestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
@@ -37,6 +39,48 @@ var (
 
 type Config struct {
 	Domain, Issuer, RuleID, StatusNode, StatusKID string
+}
+
+// Eligibility status values returned by Store.Eligibility in precedence order:
+// stale heads, outside validity, refused with a cause, then eligible.
+const (
+	EligibilityEligible        = "eligible"
+	EligibilityStaleHeads      = "stale_heads"
+	EligibilityOutsideValidity = "outside_validity"
+	EligibilityRefused         = "refused"
+
+	// Short aliases for the eligibility status values.
+	Eligible        = EligibilityEligible
+	StaleHeads      = EligibilityStaleHeads
+	OutsideValidity = EligibilityOutsideValidity
+	Refused         = EligibilityRefused
+
+	CauseRuleDisabled      = "rule_disabled"
+	CauseCredentialRevoked = "credential_revoked"
+	CauseKIDRevoked        = "kid_revoked"
+	CauseAgentDisabled     = "agent_disabled"
+
+	RuleDisabled      = CauseRuleDisabled
+	CredentialRevoked = CauseCredentialRevoked
+	KIDRevoked        = CauseKIDRevoked
+	AgentDisabled     = CauseAgentDisabled
+)
+
+// Eligibility is the ordered eligibility classification of a credential at
+// an instant. Cause is set only when Status is EligibilityRefused.
+type Eligibility struct {
+	Status string
+	Cause  string
+}
+
+// EligibilityStatus aliases Eligibility for callers naming the result type.
+type EligibilityStatus = Eligibility
+
+func (e Eligibility) String() string {
+	if e.Cause != "" {
+		return e.Status + ":" + e.Cause
+	}
+	return e.Status
 }
 
 type Heads struct {

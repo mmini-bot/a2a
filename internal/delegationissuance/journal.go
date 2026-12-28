@@ -36,6 +36,10 @@ type issuanceEntry struct {
 	header
 	IssuanceRecord
 }
+type refusedEntry struct {
+	header
+	RefusalRecord
+}
 
 // mutation identifies the committed operation awaiting checkpoint publication.
 type mutation struct{ kind, key string }
@@ -58,6 +62,8 @@ type Store struct {
 	challenges                    map[string]ChallengeRecord
 	consumed                      map[string]bool
 	issuances                     map[string]IssuanceRecord
+	refusals                      map[string]RefusalRecord
+	refusedChallenges             map[string]bool
 }
 
 // CreateStore initializes new storage. Protect the checkpoint and key independently.
@@ -109,16 +115,18 @@ func openStore(dir, path string, priv ed25519.PrivateKey, create bool) (*Store, 
 	}
 	path = filepath.Join(parent, filepath.Base(path))
 	s := &Store{
-		dir:            dir,
-		checkpointPath: path,
-		originalParent: originalParent,
-		lockPath:       filepath.Join(dir, ".lock"),
-		priv:           bytes.Clone(priv),
-		prefix:         sha256.New(),
-		retries:        make(map[mutation]struct{}),
-		challenges:     make(map[string]ChallengeRecord),
-		consumed:       make(map[string]bool),
-		issuances:      make(map[string]IssuanceRecord),
+		dir:               dir,
+		checkpointPath:    path,
+		originalParent:    originalParent,
+		lockPath:          filepath.Join(dir, ".lock"),
+		priv:              bytes.Clone(priv),
+		prefix:            sha256.New(),
+		retries:           make(map[mutation]struct{}),
+		challenges:        make(map[string]ChallengeRecord),
+		consumed:          make(map[string]bool),
+		issuances:         make(map[string]IssuanceRecord),
+		refusals:          make(map[string]RefusalRecord),
+		refusedChallenges: make(map[string]bool),
 	}
 	journal := filepath.Join(dir, "issuance.journal")
 	if err := checkDirectory(dir, create); err != nil {
@@ -439,7 +447,7 @@ func (s *Store) accept(line []byte) bool {
 		}
 		ch, exists := s.challenges[e.Challenge]
 		when, err := parseTimestamp(e.ConsumedAt)
-		if !exists || s.consumed[e.Challenge] || e.RequestID != ch.RequestID || err != nil || validTime(ch, when) != nil {
+		if !exists || s.consumed[e.Challenge] || s.refusedChallenges[e.Challenge] || s.refusals[ch.RequestID].RequestID != "" || e.RequestID != ch.RequestID || err != nil || validTime(ch, when) != nil {
 			return false
 		}
 		s.consumed[e.Challenge] = true
@@ -450,11 +458,27 @@ func (s *Store) accept(line []byte) bool {
 		}
 		ch, exists := s.challenges[e.Challenge]
 		_, duplicate := s.issuances[e.RequestID]
+		_, refused := s.refusals[e.RequestID]
 		_, err := parseTimestamp(e.RecordedAt)
-		if !exists || duplicate || !s.consumed[e.Challenge] || e.RequestID != ch.RequestID || e.ActionDigest != ch.ActionDigest || !digestRe.MatchString(e.RequestDigest) || err != nil {
+		if !exists || duplicate || refused || s.refusedChallenges[e.Challenge] || !s.consumed[e.Challenge] || e.RequestID != ch.RequestID || e.ActionDigest != ch.ActionDigest || !digestRe.MatchString(e.RequestDigest) || err != nil {
 			return false
 		}
 		s.issuances[e.RequestID] = e.IssuanceRecord
+	case "refused":
+		var e refusedEntry
+		if !exactObject(obj, []string{"seq", "kind", "request_id", "request_digest", "challenge", "cause", "refused_at"}) || json.Unmarshal(line, &e) != nil {
+			return false
+		}
+		ch, exists := s.challenges[e.Challenge]
+		when, err := parseTimestamp(e.RefusedAt)
+		_, duplicate := s.refusals[e.RequestID]
+		_, issued := s.issuances[e.RequestID]
+		if !exists || duplicate || issued || s.consumed[e.Challenge] || s.refusedChallenges[e.Challenge] ||
+			e.RequestID != ch.RequestID || validateRefusal(e.RefusalRecord) != nil || err != nil || validTime(ch, when) != nil {
+			return false
+		}
+		s.refusals[e.RequestID] = e.RefusalRecord
+		s.refusedChallenges[e.Challenge] = true
 	default:
 		return false
 	}

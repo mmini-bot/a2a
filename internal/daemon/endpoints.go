@@ -71,6 +71,9 @@ func (e *backedOffError) Error() string {
 	return fmt.Sprintf("every endpoint of the peer is backing off until %s", e.until.Format(time.RFC3339))
 }
 
+// NotSent marks that no request was dispatched to any endpoint.
+func (e *backedOffError) NotSent() bool { return true }
+
 // notSentError marks a call that failed before any request could go out: the
 // peer has no address, or the caller gave up while waiting for one of the
 // outbound session slots. Nothing was on the wire, so the caller must not count
@@ -79,6 +82,9 @@ type notSentError struct{ err error }
 
 func (e *notSentError) Error() string { return e.err.Error() }
 func (e *notSentError) Unwrap() error { return e.err }
+
+// NotSent marks that no request was dispatched to any endpoint.
+func (e *notSentError) NotSent() bool { return true }
 
 // errorKind classifies a call error for logs.
 func errorKind(err error) string {

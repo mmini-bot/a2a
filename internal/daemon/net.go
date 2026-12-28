@@ -279,6 +279,10 @@ func (n *Node) audit(ev map[string]any) {
 }
 
 func (n *Node) writeSigned(w http.ResponseWriter, r *http.Request, peerID, reqNonce string, v any) {
+	n.writeSignedStatus(w, r, peerID, reqNonce, http.StatusOK, v)
+}
+
+func (n *Node) writeSignedStatus(w http.ResponseWriter, r *http.Request, peerID, reqNonce string, status int, v any) {
 	var body []byte
 	if raw, ok := v.([]byte); ok {
 		body = raw
@@ -291,6 +295,7 @@ func (n *Node) writeSigned(w http.ResponseWriter, r *http.Request, peerID, reqNo
 	}
 	w.Header().Set(auth.HeaderName, auth.SignResponse(n.keys, r.Method, r.URL.Path, body, peerID, reqNonce))
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
 	w.Write(body)
 }
 
@@ -460,6 +465,21 @@ func (e *deniedError) Error() string {
 	return fmt.Sprintf("%s %s: response authentication failed: %s", e.method, e.path, e.reason)
 }
 
+// signedRefusalError is a 403 whose A2A-Auth response signature verified. It
+// is an authenticated application refusal, not a trust failure: the issuance
+// transport parses its delegation.error body for sender classification.
+type signedRefusalError struct {
+	peer   string
+	method string
+	path   string
+	status int
+	body   []byte
+}
+
+func (e *signedRefusalError) Error() string {
+	return strings.TrimSpace(fmt.Sprintf("%s %s: HTTP %d: %s", e.method, e.path, e.status, string(e.body)))
+}
+
 // callOnce makes one pass over the peer's endpoints that are not backing off.
 // Each outcome is recorded against its own endpoint: a transport failure as
 // "cannot reach", an HTTP answer that is not a verified 200 as "reached but
@@ -472,14 +492,41 @@ func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p 
 	}
 	var unreachable, refusal error
 	var denial *deniedError
+	var preDispatch error
+	var dispatched bool
 	for _, base := range try {
 		rb, refused, floor, err := n.callEndpoint(ctx, c, base, p, method, path, body(), extra)
 		if err == nil {
 			n.endpointOK(p, base)
 			return rb, nil
 		}
+		var signedRefusal *signedRefusalError
+		isSignedRefusal := errors.As(err, &signedRefusal)
+		// An authenticated delegation refusal is a definitive answer for an
+		// issuance request: even when cancellation races the response, it
+		// must not be masked by an earlier transport failure.
+		if isSignedRefusal && (path == delegationIssueChallengePath || path == delegationIssuePath) {
+			return nil, &serviceError{err: signedRefusal}
+		}
+		var notSent *notSentError
+		isPreDispatch := errors.As(err, &notSent)
 		if ctx.Err() != nil {
-			return nil, err // the caller gave up; that says nothing about the endpoint
+			// The caller gave up. Prefer an earlier outcome that may have
+			// dispatched over a later endpoint that failed before dispatch,
+			// so a pre-dispatch marker never hides a possible send.
+			if isPreDispatch && !dispatched && denial == nil && refusal == nil && unreachable == nil {
+				return nil, err
+			}
+			if denial != nil {
+				return nil, denial
+			}
+			if refusal != nil {
+				return nil, &serviceError{err: refusal}
+			}
+			if unreachable != nil {
+				return nil, unreachable
+			}
+			return nil, err
 		}
 		var qr *quotaRefusal
 		if errors.As(err, &qr) {
@@ -488,9 +535,18 @@ func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p 
 			return nil, err
 		}
 		// Refusing an optional capability route says nothing about sync.
-		if path != capabilityPath || !refused {
+		// An authenticated application refusal (verified 403) is terminal and
+		// says the endpoint is healthy: do not back it off.
+		if !isSignedRefusal && (path != capabilityPath || !refused) {
 			n.endpointFailed(p, base, err, refused, path == "/v1/probe", floor)
 		}
+		if isPreDispatch {
+			// This endpoint was never dialled. Remember it only while no
+			// earlier endpoint may have sent the request.
+			preDispatch = err
+			continue
+		}
+		dispatched = true
 		if errors.As(err, &denial) {
 			denial = err.(*deniedError)
 			refusal = err
@@ -506,7 +562,10 @@ func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p 
 	if refusal != nil {
 		return nil, &serviceError{err: refusal}
 	}
-	return nil, unreachable
+	if unreachable != nil {
+		return nil, unreachable
+	}
+	return nil, preDispatch
 }
 
 // callEndpoint sends the request to one endpoint. refused is true when the
@@ -514,16 +573,16 @@ func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p 
 // the Retry-After the endpoint asked for.
 func (n *Node) callEndpoint(ctx context.Context, c *http.Client, base string, p *peer, method, path string, body []byte, extra map[string]string) (rb []byte, refused bool, floor time.Duration, err error) {
 	if err := endpointAllowed(base); err != nil {
-		return nil, false, 0, err
+		return nil, false, 0, &notSentError{err}
 	}
 	u, err := url.Parse(strings.TrimRight(base, "/") + path)
 	if err != nil {
-		return nil, false, 0, err
+		return nil, false, 0, &notSentError{err}
 	}
 	hdr, nonce := auth.SignRequest(n.keys, method, path, body, p.id)
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
 	if err != nil {
-		return nil, false, 0, err
+		return nil, false, 0, &notSentError{err}
 	}
 	req.Header.Set(auth.HeaderName, hdr)
 	req.Header.Set("Content-Type", "application/json")
@@ -563,6 +622,13 @@ func (n *Node) callEndpoint(ctx context.Context, c *http.Client, base string, p 
 			"redirects are never followed (policy)", method, path, resp.StatusCode, resp.Header.Get("Location"))
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		if resp.StatusCode == http.StatusForbidden {
+			// Verify a 403 response signature before deciding whether it is a
+			// trust denial or an authenticated delegation refusal.
+			if verr := auth.VerifyResponse(resp.Header.Get(auth.HeaderName), method, path, rb, n.cfg.NodeID, p.id, nonce, n.keyLookup); verr == nil {
+				return nil, true, 0, &signedRefusalError{peer: p.id, method: method, path: path, status: resp.StatusCode, body: bytes.Clone(rb)}
+			}
+		}
 		return nil, true, 0, &deniedError{peer: p.id, method: method, path: path, status: resp.StatusCode,
 			reason: strings.TrimSpace(string(rb))}
 	}

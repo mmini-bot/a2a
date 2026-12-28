@@ -220,7 +220,7 @@ func TestIssueHappyPath(t *testing.T) {
 	tr := newIssueTransport(t, fx)
 	tr.mutateBody = true // the transport must receive cloned request bodies
 
-	res, err := Issue(t.Context(), fx.query, &fx.policy, &fx.rule, fx.caller, fx.issuerPub, fx.now, tr.call)
+	res, err := Issue(t.Context(), fx.query, &fx.policy, &fx.rule, fx.caller, fx.issuerPub, func() time.Time { return fx.now }, tr.call)
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}
@@ -513,7 +513,7 @@ func TestIssueRefusals(t *testing.T) {
 			setup: func(t *testing.T, tr *issueTransport) {
 				tr.response = func(body []byte) ([]byte, error) {
 					return tr.respond(body, tr.fx.issuer, func(c *credential.CredentialV2) {
-						c.NotBefore = ids.Format(tr.fx.now.Add(time.Second))
+						c.NotBefore = ids.Format(tr.fx.now.Add(6 * time.Second))
 					}, nil)
 				}
 			},
@@ -596,7 +596,7 @@ func TestIssueRefusals(t *testing.T) {
 			if tc.key != nil {
 				key = tc.key(fx)
 			}
-			res, err := Issue(ctx, fx.query, &fx.policy, &fx.rule, fx.caller, key, fx.now, call)
+			res, err := Issue(ctx, fx.query, &fx.policy, &fx.rule, fx.caller, key, func() time.Time { return fx.now }, call)
 			if res != nil {
 				t.Fatalf("refusal returned a result: %+v", res)
 			}

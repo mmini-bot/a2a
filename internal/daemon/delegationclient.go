@@ -43,14 +43,31 @@ func (n *Node) issuerVerificationKey(peerID, domain, issuer, ruleID string) (ed2
 
 func (n *Node) issueTransport(peerID string) client.Call {
 	return func(ctx context.Context, path string, body []byte) ([]byte, error) {
+		markNotSent := func(err error) error {
+			return fmt.Errorf("%w: %w", client.ErrNotSent, err)
+		}
 		if path != delegationIssueChallengePath && path != delegationIssuePath {
-			return nil, errors.New("invalid issuance path")
+			return nil, markNotSent(errors.New("invalid issuance path"))
 		}
 		peer, ok := n.peer(peerID)
 		if !ok {
-			return nil, fmt.Errorf("unknown peer %q", peerID)
+			return nil, markNotSent(fmt.Errorf("unknown peer %q", peerID))
 		}
-		return n.call(ctx, peer, http.MethodPost, path, body)
+		raw, err := n.call(ctx, peer, http.MethodPost, path, body)
+		if err != nil {
+			var notSent interface{ NotSent() bool }
+			if errors.As(err, &notSent) && notSent.NotSent() {
+				return nil, markNotSent(err)
+			}
+			var sr *signedRefusalError
+			if errors.As(err, &sr) {
+				if de, perr := dx.ParseDelegationError(sr.body); perr == nil {
+					return nil, de
+				}
+			}
+			return nil, err
+		}
+		return raw, nil
 	}
 }
 
@@ -223,18 +240,22 @@ func (n *Node) fetchDelegationIssueAt(ctx context.Context, peerID string, req *d
 }
 
 func (n *Node) issueDelegationCredential(ctx context.Context, peerID string, q *dx.IssueQuery, caller ed25519.PrivateKey, now time.Time) (*client.Result, error) {
+	return n.issueDelegationCredentialClock(ctx, peerID, q, caller, func() time.Time { return now })
+}
+
+func (n *Node) issueDelegationCredentialClock(ctx context.Context, peerID string, q *dx.IssueQuery, caller ed25519.PrivateKey, clock func() time.Time) (*client.Result, error) {
 	if q == nil || n.delegationPolicy == nil || !n.policyRosterCurrent() || q.Action.SubjectNode != n.cfg.NodeID {
-		return nil, fmt.Errorf("%w: local subject or policy", client.ErrInvalid)
+		return nil, fmt.Errorf("%w: %w: local subject or policy", client.ErrNotSent, client.ErrInvalid)
 	}
 	r, err := n.issuerRule(peerID, q.Domain, q.Issuer, q.RuleID)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", client.ErrInvalid, err)
+		return nil, fmt.Errorf("%w: %w: %w", client.ErrNotSent, client.ErrInvalid, err)
 	}
 	key, err := identity.ParseSignKey(r.IssuerKey)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", client.ErrInvalid, err)
+		return nil, fmt.Errorf("%w: %w: %w", client.ErrNotSent, client.ErrInvalid, err)
 	}
-	return client.Issue(ctx, q, n.delegationPolicy, &r, caller, key, now, n.issueTransport(peerID))
+	return client.Issue(ctx, q, n.delegationPolicy, &r, caller, key, clock, n.issueTransport(peerID))
 }
 
 // acquireDelegationFreshness can advance the availability high-water mark.
