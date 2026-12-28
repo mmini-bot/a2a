@@ -138,7 +138,7 @@ func planLifecycleAudit(m *Manifest, opts StoreOptions) (*lifecyclePlan, error) 
 				return nil, fmt.Errorf("%w: pending lifecycle record %s names manifest sequence %d",
 					ErrStorageIntegrityFailure, p.rec.EventID, seq)
 			}
-		case pendingLocatorPolicyInit, pendingLocatorRecovery, pendingLocatorIssuance, pendingLocatorActivation:
+		case pendingLocatorPolicyInit, pendingLocatorRecovery, pendingLocatorIssuance, pendingLocatorActivation, pendingLocatorProtection:
 			// Policy, storage recovery, issuance and activation operations are
 			// resolved by their own administrative paths, not by the lifecycle
 			// audit plan. They still remain in pendingByID above so an admin

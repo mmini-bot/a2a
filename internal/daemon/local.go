@@ -354,12 +354,14 @@ func statusForCode(code string) int {
 	case localapi.CodeAgentScope, localapi.CodeDisabledByProfile:
 		return http.StatusForbidden
 	case localapi.CodeUnroutable, localapi.CodeNoCurrentPath, localapi.CodeConflict,
-		localapi.CodeAlreadyCompleted:
+		localapi.CodeAlreadyCompleted, localapi.CodeStalePredecessor, localapi.CodeRevisionConflict:
 		return http.StatusConflict
 	case localapi.CodeNotFound, localapi.CodeUnknownPeer:
 		return http.StatusNotFound
-	case localapi.CodeInternal:
+	case localapi.CodeInternal, localapi.CodeIntegrityFailure:
 		return http.StatusInternalServerError
+	case localapi.CodeInvalidSuccessor:
+		return http.StatusBadRequest
 	case localapi.CodeL3PayloadForbidden, localapi.CodeL3ReceiverUnverified:
 		return http.StatusUnprocessableEntity
 	case localapi.CodeAttachDenied:

@@ -31,6 +31,8 @@ var (
 	ErrMissing         = fmt.Errorf("%w: missing protection storage", ErrInvalid)
 	ErrStorageRollback = fmt.Errorf("%w: protection storage rollback", ErrInvalid)
 	ErrCheckpoint      = fmt.Errorf("%w: corrupt protection checkpoint", ErrInvalid)
+	ErrJournalAhead    = fmt.Errorf("%w: protection journal ahead of checkpoint", ErrInvalid)
+	ErrRecoveryPending = fmt.Errorf("%w: protection recovery pending", ErrInvalid)
 )
 
 // The signature covers exactly the JCS encoding of these four members.

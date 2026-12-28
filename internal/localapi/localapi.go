@@ -41,6 +41,13 @@ const (
 	CodeAlreadyCompleted  = "ALREADY_COMPLETED"
 	CodeInternal          = "INTERNAL"
 	CodeDisabledByProfile = "disabled_by_profile"
+	// Protection apply refusals (design section 9.1). stale_predecessor and
+	// revision_conflict are HTTP 409; invalid_successor is HTTP 400;
+	// integrity_failure is HTTP 500.
+	CodeStalePredecessor = "stale_predecessor"
+	CodeRevisionConflict = "revision_conflict"
+	CodeInvalidSuccessor = "invalid_successor"
+	CodeIntegrityFailure = "integrity_failure"
 	// The two L3 policy refusals (ARCH-342). Both answer HTTP 422 and CLI
 	// exit 8 POLICY_REFUSED; nothing is queued for either.
 	CodeL3PayloadForbidden   = "L3_PAYLOAD_FORBIDDEN"
