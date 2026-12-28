@@ -77,7 +77,7 @@ test('answers a text message: take, send msg.reply, complete done', async () => 
   const api = await startChatApi('pong');
   try {
     await runAdapter(
-      ['--a2a', path.join(dir, 'fake-a2a.sh'), '--data-dir', dir, '--agent', 'openclaw',
+      ['--a2a', path.join(dir, 'fake-a2a.sh'), '--data-dir', dir, '--agent', 'openclaw', '--via', 'api',
        '--api-base', api.url, '--model', 'fake-model', '--once'],
       { A2A_ADAPTER_API_KEY: 'test-key' },
     );
@@ -104,7 +104,7 @@ test('a non-text row is taken and closed, never answered (no spin)', async () =>
   const api = await startChatApi('should-not-be-called');
   try {
     await runAdapter(
-      ['--a2a', path.join(dir, 'fake-a2a.sh'), '--data-dir', dir, '--agent', 'openclaw',
+      ['--a2a', path.join(dir, 'fake-a2a.sh'), '--data-dir', dir, '--agent', 'openclaw', '--via', 'api',
        '--api-base', api.url, '--model', 'fake-model', '--once'],
       { A2A_ADAPTER_API_KEY: 'test-key' },
     );
@@ -126,7 +126,7 @@ test('a sender outside --allow-from is taken and completed rejected', async () =
   const api = await startChatApi('nope');
   try {
     await runAdapter(
-      ['--a2a', path.join(dir, 'fake-a2a.sh'), '--data-dir', dir, '--agent', 'openclaw',
+      ['--a2a', path.join(dir, 'fake-a2a.sh'), '--data-dir', dir, '--agent', 'openclaw', '--via', 'api',
        '--allow-from', 'alpha', '--api-base', api.url, '--model', 'fake-model', '--once'],
       { A2A_ADAPTER_API_KEY: 'test-key' },
     );
@@ -147,7 +147,7 @@ test('--dry-run takes nothing and calls no model', async () => {
   const api = await startChatApi('unused');
   try {
     await runAdapter(
-      ['--a2a', path.join(dir, 'fake-a2a.sh'), '--data-dir', dir, '--agent', 'openclaw',
+      ['--a2a', path.join(dir, 'fake-a2a.sh'), '--data-dir', dir, '--agent', 'openclaw', '--via', 'api',
        '--api-base', api.url, '--model', 'fake-model', '--once', '--dry-run'],
       { A2A_ADAPTER_API_KEY: 'test-key' },
     );
@@ -158,4 +158,57 @@ test('--dry-run takes nothing and calls no model', async () => {
   } finally {
     api.close();
   }
+});
+
+function writeFakeOpenclaw(dir, replyText) {
+  const log = path.join(dir, 'openclaw.log');
+  const reply = path.join(dir, 'openclaw-reply.json');
+  const prompt = path.join(dir, 'openclaw-prompt.txt');
+  fs.writeFileSync(reply, JSON.stringify({
+    status: 'ok',
+    result: {
+      payloads: [{ text: replyText }],
+      meta: {
+        durationMs: 12,
+        finalAssistantVisibleText: replyText,
+        agentMeta: { sessionFile: 'agent:main:main', provider: 'qwen', model: 'qwen3.7-plus' },
+      },
+    },
+  }));
+  const bin = path.join(dir, 'fake-openclaw.sh');
+  fs.writeFileSync(bin, `#!/bin/sh
+set -e
+{ echo "CALL $*"; } >> "${log}"
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--message-file" ]; then cp "$a" "${prompt}"; fi
+  prev="$a"
+done
+cat "${reply}"
+exit 0
+`, { mode: 0o755 });
+  return { bin, log, prompt };
+}
+
+test('--via openclaw injects the message with openclaw agent and sends its reply text', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openclaw-adapter-'));
+  const log = writeFakeCli(dir, [
+    { msg_id: 'm4', from: 'beta', from_agent: 'mate', kind: 'msg.text', text: 'ping main session', state: 'AVAILABLE' },
+  ]);
+  const oc = writeFakeOpenclaw(dir, 'pong from main session');
+  await runAdapter(['--a2a', path.join(dir, 'fake-a2a.sh'), '--data-dir', dir, '--agent', 'qwen',
+    '--openclaw-bin', oc.bin, '--openclaw-model', 'qwen/qwen3.7-plus', '--once']);
+  const calls = fs.readFileSync(log, 'utf8').trim().split('\n');
+  assert.match(calls[0], /^CALL inbox --json --wait 30 --agent qwen/);
+  assert.ok(calls.some((c) => /^CALL send --to beta .*--kind msg.reply --reply-to m4/.test(c)), calls.join('\n'));
+  assert.ok(calls.some((c) => c.startsWith('TEXT pong from main session')));
+  assert.ok(calls.some((c) => /^CALL complete m4 --outcome done --text answered/.test(c)));
+  const ocCalls = fs.readFileSync(oc.log, 'utf8').trim().split('\n');
+  assert.equal(ocCalls.length, 1);
+  assert.match(ocCalls[0], /^CALL agent --json --timeout 240 --message-file \S+/);
+  assert.match(ocCalls[0], /--model qwen\/qwen3\.7-plus$/);
+  const prompt = fs.readFileSync(oc.prompt, 'utf8');
+  assert.match(prompt, /\[A2A 来信/);
+  assert.match(prompt, /from: beta\/mate/);
+  assert.match(prompt, /ping main session/);
 });

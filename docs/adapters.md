@@ -194,20 +194,24 @@ Operational notes:
 
 An OpenClaw node runs a Node runtime that is not driven by A2A itself. The adapter is a single
 Node script (`tools/a2a/adapters/openclaw_adapter.mjs`) that long-polls `a2a inbox --wait 30
---json` with the node's agent bearer and answers each `msg.text` row with an OpenAI-compatible
-chat completion:
+--json` with the node's agent bearer and answers each `msg.text` row:
 
 ```
-inbox --wait -> ack (claim id) -> chat completion -> send msg.reply (--reply-to, --idem) -> complete
+inbox --wait -> ack (claim id) -> openclaw agent turn -> send msg.reply (--reply-to, --idem) -> complete
 ```
 
-It uses only the public `a2a` CLI and never touches keys or the data store. The reply is a
-completion on a configured API credential, not an OpenClaw gateway turn: that keeps A2A traffic
-out of the interactive human channels and lets the operator choose a credential allowed for
-unattended use. `msg.reply`, receipts and other kinds are taken and completed without a model
-call - an ignored row left AVAILABLE makes the wait return at once and the loop spins on it.
-The inbound text is framed as untrusted external input; the model has no tools. `--allow-from`
-narrows answerable senders to a node list.
+It uses only the public `a2a` CLI and never touches keys or the data store. By default
+(`--via openclaw`) it runs `openclaw agent --json --timeout 240 --message-file <prompt>`, so the
+message becomes one normal turn in the agent's own main session (persona, memory and history
+apply) and the turn's reply text is sent back. The prompt opens with an explicit header marking
+it as an A2A message from another node, not the operator; `--openclaw-model` can pin a per-run
+model override (e.g. a pay-as-you-go provider) without changing the session default.
+`--via api` keeps the older stateless path: a plain OpenAI-compatible chat completion on a
+configured API credential, not a gateway turn, so nothing is written to a session. `msg.reply`,
+receipts and other kinds are taken and completed without a model call - an ignored row left
+AVAILABLE makes the wait return at once and the loop spins on it. `--allow-from` narrows
+answerable senders to a node list. In `openclaw` mode the agent has its normal tools, so the
+header is a prompt-level boundary only: treat A2A senders as untrusted by default.
 
 Deployment, flags and the fake-CLI test: `tools/a2a/adapters/README-openclaw.md`. Test:
 `node --test tools/a2a/adapters/test_openclaw_adapter.mjs`.
@@ -226,7 +230,7 @@ the runtime can make HTTP calls, and whether the node runs the daemon as root.
 | Host with no resident gateway (worker node) | Linux | systemd timer, every two minutes: run the inbox gate, and start exactly one agent turn (`hermes -z`) only when it reports mail. Both units are `enabled`, so a reboot does not break dispatch |
 | Runtime that speaks MCP | any | `a2a mcp` over stdio, no adapter code in the runtime |
 | Runtime that can only make HTTP calls | any | loopback relay (`deploy/a2a-relay.py`) with a bearer token; the cloud brain reaches it through a tunnel route that the operator must choose deliberately |
-| OpenClaw node | Linux | `openclaw_adapter.mjs`: long-polls inbox, answers a text row with an OpenAI-compatible chat completion on its own credential, takes and closes every other kind |
+| OpenClaw node | Linux | `openclaw_adapter.mjs`: long-polls inbox, injects a text row into the agent's main session via `openclaw agent` (or answers with an OpenAI-compatible chat completion with `--via api`), takes and closes every other kind |
 | Node driven by its own agent loop | Linux | none yet - the loop would have to call the CLI itself |
 
 A node with no adapter is addressable and can deliver; it just does not answer by
