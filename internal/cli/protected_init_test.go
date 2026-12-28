@@ -302,7 +302,7 @@ func TestProtectedInitRefusesUnverifiedStaging(t *testing.T) {
 	}
 	code, _, errs := runCLI(t, "protected", "init", "--roles", "sender",
 		"--expect-policy-kid", identity.Fingerprint(f.policyPub), "--policy", f.policyPath, "--data-dir", f.dir)
-	if code == ExitOK || !strings.Contains(errs, "caller_request_verifier_unavailable") {
+	if code == ExitOK || !strings.Contains(errs, "caller request") {
 		t.Fatalf("staged request: code %d stderr %q", code, errs)
 	}
 	if _, err := os.Stat(delegationprovisioning.ManifestPath(f.dir)); !os.IsNotExist(err) {

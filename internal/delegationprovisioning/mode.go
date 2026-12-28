@@ -9,9 +9,25 @@ import (
 // HasProtectedArtifact reports whether any protected delegation artifact
 // exists: protected/, state/protection or state/delegation-*. Staging is not a
 // protected artifact.
+func isPolicyWorkstationFile(name string) bool {
+	switch name {
+	case "caller-approval-ledger.jsonl", "caller-approval-ledger.lock", "caller-approval.json":
+		return true
+	}
+	return false
+}
+
 func HasProtectedArtifact(dataDir string) bool {
 	if _, err := os.Lstat(filepath.Join(dataDir, "protected")); err == nil {
-		return true
+		entries, rerr := os.ReadDir(filepath.Join(dataDir, "protected"))
+		if rerr != nil {
+			return true
+		}
+		for _, e := range entries {
+			if !isPolicyWorkstationFile(e.Name()) {
+				return true
+			}
+		}
 	}
 	if _, err := os.Lstat(filepath.Join(dataDir, "state", "protection")); err == nil {
 		return true
@@ -55,7 +71,7 @@ func hasOtherProtectedArtifact(dataDir string) bool {
 		return true
 	}
 	for _, e := range prot {
-		if e.Name() == "provisioning.json" || e.Name() == "provisioning.json.next" {
+		if e.Name() == "provisioning.json" || e.Name() == "provisioning.json.next" || isPolicyWorkstationFile(e.Name()) {
 			continue
 		}
 		return true

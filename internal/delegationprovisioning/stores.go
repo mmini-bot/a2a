@@ -679,6 +679,9 @@ func scanUnrecordedArtifacts(m *Manifest, dataDir string) error {
 	if entries, err := os.ReadDir(filepath.Join(dataDir, "protected")); err == nil {
 		for _, e := range entries {
 			name := e.Name()
+			if isPolicyWorkstationFile(name) {
+				continue
+			}
 			switch name {
 			case "provisioning.json", "provisioning.json.next", "admin-pending", "caller-requests", "caller-activations":
 				continue

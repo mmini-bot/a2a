@@ -65,11 +65,22 @@ func planLifecycleAudit(m *Manifest, opts StoreOptions) (*lifecyclePlan, error) 
 		return nil, err
 	}
 	pendingByID := make(map[string]*pendingOnDisk, len(pendingDisk))
+	pendingRawByID := make(map[string][]byte, len(pendingDisk))
 	pendingByEntry := make(map[int]*pendingOnDisk)
 	for i := range pendingDisk {
 		p := &pendingDisk[i]
 		p.entryIndex = -1
-		pendingByID[p.rec.EventID] = p
+		if len(p.events) == 0 {
+			pendingByID[p.rec.EventID] = p
+			pendingRawByID[p.rec.EventID] = p.raw
+		}
+		for _, ev := range p.events {
+			if ev.event == nil {
+				continue
+			}
+			pendingByID[ev.event.EventID] = p
+			pendingRawByID[ev.event.EventID] = ev.raw
+		}
 		switch p.rec.Locator.Type {
 		case pendingLocatorLifecycle:
 			seq := p.rec.Locator.Sequence
@@ -129,12 +140,28 @@ func planLifecycleAudit(m *Manifest, opts StoreOptions) (*lifecyclePlan, error) 
 
 	for i := range pendingDisk {
 		p := &pendingDisk[i]
-		if recRaw, found := recordRaw[p.rec.EventID]; found {
-			if !bytes.Equal(recRaw, p.raw) {
-				return nil, fmt.Errorf("%w: %w: conflicting admin audit bytes for event %s",
-					ErrStorageIntegrityFailure, delegationadminaudit.ErrConflict, p.rec.EventID)
+		for _, ev := range p.events {
+			if ev.event == nil {
+				continue
 			}
-			p.eventPresent = true
+			if recRaw, found := recordRaw[ev.event.EventID]; found {
+				if !bytes.Equal(recRaw, ev.raw) {
+					return nil, fmt.Errorf("%w: %w: conflicting admin audit bytes for event %s",
+						ErrStorageIntegrityFailure, delegationadminaudit.ErrConflict, ev.event.EventID)
+				}
+				if ev.event.EventID == p.rec.EventID {
+					p.eventPresent = true
+				}
+			}
+		}
+		if len(p.events) == 0 {
+			if recRaw, found := recordRaw[p.rec.EventID]; found {
+				if !bytes.Equal(recRaw, p.raw) {
+					return nil, fmt.Errorf("%w: %w: conflicting admin audit bytes for event %s",
+						ErrStorageIntegrityFailure, delegationadminaudit.ErrConflict, p.rec.EventID)
+				}
+				p.eventPresent = true
+			}
 		}
 		if p.discard && p.eventPresent {
 			return nil, fmt.Errorf("%w: pending lifecycle event %s is in the admin audit without its manifest entry",
@@ -159,7 +186,11 @@ func planLifecycleAudit(m *Manifest, opts StoreOptions) (*lifecyclePlan, error) 
 			if p == nil {
 				return nil, fmt.Errorf("%w: admin audit journal ahead of checkpoint without a matching pending record", ErrStorageIntegrityFailure)
 			}
-			if !bytes.Equal(recordRaw[rec.Event.EventID], p.raw) {
+			raw := pendingRawByID[rec.Event.EventID]
+			if raw == nil {
+				raw = p.raw
+			}
+			if !bytes.Equal(recordRaw[rec.Event.EventID], raw) {
 				return nil, fmt.Errorf("%w: %w: conflicting admin audit bytes for event %s",
 					ErrStorageIntegrityFailure, delegationadminaudit.ErrConflict, rec.Event.EventID)
 			}

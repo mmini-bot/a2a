@@ -55,21 +55,22 @@ func Path(dataDir, eventID string) string {
 
 // Locator names the durable mutation a pending audit event belongs to.
 type Locator struct {
-	Type         string                  `json:"type"`
-	Kind         string                  `json:"kind"`
-	Sequence     int64                   `json:"sequence"`
-	Prev         string                  `json:"prev"`
-	EntryDigest  string                  `json:"entry_digest"`
-	PolicySeq    uint64                  `json:"policy_seq"`
-	PolicyDigest string                  `json:"policy_digest"`
-	Store        string                  `json:"store,omitempty"`
-	FromSeq      uint64                  `json:"from_seq,omitempty"`
-	FromDigest   string                  `json:"from_digest,omitempty"`
-	ToSeq        uint64                  `json:"to_seq,omitempty"`
-	ToDigest     string                  `json:"to_digest,omitempty"`
-	RequestID    string                  `json:"request_id,omitempty"`
-	Fingerprint  string                  `json:"fingerprint,omitempty"`
-	Journals     []RecoveryJournalTarget `json:"journals,omitempty"`
+	Type          string                  `json:"type"`
+	Kind          string                  `json:"kind"`
+	Sequence      int64                   `json:"sequence"`
+	Prev          string                  `json:"prev"`
+	EntryDigest   string                  `json:"entry_digest"`
+	PolicySeq     uint64                  `json:"policy_seq"`
+	PolicyDigest  string                  `json:"policy_digest"`
+	Store         string                  `json:"store,omitempty"`
+	FromSeq       uint64                  `json:"from_seq,omitempty"`
+	FromDigest    string                  `json:"from_digest,omitempty"`
+	ToSeq         uint64                  `json:"to_seq,omitempty"`
+	ToDigest      string                  `json:"to_digest,omitempty"`
+	RequestID     string                  `json:"request_id,omitempty"`
+	Fingerprint   string                  `json:"fingerprint,omitempty"`
+	ApprovalBytes string                  `json:"approval_bytes,omitempty"`
+	Journals      []RecoveryJournalTarget `json:"journals,omitempty"`
 }
 
 // RecoveryJournalTarget names one journal of a multi-journal store (the
@@ -83,31 +84,44 @@ type RecoveryJournalTarget struct {
 	ToDigest   string `json:"to_digest"`
 }
 
-// Record is the on-disk node-signed pending record.
+// Record is the on-disk node-signed pending record. AdditionalEvents carries
+// the canonical base64 event bytes of any further events that belong to the
+// same atomic mutation (for example caller activation's key_rotation event).
 type Record struct {
-	V          int     `json:"v"`
-	EventID    string  `json:"event_id"`
-	EventBytes string  `json:"event_bytes"`
-	Locator    Locator `json:"locator"`
-	KeyID      string  `json:"key_id"`
-	Sig        string  `json:"sig"`
+	V                int      `json:"v"`
+	EventID          string   `json:"event_id"`
+	EventBytes       string   `json:"event_bytes"`
+	AdditionalEvents []string `json:"additional_events,omitempty"`
+	Locator          Locator  `json:"locator"`
+	KeyID            string   `json:"key_id"`
+	Sig              string   `json:"sig"`
 }
 
 type unsignedRecord struct {
-	V          int     `json:"v"`
-	EventID    string  `json:"event_id"`
-	EventBytes string  `json:"event_bytes"`
-	Locator    Locator `json:"locator"`
-	KeyID      string  `json:"key_id"`
+	V                int      `json:"v"`
+	EventID          string   `json:"event_id"`
+	EventBytes       string   `json:"event_bytes"`
+	AdditionalEvents []string `json:"additional_events,omitempty"`
+	Locator          Locator  `json:"locator"`
+	KeyID            string   `json:"key_id"`
 }
 
-// Pending is a decoded, verified pending record.
+// PendingEvent is one decoded canonical event carried by a pending record.
+type PendingEvent struct {
+	Event  *delegationadminaudit.Event
+	Raw    []byte
+	Digest string
+}
+
+// Pending is a decoded, verified pending record. Event/Raw/Digest name the
+// primary event; Events lists every event carried by the record, primary first.
 type Pending struct {
 	Path   string
 	Record Record
 	Event  *delegationadminaudit.Event
 	Raw    []byte
 	Digest string
+	Events []PendingEvent
 }
 
 func validLifecycleKind(kind string) bool {
@@ -120,8 +134,18 @@ func validLifecycleKind(kind string) bool {
 
 // ValidateLocator verifies that loc binds ev to a supported mutation type.
 func ValidateLocator(loc Locator, ev *delegationadminaudit.Event) error {
-	if ev == nil {
+	return ValidateLocatorEvents(loc, []*delegationadminaudit.Event{ev})
+}
+
+// ValidateLocatorEvents verifies that loc binds the complete ordered event set
+// of one pending record to a supported mutation type.
+func ValidateLocatorEvents(loc Locator, events []*delegationadminaudit.Event) error {
+	if len(events) == 0 || events[0] == nil {
 		return fmt.Errorf("%w: pending locator requires event", ErrStorageIntegrityFailure)
+	}
+	ev := events[0]
+	if loc.Type != LocatorActivation && loc.ApprovalBytes != "" {
+		return fmt.Errorf("%w: invalid pending locator approval bytes", ErrStorageIntegrityFailure)
 	}
 	noExtra := func(allowStore, allowRecovery, allowRequest, allowFingerprint bool) bool {
 		if !allowStore && loc.Store != "" {
@@ -200,8 +224,9 @@ func ValidateLocator(loc Locator, ev *delegationadminaudit.Event) error {
 	case LocatorActivation:
 		if !kidRE.MatchString(loc.Fingerprint) ||
 			(loc.Kind != "" && loc.Kind != ev.Kind) || loc.Sequence != 0 || loc.Prev != "" || loc.EntryDigest != "" ||
-			loc.PolicySeq != 0 || loc.PolicyDigest != "" ||
-			!noExtra(false, false, false, true) {
+			loc.PolicyDigest != "" || loc.PolicySeq >= 1<<53 ||
+			loc.Store != "" || loc.FromSeq != 0 || loc.FromDigest != "" || loc.ToSeq != 0 || loc.ToDigest != "" ||
+			loc.RequestID != "" || len(loc.Journals) > 0 {
 			return fmt.Errorf("%w: invalid activation pending locator", ErrStorageIntegrityFailure)
 		}
 		switch ev.Kind {
@@ -212,29 +237,63 @@ func ValidateLocator(loc Locator, ev *delegationadminaudit.Event) error {
 	default:
 		return fmt.Errorf("%w: unknown pending locator type %q", ErrStorageIntegrityFailure, loc.Type)
 	}
+	if len(events) > 1 {
+		if loc.Type != LocatorActivation || len(events) != 2 || events[1] == nil ||
+			ev.Kind != "caller_registration" || events[1].Kind != "key_rotation" {
+			return fmt.Errorf("%w: invalid multi-event pending locator", ErrStorageIntegrityFailure)
+		}
+		extra := events[1]
+		if extra.EventID == ev.EventID || extra.ReceiverNode != ev.ReceiverNode ||
+			extra.ActorKID != ev.ActorKID || extra.SubjectAgent != ev.SubjectAgent ||
+			extra.Domain != ev.Domain {
+			return fmt.Errorf("%w: pending event set does not describe one activation", ErrStorageIntegrityFailure)
+		}
+	}
 	return nil
 }
 
 // NewRecord signs a pending record for rawEvent and loc with priv.
 func NewRecord(rawEvent []byte, loc Locator, priv ed25519.PrivateKey) (Record, []byte, error) {
+	return NewRecordWithEvents([][]byte{rawEvent}, loc, priv)
+}
+
+// NewRecordWithEvents signs one pending record carrying every event of an
+// atomic mutation. The first event is the primary event named by EventID.
+func NewRecordWithEvents(rawEvents [][]byte, loc Locator, priv ed25519.PrivateKey) (Record, []byte, error) {
 	if len(priv) != ed25519.PrivateKeySize {
 		return Record{}, nil, fmt.Errorf("%w: pending record requires node key", ErrStorageIntegrityFailure)
 	}
-	ev, err := delegationadminaudit.ParseEvent(rawEvent)
-	if err != nil {
-		return Record{}, nil, fmt.Errorf("%w: pending event: %w", ErrStorageIntegrityFailure, err)
+	if len(rawEvents) == 0 {
+		return Record{}, nil, fmt.Errorf("%w: pending record requires at least one event", ErrStorageIntegrityFailure)
 	}
-	if err := ValidateLocator(loc, ev); err != nil {
+	events := make([]*delegationadminaudit.Event, len(rawEvents))
+	seen := map[string]bool{}
+	for i, rawEvent := range rawEvents {
+		ev, err := delegationadminaudit.ParseEvent(rawEvent)
+		if err != nil {
+			return Record{}, nil, fmt.Errorf("%w: pending event: %w", ErrStorageIntegrityFailure, err)
+		}
+		if seen[ev.EventID] {
+			return Record{}, nil, fmt.Errorf("%w: duplicate pending event id %s", ErrStorageIntegrityFailure, ev.EventID)
+		}
+		seen[ev.EventID] = true
+		events[i] = ev
+	}
+	if err := ValidateLocatorEvents(loc, events); err != nil {
 		return Record{}, nil, err
 	}
 	rec := Record{
-		V: Version, EventID: ev.EventID,
-		EventBytes: base64.StdEncoding.EncodeToString(rawEvent),
+		V: Version, EventID: events[0].EventID,
+		EventBytes: base64.StdEncoding.EncodeToString(rawEvents[0]),
 		Locator:    loc, KeyID: identity.Fingerprint(priv.Public().(ed25519.PublicKey)),
+	}
+	for _, rawEvent := range rawEvents[1:] {
+		rec.AdditionalEvents = append(rec.AdditionalEvents, base64.StdEncoding.EncodeToString(rawEvent))
 	}
 	unsigned := unsignedRecord{
 		V: rec.V, EventID: rec.EventID, EventBytes: rec.EventBytes,
-		Locator: rec.Locator, KeyID: rec.KeyID,
+		AdditionalEvents: rec.AdditionalEvents,
+		Locator:          rec.Locator, KeyID: rec.KeyID,
 	}
 	msg, err := jcs.Marshal(unsigned)
 	if err != nil {
@@ -295,28 +354,71 @@ func Decode(raw []byte, name string, priv ed25519.PrivateKey) (Pending, error) {
 	}
 	unsigned := unsignedRecord{
 		V: rec.V, EventID: rec.EventID, EventBytes: rec.EventBytes,
-		Locator: rec.Locator, KeyID: rec.KeyID,
+		AdditionalEvents: rec.AdditionalEvents,
+		Locator:          rec.Locator, KeyID: rec.KeyID,
 	}
 	msg, err := jcs.Marshal(unsigned)
 	if err != nil || !ed25519.Verify(priv.Public().(ed25519.PublicKey), msg, sigRaw) {
 		return Pending{}, fmt.Errorf("%w: pending record %s signature", ErrStorageIntegrityFailure, name)
 	}
-	eventRaw, err := base64.StdEncoding.Strict().DecodeString(rec.EventBytes)
-	if err != nil || base64.StdEncoding.EncodeToString(eventRaw) != rec.EventBytes {
-		return Pending{}, fmt.Errorf("%w: pending record %s event bytes", ErrStorageIntegrityFailure, name)
+	parseOne := func(encoded string) (delegationadminaudit.Event, []byte, error) {
+		eventRaw, derr := base64.StdEncoding.Strict().DecodeString(encoded)
+		if derr != nil || base64.StdEncoding.EncodeToString(eventRaw) != encoded {
+			return delegationadminaudit.Event{}, nil, fmt.Errorf("%w: pending record %s event bytes", ErrStorageIntegrityFailure, name)
+		}
+		ev, perr := delegationadminaudit.ParseEvent(eventRaw)
+		if perr != nil {
+			return delegationadminaudit.Event{}, nil, fmt.Errorf("%w: pending record %s event", ErrStorageIntegrityFailure, name)
+		}
+		return *ev, eventRaw, nil
 	}
-	ev, err := delegationadminaudit.ParseEvent(eventRaw)
-	if err != nil || ev.EventID != rec.EventID {
-		return Pending{}, fmt.Errorf("%w: pending record %s event", ErrStorageIntegrityFailure, name)
-	}
-	if err := ValidateLocator(rec.Locator, ev); err != nil {
+	ev, eventRaw, err := parseOne(rec.EventBytes)
+	if err != nil {
 		return Pending{}, err
 	}
-	digest, err := ev.Digest()
-	if err != nil {
-		return Pending{}, fmt.Errorf("%w: pending record %s digest: %v", ErrStorageIntegrityFailure, name, err)
+	if ev.EventID != rec.EventID {
+		return Pending{}, fmt.Errorf("%w: pending record %s event", ErrStorageIntegrityFailure, name)
 	}
-	return Pending{Record: rec, Event: ev, Raw: eventRaw, Digest: digest}, nil
+	events := make([]PendingEvent, 0, 1+len(rec.AdditionalEvents))
+	eventPtrs := make([]*delegationadminaudit.Event, 0, 1+len(rec.AdditionalEvents))
+	seen := map[string]bool{ev.EventID: true}
+	addEvent := func(e delegationadminaudit.Event, raw []byte) error {
+		digest, derr := e.Digest()
+		if derr != nil {
+			return fmt.Errorf("%w: pending record %s digest: %v", ErrStorageIntegrityFailure, name, derr)
+		}
+		ec := e
+		events = append(events, PendingEvent{Event: &ec, Raw: raw, Digest: digest})
+		eventPtrs = append(eventPtrs, &ec)
+		return nil
+	}
+	if err := addEvent(ev, eventRaw); err != nil {
+		return Pending{}, err
+	}
+	for _, encoded := range rec.AdditionalEvents {
+		if encoded == "" {
+			return Pending{}, fmt.Errorf("%w: pending record %s additional event bytes", ErrStorageIntegrityFailure, name)
+		}
+		e, raw, perr := parseOne(encoded)
+		if perr != nil {
+			return Pending{}, perr
+		}
+		if seen[e.EventID] {
+			return Pending{}, fmt.Errorf("%w: pending record %s duplicate event id %s", ErrStorageIntegrityFailure, name, e.EventID)
+		}
+		seen[e.EventID] = true
+		if err := addEvent(e, raw); err != nil {
+			return Pending{}, err
+		}
+	}
+	eventPtrs = eventPtrs[:0]
+	for i := range events {
+		eventPtrs = append(eventPtrs, events[i].Event)
+	}
+	if err := ValidateLocatorEvents(rec.Locator, eventPtrs); err != nil {
+		return Pending{}, err
+	}
+	return Pending{Record: rec, Event: events[0].Event, Raw: events[0].Raw, Digest: events[0].Digest, Events: events}, nil
 }
 
 // ReadAll lists and verifies pending records strictly. Abandoned atomic-write
