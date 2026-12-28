@@ -96,12 +96,13 @@ func (n *Node) issuanceKeyID() string {
 	return identity.Fingerprint(n.issuerSigningKey.Public().(ed25519.PublicKey))
 }
 
-// issueQueryCheck validates the static issue query binding and the current
+// issueQueryAuthorize validates the static issue query binding and the current
 // policy authority window. It returns the policy end and an HTTP status: 0
-// eligible structurally, 400 bad_query, or 503 unavailable. Status eligibility
-// (heads, revocation, rule state) is classified separately in the same locked
-// section and in the fixed Eligibility order.
-func (n *Node) issueQueryCheck(peerID string, q *delegationexchange.IssueQuery, now time.Time, selector *dp.Selector) (time.Time, int) {
+// eligible structurally, 400 bad_query, or 503 unavailable. It deliberately
+// does not check the 5-second query freshness, so an exact replay of a durable
+// issuance or persisted refusal is not rejected merely because time passed;
+// callers enforce issueQueryFresh only when committing a new outcome.
+func (n *Node) issueQueryAuthorize(peerID string, q *delegationexchange.IssueQuery, now time.Time) (time.Time, int) {
 	var zero time.Time
 	p, rule := n.delegationPolicy, n.issuanceRule
 	if p == nil || rule == nil || n.cfg == nil {
@@ -136,15 +137,23 @@ func (n *Node) issueQueryCheck(peerID string, q *delegationexchange.IssueQuery, 
 		a.Operation != rule.Operation || a.MessageKind != rule.MessageKind || a.RequestID != a.IdempotencyKey {
 		return zero, http.StatusBadRequest
 	}
+	return end, 0
+}
+
+// issueQueryFresh applies the 5-second timestamp freshness rule.
+func issueQueryFresh(q *delegationexchange.IssueQuery, now time.Time) bool {
 	created, err := ids.Parse(q.CreatedAt)
-	if err != nil || ids.Format(created) != q.CreatedAt || now.Sub(created).Abs() > 5*time.Second {
-		return zero, http.StatusBadRequest
-	}
+	return err == nil && ids.Format(created) == q.CreatedAt && now.Sub(created).Abs() <= 5*time.Second
+}
+
+// issueSelectorCheck applies the active protection selector rule.
+func issueSelectorCheck(q *delegationexchange.IssueQuery, selector *dp.Selector) int {
+	a := q.Action
 	state, err := selector.Resolve(a.Operation, a.MessageKind, a.RepresentedAgent, a.DestinationAgent)
 	if err != nil || !dp.IsEnforced(state) {
-		return zero, http.StatusServiceUnavailable
+		return http.StatusServiceUnavailable
 	}
-	return end, 0
+	return 0
 }
 
 // issueEligibilityCredential is the prospective credential view used at the
@@ -202,12 +211,20 @@ func (n *Node) handleDelegationIssueChallenge(w http.ResponseWriter, r *http.Req
 	}
 	now := trusted.Now.UTC()
 	selector := n.protection.selector.Load()
-	policyEnd, code := n.issueQueryCheck(peerID, q, now, selector)
+	policyEnd, code := n.issueQueryAuthorize(peerID, q, now)
 	if code == http.StatusBadRequest {
 		bad()
 		return
 	}
 	if code != 0 {
+		unavailable()
+		return
+	}
+	if !issueQueryFresh(q, now) {
+		bad()
+		return
+	}
+	if code := issueSelectorCheck(q, selector); code != 0 {
 		unavailable()
 		return
 	}
@@ -340,11 +357,14 @@ func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store
 	// The authenticated peer binding and static query binding are enforced
 	// before any replay lookup, independently of replay freshness or status
 	// eligibility, so another peer cannot obtain a credential or refusal.
-	policyEnd, code := n.issueQueryCheck(peerID, q, now, selector)
+	policyEnd, code := n.issueQueryAuthorize(peerID, q, now)
 	if code == http.StatusBadRequest {
 		return bad()
 	}
 	if code != 0 {
+		return unavailable()
+	}
+	if code := issueSelectorCheck(q, selector); code != 0 {
 		return unavailable()
 	}
 	existing, err := n.delegationIssuance.LookupIssuance(ch.RequestID)
@@ -368,6 +388,11 @@ func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store
 				return unavailable()
 			}
 			return raw, http.StatusForbidden
+		}
+		// Freshness applies only to a new outcome. Exact replays of an
+		// existing issuance or persisted refusal above are independent of it.
+		if !issueQueryFresh(q, now) {
+			return bad()
 		}
 		start, e1 := ids.Parse(ch.IssuedAt)
 		deadline, e2 := ids.Parse(ch.NotAfter)

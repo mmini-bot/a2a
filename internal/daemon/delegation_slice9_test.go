@@ -694,6 +694,120 @@ func TestIssueReplayRequiresAuthenticatedPeer(t *testing.T) {
 	})
 }
 
+func TestDelayedExactReplayAfterFreshnessWindow(t *testing.T) {
+	reopenStore := func(t *testing.T, b *reachNode) *delegationissuance.Store {
+		t.Helper()
+		dir := filepath.Join(b.dataDir, "state", "delegation-issuance")
+		cp := filepath.Join(b.dataDir, "protected", "delegation-issuance.head")
+		if err := b.delegationIssuance.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := delegationissuance.OpenStore(dir, cp, b.keys.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = reopened.Close() })
+		b.delegationIssuance = reopened
+		return reopened
+	}
+	waitPastFreshness := func(t *testing.T, req *dx.IssueRequest) {
+		t.Helper()
+		q, err := dx.ParseIssueQuery(req.Query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		created, err := ids.Parse(q.CreatedAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wait := time.Until(created.Add(6*time.Second + 200*time.Millisecond)); wait > 0 {
+			time.Sleep(wait)
+		}
+	}
+
+	t.Run("existing issuance", func(t *testing.T) {
+		t.Parallel()
+		b, caller, status := issueNode(t, dp.RequiredFresh, false)
+		req, raw := signedIssue(t, b, caller)
+		first := issuePost(b, "a", raw)
+		if first.Code != http.StatusOK {
+			t.Fatalf("first issuance = %d %s", first.Code, first.Body.String())
+		}
+		issuerPub := issueSigningKey(t, b).Public().(ed25519.PublicKey)
+		firstResp, err := dx.VerifyIssueResponse(first.Body.Bytes(), issuerPub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, newRaw := signedIssue(t, b, caller)
+		waitPastFreshness(t, req)
+		reopenStore(t, b)
+		if wrong := issuePost(b, "other", raw); wrong.Code != http.StatusBadRequest {
+			t.Fatalf("other peer delayed replay = %d %s, want 400", wrong.Code, wrong.Body.String())
+		}
+		replay := issuePost(b, "a", raw)
+		if replay.Code != http.StatusOK {
+			t.Fatalf("delayed replay after restart = %d %s", replay.Code, replay.Body.String())
+		}
+		resp, err := dx.VerifyIssueResponse(replay.Body.Bytes(), issuerPub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(resp.Credential, firstResp.Credential) || resp.RequestDigest != firstResp.RequestDigest {
+			t.Fatal("delayed replay changed credential")
+		}
+		if fresh := issuePost(b, "a", newRaw); fresh.Code != http.StatusBadRequest {
+			t.Fatalf("stale new credential = %d %s, want 400", fresh.Code, fresh.Body.String())
+		}
+		if n, err := status.RecordCount(); err != nil || n != 1 {
+			t.Fatalf("status records = %d, %v", n, err)
+		}
+		if got := strings.Count(issuanceJournal(t, b), `"kind":"issuance"`); got != 1 {
+			t.Fatalf("issuance entries = %d, want 1", got)
+		}
+	})
+	t.Run("persisted refusal", func(t *testing.T) {
+		t.Parallel()
+		b, caller, status := issueNode(t, dp.RequiredFresh, false)
+		req, raw := signedIssue(t, b, caller)
+		_, newRaw := signedIssue(t, b, caller)
+		if err := status.SetRuleEnabled(false); err != nil {
+			t.Fatal(err)
+		}
+		first := issuePost(b, "a", raw)
+		verifyIssuerRefusal(t, b, first, "POST", delegationIssuePath, "a", "", b.delegationPolicy.Domain, mustIssueRequestDigest(t, raw))
+		body := bytes.Clone(first.Body.Bytes())
+		waitPastFreshness(t, req)
+		reopenStore(t, b)
+		if wrong := issuePost(b, "other", raw); wrong.Code != http.StatusBadRequest || strings.Contains(wrong.Body.String(), "delegation.error") {
+			t.Fatalf("other peer delayed refusal replay = %d %s, want 400", wrong.Code, wrong.Body.String())
+		}
+		replay := issuePost(b, "a", raw)
+		if replay.Code != http.StatusForbidden || !bytes.Equal(replay.Body.Bytes(), body) {
+			t.Fatalf("delayed refusal replay after restart = %d %q, want same 403", replay.Code, replay.Body.String())
+		}
+		verifyIssuerRefusal(t, b, replay, "POST", delegationIssuePath, "a", "", b.delegationPolicy.Domain, mustIssueRequestDigest(t, raw))
+		if fresh := issuePost(b, "a", newRaw); fresh.Code != http.StatusBadRequest {
+			t.Fatalf("stale new refusal = %d %s, want 400", fresh.Code, fresh.Body.String())
+		}
+		if got := strings.Count(issuanceJournal(t, b), `"kind":"refused"`); got != 1 {
+			t.Fatalf("refused entries = %d, want 1", got)
+		}
+	})
+}
+
+func mustIssueRequestDigest(t *testing.T, raw []byte) string {
+	t.Helper()
+	req, err := dx.ParseIssueRequest(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := req.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return digest
+}
+
 func TestSignedRefusalTerminalAcrossEndpoints(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -754,6 +868,10 @@ func TestSignedRefusalTerminalAcrossEndpoints(t *testing.T) {
 			if firstHits != 2 || secondHits != 0 {
 				t.Fatalf("endpoint hits first=%d second=%d, want first=2 second=0", firstHits, secondHits)
 			}
+			try, earliest := a.endpointsToTry(pb, []string{"https://first.test", "https://second.test"}, time.Now())
+			if len(try) != 2 || !earliest.IsZero() {
+				t.Fatalf("signed refusal backed off functioning endpoint: try=%v earliest=%s", try, earliest)
+			}
 		})
 	}
 }
@@ -793,6 +911,140 @@ func TestIssueCancellationBeforeOutboundSessionIsNotSent(t *testing.T) {
 	if strings.Contains(journal, `"kind":"issuance"`) || strings.Contains(journal, `"kind":"refused"`) {
 		t.Fatalf("pre-dispatch cancellation committed an issue outcome: %s", journal)
 	}
+}
+
+func TestIssuePeerRemovedBetweenChallengeAndIssueIsNotSent(t *testing.T) {
+	a, b, caller, _ := issuePair(t, dp.RequiredFresh, false)
+	p := b.delegationPolicy
+	r := &p.Rules[0]
+	now := time.Now().UTC()
+	q, err := client.NewQuery(p, r, caller, issueChallengeQuery(t, p).Action, "", strings.Repeat("ab", 32), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := a.issueTransport("b")
+	calls := 0
+	call := func(ctx context.Context, path string, body []byte) ([]byte, error) {
+		calls++
+		raw, err := transport(ctx, path, body)
+		if path == delegationIssueChallengePath && err == nil {
+			a.mu.Lock()
+			if peer, ok := a.peers["b"]; ok {
+				delete(a.peers, "b")
+				peer.cancel()
+			}
+			a.mu.Unlock()
+		}
+		return raw, err
+	}
+	issuerKey := issueSigningKey(t, b).Public().(ed25519.PublicKey)
+	res, err := client.Issue(t.Context(), q, p, r, caller, issuerKey, func() time.Time { return time.Now().UTC() }, call)
+	if res != nil || err == nil || !errors.Is(err, client.ErrNotSent) || errors.Is(err, client.ErrOutcomeUnknown) || errors.Is(err, client.ErrRefused) || client.Classify(err) != "not_sent" {
+		t.Fatalf("res=%v err=%v class=%q", res, err, client.Classify(err))
+	}
+	if calls != 2 {
+		t.Fatalf("transport calls = %d, want challenge then issue attempt", calls)
+	}
+	journal := issuanceJournal(t, b)
+	if strings.Contains(journal, `"kind":"issuance"`) || strings.Contains(journal, `"kind":"refused"`) {
+		t.Fatalf("peer removal committed an issue outcome: %s", journal)
+	}
+}
+
+func TestIssueTransportPreDispatchMarking(t *testing.T) {
+	a, b, caller, _ := issuePair(t, dp.RequiredFresh, false)
+	p := b.delegationPolicy
+	r := &p.Rules[0]
+	now := time.Now().UTC()
+	q, err := client.NewQuery(p, r, caller, issueChallengeQuery(t, p).Action, "", strings.Repeat("ab", 32), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.issueTransport("b")(t.Context(), "/v1/delegation/unexpected", []byte("{}")); !errors.Is(err, client.ErrNotSent) || client.Classify(err) != "not_sent" {
+		t.Fatalf("invalid path err=%v class=%q, want not_sent", err, client.Classify(err))
+	}
+
+	pb, ok := a.peer("b")
+	if !ok {
+		t.Fatal("missing peer")
+	}
+	noDispatch := relayRoundTrip(func(req *http.Request) (*http.Response, error) {
+		t.Fatalf("pre-dispatch failure dialled %s", req.URL)
+		return nil, nil
+	})
+	for _, tc := range []struct {
+		name   string
+		listen []string
+		method string
+		path   string
+	}{
+		{"endpoint policy", []string{"http://insecure.test"}, http.MethodPost, delegationIssuePath},
+		{"request construction", []string{"https://valid.test"}, "BAD METHOD", delegationIssuePath},
+		{"url construction", []string{"https://valid.test"}, http.MethodPost, delegationIssuePath + "/%zz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.path == delegationIssuePath+"/%zz" {
+				_, _, _, err := a.callEndpoint(t.Context(), &http.Client{Transport: noDispatch}, tc.listen[0], pb, tc.method, tc.path, []byte("{}"), nil)
+				if !isNotSentError(err) {
+					t.Fatalf("callEndpoint err=%v, want pre-dispatch marker", err)
+				}
+				return
+			}
+			_, err := a.callOnce(t.Context(), &http.Client{Transport: noDispatch}, tc.listen, pb, tc.method, tc.path, func() []byte { return []byte("{}") }, nil)
+			if !isNotSentError(err) {
+				t.Fatalf("callOnce err=%v, want pre-dispatch marker", err)
+			}
+		})
+	}
+
+	t.Run("client classifies daemon pre-dispatch error", func(t *testing.T) {
+		transport := a.issueTransport("b")
+		call := func(ctx context.Context, path string, body []byte) ([]byte, error) {
+			if path == delegationIssueChallengePath {
+				return transport(ctx, path, body)
+			}
+			_, err := a.callOnce(ctx, &http.Client{Transport: noDispatch}, []string{"http://insecure.test"}, pb,
+				http.MethodPost, path, func() []byte { return body }, nil)
+			return nil, err
+		}
+		issuerKey := issueSigningKey(t, b).Public().(ed25519.PublicKey)
+		res, err := client.Issue(t.Context(), q, p, r, caller, issuerKey, func() time.Time { return time.Now().UTC() }, call)
+		if res != nil || err == nil || !errors.Is(err, client.ErrNotSent) || errors.Is(err, client.ErrOutcomeUnknown) || client.Classify(err) != "not_sent" {
+			t.Fatalf("res=%v err=%v class=%q", res, err, client.Classify(err))
+		}
+	})
+
+	t.Run("earlier endpoint may have sent stays unknown", func(t *testing.T) {
+		hits := 0
+		dispatch := relayRoundTrip(func(req *http.Request) (*http.Response, error) {
+			hits++
+			if req.URL.Host == "first.test" {
+				return nil, errors.New("connection reset after send")
+			}
+			t.Fatalf("unexpected dial to %s", req.URL)
+			return nil, nil
+		})
+		_, err := a.callOnce(t.Context(), &http.Client{Transport: dispatch},
+			[]string{"https://first.test", "http://insecure.test"}, pb, http.MethodPost, delegationIssuePath,
+			func() []byte { return []byte("{}") }, nil)
+		if err == nil || isNotSentError(err) {
+			t.Fatalf("mixed endpoint err=%v, want unmarked unknown outcome", err)
+		}
+		if hits != 1 {
+			t.Fatalf("dispatched endpoint hits = %d, want 1", hits)
+		}
+	})
+}
+
+func isNotSentError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, client.ErrNotSent) {
+		return true
+	}
+	var marked interface{ NotSent() bool }
+	return errors.As(err, &marked) && marked.NotSent()
 }
 
 func TestCompetingIssueRequestDigestsOneDurableOutcome(t *testing.T) {

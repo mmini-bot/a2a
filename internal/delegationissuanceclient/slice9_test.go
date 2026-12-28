@@ -277,6 +277,18 @@ func TestIssuePreDispatchFailureIsNotSent(t *testing.T) {
 			t.Fatalf("res=%v err=%v class=%q paths=%v", res, err, Classify(err), tr.paths)
 		}
 	})
+	t.Run("pre-dispatch marker outranks unrelated signed refusal", func(t *testing.T) {
+		fx := newIssueFixture(t)
+		tr := newIssueTransport(t, fx)
+		tr.response = func([]byte) ([]byte, error) {
+			return nil, errors.Join(notSentTransportError{context.Canceled},
+				refusedDoc(fx, "sha256:"+strings.Repeat("00", 32)))
+		}
+		res, err := Issue(t.Context(), fx.query, &fx.policy, &fx.rule, fx.caller, fx.issuerPub, func() time.Time { return fx.now }, tr.call)
+		if res != nil || !errors.Is(err, ErrNotSent) || errors.Is(err, ErrOutcomeUnknown) || errors.Is(err, ErrRefused) || Classify(err) != "not_sent" || len(tr.paths) != 2 {
+			t.Fatalf("res=%v err=%v class=%q paths=%v", res, err, Classify(err), tr.paths)
+		}
+	})
 	t.Run("canceled during issue transport stays unknown", func(t *testing.T) {
 		fx := newIssueFixture(t)
 		tr := newIssueTransport(t, fx)

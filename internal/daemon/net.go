@@ -492,14 +492,33 @@ func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p 
 	}
 	var unreachable, refusal error
 	var denial *deniedError
+	var preDispatch error
+	var dispatched bool
 	for _, base := range try {
 		rb, refused, floor, err := n.callEndpoint(ctx, c, base, p, method, path, body(), extra)
 		if err == nil {
 			n.endpointOK(p, base)
 			return rb, nil
 		}
+		var notSent *notSentError
+		isPreDispatch := errors.As(err, &notSent)
 		if ctx.Err() != nil {
-			return nil, err // the caller gave up; that says nothing about the endpoint
+			// The caller gave up. Prefer an earlier outcome that may have
+			// dispatched over a later endpoint that failed before dispatch,
+			// so a pre-dispatch marker never hides a possible send.
+			if isPreDispatch && !dispatched && denial == nil && refusal == nil && unreachable == nil {
+				return nil, err
+			}
+			if denial != nil {
+				return nil, denial
+			}
+			if refusal != nil {
+				return nil, &serviceError{err: refusal}
+			}
+			if unreachable != nil {
+				return nil, unreachable
+			}
+			return nil, err
 		}
 		var qr *quotaRefusal
 		if errors.As(err, &qr) {
@@ -507,17 +526,27 @@ func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p 
 			// and the caller waits out the window the peer asked for.
 			return nil, err
 		}
+		var signedRefusal *signedRefusalError
+		isSignedRefusal := errors.As(err, &signedRefusal)
 		// Refusing an optional capability route says nothing about sync.
-		if path != capabilityPath || !refused {
+		// An authenticated application refusal (verified 403) is terminal and
+		// says the endpoint is healthy: do not back it off.
+		if !isSignedRefusal && (path != capabilityPath || !refused) {
 			n.endpointFailed(p, base, err, refused, path == "/v1/probe", floor)
 		}
 		// An authenticated delegation refusal is a definitive answer for an
 		// issuance request: a later endpoint must not replace it with an
 		// unsigned denial or a service failure.
-		var signedRefusal *signedRefusalError
-		if errors.As(err, &signedRefusal) && (path == delegationIssueChallengePath || path == delegationIssuePath) {
+		if isSignedRefusal && (path == delegationIssueChallengePath || path == delegationIssuePath) {
 			return nil, &serviceError{err: signedRefusal}
 		}
+		if isPreDispatch {
+			// This endpoint was never dialled. Remember it only while no
+			// earlier endpoint may have sent the request.
+			preDispatch = err
+			continue
+		}
+		dispatched = true
 		if errors.As(err, &denial) {
 			denial = err.(*deniedError)
 			refusal = err
@@ -533,7 +562,10 @@ func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p 
 	if refusal != nil {
 		return nil, &serviceError{err: refusal}
 	}
-	return nil, unreachable
+	if unreachable != nil {
+		return nil, unreachable
+	}
+	return nil, preDispatch
 }
 
 // callEndpoint sends the request to one endpoint. refused is true when the
@@ -541,16 +573,16 @@ func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p 
 // the Retry-After the endpoint asked for.
 func (n *Node) callEndpoint(ctx context.Context, c *http.Client, base string, p *peer, method, path string, body []byte, extra map[string]string) (rb []byte, refused bool, floor time.Duration, err error) {
 	if err := endpointAllowed(base); err != nil {
-		return nil, false, 0, err
+		return nil, false, 0, &notSentError{err}
 	}
 	u, err := url.Parse(strings.TrimRight(base, "/") + path)
 	if err != nil {
-		return nil, false, 0, err
+		return nil, false, 0, &notSentError{err}
 	}
 	hdr, nonce := auth.SignRequest(n.keys, method, path, body, p.id)
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
 	if err != nil {
-		return nil, false, 0, err
+		return nil, false, 0, &notSentError{err}
 	}
 	req.Header.Set(auth.HeaderName, hdr)
 	req.Header.Set("Content-Type", "application/json")

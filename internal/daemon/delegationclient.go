@@ -43,18 +43,21 @@ func (n *Node) issuerVerificationKey(peerID, domain, issuer, ruleID string) (ed2
 
 func (n *Node) issueTransport(peerID string) client.Call {
 	return func(ctx context.Context, path string, body []byte) ([]byte, error) {
+		markNotSent := func(err error) error {
+			return fmt.Errorf("%w: %w", client.ErrNotSent, err)
+		}
 		if path != delegationIssueChallengePath && path != delegationIssuePath {
-			return nil, errors.New("invalid issuance path")
+			return nil, markNotSent(errors.New("invalid issuance path"))
 		}
 		peer, ok := n.peer(peerID)
 		if !ok {
-			return nil, fmt.Errorf("unknown peer %q", peerID)
+			return nil, markNotSent(fmt.Errorf("unknown peer %q", peerID))
 		}
 		raw, err := n.call(ctx, peer, http.MethodPost, path, body)
 		if err != nil {
 			var notSent interface{ NotSent() bool }
 			if errors.As(err, &notSent) && notSent.NotSent() {
-				return nil, fmt.Errorf("%w: %w", client.ErrNotSent, err)
+				return nil, markNotSent(err)
 			}
 			var sr *signedRefusalError
 			if errors.As(err, &sr) {

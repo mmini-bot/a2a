@@ -288,11 +288,13 @@ func Issue(ctx context.Context, q *dx.IssueQuery, p *delegationpolicy.Policy, r 
 		if e := signedRefusal(err); validSignedRevoked(e, q, reqDigest) {
 			return nil, refusalError(err)
 		}
-		if signedRefusal(err) != nil {
-			return nil, fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
-		}
+		// A proven pre-dispatch failure is not_sent even if the error also
+		// carries an unrelated signed-refusal document.
 		if transportNotSent(err) {
 			return nil, stageTransport(ErrNotSent, "/v1/delegation/issue", err)
+		}
+		if signedRefusal(err) != nil {
+			return nil, fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
 		}
 		return nil, stageTransport(ErrOutcomeUnknown, "/v1/delegation/issue", err)
 	}
