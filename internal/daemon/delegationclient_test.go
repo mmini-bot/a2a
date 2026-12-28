@@ -107,7 +107,7 @@ func TestDelegationClientIssue(t *testing.T) {
 				case "lifetime":
 					c.NotAfter = ids.Format(now.Add(65 * time.Second))
 				case "not yet valid":
-					c.NotBefore = ids.Format(now.Add(time.Second))
+					c.NotBefore = ids.Format(now.Add(6 * time.Second))
 				default:
 					t.Fatal("signed an invalid challenge")
 				}
@@ -117,7 +117,7 @@ func TestDelegationClientIssue(t *testing.T) {
 				}
 				return dx.SignIssueResponse(resp, issuerKey)
 			}
-			if result, err := client.Issue(t.Context(), &q, p, r, caller, key, now, transport); result != nil || !errors.Is(err, client.ErrInvalid) || calls == 0 {
+			if result, err := client.Issue(t.Context(), &q, p, r, caller, key, func() time.Time { return now }, transport); result != nil || !errors.Is(err, client.ErrInvalid) || calls == 0 {
 				t.Fatal(fault, calls, err)
 			}
 		})
@@ -263,7 +263,7 @@ func TestDelegationClientFetchValidation(t *testing.T) {
 			resp.IssuedAt = ids.Format(now.Add(6 * time.Second))
 		}},
 		{"credential not yet valid", func(_ *dx.IssueResponse, c *credential.CredentialV2) {
-			c.NotBefore = ids.Format(now.Add(time.Second))
+			c.NotBefore = ids.Format(now.Add(6 * time.Second))
 		}},
 		{"credential expired", func(_ *dx.IssueResponse, c *credential.CredentialV2) {
 			c.IssuedAt = ids.Format(now.Add(-10 * time.Second))

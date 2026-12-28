@@ -96,28 +96,30 @@ func (n *Node) issuanceKeyID() string {
 	return identity.Fingerprint(n.issuerSigningKey.Public().(ed25519.PublicKey))
 }
 
-func (n *Node) validateIssueQuery(w http.ResponseWriter, peerID string, q *delegationexchange.IssueQuery, now time.Time, selector *dp.Selector) (time.Time, bool) {
-	unavailable := func() (time.Time, bool) {
-		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
-		return time.Time{}, false
+// issueQueryCheck validates the static issue query binding and the current
+// policy authority window. It returns the policy end and an HTTP status: 0
+// eligible structurally, 400 bad_query, or 503 unavailable. Status eligibility
+// (heads, revocation, rule state) is classified separately in the same locked
+// section and in the fixed Eligibility order.
+func (n *Node) issueQueryCheck(peerID string, q *delegationexchange.IssueQuery, now time.Time, selector *dp.Selector) (time.Time, int) {
+	var zero time.Time
+	p, rule := n.delegationPolicy, n.issuanceRule
+	if p == nil || rule == nil || n.cfg == nil {
+		return zero, http.StatusServiceUnavailable
 	}
-	bad := func() (time.Time, bool) { http.Error(w, "bad_query", http.StatusBadRequest); return time.Time{}, false }
-	p, rule := n.delegationPolicy, *n.issuanceRule
-	start, err := ids.Parse(p.IssuedAt)
-	if err != nil || ids.Format(start) != p.IssuedAt || start.After(now.Add(2*time.Second)) || !n.policyRosterCurrent() {
-		return unavailable()
-	}
-	end, err := ids.Parse(p.NotAfter)
-	if err != nil || ids.Format(end) != p.NotAfter || !now.Before(end) {
-		return unavailable()
+	start, e1 := ids.Parse(p.IssuedAt)
+	end, e2 := ids.Parse(p.NotAfter)
+	if e1 != nil || e2 != nil || ids.Format(start) != p.IssuedAt || ids.Format(end) != p.NotAfter ||
+		now.Before(start) || !now.Before(end) || !n.policyRosterCurrent() {
+		return zero, http.StatusServiceUnavailable
 	}
 	pd, err := p.Digest()
 	if err != nil {
-		return unavailable()
+		return zero, http.StatusServiceUnavailable
 	}
 	caller, err := identity.ParseSignKey(rule.CallerKey)
 	if err != nil || q.CallerKID != identity.Fingerprint(caller) {
-		return bad()
+		return zero, http.StatusBadRequest
 	}
 	a := q.Action
 	if q.Issuer != n.cfg.NodeID || q.Domain != p.Domain || q.RuleID != rule.RuleID ||
@@ -127,28 +129,58 @@ func (n *Node) validateIssueQuery(w http.ResponseWriter, peerID string, q *deleg
 		a.RepresentedAgent != rule.RepresentedAgent || a.AudienceNode != rule.AudienceNode ||
 		a.DestinationNode != rule.AudienceNode || a.DestinationAgent != rule.DestinationAgent ||
 		a.Operation != rule.Operation || a.MessageKind != rule.MessageKind || a.RequestID != a.IdempotencyKey {
-		return bad()
+		return zero, http.StatusBadRequest
 	}
-
 	created, err := ids.Parse(q.CreatedAt)
 	if err != nil || ids.Format(created) != q.CreatedAt || now.Sub(created).Abs() > 5*time.Second {
-		return bad()
+		return zero, http.StatusBadRequest
 	}
 	state, err := selector.Resolve(a.Operation, a.MessageKind, a.RepresentedAgent, a.DestinationAgent)
 	if err != nil || !dp.IsEnforced(state) {
-		return unavailable()
+		return zero, http.StatusServiceUnavailable
 	}
-	return end, true
+	return end, 0
+}
+
+// issueEligibilityCredential is the prospective credential view used at the
+// challenge and issue stages before any credential id exists. It applies the
+// same Eligibility order to the selector's agents and keys.
+func (n *Node) issueEligibilityCredential(q *delegationexchange.IssueQuery) *credential.CredentialV2 {
+	p := n.delegationPolicy
+	if p == nil {
+		return nil
+	}
+	a := q.Action
+	return &credential.CredentialV2{
+		Domain: q.Domain, Issuer: q.Issuer, RuleID: q.RuleID,
+		IssuerKID: n.issuanceKeyID(), CallerKID: q.CallerKID,
+		SubjectNode: a.SubjectNode, SubjectAgent: a.SubjectAgent,
+		RepresentedAgent: a.RepresentedAgent, AudienceNode: a.AudienceNode,
+		DestinationNode: a.DestinationNode, DestinationAgent: a.DestinationAgent,
+		RosterSeq: uint64(q.RosterSeq), RosterDigest: q.RosterDigest,
+		PolicySeq: uint64(q.PolicySeq), PolicyDigest: q.PolicyDigest,
+		NotBefore: p.IssuedAt, NotAfter: p.NotAfter,
+	}
+}
+
+func (n *Node) refusalBody(domain, peerID, requestDigest, at string) ([]byte, error) {
+	e := &delegationexchange.DelegationError{
+		V: delegationexchange.Version, Type: delegationexchange.DelegationErrorType,
+		Domain: domain, From: n.cfg.NodeID, To: peerID,
+		RequestDigest: requestDigest, Code: delegationexchange.ErrorCodeRevoked,
+		Retryable: false, At: at,
+	}
+	return e.Canonical()
 }
 
 func (n *Node) handleDelegationIssueChallenge(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
-	if !n.delegationAllowsNormalEndpoint() || !n.issuanceReady() {
+	status, _ := n.delegationStatus.(*delegationstatus.Store)
+	if !n.delegationAllowsNormalEndpoint() || !n.issuanceReady() || status == nil || n.protection == nil {
 		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	bad := func() { http.Error(w, "bad_query", http.StatusBadRequest) }
 	unavailable := func() { http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable) }
-	selector := n.protection.selector.Load()
 	q, err := delegationexchange.ParseIssueQuery(body)
 	if err != nil {
 		bad()
@@ -156,22 +188,53 @@ func (n *Node) handleDelegationIssueChallenge(w http.ResponseWriter, r *http.Req
 	}
 	n.delegationAuthMu.Lock()
 	defer n.delegationAuthMu.Unlock()
+	n.statusAPIMu.Lock()
+	defer n.statusAPIMu.Unlock()
 	trusted, terr := n.admissionQueryTime()
 	if terr != nil {
 		unavailable()
 		return
 	}
 	now := trusted.Now.UTC()
-	policyEnd, ok := n.validateIssueQuery(w, peerID, q, now, selector)
-	if !ok {
+	selector := n.protection.selector.Load()
+	policyEnd, code := n.issueQueryCheck(peerID, q, now, selector)
+	if code == http.StatusBadRequest {
+		bad()
 		return
 	}
-	a := q.Action
+	if code != 0 {
+		unavailable()
+		return
+	}
 	qd, err := q.Digest()
 	if err != nil {
 		bad()
 		return
 	}
+	eligibility, err := status.Eligibility(n.issueEligibilityCredential(q), now)
+	if err != nil {
+		unavailable()
+		return
+	}
+	switch eligibility.Status {
+	case delegationstatus.EligibilityStaleHeads, delegationstatus.EligibilityOutsideValidity:
+		unavailable()
+		return
+	case delegationstatus.EligibilityRefused:
+		raw, berr := n.refusalBody(q.Domain, peerID, qd, ids.Format(now))
+		if berr != nil {
+			unavailable()
+			return
+		}
+		// The refusal is signed after classification; no challenge is recorded.
+		n.writeSignedStatus(w, r, peerID, f.Nonce, http.StatusForbidden, raw)
+		return
+	case delegationstatus.EligibilityEligible:
+	default:
+		unavailable()
+		return
+	}
+	a := q.Action
 	issued, err := ids.Parse(ids.Format(now))
 	if err != nil {
 		unavailable()
@@ -218,14 +281,18 @@ func (n *Node) handleDelegationIssueChallenge(w http.ResponseWriter, r *http.Req
 
 func (n *Node) handleDelegationIssue(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
 	status, _ := n.delegationStatus.(*delegationstatus.Store)
+	unavailable := func() { http.Error(w, "verification_unavailable", http.StatusServiceUnavailable) }
 	if !n.delegationAllowsNormalEndpoint() || status == nil || !n.issuanceReady() {
-		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
+		unavailable()
 		return
 	}
-	selector := n.protection.selector.Load()
+	if n.protection == nil {
+		unavailable()
+		return
+	}
 	caller, err := identity.ParseSignKey(n.issuanceRule.CallerKey)
 	if err != nil {
-		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
+		unavailable()
 		return
 	}
 	req, err := delegationexchange.VerifyIssueRequest(body, caller, n.issuerSigningKey.Public().(ed25519.PublicKey))
@@ -236,43 +303,96 @@ func (n *Node) handleDelegationIssue(w http.ResponseWriter, r *http.Request, pee
 	// Verification already checked both nested documents and their mutual bindings.
 	q, _ := delegationexchange.ParseIssueQuery(req.Query)
 	ch, _ := delegationexchange.ParseIssueChallenge(req.Challenge)
-	raw := n.commitIssue(w, status, peerID, req, q, ch, selector)
+	raw, code := n.commitIssue(w, status, peerID, req, q, ch)
 	if raw != nil {
-		n.writeSigned(w, r, peerID, f.Nonce, raw)
+		n.writeSignedStatus(w, r, peerID, f.Nonce, code, raw)
 	}
 }
 
-func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store, peerID string, req *delegationexchange.IssueRequest, q *delegationexchange.IssueQuery, ch *delegationexchange.IssueChallenge, selector *dp.Selector) []byte {
+func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store, peerID string, req *delegationexchange.IssueRequest, q *delegationexchange.IssueQuery, ch *delegationexchange.IssueChallenge) ([]byte, int) {
 	n.delegationAuthMu.Lock()
 	defer n.delegationAuthMu.Unlock()
 	n.statusAPIMu.Lock()
 	defer n.statusAPIMu.Unlock()
-	unavailable := func() []byte { http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable); return nil }
+	selector := n.protection.selector.Load()
+	unavailable := func() ([]byte, int) {
+		http.Error(w, "verification_unavailable", http.StatusServiceUnavailable)
+		return nil, 0
+	}
+	bad := func() ([]byte, int) {
+		http.Error(w, "bad_query", http.StatusBadRequest)
+		return nil, 0
+	}
 	trusted, terr := n.admissionQueryTime()
 	if terr != nil {
 		return unavailable()
 	}
 	now := trusted.Now.UTC()
-	end, ok := n.validateIssueQuery(w, peerID, q, now, selector)
-	if !ok {
-		return nil
+	requestDigest, err := req.Digest()
+	if err != nil {
+		return unavailable()
 	}
-	start, _ := ids.Parse(ch.IssuedAt)
-	deadline, _ := ids.Parse(ch.NotAfter)
-	if now.Before(start) || !now.Before(deadline) {
-		http.Error(w, "bad_query", http.StatusBadRequest)
-		return nil
-	}
-	reqTime, err := ids.Parse(req.CreatedAt)
-	if err != nil || ids.Format(reqTime) != req.CreatedAt || now.Sub(reqTime).Abs() > 5*time.Second ||
-		reqTime.Before(start.Add(-5*time.Second)) || reqTime.After(deadline.Add(5*time.Second)) {
-		http.Error(w, "bad_query", http.StatusBadRequest)
-		return nil
-	}
-
 	existing, err := n.delegationIssuance.LookupIssuance(ch.RequestID)
 	if err != nil {
 		return unavailable()
+	}
+	var end time.Time
+	if existing == nil {
+		// Existing refused entries re-serve their signed 403 before eligibility
+		// is reclassified, so a persisted refusal is stable across restarts.
+		refusal, rerr := n.delegationIssuance.LookupRefusal(ch.RequestID)
+		if rerr != nil {
+			return unavailable()
+		}
+		if refusal != nil {
+			if refusal.RequestDigest != requestDigest || refusal.Challenge != ch.Challenge {
+				return bad()
+			}
+			raw, berr := n.refusalBody(q.Domain, peerID, refusal.RequestDigest, refusal.RefusedAt)
+			if berr != nil {
+				return unavailable()
+			}
+			return raw, http.StatusForbidden
+		}
+		policyEnd, code := n.issueQueryCheck(peerID, q, now, selector)
+		if code == http.StatusBadRequest {
+			return bad()
+		}
+		if code != 0 {
+			return unavailable()
+		}
+		start, e1 := ids.Parse(ch.IssuedAt)
+		deadline, e2 := ids.Parse(ch.NotAfter)
+		reqTime, e3 := ids.Parse(req.CreatedAt)
+		if e1 != nil || e2 != nil || e3 != nil || ids.Format(start) != ch.IssuedAt || ids.Format(deadline) != ch.NotAfter ||
+			ids.Format(reqTime) != req.CreatedAt || now.Before(start) || !now.Before(deadline) {
+			return bad()
+		}
+		if now.Sub(reqTime).Abs() > 5*time.Second || reqTime.Before(start.Add(-5*time.Second)) || reqTime.After(deadline.Add(5*time.Second)) {
+			return bad()
+		}
+		end = policyEnd
+		eligibility, eerr := status.Eligibility(n.issueEligibilityCredential(q), now)
+		if eerr != nil {
+			return unavailable()
+		}
+		switch eligibility.Status {
+		case delegationstatus.EligibilityStaleHeads, delegationstatus.EligibilityOutsideValidity:
+			return unavailable()
+		case delegationstatus.EligibilityRefused:
+			// Persist the refusal evidence before signing the response.
+			if rferr := n.delegationIssuance.RefuseChallenge(ch.Challenge, ch.RequestID, requestDigest, eligibility.Cause, now); rferr != nil {
+				return unavailable()
+			}
+			raw, berr := n.refusalBody(q.Domain, peerID, requestDigest, ids.Format(now))
+			if berr != nil {
+				return unavailable()
+			}
+			return raw, http.StatusForbidden
+		case delegationstatus.EligibilityEligible:
+		default:
+			return unavailable()
+		}
 	}
 	auditRequired, aerr := n.signedStatusAuditRequired()
 	if aerr != nil {
@@ -296,7 +416,10 @@ func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store
 		}
 		c := n.issueCredential(q, ch, now, end)
 		signed, err = credential.SignV2(c, n.issuerSigningKey)
-		if err != nil || status.CheckIssuance(c, now) != nil {
+		if err != nil {
+			return unavailable()
+		}
+		if cerr := status.CheckIssuance(c, now); cerr != nil {
 			return unavailable()
 		}
 		if auditRequired {
@@ -347,13 +470,14 @@ func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store
 	case errors.Is(err, delegationissuance.ErrConflict):
 		n.discardPendingIssuance(pendingEvent)
 		http.Error(w, localapi.CodeConflict, http.StatusConflict)
-		return nil
-	case errors.Is(err, delegationissuance.ErrUnknown), errors.Is(err, delegationissuance.ErrMismatch),
-		errors.Is(err, delegationissuance.ErrConsumed), errors.Is(err, delegationissuance.ErrExpired),
-		errors.Is(err, delegationissuance.ErrNotYetValid):
+		return nil, 0
+	case errors.Is(err, delegationissuance.ErrConsumed):
 		n.discardPendingIssuance(pendingEvent)
-		http.Error(w, "bad_query", http.StatusBadRequest)
-		return nil
+		return bad()
+	case errors.Is(err, delegationissuance.ErrUnknown), errors.Is(err, delegationissuance.ErrMismatch),
+		errors.Is(err, delegationissuance.ErrExpired), errors.Is(err, delegationissuance.ErrNotYetValid):
+		n.discardPendingIssuance(pendingEvent)
+		return bad()
 	case err != nil:
 		// Preserve pending credential_issuance evidence on any uncertain
 		// issuance outcome; P4 resolves it after lookup of durable state.
@@ -389,7 +513,7 @@ func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store
 			return unavailable()
 		}
 		c, err := credential.VerifyV2(signed, n.issuerSigningKey.Public().(ed25519.PublicKey))
-		if err != nil || status.CheckIssuance(c, now) != nil {
+		if err != nil {
 			return unavailable()
 		}
 		if auditRequired {
@@ -429,7 +553,7 @@ func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store
 	if err != nil {
 		return unavailable()
 	}
-	return raw
+	return raw, http.StatusOK
 }
 
 // registrationOutcomeUncertain reports whether a RegisterCredential error may

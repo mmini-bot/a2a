@@ -17,6 +17,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/credential"
 	dx "github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/ids"
 )
 
 var (
@@ -492,22 +493,64 @@ func (s *Store) CredentialByRequestID(requestID string) ([]byte, string, error) 
 	return s.a.CredentialByRequestID(requestID)
 }
 
-// CheckIssuance checks coverage, heads and revocations before challenge consumption.
-// The daemon serializes this check and registration with operator mutations.
-func (s *Store) CheckIssuance(c *credential.CredentialV2, now time.Time) error {
+// Eligibility classifies c at now in the fixed order: stale_heads,
+// outside_validity (now outside [NotBefore, NotAfter)), refused with a cause
+// (rule_disabled, credential_revoked, kid_revoked, agent_disabled), eligible.
+func (s *Store) Eligibility(c *credential.CredentialV2, now time.Time) (Eligibility, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.checkCurrent(); err != nil {
-		return err
+		return Eligibility{}, err
 	}
 	a := s.a
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	if c == nil || c.Domain != a.cfg.Domain || c.RuleID != a.cfg.RuleID || c.Issuer != a.cfg.Issuer {
+		return Eligibility{}, ErrInvalid
+	}
+	start, err1 := ids.Parse(c.NotBefore)
+	end, err2 := ids.Parse(c.NotAfter)
+	if err1 != nil || err2 != nil || ids.Format(start) != c.NotBefore || ids.Format(end) != c.NotAfter {
+		return Eligibility{}, ErrInvalid
+	}
+	if a.heads != (Heads{int64(c.RosterSeq), c.RosterDigest, int64(c.PolicySeq), c.PolicyDigest}) {
+		return Eligibility{Status: EligibilityStaleHeads}, nil
+	}
+	if now.Before(start) || !now.Before(end) {
+		return Eligibility{Status: EligibilityOutsideValidity}, nil
+	}
+	switch {
+	case !a.enabled:
+		return Eligibility{Status: EligibilityRefused, Cause: CauseRuleDisabled}, nil
+	case a.revokedIDs[c.ID]:
+		return Eligibility{Status: EligibilityRefused, Cause: CauseCredentialRevoked}, nil
+	case a.revokedKIDs[c.IssuerKID] || a.revokedKIDs[c.CallerKID]:
+		return Eligibility{Status: EligibilityRefused, Cause: CauseKIDRevoked}, nil
+	case a.disabledAgents[c.SubjectAgent] || a.disabledAgents[c.RepresentedAgent] || a.disabledAgents[c.DestinationAgent]:
+		return Eligibility{Status: EligibilityRefused, Cause: CauseAgentDisabled}, nil
+	}
+	return Eligibility{Status: EligibilityEligible}, nil
+}
+
+// CheckIssuance checks coverage, heads and revocations before challenge
+// consumption. It maps only a refused eligibility to ErrRevoked; stale heads
+// and an instant outside credential validity are distinct errors. The daemon
+// serializes this check and registration with operator mutations.
+func (s *Store) CheckIssuance(c *credential.CredentialV2, now time.Time) error {
+	res, err := s.Eligibility(c, now)
+	if err != nil {
+		return err
+	}
+	switch res.Status {
+	case EligibilityEligible:
+		return nil
+	case EligibilityRefused:
+		return ErrRevoked
+	case EligibilityStaleHeads:
+		return ErrStaleHeads
+	case EligibilityOutsideValidity:
+		return ErrOutsideValidity
+	default:
 		return ErrInvalid
 	}
-	if !a.enabled || !a.eligible(Record{CredentialV2: *c}, now) {
-		return ErrRevoked
-	}
-	return nil
 }

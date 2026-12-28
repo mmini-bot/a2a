@@ -336,8 +336,11 @@ func TestStoreCheckIssuance(t *testing.T) {
 	check(t, s.CheckIssuance(&c, now), nil)
 	// Validity window boundaries: [NotBefore, NotAfter).
 	check(t, s.CheckIssuance(&c, now.Add(6*time.Second)), nil)
-	check(t, s.CheckIssuance(&c, now.Add(7*time.Second)), ErrRevoked)
-	check(t, s.CheckIssuance(&c, now.Add(-time.Nanosecond)), ErrRevoked)
+	check(t, s.CheckIssuance(&c, now.Add(7*time.Second)), ErrOutsideValidity)
+	check(t, s.CheckIssuance(&c, now.Add(-time.Nanosecond)), ErrOutsideValidity)
+	if errors.Is(s.CheckIssuance(&c, now.Add(7*time.Second)), ErrRevoked) {
+		t.Fatal("outside validity must not report ErrRevoked")
+	}
 	// Configuration mismatches are invalid, never revoked.
 	check(t, s.CheckIssuance(nil, now), ErrInvalid)
 	for name, mutate := range map[string]func(*credential.CredentialV2){
@@ -351,37 +354,41 @@ func TestStoreCheckIssuance(t *testing.T) {
 			check(t, s.CheckIssuance(&v, now), ErrInvalid)
 		})
 	}
-	// Each eligibility refusal reports a revoked decision.
-	mutate := []func(t *testing.T, s *Store, c *credential.CredentialV2){
-		func(t *testing.T, s *Store, c *credential.CredentialV2) { check(t, s.SetRuleEnabled(false), nil) },
-		func(t *testing.T, s *Store, c *credential.CredentialV2) {
+	// Each eligibility refusal reports a revoked decision; stale heads and
+	// outside validity are distinct errors, not revocations.
+	mutate := []struct {
+		want error
+		fn   func(t *testing.T, s *Store, c *credential.CredentialV2)
+	}{
+		{ErrRevoked, func(t *testing.T, s *Store, c *credential.CredentialV2) { check(t, s.SetRuleEnabled(false), nil) }},
+		{ErrOutsideValidity, func(t *testing.T, s *Store, c *credential.CredentialV2) {
 			c.NotBefore = ids.Format(now.Add(time.Millisecond))
-		},
-		func(t *testing.T, s *Store, c *credential.CredentialV2) { c.NotAfter = ids.Format(now) },
-		func(t *testing.T, s *Store, c *credential.CredentialV2) { c.RosterSeq++ },
-		func(t *testing.T, s *Store, c *credential.CredentialV2) { c.RosterDigest = hash("e") },
-		func(t *testing.T, s *Store, c *credential.CredentialV2) { c.PolicySeq++ },
-		func(t *testing.T, s *Store, c *credential.CredentialV2) { c.PolicyDigest = hash("e") },
-		func(t *testing.T, s *Store, c *credential.CredentialV2) { check(t, s.RevokeID(c.ID), nil) },
-		func(t *testing.T, s *Store, c *credential.CredentialV2) { check(t, s.RevokeKID(c.IssuerKID), nil) },
-		func(t *testing.T, s *Store, c *credential.CredentialV2) { check(t, s.RevokeKID(c.CallerKID), nil) },
-		func(t *testing.T, s *Store, c *credential.CredentialV2) {
+		}},
+		{ErrOutsideValidity, func(t *testing.T, s *Store, c *credential.CredentialV2) { c.NotAfter = ids.Format(now) }},
+		{ErrStaleHeads, func(t *testing.T, s *Store, c *credential.CredentialV2) { c.RosterSeq++ }},
+		{ErrStaleHeads, func(t *testing.T, s *Store, c *credential.CredentialV2) { c.RosterDigest = hash("e") }},
+		{ErrStaleHeads, func(t *testing.T, s *Store, c *credential.CredentialV2) { c.PolicySeq++ }},
+		{ErrStaleHeads, func(t *testing.T, s *Store, c *credential.CredentialV2) { c.PolicyDigest = hash("e") }},
+		{ErrRevoked, func(t *testing.T, s *Store, c *credential.CredentialV2) { check(t, s.RevokeID(c.ID), nil) }},
+		{ErrRevoked, func(t *testing.T, s *Store, c *credential.CredentialV2) { check(t, s.RevokeKID(c.IssuerKID), nil) }},
+		{ErrRevoked, func(t *testing.T, s *Store, c *credential.CredentialV2) { check(t, s.RevokeKID(c.CallerKID), nil) }},
+		{ErrRevoked, func(t *testing.T, s *Store, c *credential.CredentialV2) {
 			check(t, s.DisableAgent(c.SubjectAgent), nil)
-		},
-		func(t *testing.T, s *Store, c *credential.CredentialV2) {
+		}},
+		{ErrRevoked, func(t *testing.T, s *Store, c *credential.CredentialV2) {
 			check(t, s.DisableAgent(c.RepresentedAgent), nil)
-		},
-		func(t *testing.T, s *Store, c *credential.CredentialV2) {
+		}},
+		{ErrRevoked, func(t *testing.T, s *Store, c *credential.CredentialV2) {
 			check(t, s.DisableAgent(c.DestinationAgent), nil)
-		},
+		}},
 	}
-	for i, fn := range mutate {
+	for i, tc := range mutate {
 		s := queryStore(t)
 		v := sample(1)
 		registerStore(t, s, v)
 		check(t, s.CheckIssuance(&v, now), nil)
-		fn(t, s, &v)
-		check(t, s.CheckIssuance(&v, now), ErrRevoked)
+		tc.fn(t, s, &v)
+		check(t, s.CheckIssuance(&v, now), tc.want)
 		if i == 0 {
 			// Restoring the rule makes the same credential eligible again.
 			check(t, s.SetRuleEnabled(true), nil)
@@ -392,9 +399,9 @@ func TestStoreCheckIssuance(t *testing.T) {
 	s = queryStore(t)
 	v := sample(1)
 	v.NotBefore = ids.Format(now.Add(time.Millisecond))
-	check(t, s.CheckIssuance(&v, now), ErrRevoked)
+	check(t, s.CheckIssuance(&v, now), ErrOutsideValidity)
 	check(t, s.CheckIssuance(&v, now.Add(time.Millisecond)), nil)
-	// Store heads that moved past the credential refuse it.
+	// Store heads that moved past the credential refuse it as stale heads.
 	s = queryStore(t)
 	v = sample(1)
 	check(t, s.CheckIssuance(&v, now), nil)
@@ -402,7 +409,7 @@ func TestStoreCheckIssuance(t *testing.T) {
 	h.RosterSeq++
 	h.RosterDigest = hash("e")
 	check(t, s.SetHeads(h), nil)
-	check(t, s.CheckIssuance(&v, now), ErrRevoked)
+	check(t, s.CheckIssuance(&v, now), ErrStaleHeads)
 	// Configuration mismatches outrank a disabled rule.
 	s = queryStore(t)
 	v = sample(1)

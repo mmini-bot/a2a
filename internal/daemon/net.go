@@ -279,6 +279,10 @@ func (n *Node) audit(ev map[string]any) {
 }
 
 func (n *Node) writeSigned(w http.ResponseWriter, r *http.Request, peerID, reqNonce string, v any) {
+	n.writeSignedStatus(w, r, peerID, reqNonce, http.StatusOK, v)
+}
+
+func (n *Node) writeSignedStatus(w http.ResponseWriter, r *http.Request, peerID, reqNonce string, status int, v any) {
 	var body []byte
 	if raw, ok := v.([]byte); ok {
 		body = raw
@@ -291,6 +295,7 @@ func (n *Node) writeSigned(w http.ResponseWriter, r *http.Request, peerID, reqNo
 	}
 	w.Header().Set(auth.HeaderName, auth.SignResponse(n.keys, r.Method, r.URL.Path, body, peerID, reqNonce))
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
 	w.Write(body)
 }
 
@@ -460,6 +465,21 @@ func (e *deniedError) Error() string {
 	return fmt.Sprintf("%s %s: response authentication failed: %s", e.method, e.path, e.reason)
 }
 
+// signedRefusalError is a 403 whose A2A-Auth response signature verified. It
+// is an authenticated application refusal, not a trust failure: the issuance
+// transport parses its delegation.error body for sender classification.
+type signedRefusalError struct {
+	peer   string
+	method string
+	path   string
+	status int
+	body   []byte
+}
+
+func (e *signedRefusalError) Error() string {
+	return strings.TrimSpace(fmt.Sprintf("%s %s: HTTP %d: %s", e.method, e.path, e.status, string(e.body)))
+}
+
 // callOnce makes one pass over the peer's endpoints that are not backing off.
 // Each outcome is recorded against its own endpoint: a transport failure as
 // "cannot reach", an HTTP answer that is not a verified 200 as "reached but
@@ -563,6 +583,13 @@ func (n *Node) callEndpoint(ctx context.Context, c *http.Client, base string, p 
 			"redirects are never followed (policy)", method, path, resp.StatusCode, resp.Header.Get("Location"))
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		if resp.StatusCode == http.StatusForbidden {
+			// Verify a 403 response signature before deciding whether it is a
+			// trust denial or an authenticated delegation refusal.
+			if verr := auth.VerifyResponse(resp.Header.Get(auth.HeaderName), method, path, rb, n.cfg.NodeID, p.id, nonce, n.keyLookup); verr == nil {
+				return nil, true, 0, &signedRefusalError{peer: p.id, method: method, path: path, status: resp.StatusCode, body: bytes.Clone(rb)}
+			}
+		}
 		return nil, true, 0, &deniedError{peer: p.id, method: method, path: path, status: resp.StatusCode,
 			reason: strings.TrimSpace(string(rb))}
 	}

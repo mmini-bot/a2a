@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -548,20 +549,40 @@ func TestDelegationIssueRefusals(t *testing.T) {
 	if err := status.SetRuleEnabled(false); err != nil {
 		t.Fatal(err)
 	}
-	check("a", raw, 503)
+	w := issuePost(b, "a", raw)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("disabled status rule = %d: %s", w.Code, w.Body.String())
+	}
+	signedRefusal, err := dx.ParseDelegationError(w.Body.Bytes())
+	if err != nil || signedRefusal.Code != dx.ErrorCodeRevoked || signedRefusal.Retryable {
+		t.Fatalf("refusal body = %+v, %v", signedRefusal, err)
+	}
+	if count, err := status.RecordCount(); err != nil || count != 0 {
+		t.Fatal(count, err)
+	}
+	ch, _ := dx.ParseIssueChallenge(req.Challenge)
+	if err := b.delegationIssuance.ConsumeChallenge(ch.Challenge, ch.RequestID, time.Now()); !errors.Is(err, delegationissuance.ErrConsumed) {
+		t.Fatalf("refused challenge consume: %v", err)
+	}
 	if err := status.SetRuleEnabled(true); err != nil {
 		t.Fatal(err)
 	}
-	ch, _ := dx.ParseIssueChallenge(req.Challenge)
-	if err := b.delegationIssuance.ConsumeChallenge(ch.Challenge, ch.RequestID, time.Now()); err != nil {
+	// A persisted refusal is re-served even after the rule is re-enabled.
+	w = issuePost(b, "a", raw)
+	if w.Code != http.StatusForbidden {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	req2, raw2 := signedIssue(t, b, key)
+	ch2, _ := dx.ParseIssueChallenge(req2.Challenge)
+	if err := b.delegationIssuance.ConsumeChallenge(ch2.Challenge, ch2.RequestID, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	check("a", raw, 400)
-	req, raw = signedIssue(t, b, key)
-	if _, created, err := delegationissuance.Issue(b.delegationIssuance, req, time.Now()); err != nil || !created {
+	check("a", raw2, 400)
+	req3, raw3 := signedIssue(t, b, key)
+	if _, created, err := delegationissuance.Issue(b.delegationIssuance, req3, time.Now()); err != nil || !created {
 		t.Fatal(created, err)
 	}
-	check("a", raw, 503)
+	check("a", raw3, 503)
 }
 
 func TestDelegationIssueRequestTimeAndRosterLock(t *testing.T) {

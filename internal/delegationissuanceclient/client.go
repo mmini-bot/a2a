@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/credential"
@@ -25,6 +24,19 @@ import (
 var (
 	ErrInvalid   = errors.New("invalid delegation issuance")
 	ErrTransport = errors.New("delegation issuance transport")
+
+	// Sender classification of an issuance outcome (operator enablement 8.3).
+	// A signed revoked refusal bound to the request is refused. Any other
+	// failure is not_sent before the issue request is sent and
+	// issuance_outcome_unknown after it may have been sent.
+	ErrNotSent        = errors.New("not_sent")
+	ErrRefused        = errors.New("refused")
+	ErrOutcomeUnknown = errors.New("issuance_outcome_unknown")
+
+	// Aliases using the intent-state spelling.
+	ErrIssuanceNotSent        = ErrNotSent
+	ErrIssuanceRefused        = ErrRefused
+	ErrIssuanceOutcomeUnknown = ErrOutcomeUnknown
 
 	randRead = rand.Read
 )
@@ -41,6 +53,22 @@ type Result struct {
 	Response      *dx.IssueResponse
 	CredentialRaw []byte
 	Credential    *credential.CredentialV2
+}
+
+// Classify reports the sender outcome class of a failed Issue call:
+// "refused", "not_sent", "issuance_outcome_unknown", or "" for nil/unknown.
+func Classify(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, ErrRefused):
+		return "refused"
+	case errors.Is(err, ErrNotSent):
+		return "not_sent"
+	case errors.Is(err, ErrOutcomeUnknown):
+		return "issuance_outcome_unknown"
+	}
+	return ""
 }
 
 // NewQuery uses the action request ID. A nonempty requestID asserts that
@@ -76,7 +104,7 @@ func NewQuery(p *delegationpolicy.Policy, r *delegationpolicy.Rule, caller ed255
 
 func validate(q *dx.IssueQuery, p *delegationpolicy.Policy, r *delegationpolicy.Rule, caller ed25519.PrivateKey, now time.Time) (time.Time, error) {
 	var zero time.Time
-	if p == nil || r == nil || q == nil || now.IsZero() || !r.Enabled || !slices.Contains(p.Rules, *r) ||
+	if p == nil || r == nil || q == nil || now.IsZero() || !r.Enabled || !slicesContains(*p, *r) ||
 		r.Issuer == r.SubjectNode || r.MaxLifetimeSeconds < 1 || r.MaxLifetimeSeconds > 120 || r.MaxDepth != 0 {
 		return zero, fmt.Errorf("%w: policy or rule", ErrInvalid)
 	}
@@ -110,24 +138,93 @@ func validate(q *dx.IssueQuery, p *delegationpolicy.Policy, r *delegationpolicy.
 	return end, nil
 }
 
-// Issue makes one attempt. A retry starts with a new challenge.
-// now is the verification instant for both replies.
-func Issue(ctx context.Context, q *dx.IssueQuery, p *delegationpolicy.Policy, r *delegationpolicy.Rule, caller ed25519.PrivateKey, issuerKey ed25519.PublicKey, now time.Time, call Call) (*Result, error) {
-	if ctx == nil || call == nil {
-		return nil, fmt.Errorf("%w: missing context or transport", ErrInvalid)
+func slicesContains(p delegationpolicy.Policy, r delegationpolicy.Rule) bool {
+	for _, v := range p.Rules {
+		if v == r {
+			return true
+		}
 	}
-	end, err := validate(q, p, r, caller, now)
+	return false
+}
+
+func signedRefusal(err error) *dx.DelegationError {
+	if err == nil {
+		return nil
+	}
+	var de *dx.DelegationError
+	if errors.As(err, &de) {
+		return de
+	}
+	var iface interface{ DelegationError() *dx.DelegationError }
+	if errors.As(err, &iface) {
+		return iface.DelegationError()
+	}
+	var sr interface{ SignedRefusal() *dx.DelegationError }
+	if errors.As(err, &sr) {
+		return sr.SignedRefusal()
+	}
+	return nil
+}
+
+func validSignedRevoked(e *dx.DelegationError, q *dx.IssueQuery, requestDigest string) bool {
+	if e == nil || q == nil || e.V != dx.Version || e.Type != dx.DelegationErrorType ||
+		e.Code != dx.ErrorCodeRevoked || e.Retryable || e.RequestDigest != requestDigest {
+		return false
+	}
+	// An empty binding in a synthetic transport error is not trusted; the
+	// issuer always populates domain, from and to.
+	return e.Domain == q.Domain && e.From == q.Issuer && e.To == q.Action.SubjectNode
+}
+
+func stageTransport(class error, path string, err error) error {
+	if errors.Is(err, ErrTransport) {
+		return fmt.Errorf("%w: %w", class, err)
+	}
+	return fmt.Errorf("%w: %w: %s: %w", class, ErrTransport, path, err)
+}
+
+func stageInvalid(class error, label string) error {
+	return fmt.Errorf("%w: %w: %s", class, ErrInvalid, label)
+}
+
+func stageInvalidCause(class error, label string, cause error) error {
+	return fmt.Errorf("%w: %w: %s: %w", class, ErrInvalid, label, cause)
+}
+
+func refusalError(err error) error {
+	return fmt.Errorf("%w: %w", ErrRefused, err)
+}
+
+// Issue makes one attempt. A retry starts with a new challenge.
+// clock supplies three trusted readings: t0 validates the query, t1 verifies
+// the challenge and timestamps the issue request, and t2 verifies the reply
+// and credential timestamp. The credential is accepted when NotBefore is at
+// most 5 s after t2 and t2 precedes NotAfter; Issue then waits for NotBefore
+// (within the context deadline) before returning so the caller can prepare.
+func Issue(ctx context.Context, q *dx.IssueQuery, p *delegationpolicy.Policy, r *delegationpolicy.Rule, caller ed25519.PrivateKey, issuerKey ed25519.PublicKey, clock func() time.Time, call Call) (*Result, error) {
+	if ctx == nil || call == nil {
+		return nil, fmt.Errorf("%w: %w: missing context or transport", ErrNotSent, ErrInvalid)
+	}
+	if clock == nil {
+		return nil, fmt.Errorf("%w: %w: missing clock", ErrNotSent, ErrInvalid)
+	}
+	t0 := clock()
+	end, err := validate(q, p, r, caller, t0)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrNotSent, err)
 	}
 	key, err := identity.ParseSignKey(r.IssuerKey)
 	if err != nil || !key.Equal(issuerKey) {
-		return nil, fmt.Errorf("%w: issuer key", ErrInvalid)
+		return nil, fmt.Errorf("%w: %w: issuer key", ErrNotSent, ErrInvalid)
 	}
 	limit := time.Duration(r.MaxLifetimeSeconds) * time.Second
 	raw, err := jcs.Marshal(q)
 	if err != nil {
-		return nil, fmt.Errorf("%w: query: %w", ErrInvalid, err)
+		return nil, fmt.Errorf("%w: %w: query: %w", ErrNotSent, ErrInvalid, err)
+	}
+	qd, err := q.Digest()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w: query: %w", ErrNotSent, ErrInvalid, err)
 	}
 	// Keep verification independent of buffers owned by the transport.
 	post := func(path string, body []byte) ([]byte, error) {
@@ -136,36 +233,54 @@ func Issue(ctx context.Context, q *dx.IssueQuery, p *delegationpolicy.Policy, r 
 		}
 		data, err := call(ctx, path, bytes.Clone(body))
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s: %w", ErrTransport, path, err)
+			return nil, err
 		}
 		return bytes.Clone(data), nil
 	}
 	chRaw, err := post("/v1/delegation/issue/challenge", raw)
 	if err != nil {
-		return nil, err
+		if e := signedRefusal(err); validSignedRevoked(e, q, qd) {
+			return nil, refusalError(err)
+		}
+		if signedRefusal(err) != nil {
+			return nil, fmt.Errorf("%w: %w", ErrNotSent, err)
+		}
+		return nil, stageTransport(ErrNotSent, "/v1/delegation/issue/challenge", err)
 	}
 	ch, err := dx.VerifyIssueChallenge(chRaw, key)
 	if err == nil {
 		err = ch.CheckQueryBindings(q)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%w: challenge: %w", ErrInvalid, err)
+		return nil, stageInvalidCause(ErrNotSent, "challenge", err)
 	}
+	t1 := clock()
 	// Verification already enforces canonical timestamps and MaxChallengeLifetime.
 	issued, _ := ids.Parse(ch.IssuedAt)
 	expires, _ := ids.Parse(ch.NotAfter)
-	if issued.After(now.Add(5*time.Second)) || !now.Before(expires) {
-		return nil, fmt.Errorf("%w: challenge validity", ErrInvalid)
+	if t1.IsZero() || issued.After(t1.Add(5*time.Second)) || !t1.Before(expires) {
+		return nil, stageInvalid(ErrNotSent, "challenge validity")
 	}
-	req := &dx.IssueRequest{V: 1, Type: dx.IssueRequestType, Domain: q.Domain, Issuer: q.Issuer, RuleID: q.RuleID, CallerKID: q.CallerKID, Query: raw, Challenge: chRaw, CreatedAt: ids.Format(now)}
+	req := &dx.IssueRequest{V: 1, Type: dx.IssueRequestType, Domain: q.Domain, Issuer: q.Issuer, RuleID: q.RuleID, CallerKID: q.CallerKID, Query: raw, Challenge: chRaw, CreatedAt: ids.Format(t1)}
 	reqRaw, err := dx.SignIssueRequest(req, caller)
 	if err != nil {
-		return nil, fmt.Errorf("%w: request: %w", ErrInvalid, err)
+		return nil, stageInvalidCause(ErrNotSent, "request", err)
+	}
+	reqDigest, err := req.Digest()
+	if err != nil {
+		return nil, stageInvalidCause(ErrNotSent, "request", err)
 	}
 	respRaw, err := post("/v1/delegation/issue", reqRaw)
 	if err != nil {
-		return nil, err
+		if e := signedRefusal(err); validSignedRevoked(e, q, reqDigest) {
+			return nil, refusalError(err)
+		}
+		if signedRefusal(err) != nil {
+			return nil, fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
+		}
+		return nil, stageTransport(ErrOutcomeUnknown, "/v1/delegation/issue", err)
 	}
+	t2 := clock()
 	// VerifyIssueResponse authenticates both signatures, including v2 scope
 	// and single-use constraints. CheckBindings covers the action and heads.
 	resp, err := dx.VerifyIssueResponse(respRaw, key)
@@ -173,29 +288,42 @@ func Issue(ctx context.Context, q *dx.IssueQuery, p *delegationpolicy.Policy, r 
 		err = resp.CheckBindings(req)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%w: response: %w", ErrInvalid, err)
+		return nil, stageInvalidCause(ErrOutcomeUnknown, "response", err)
 	}
 	stamp, _ := ids.Parse(resp.IssuedAt)
-	if now.Sub(stamp).Abs() > 5*time.Second {
-		return nil, fmt.Errorf("%w: response time", ErrInvalid)
+	if t2.IsZero() || t2.Sub(stamp).Abs() > 5*time.Second {
+		return nil, stageInvalid(ErrOutcomeUnknown, "response time")
 	}
 	// The exchange decoder canonicalizes nested JSON. Recover the original signed value.
 	var wire struct {
 		Credential json.RawMessage `json:"credential"`
 	}
 	if err := json.Unmarshal(respRaw, &wire); err != nil {
-		return nil, fmt.Errorf("%w: response: %w", ErrInvalid, err)
+		return nil, stageInvalidCause(ErrOutcomeUnknown, "response", err)
 	}
 	resp.Credential = wire.Credential
 	c, err := credential.ParseV2(resp.Credential)
 	if err != nil {
-		return nil, fmt.Errorf("%w: credential: %w", ErrInvalid, err)
+		return nil, stageInvalidCause(ErrOutcomeUnknown, "credential", err)
 	}
 	issued, _ = ids.Parse(c.IssuedAt)
 	start, _ := ids.Parse(c.NotBefore)
 	expires, _ = ids.Parse(c.NotAfter)
-	if now.Before(start) || !now.Before(expires) || expires.After(end) || expires.Sub(issued) > limit {
-		return nil, fmt.Errorf("%w: credential validity", ErrInvalid)
+	if start.After(t2.Add(5*time.Second)) || !t2.Before(expires) || expires.After(end) || expires.Sub(issued) > limit {
+		return nil, stageInvalid(ErrOutcomeUnknown, "credential validity")
+	}
+	if start.After(t2) {
+		wait := start.Sub(t2)
+		if wait > 5*time.Second {
+			return nil, stageInvalid(ErrOutcomeUnknown, "credential validity")
+		}
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%w: %w: credential validity: %w", ErrOutcomeUnknown, ErrTransport, ctx.Err())
+		case <-timer.C:
+		}
 	}
 	return &Result{Query: q, ChallengeRaw: chRaw, Challenge: ch, RequestRaw: reqRaw, Request: req, ResponseRaw: respRaw, Response: resp, CredentialRaw: bytes.Clone(resp.Credential), Credential: c}, nil
 }

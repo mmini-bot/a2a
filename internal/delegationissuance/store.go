@@ -68,6 +68,17 @@ type IssuanceRecord struct {
 	RecordedAt    string `json:"recorded_at"`
 }
 
+// RefusalRecord is one committed eligibility refusal for a logical request id.
+// The cause is kept as journal evidence; the signed wire error always carries
+// the stable code revoked.
+type RefusalRecord struct {
+	RequestID     string `json:"request_id"`
+	RequestDigest string `json:"request_digest"` // Digest of the complete signed issue request.
+	Challenge     string `json:"challenge"`
+	Cause         string `json:"cause"`
+	RefusedAt     string `json:"refused_at"`
+}
+
 type consumedMarker struct {
 	Challenge  string `json:"challenge"`
 	RequestID  string `json:"request_id"`
@@ -84,6 +95,27 @@ func parseTimestamp(s string) (time.Time, error) {
 		return time.Time{}, ErrInvalid
 	}
 	return t, nil
+}
+
+func validRefusalCause(cause string) bool {
+	switch cause {
+	case "rule_disabled", "credential_revoked", "kid_revoked", "agent_disabled":
+		return true
+	}
+	return false
+}
+
+func validateRefusal(rec RefusalRecord) error {
+	if !requestIDRe.MatchString(rec.RequestID) || !challengeRe.MatchString(rec.Challenge) || !digestRe.MatchString(rec.RequestDigest) {
+		return fmt.Errorf("%w: refusal identifiers", ErrInvalid)
+	}
+	if !validRefusalCause(rec.Cause) {
+		return fmt.Errorf("%w: refusal cause", ErrInvalid)
+	}
+	if _, err := parseTimestamp(rec.RefusedAt); err != nil {
+		return fmt.Errorf("%w: refusal time", ErrInvalid)
+	}
+	return nil
 }
 
 func challengeRecord(ch *delegationexchange.IssueChallenge) ChallengeRecord {
@@ -180,6 +212,9 @@ func (s *Store) ConsumeChallenge(challenge, requestID string, now time.Time) err
 		return ErrMismatch
 	}
 	op := mutation{"consumed", challenge}
+	if s.refusedChallenges[challenge] || s.refusals[requestID].RequestID != "" {
+		return ErrConsumed
+	}
 	if s.consumed[challenge] && s.needsAck(op) {
 		return s.acknowledge(op)
 	}
@@ -239,6 +274,9 @@ func (s *Store) RecordIssuance(requestID, requestDigest, challenge, actionDigest
 		}
 		return &existing, false, nil
 	}
+	if s.refusedChallenges[challenge] || s.refusals[requestID].RequestID != "" {
+		return nil, false, ErrConsumed
+	}
 	if !s.consumed[challenge] {
 		return nil, false, fmt.Errorf("%w: challenge has not been consumed", ErrInvalid)
 	}
@@ -254,6 +292,87 @@ func (s *Store) RecordIssuance(requestID, requestDigest, challenge, actionDigest
 		return nil, false, err
 	}
 	return &rec, true, nil
+}
+
+// RefuseChallenge commits an eligibility refusal for the recorded challenge
+// through the journal commit and acknowledgment path. The refusal makes the
+// challenge unusable: ConsumeChallenge, RecordIssuance and Issue return
+// ErrConsumed. An exact repeat acknowledges the existing entry; any other
+// duplicate or conflicting state is refused.
+func (s *Store) RefuseChallenge(challenge, requestID, requestDigest, cause string, now time.Time) error {
+	if !challengeRe.MatchString(challenge) || !requestIDRe.MatchString(requestID) || !digestRe.MatchString(requestDigest) || !validRefusalCause(cause) {
+		return fmt.Errorf("%w: refusal fields", ErrInvalid)
+	}
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	rec, err := s.lookupChallenge(challenge)
+	if err != nil {
+		return err
+	}
+	if rec == nil {
+		return ErrUnknown
+	}
+	if requestID != rec.RequestID {
+		return ErrMismatch
+	}
+	candidate := RefusalRecord{RequestID: requestID, RequestDigest: requestDigest, Challenge: challenge, Cause: cause, RefusedAt: ids.Format(now)}
+	op := mutation{"refused", requestID}
+	if existing, ok := s.refusals[requestID]; ok {
+		if existing == candidate {
+			if s.needsAck(op) {
+				return s.acknowledge(op)
+			}
+			return nil
+		}
+		return ErrConflict
+	}
+	if s.refusedChallenges[challenge] {
+		return ErrConflict
+	}
+	if _, issued := s.issuances[requestID]; issued {
+		return ErrConsumed
+	}
+	if s.consumed[challenge] {
+		return ErrConsumed
+	}
+	if err := validateRefusal(candidate); err != nil {
+		return err
+	}
+	if err := validTime(*rec, now); err != nil {
+		return err
+	}
+	return s.commit(op, refusedEntry{header{s.seq + 1, op.kind}, candidate}, func() {
+		s.refusals[requestID] = candidate
+		s.refusedChallenges[challenge] = true
+	})
+}
+
+// LookupRefusal returns the committed refusal for requestID, or nil. A
+// previously failed acknowledgment is repaired before the refusal is served.
+func (s *Store) LookupRefusal(requestID string) (*RefusalRecord, error) {
+	if !requestIDRe.MatchString(requestID) {
+		return nil, fmt.Errorf("%w: request id format", ErrInvalid)
+	}
+	unlock, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	rec, ok := s.refusals[requestID]
+	if !ok {
+		return nil, nil
+	}
+	op := mutation{"refused", requestID}
+	if s.needsAck(op) {
+		if err := s.acknowledge(op); err != nil {
+			return nil, err
+		}
+	}
+	cp := rec
+	return &cp, nil
 }
 
 // LookupIssuance returns the committed issuance for requestID, or nil.
