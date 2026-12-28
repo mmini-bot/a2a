@@ -324,6 +324,24 @@ func keygenNodeConfigMarkerPresent(dir string) (bool, error) {
 	return identity.ValidNodeID(probe.NodeID) && strings.TrimSpace(probe.Marker) != "", nil
 }
 
+// keygenNodeIdentityFiles are the identity files that mark a directory as a
+// node's keys directory when they appear directly inside it.
+var keygenNodeIdentityFiles = []string{"node.ed25519", "node.x25519", "node.id", "tls.pem"}
+
+// keygenNodeIdentityFilesPresent reports whether dir itself contains node
+// identity files. Errors fail closed instead of being treated as absence.
+func keygenNodeIdentityFilesPresent(dir string) (bool, error) {
+	for _, name := range keygenNodeIdentityFiles {
+		path := filepath.Join(dir, name)
+		if _, err := os.Lstat(path); err == nil {
+			return true, nil
+		} else if !os.IsNotExist(err) {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
 // keygenNodeMarkerPresent reports whether dir carries persistent markers of an
 // initialized node: a provisioning manifest (current or scratch), lifecycle
 // lock, node-specific configuration, init marker, identity key files, or
@@ -336,10 +354,9 @@ func keygenNodeMarkerPresent(dir string) (bool, error) {
 		delegationprovisioning.ManifestNextPath(dir),
 		filepath.Join(dir, "run", "daemon.lock"),
 		filepath.Join(dir, "a2a.marker"),
-		filepath.Join(dir, "keys", "node.ed25519"),
-		filepath.Join(dir, "keys", "node.x25519"),
-		filepath.Join(dir, "keys", "node.id"),
-		filepath.Join(dir, "keys", "tls.pem"),
+	}
+	for _, name := range keygenNodeIdentityFiles {
+		markers = append(markers, filepath.Join(dir, "keys", name))
 	}
 	for _, marker := range markers {
 		if _, err := os.Lstat(marker); err == nil {
@@ -424,35 +441,121 @@ func sameKeygenNodeDir(a, b string) (bool, error) {
 	return norm(a) == norm(b), nil
 }
 
-// findKeygenNodeDataDirForDestination checks both the lexical original path
-// ancestry and the symlink-resolved ancestry for node markers. A symlinked
-// keys directory can move one ancestry out of the node while the other still
-// identifies it, so neither ancestry may collapse to "no node" when the other
-// identifies an initialized node. Two different node identities refuse.
+// keygenSymlinkTargetPaths returns the lexical target path of each symlink hop
+// from path, stopping at a non-symlink or missing component. Intermediate
+// targets preserve the parent of a symlinked keys directory (for example
+// /alias -> node/keys -> /external/keys still exposes node/keys as a candidate).
+func keygenSymlinkTargetPaths(path string) ([]string, error) {
+	var targets []string
+	cur := filepath.Clean(path)
+	seen := make(map[string]bool)
+	for hops := 0; ; hops++ {
+		if hops > 40 {
+			return nil, fmt.Errorf("too many symlink levels resolving keygen destination %q", path)
+		}
+		if seen[cur] {
+			return nil, fmt.Errorf("symlink cycle resolving keygen destination %q", path)
+		}
+		seen[cur] = true
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return targets, nil
+			}
+			return nil, err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return targets, nil
+		}
+		target, err := os.Readlink(cur)
+		if err != nil {
+			return nil, err
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(cur), target)
+		}
+		target = filepath.Clean(target)
+		targets = append(targets, target)
+		cur = target
+	}
+}
+
+// findKeygenNodeDataDirForDestination checks the lexical original path
+// ancestry, the symlink-resolved ancestry, and intermediate symlink target
+// ancestries for node markers. A symlinked keys directory can move one
+// ancestry out of the node while another still identifies it, so no ancestry
+// may collapse to "no node" when another identifies an initialized node.
+// Distinct discovered node identities refuse as ambiguous. A destination that
+// itself contains node identity files but whose owning node cannot be
+// established refuses instead of proceeding without lifecycle and local-key
+// validation.
 func findKeygenNodeDataDirForDestination(original, resolved string) (string, bool, error) {
-	origNode, origHas, err := findKeygenNodeDataDir(original)
+	candidates := []string{original, resolved}
+	targets, err := keygenSymlinkTargetPaths(original)
 	if err != nil {
 		return "", false, err
 	}
-	resNode, resHas, err := findKeygenNodeDataDir(resolved)
+	candidates = append(candidates, targets...)
+	resTargets, err := keygenSymlinkTargetPaths(resolved)
 	if err != nil {
 		return "", false, err
 	}
-	if origHas && resHas {
-		same, err := sameKeygenNodeDir(origNode, resNode)
+	candidates = append(candidates, resTargets...)
+	var discovered []string
+	for _, candidate := range candidates {
+		node, has, err := findKeygenNodeDataDir(candidate)
 		if err != nil {
 			return "", false, err
 		}
-		if !same {
-			return "", false, fmt.Errorf("conflicting node data directories in keygen destination: original ancestry %q and resolved ancestry %q", origNode, resNode)
+		if !has {
+			continue
 		}
-		return origNode, true, nil
+		duplicate := false
+		for _, prev := range discovered {
+			same, err := sameKeygenNodeDir(prev, node)
+			if err != nil {
+				return "", false, err
+			}
+			if same {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			discovered = append(discovered, node)
+		}
 	}
-	if origHas {
-		return origNode, true, nil
+	if len(discovered) > 1 {
+		return "", false, fmt.Errorf("conflicting node data directories in keygen destination: %q and %q", discovered[0], discovered[1])
 	}
-	if resHas {
-		return resNode, true, nil
+	origIdentity, err := keygenNodeIdentityFilesPresent(original)
+	if err != nil {
+		return "", false, err
+	}
+	resIdentity, err := keygenNodeIdentityFilesPresent(resolved)
+	if err != nil {
+		return "", false, err
+	}
+	if origIdentity || resIdentity {
+		if len(discovered) == 0 {
+			return "", false, fmt.Errorf("keygen destination %q contains node identity files but its owning node data directory cannot be established from path ancestry; refusing to proceed without lifecycle and local-key validation", resolved)
+		}
+		node := discovered[0]
+		ownedResolved, err := isKeygenNodeKeysDir(node, resolved)
+		if err != nil {
+			return "", false, err
+		}
+		ownedOriginal, err := isKeygenNodeKeysDir(node, original)
+		if err != nil {
+			return "", false, err
+		}
+		if !ownedResolved && !ownedOriginal {
+			return "", false, fmt.Errorf("keygen destination %q contains node identity files but is not the keys directory of node data directory %q; refusing to proceed without lifecycle and local-key validation", resolved, node)
+		}
+		return node, true, nil
+	}
+	if len(discovered) == 1 {
+		return discovered[0], true, nil
 	}
 	return "", false, nil
 }

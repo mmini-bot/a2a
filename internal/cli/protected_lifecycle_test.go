@@ -632,6 +632,87 @@ func TestProtectedKeygenNormalStatusMismatchExternalKeysSymlink(t *testing.T) {
 	}
 }
 
+func externalKeysAlternatePaths(t *testing.T, nodeDir string) (ext, alias string) {
+	t.Helper()
+	ext = externalizeKeysDir(t, nodeDir)
+	alias = filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(filepath.Join(nodeDir, "keys"), alias); err != nil {
+		t.Fatal(err)
+	}
+	return ext, alias
+}
+
+func assertNoKeygenFiles(t *testing.T, dir string, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("refused keygen left %s in %s: %v", name, dir, err)
+		}
+	}
+}
+
+func TestProtectedKeygenRefusesContainedWithAlternateKeysPaths(t *testing.T) {
+	f := newSlice5CLIFixture(t)
+	f.writeSwitches(t, func(c *config.Config) {
+		c.DelegationReceiverEnabled = false
+		c.ProtectionEnabled = true
+		c.DelegationPolicyEnabled = true
+		c.DelegationClockEnabled = true
+	})
+	code, out, errs := runCLI(t, "protected", "contain", "--rule", "rule-one", "--reason", "compromise", "--data-dir", f.dir)
+	if code != ExitOK {
+		t.Fatalf("contain: code %d out %q err %q", code, out, errs)
+	}
+	ext, alias := externalKeysAlternatePaths(t, f.dir)
+	for _, tc := range []struct {
+		name string
+		dir  string
+		want string
+	}{
+		{"alias", alias, "contained"},
+		{"external", ext, "owning node data directory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := snapshotTree(t, ext)
+			code, out, errs := runCLI(t, "protected", "keygen", "--purpose", "status", "--dir", tc.dir)
+			if code == ExitOK || !strings.Contains(out+errs, tc.want) {
+				t.Fatalf("keygen via alternate keys path %s on contained node: code %d out %q err %q (want %q)", tc.dir, code, out, errs, tc.want)
+			}
+			assertTreeUnchanged(t, "refused keygen alternate path "+tc.name, before, snapshotTree(t, ext))
+			assertNoKeygenFiles(t, ext, "delegation-status.ed25519", "delegation-status.ed25519.pub")
+		})
+	}
+}
+
+func TestProtectedKeygenNormalStatusMismatchAlternateKeysPaths(t *testing.T) {
+	f := newProtectedInitFixture(t)
+	kid := identity.Fingerprint(f.policyPub)
+	code, out, errs := runCLI(t, "protected", "init", "--roles", "issuer",
+		"--expect-policy-kid", kid, "--policy", f.policyPath, "--data-dir", f.dir)
+	if code != ExitOK {
+		t.Fatalf("protected init issuer: code %d out %q err %q", code, out, errs)
+	}
+	ext, alias := externalKeysAlternatePaths(t, f.dir)
+	for _, tc := range []struct {
+		name string
+		dir  string
+		want string
+	}{
+		{"alias", alias, "status_key"},
+		{"external", ext, "owning node data directory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := snapshotTree(t, ext)
+			code, out, errs := runCLI(t, "protected", "keygen", "--purpose", "status", "--dir", tc.dir)
+			if code == ExitOK || !strings.Contains(errs, tc.want) {
+				t.Fatalf("keygen status mismatch via alternate keys path %s: code %d out %q err %q (want %q)", tc.dir, code, out, errs, tc.want)
+			}
+			assertTreeUnchanged(t, "refused keygen alternate path mismatch "+tc.name, before, snapshotTree(t, ext))
+			assertNoKeygenFiles(t, ext, "delegation-status.ed25519", "delegation-status.ed25519.pub")
+		})
+	}
+}
+
 func TestFindKeygenNodeRejectsConflictingAncestries(t *testing.T) {
 	nodeA := t.TempDir()
 	nodeB := t.TempDir()
