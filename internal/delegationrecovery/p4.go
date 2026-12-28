@@ -166,6 +166,41 @@ func appendIntegrityFailureBytes(s *delegationadminaudit.Stream, ev *delegationa
 	return nil
 }
 
+// pendingIssuanceAuditAbsent refuses to discard a pending issuance record
+// when the admin audit stream already contains evidence for it: an event with
+// the pending event id of any kind whose canonical digest differs (or matches
+// while issuance is absent), or a credential_issuance event for the same
+// credential id.
+func pendingIssuanceAuditAbsent(opts *Options, p *delegationwriteahead.Pending) error {
+	dir, cp := storePaths(opts.DataDir, labelAdminAudit)
+	records, err := delegationadminaudit.Inspect(dir, cp, opts.NodeKey)
+	if err != nil {
+		return fmt.Errorf("%w: %w: pending issuance admin audit inspect: %w", delegationprovisioning.ErrInconsistent,
+			delegationprovisioning.ErrStorageIntegrityFailure, err)
+	}
+	for i := range records {
+		ev := &records[i].Event
+		sameID := ev.EventID == p.Record.EventID
+		sameCredential := ev.Kind == "credential_issuance" && ev.CredentialID == p.Event.CredentialID
+		if !sameID && !sameCredential {
+			continue
+		}
+		if sameID && !sameCredential {
+			d, derr := ev.Digest()
+			if derr != nil {
+				return fmt.Errorf("%w: pending issuance audit digest: %w", delegationprovisioning.ErrStorageIntegrityFailure, derr)
+			}
+			if d == p.Digest {
+				return fmt.Errorf("%w: %w: pending credential_issuance %s already recorded", delegationprovisioning.ErrInconsistent,
+					delegationprovisioning.ErrStorageIntegrityFailure, p.Record.EventID)
+			}
+		}
+		return fmt.Errorf("%w: %w: pending credential_issuance %s conflicts with recorded %s event %s", delegationprovisioning.ErrInconsistent,
+			delegationprovisioning.ErrStorageIntegrityFailure, p.Record.EventID, ev.Kind, ev.EventID)
+	}
+	return nil
+}
+
 func resolveIssuancePending(opts *Options, st *state, p *delegationwriteahead.Pending) error {
 	if !st.recoverySet[labelStatus] || !st.recoverySet[labelIssuance] {
 		return fmt.Errorf("%w: issuance locator requires both status and issuance stores in the recovery set",
@@ -187,6 +222,9 @@ func resolveIssuancePending(opts *Options, st *state, p *delegationwriteahead.Pe
 		return fmt.Errorf("%w: issuance store close: %w", delegationprovisioning.ErrStorageIntegrityFailure, closeErr)
 	}
 	if rec == nil {
+		if err := pendingIssuanceAuditAbsent(opts, p); err != nil {
+			return err
+		}
 		if err := delegationwriteahead.Remove(p.Path); err != nil {
 			return err
 		}

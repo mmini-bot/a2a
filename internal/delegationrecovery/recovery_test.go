@@ -1527,6 +1527,41 @@ func TestIssuancePendingRejectsDifferentCredentialSameRequest(t *testing.T) {
 	}
 }
 
+func TestIssuancePendingDiscardRefusesConflictingAuditEvidence(t *testing.T) {
+	f := newRecFixture(t, "i", delegationprovisioning.RoleIssuer)
+	reqID := ids.UUIDv7()
+	credID := ids.UUIDv7()
+	credDigest := "sha256:" + strings.Repeat("b", 64)
+	evID := writeIssuancePending(t, f, reqID, credID, credDigest)
+	pending, err := delegationwriteahead.ReadAll(f.dir, f.key)
+	if err != nil || len(pending) != 1 || pending[0].Record.EventID != evID {
+		t.Fatalf("pending = %+v, %v", pending, err)
+	}
+	stream, err := delegationadminaudit.Open(
+		filepath.Join(f.dir, "state", "delegation-admin-audit"),
+		filepath.Join(f.dir, "protected", "delegation-admin-audit.head"), f.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := *pending[0].Event
+	ev.Kind = "credential_revocation"
+	if _, err := stream.Append(ev); err != nil {
+		stream.Close()
+		t.Fatal(err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, err = RecoverAdmin(f.recoverOpts())
+	if !errors.Is(err, ErrStorageIntegrityFailure) {
+		t.Fatalf("recovery with conflicting audit evidence = %v, want storage_integrity_failure", err)
+	}
+	after, err := delegationwriteahead.ReadAll(f.dir, f.key)
+	if err != nil || len(after) != 1 || after[0].Record.EventID != evID || after[0].Digest != pending[0].Digest {
+		t.Fatalf("pending after conflicting evidence = %+v, %v", after, err)
+	}
+}
+
 func TestDependentStoreFollowUpRecordForRemainingAdvancement(t *testing.T) {
 	f := newRecFixture(t, "i", delegationprovisioning.RoleIssuer)
 	dir, cp := storePaths(f.dir, labelStatus)
