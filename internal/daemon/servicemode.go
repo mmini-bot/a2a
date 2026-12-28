@@ -45,9 +45,12 @@ func RunServiceWith(scm service.SCM, name, dataDir, version string, stderr io.Wr
 			// restart, and a start that found the lock held is not a refusal
 			// at all.
 			Refusal: func(err error) bool { return shouldRecordRefusal(err, false) },
-			SCM:     scm,
-			Name:    name,
-			Log:     stderr,
+			UpdateRefusal: func(serviceName string, code int, loop string) error {
+				return updateServiceRefusal(dataDir, serviceName, code, loop)
+			},
+			SCM:  scm,
+			Name: name,
+			Log:  stderr,
 		})
 	})
 	// The real dispatcher ends the process itself for a crash (a service that

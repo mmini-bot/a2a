@@ -185,11 +185,7 @@ func (n *Node) loadDelegationClock() error {
 	if !n.cfg.DelegationClockEnabled {
 		return nil
 	}
-	ms := n.cfg.DelegationClockUncertaintyMS
-	if ms <= 0 {
-		ms = 2000
-	}
-	n.delegationClockUncertainty = time.Duration(ms) * time.Millisecond
+	n.delegationClockUncertainty = n.effectiveDelegationClockUncertainty()
 	n.delegationClockOrigin = time.Now()
 	s, ok := n.delegationClockSample()
 	if ok {
@@ -201,6 +197,24 @@ func (n *Node) loadDelegationClock() error {
 		}
 	}
 	return nil
+}
+
+// effectiveDelegationClockUncertainty is the threshold loaded at startup and
+// captured in run/ready.json. Live sampling uses the captured value rather
+// than reloading configuration.
+func (n *Node) effectiveDelegationClockUncertainty() time.Duration {
+	if n != nil && n.delegationClockUncertainty > 0 && n.delegationClockUncertainty <= delegationclock.MaxUncertainty {
+		return n.delegationClockUncertainty
+	}
+	ms := 0
+	if n != nil && n.cfg != nil {
+		ms = n.cfg.DelegationClockUncertaintyMS
+	}
+	u := time.Duration(ms) * time.Millisecond
+	if u <= 0 || u > delegationclock.MaxUncertainty {
+		u = delegationclock.MaxUncertainty
+	}
+	return u
 }
 
 func (n *Node) delegationClockSample() (delegationclock.Sample, bool) {

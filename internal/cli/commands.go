@@ -120,7 +120,7 @@ func noInstanceResolution(fs *flag.FlagSet) bool {
 	}
 	// Instance resolution can dial the local API. Inventory must stay offline.
 	return name == "init" || name == "daemon" || name == "doctor" || name == "roster keygen" ||
-		name == "credential verify-inventory"
+		name == "credential verify-inventory" || name == "protected check" || name == "protected summary"
 }
 
 // instancePlan is the plan resolution reads: the running OS, this account and

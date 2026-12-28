@@ -20,6 +20,11 @@ type RecoveryInspection struct {
 	Ahead            bool
 	PrefixDigests    []string
 	GenesisDigest    string
+	// Head is the verified current change and Previous the change immediately
+	// before it (nil when the head is the genesis revision). Both are cloned
+	// snapshots; callers never hold a live store handle.
+	Head     *Change
+	Previous *Change
 }
 
 // InspectRecovery verifies the protection journal and checkpoint read-only,
@@ -81,6 +86,7 @@ func InspectRecovery(dir, checkpointPath string, priv ed25519.PrivateKey) (*Reco
 	}
 	reader := bufio.NewReaderSize(f, MaxChangeBytes+1)
 	var head *Change
+	var previous *Change
 	var headDigest string
 	out := &RecoveryInspection{
 		CheckpointSeq: cp.Revision, CheckpointDigest: cp.Digest,
@@ -109,6 +115,11 @@ func InspectRecovery(dir, checkpointPath string, priv ed25519.PrivateKey) (*Reco
 		if derr != nil {
 			return nil, ErrCorrupt
 		}
+		if head == nil {
+			previous = nil
+		} else {
+			previous = cloneChange(head)
+		}
 		head = c
 		headDigest = d
 		out.PrefixDigests = append(out.PrefixDigests, d)
@@ -118,6 +129,8 @@ func InspectRecovery(dir, checkpointPath string, priv ed25519.PrivateKey) (*Reco
 	}
 	out.HeadSeq = head.Revision
 	out.HeadDigest = headDigest
+	out.Head = cloneChange(head)
+	out.Previous = cloneChange(previous)
 	if out.HeadSeq < out.CheckpointSeq {
 		return nil, ErrStorageRollback
 	}
@@ -131,4 +144,27 @@ func InspectRecovery(dir, checkpointPath string, priv ed25519.PrivateKey) (*Reco
 		return nil, ErrCorrupt
 	}
 	return out, nil
+}
+
+func cloneChange(c *Change) *Change {
+	if c == nil {
+		return nil
+	}
+	out := *c
+	out.Rules = append([]Rule(nil), c.Rules...)
+	return &out
+}
+
+// InspectHead verifies the protection store read-only and returns the current
+// head change and its digest. It never opens a store handle, locks, repairs or
+// republishes a checkpoint.
+func InspectHead(dir, checkpointPath string, priv ed25519.PrivateKey) (*Change, string, error) {
+	insp, err := InspectRecovery(dir, checkpointPath, priv)
+	if err != nil {
+		return nil, "", err
+	}
+	if insp.Head == nil {
+		return nil, "", ErrCorrupt
+	}
+	return insp.Head, insp.HeadDigest, nil
 }

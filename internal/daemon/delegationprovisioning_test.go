@@ -16,13 +16,16 @@ import (
 
 	"github.com/mmini-bot/a2a/internal/config"
 	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
+	"github.com/mmini-bot/a2a/internal/delegationcaller"
 	"github.com/mmini-bot/a2a/internal/delegationclock"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
 	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/jcs"
 	"github.com/mmini-bot/a2a/internal/roster"
+	"github.com/mmini-bot/a2a/internal/secretfile"
 )
 
 type provisioningNode struct {
@@ -30,11 +33,15 @@ type provisioningNode struct {
 	cfg           *config.Config
 	keys          *identity.Keys
 	policyPub     ed25519.PublicKey
+	policyPriv    ed25519.PrivateKey
 	policy        *delegationpolicy.Policy
 	policyRaw     []byte
 	policyDigest  string
 	rosterNodes   []roster.Node
 	rosterSigners []roster.Signer
+	roster        *roster.Roster
+	rosterRaw     []byte
+	senderCaller  ed25519.PrivateKey
 }
 
 func writeTestEd25519Key(t *testing.T, path string, priv ed25519.PrivateKey) {
@@ -131,6 +138,10 @@ func newProvisioningNode(t *testing.T, id string) *provisioningNode {
 		}
 		return identity.SignKeyString(p)
 	}
+	senderCallerPub, senderCallerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	policyPub, policyPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -143,7 +154,7 @@ func newProvisioningNode(t *testing.T, id string) *provisioningNode {
 		KeyID: identity.Fingerprint(policyPub),
 		Rules: []delegationpolicy.Rule{
 			{RuleID: "rule-send", Enabled: true, Issuer: "hub1", IssuerKey: ruleKey(),
-				SubjectNode: id, SubjectAgent: "rep-" + id, CallerKey: ruleKey(), RepresentedAgent: "rep-" + id,
+				SubjectNode: id, SubjectAgent: "rep-" + id, CallerKey: identity.SignKeyString(senderCallerPub), RepresentedAgent: "rep-" + id,
 				AudienceNode: "peer1", DestinationAgent: "dest-peer1", Operation: "send.text", MessageKind: "msg.text",
 				MaxLifetimeSeconds: 60, Freshness: "fresh", StatusNode: "hub1", StatusKey: ruleKey()},
 			{RuleID: "rule-issue", Enabled: true, Issuer: id, IssuerKey: issuerKeyStr,
@@ -177,8 +188,9 @@ func newProvisioningNode(t *testing.T, id string) *provisioningNode {
 		t.Fatal(err)
 	}
 	return &provisioningNode{dir: dir, cfg: loaded, keys: keys, policyPub: policyPub,
-		policy: verified, policyRaw: policyRaw, policyDigest: policyDigest,
-		rosterNodes: rosterNodes, rosterSigners: rosterSigners}
+		policyPriv: policyPriv, policy: verified, policyRaw: policyRaw, policyDigest: policyDigest,
+		rosterNodes: rosterNodes, rosterSigners: rosterSigners, roster: r, rosterRaw: rawRoster,
+		senderCaller: senderCallerPriv}
 }
 
 func (n *provisioningNode) provision(t *testing.T, roles ...delegationprovisioning.Role) {
@@ -191,6 +203,57 @@ func (n *provisioningNode) provision(t *testing.T, roles ...delegationprovisioni
 	})
 	if err != nil {
 		t.Fatalf("provision %v: %v", roles, err)
+	}
+}
+
+// activateSender installs a caller activation for rule-send so a node with the
+// sender role can satisfy caller_activation_verified.
+func (n *provisioningNode) activateSender(t *testing.T) {
+	t.Helper()
+	agent := "rep-" + n.cfg.NodeID
+	der, err := x509.MarshalPKCS8PrivateKey(n.senderCaller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	if _, err := secretfile.Write(delegationcaller.CallerNextKeyPath(n.dir, agent), pemBytes, 0o600, secretfile.Key); err != nil {
+		t.Fatal(err)
+	}
+	req, err := delegationcaller.RunRequest(delegationcaller.RequestOptions{
+		DataDir: n.dir, NodeID: n.cfg.NodeID, NodeKey: n.keys.Sign, Roster: n.roster,
+		Agent: agent, RuleID: "rule-send", Reason: "register", Domain: "example.test",
+		AfterInit: true,
+	})
+	if err != nil {
+		t.Fatalf("caller request: %v", err)
+	}
+	candidate := *n.policy
+	candidate.Sig = ""
+	candidateRaw, err := jcs.Marshal(&candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := filepath.Join(t.TempDir(), "caller-approval.json")
+	approveOpts := delegationcaller.ApproveOptions{
+		DataDir: n.dir, RequestRaw: req.Raw, CandidateRaw: candidateRaw,
+		Roster: n.roster, RosterRaw: n.rosterRaw, PolicyPriv: n.policyPriv,
+		OutputPaths: []string{output},
+	}
+	prep, err := delegationcaller.PrepareApproval(approveOpts)
+	if err != nil {
+		t.Fatalf("prepare approval: %v", err)
+	}
+	approveOpts.Confirm = prep.Digest
+	approved, err := delegationcaller.Approve(approveOpts)
+	if err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if _, err := delegationcaller.Activate(delegationcaller.ActivationOptions{
+		DataDir: n.dir, NodeID: n.cfg.NodeID, NodeKey: n.keys.Sign,
+		PolicyPublicKey: n.policyPub, Roster: n.roster,
+		ApprovalRaw: approved.ApprovalRaw, Reason: "register",
+	}); err != nil {
+		t.Fatalf("activate sender: %v", err)
 	}
 }
 

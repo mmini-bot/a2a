@@ -19,17 +19,23 @@ import (
 // (SPEC 9: both L3 codes); 10 is "not built yet"; 78 is the service contract's
 // "configuration error, do not restart" (SPEC 9).
 const (
-	ExitOK             = 0
-	ExitError          = 1
-	ExitUsage          = 2
-	ExitUnroutable     = 3
-	ExitUnknownPeer    = 4
-	ExitDiskLow        = 5
-	ExitNoDaemon       = 6
-	ExitRejected       = 7
-	ExitPolicyRefused  = 8
-	ExitNotImplemented = 10
-	ExitConfig         = 78
+	ExitOK            = 0
+	ExitError         = 1
+	ExitUsage         = 2
+	ExitUnroutable    = 3
+	ExitUnknownPeer   = 4
+	ExitDiskLow       = 5
+	ExitNoDaemon      = 6
+	ExitRejected      = 7
+	ExitPolicyRefused = 8
+	// ExitProtectedPending: `a2a protected check --offline` found pending work
+	// (recovery_pending, admin_pending or expected_before_start).
+	ExitProtectedPending = 9
+	ExitNotImplemented   = 10
+	// ExitProtectedInconsistent: `a2a protected check --offline` found a
+	// storage integrity failure, rollback or cross-check failure.
+	ExitProtectedInconsistent = 11
+	ExitConfig                = 78
 )
 
 // Version is set at build time with -ldflags.
@@ -177,7 +183,7 @@ func codeFor(err error) int {
 		return ee.code
 	case errors.Is(err, notimpl.ErrNotImplemented):
 		return ExitNotImplemented
-	case errors.Is(err, daemon.ErrConfig), errors.Is(err, config.ErrDataDirLost):
+	case daemon.IsConfigRefusal(err), errors.Is(err, config.ErrDataDirLost):
 		return ExitConfig
 	case errors.Is(err, localapi.ErrNoDaemon):
 		return ExitNoDaemon

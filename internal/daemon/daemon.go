@@ -32,6 +32,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationavailability"
 	"github.com/mmini-bot/a2a/internal/delegationcapability"
 	"github.com/mmini-bot/a2a/internal/delegationchallenge"
+	"github.com/mmini-bot/a2a/internal/delegationcheck"
 	"github.com/mmini-bot/a2a/internal/delegationclock"
 	"github.com/mmini-bot/a2a/internal/delegationissuance"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
@@ -280,6 +281,16 @@ type peer struct {
 
 func cfgErr(err error) error { return fmt.Errorf("%w: %w", ErrConfig, err) }
 
+// IsConfigRefusal reports whether err is a configuration error the supervisor
+// must not restart. Lock contention is a configuration error in the broad
+// sense (this process cannot run here) but not a refused configuration: nothing
+// is wrong with the files, and the lock and readiness file belong to the
+// daemon that is running. The CLI's exit classification and the daemon's
+// refusal-recording predicate both use this one predicate.
+func IsConfigRefusal(err error) bool {
+	return err != nil && errors.Is(err, ErrConfig) && !errors.Is(err, config.ErrLocked)
+}
+
 // Run starts the daemon for dataDir and blocks until ctx is cancelled (nil
 // return, exit 0) or a fatal condition (ErrConfig-wrapped, exit 78).
 //
@@ -289,7 +300,7 @@ func cfgErr(err error) error { return fmt.Errorf("%w: %w", ErrConfig, err) }
 // the reason is recorded where `service status` can read it (batch
 // twenty-nine, item 1). A start that failed because another daemon holds the
 // lock is not a refusal: nothing is wrong with the configuration, and the
-// marker belongs to the daemon that is running.
+// marker, ready.json and refusal record belong to the daemon that is running.
 func Run(ctx context.Context, dataDir, version string, stderr io.Writer) error {
 	return RunWithReady(ctx, dataDir, version, stderr, nil)
 }
@@ -320,18 +331,29 @@ func RunWithReady(ctx context.Context, dataDir, version string, stderr io.Writer
 //   - another daemon holds the lock: nothing is wrong with the configuration,
 //     and the marker belongs to the daemon that is running.
 func shouldRecordRefusal(err error, served bool) bool {
-	if err == nil || served || !errors.Is(err, ErrConfig) {
-		return false
-	}
-	return !errors.Is(err, config.ErrLocked)
+	return !served && IsConfigRefusal(err)
 }
 
 // recordConfigRefusal leaves what the operator needs after a refused start, and
 // tells launchd not to start it again. Best effort by design: the refusal is
 // the answer, and a second failure while reporting it must not replace the
 // reason the node did not start.
+//
+// ready.json and config_refusal.json belong to the process that holds the
+// exclusive daemon lock. Configuration validation runs before lock acquisition,
+// so a refused start proves ownership before touching either file: if another
+// daemon holds the lock, this process leaves its ready.json, refusal record
+// and restart marker exactly as they are.
 func recordConfigRefusal(dataDir string, err error) {
+	lock, ok := acquireOwnershipLock(dataDir)
+	if !ok {
+		return
+	}
+	defer lock.Release()
 	reason := strings.TrimSpace(strings.TrimPrefix(err.Error(), ErrConfig.Error()+": "))
+	// A refused start is not ready: remove any stale readiness file left by an
+	// earlier crashed process before recording the reason.
+	_ = os.Remove(ReadyPath(dataDir))
 	if werr := service.WriteConfigRefusal(dataDir, service.ConfigRefusal{
 		At:     time.Now().UTC().Format(time.RFC3339),
 		PID:    os.Getpid(),
@@ -343,6 +365,33 @@ func recordConfigRefusal(dataDir string, err error) {
 	if rerr := service.RemoveRunMarker(dataDir); rerr != nil {
 		fmt.Fprintf(os.Stderr, "the restart marker could not be removed; the supervisor may restart a refused unit: %v\n", rerr)
 	}
+}
+
+// acquireOwnershipLock takes run/daemon.lock without waiting. It is how a start
+// that refused before the normal lock acquisition proves it may mutate the
+// daemon-owned readiness/refusal files. ErrLocked means another daemon owns
+// them and the caller must leave them alone.
+func acquireOwnershipLock(dataDir string) (*config.Lock, bool) {
+	if err := os.MkdirAll(filepath.Join(dataDir, "run"), 0o700); err != nil {
+		return nil, false
+	}
+	lock, err := config.AcquireLock(filepath.Join(dataDir, "run", "daemon.lock"))
+	if err != nil {
+		return nil, false
+	}
+	return lock, true
+}
+
+// updateServiceRefusal records how the supervisor was told about a refusal.
+// It holds the daemon lock for the mutation, so a refused second start cannot
+// overwrite a running daemon's refusal record (or touch its readiness files).
+func updateServiceRefusal(dataDir, serviceName string, code int, loop string) error {
+	lock, ok := acquireOwnershipLock(dataDir)
+	if !ok {
+		return fmt.Errorf("another a2a daemon owns this data directory: refusal record left untouched")
+	}
+	defer lock.Release()
+	return service.SetRefusalService(dataDir, serviceName, code, loop)
 }
 
 func run(ctx context.Context, dataDir, version string, stderr io.Writer, served *bool, ready func()) error {
@@ -368,7 +417,10 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	}
 	lock, err := config.AcquireLock(filepath.Join(dataDir, "run", "daemon.lock"))
 	if err != nil {
-		return cfgErr(err)
+		// Lock contention is not a refused configuration: the running daemon
+		// keeps ownership of ready.json, config_refusal.json and the marker,
+		// and the CLI must not classify this as exit 78.
+		return fmt.Errorf("data-directory lock: %w", err)
 	}
 	defer lock.Release()
 
@@ -459,6 +511,7 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 		delegationMode:          startupState.Mode,
 		delegationProfile:       startupState.Profile,
 		delegationContainedRule: startupState.ContainedRuleID,
+		delegationRoles:         startupState.Roles,
 		verifier:                verifier, start: time.Now(), incarnation: ids.Random(8),
 		outSem: make(chan struct{}, exchange.MaxOutboundSessions), inSem: make(chan struct{}, exchange.MaxInboundSessions),
 		fatal: make(chan error, 4), peers: map[string]*peer{}, conns: newConnTracker(),
@@ -692,7 +745,9 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 		logger.Info("stop requested")
 	case runErr = <-n.fatal:
 		logger.Error("fatal", "err", runErr.Error())
-		runErr = cfgErr(runErr)
+		// A fatal after the node was serving is a crash, not a refused
+		// configuration: it must not exit 78, so the supervisor restarts it.
+		runErr = fmt.Errorf("fatal: %w", runErr)
 	}
 	cancel()
 	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1517,14 +1572,30 @@ const ReadyName = "ready.json"
 // ReadyPath is where a reader looks for the readiness signal.
 func ReadyPath(dataDir string) string { return filepath.Join(dataDir, "run", ReadyName) }
 
-// readyRecord is what run/ready.json holds.
+// readyRecord is what run/ready.json holds. The delegation fields mirror the
+// section 9.2 readiness report used by `a2a protected check --live` and
+// `a2a protected summary` (see delegationcheck.LiveReport), so the file and the
+// checks agree. With defaults (no manifest, switches off) mode is
+// "unprovisioned", ready is true and no protected artifact is created.
 type readyRecord struct {
-	PID     int    `json:"pid"`
-	Started string `json:"started"`
-	DataDir string `json:"data_dir"`
-	APIAddr string `json:"api_addr"`
-	Listen  string `json:"listen,omitempty"`
-	At      string `json:"at"`
+	Version            int                         `json:"v"`
+	PID                int                         `json:"pid"`
+	Started            string                      `json:"started"`
+	DataDir            string                      `json:"data_dir"`
+	APIAddr            string                      `json:"api_addr"`
+	Listen             string                      `json:"listen,omitempty"`
+	At                 string                      `json:"at"`
+	Mode               string                      `json:"mode"`
+	Roles              []string                    `json:"roles"`
+	Profile            string                      `json:"profile,omitempty"`
+	State              string                      `json:"state"`
+	Ready              bool                        `json:"ready"`
+	Reason             string                      `json:"reason,omitempty"`
+	Predicates         []delegationcheck.Predicate `json:"predicates"`
+	Readiness          *delegationcheck.LiveReport `json:"readiness"`
+	ClockUncertaintyMS int                         `json:"clock_uncertainty_ms,omitempty"`
+	PolicyIssuedAt     string                      `json:"policy_issued_at,omitempty"`
+	PolicyNotAfter     string                      `json:"policy_not_after,omitempty"`
 }
 
 // startRecordFile is state/start.json: the build and process that last served
@@ -1566,8 +1637,47 @@ func (n *Node) publishStart(api net.Addr, listen string, seq uint64) {
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
-	rec := readyRecord{PID: os.Getpid(), Started: n.selfStarted, DataDir: dir,
-		APIAddr: api.String(), Listen: listen, At: time.Now().UTC().Format(time.RFC3339)}
+	live, lerr := delegationcheck.LiveWithOptions(n.dataDir, delegationcheck.LiveOptions{
+		DiskOnly: true,
+		Clock: func(u time.Duration) error {
+			if err := delegationclock.CheckOSClockReader(); err != nil {
+				return err
+			}
+			if !readClockSynchronization(u) {
+				return delegationclock.ErrUnsynchronized
+			}
+			return nil
+		},
+	})
+	if lerr != nil || live == nil {
+		reason := ""
+		if lerr != nil {
+			reason = lerr.Error()
+		}
+		mode := string(n.delegationMode)
+		if mode == "" {
+			mode = string(delegationprovisioning.ModeUnprovisioned)
+		}
+		live = &delegationcheck.LiveReport{
+			Version: delegationcheck.ReportVersion, Mode: mode,
+			Roles: []string{}, Ready: false, State: "not_ready", Reason: reason,
+			Predicates: []delegationcheck.Predicate{},
+		}
+	}
+	rec := readyRecord{Version: delegationcheck.ReportVersion,
+		PID: os.Getpid(), Started: n.selfStarted, DataDir: dir,
+		APIAddr: api.String(), Listen: listen, At: time.Now().UTC().Format(time.RFC3339),
+		Mode: live.Mode, Roles: live.Roles, Profile: n.delegationProfile,
+		State: live.State, Ready: live.Ready, Reason: live.Reason,
+		Predicates: live.Predicates, Readiness: live,
+		ClockUncertaintyMS: int(n.effectiveDelegationClockUncertainty() / time.Millisecond)}
+	if n.delegationPolicy != nil {
+		// Capture the loaded policy's validity window so live readiness can
+		// re-evaluate policy_current as time passes without reading a newer
+		// policy or configuration from disk before restart (section 9.5).
+		rec.PolicyIssuedAt = n.delegationPolicy.IssuedAt
+		rec.PolicyNotAfter = n.delegationPolicy.NotAfter
+	}
 	if _, err := fsutil.WriteJSONAtomic(ReadyPath(n.dataDir), rec, 0o644); err != nil {
 		n.warn("the readiness signal could not be written; a supervisor or a test that waits for it will not see this start",
 			"path", ReadyPath(n.dataDir), "err", err.Error())
