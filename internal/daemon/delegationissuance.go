@@ -535,21 +535,22 @@ func (n *Node) issuanceAuditEvidence(pending *delegationwriteahead.Pending) (cre
 	}
 	for i := range recs {
 		ev := &recs[i].Event
-		if ev.Kind != "credential_issuance" {
-			continue
+		sameID := ev.EventID == pending.Event.EventID
+		sameCredential := ev.Kind == "credential_issuance" && ev.CredentialID == pending.Event.CredentialID
+		if sameID || sameCredential {
+			evDigest, cerr := ev.Digest()
+			if cerr != nil {
+				return false, false, false, cerr
+			}
+			if pending.Digest != "" && evDigest != pending.Digest {
+				conflict = true
+				continue
+			}
+			credentialEvent = true
 		}
-		if ev.EventID != pending.Event.EventID && ev.CredentialID != pending.Event.CredentialID {
-			continue
+		if ev.Kind == "integrity_failure" && ev.Reason == "committed_unregistered" && ev.DetailDigest == pending.Event.DetailDigest {
+			committedUnregistered = true
 		}
-		evDigest, cerr := ev.Digest()
-		if cerr != nil {
-			return false, false, false, cerr
-		}
-		if pending.Digest != "" && evDigest != pending.Digest {
-			conflict = true
-			continue
-		}
-		credentialEvent = true
 	}
 	return credentialEvent, committedUnregistered, conflict, nil
 }

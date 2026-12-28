@@ -774,3 +774,53 @@ func TestIssuancePendingRetryRefusesConflictingAuditDigest(t *testing.T) {
 		t.Fatalf("status mutated on conflict: %v", err)
 	}
 }
+
+func TestIssuancePendingRetryRefusesCrossKindEventIDConflict(t *testing.T) {
+	b, caller, status := issueNode(t, dp.RequiredFresh, false)
+	createNodeAdminAudit(t, b)
+	req, body := signedIssue(t, b, caller)
+	q, err := dx.ParseIssueQuery(req.Query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	faultAfterIssuancePendingWrite = func(*delegationadminaudit.Event) error {
+		return errors.New("failure after pending publication")
+	}
+	if w := issuePost(b, "a", body); w.Code != 503 {
+		faultAfterIssuancePendingWrite = nil
+		t.Fatalf("issue after pending publication failure = %d: %s", w.Code, w.Body.String())
+	}
+	faultAfterIssuancePendingWrite = nil
+	pending, err := delegationwriteahead.ReadAll(b.dataDir, b.keys.Sign)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending after failure = %+v, %v", pending, err)
+	}
+	stream, err := delegationadminaudit.Open(
+		filepath.Join(b.dataDir, "state", "delegation-admin-audit"),
+		filepath.Join(b.dataDir, "protected", "delegation-admin-audit.head"), b.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := *pending[0].Event
+	ev.Kind = "credential_revocation"
+	if _, err := stream.Append(ev); err != nil {
+		stream.Close()
+		t.Fatal(err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if w := issuePost(b, "a", body); w.Code != 503 {
+		t.Fatalf("retry with cross-kind event id conflict = %d: %s", w.Code, w.Body.String())
+	}
+	after, err := delegationwriteahead.ReadAll(b.dataDir, b.keys.Sign)
+	if err != nil || len(after) != 1 || after[0].Record.EventID != pending[0].Record.EventID || after[0].Digest != pending[0].Digest {
+		t.Fatalf("pending changed on cross-kind conflict: %+v, %v", after, err)
+	}
+	if rec, err := b.delegationIssuance.LookupIssuance(q.Action.RequestID); err != nil || rec != nil {
+		t.Fatalf("issuance mutated on cross-kind conflict: %+v, %v", rec, err)
+	}
+	if _, _, err := status.CredentialByRequestID(q.Action.RequestID); !errors.Is(err, ds.ErrUnknown) {
+		t.Fatalf("status mutated on cross-kind conflict: %v", err)
+	}
+}
