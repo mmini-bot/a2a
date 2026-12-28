@@ -15,6 +15,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/agenttok"
 	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
 	dp "github.com/mmini-bot/a2a/internal/delegationprotection"
+	"github.com/mmini-bot/a2a/internal/delegationwriteahead"
 	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
@@ -118,6 +119,16 @@ func protectionAudit(t *testing.T, b *reachNode, count uint64) delegationadminau
 	return head.Event
 }
 
+func protectionAuditRecords(t *testing.T, b *reachNode) []delegationadminaudit.Record {
+	t.Helper()
+	recs, err := delegationadminaudit.Inspect(filepath.Join(b.dataDir, "state", "delegation-admin-audit"),
+		filepath.Join(b.dataDir, "protected", "delegation-admin-audit.head"), b.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return recs
+}
+
 func TestProtectionLocalAccess(t *testing.T) {
 	_, b, _, _ := receiptNodes(t)
 	api := newProtectionAPI(t, b)
@@ -190,10 +201,15 @@ func TestProtectionLocalHotApply(t *testing.T) {
 	if got := api.post(api.operator, body, 200); got != first {
 		t.Fatal(got)
 	}
-	api.post(api.operator, strings.Replace(body, "enforce_rule", "other_reason", 1), 409)
-	ev := protectionAudit(t, b, 1)
-	if ev.Kind != "protection_state_change" || ev.Reason != "enforce_rule" || ev.DetailDigest != digest {
+	api.post(api.operator, strings.Replace(body, "enforce_rule", "other_reason", 1), 500)
+	ev := protectionAudit(t, b, 2)
+	if ev.Kind != "integrity_failure" || ev.Reason != "audit_conflict" || ev.DetailDigest == "" {
 		t.Fatal(ev)
+	}
+	recs := protectionAuditRecords(t, b)
+	if len(recs) != 2 || recs[0].Event.Kind != "protection_state_change" || recs[0].Event.Reason != "enforce_rule" ||
+		recs[0].Event.DetailDigest != digest {
+		t.Fatal(recs)
 	}
 
 	next := protectionNext(t, b, dp.Disabled)
@@ -203,7 +219,7 @@ func TestProtectionLocalHotApply(t *testing.T) {
 	if v := b.validateInbound(a.cfg.NodeID, e, w.Envelope); v.reason != "protected_required" {
 		t.Fatal(v)
 	}
-	protectionAudit(t, b, 1)
+	protectionAudit(t, b, 2)
 	for range 2 {
 		got := api.post(api.operator, downgrade, 200)
 		if json.Unmarshal([]byte(got), &response) != nil || response.Revision != 3 || !response.Downgrade {
@@ -211,7 +227,7 @@ func TestProtectionLocalHotApply(t *testing.T) {
 		}
 	}
 	api.post(api.operator, body, 409)
-	ev = protectionAudit(t, b, 2)
+	ev = protectionAudit(t, b, 3)
 	if ev.Kind != "protection_downgrade" || ev.Reason != "withdraw_rule" || ev.FromState != "required-fresh" || ev.ToState != "disabled" || ev.DetailDigest != response.Digest {
 		t.Fatal(ev)
 	}
@@ -274,10 +290,10 @@ func TestProtectionLocalRejectsInvalid(t *testing.T) {
 	api.post(api.operator, sign(other), 400)
 	other = c
 	other.Domain = "other"
-	api.post(api.operator, sign(other), 409)
+	api.post(api.operator, sign(other), 400)
 	other = c
 	other.Revision++
-	api.post(api.operator, sign(other), 409)
+	api.post(api.operator, sign(other), 400)
 	other = c
 	other.PrevDigest = "sha256:" + strings.Repeat("a", 64)
 	api.post(api.operator, sign(other), 409)
@@ -311,6 +327,48 @@ func TestProtectionLocalFailureAndRetry(t *testing.T) {
 					t.Fatal("exposed storage details")
 				}
 			}()
+			if before != b.beginInbound().selector || b.validateInbound(a.cfg.NodeID, e, w.Envelope).reason != "protected_required" {
+				t.Fatal("failed downgrade changed runtime")
+			}
+			if tc.name == "checkpoint" {
+				// A lagging protection and admin-audit checkpoint is recovery
+				// evidence for ordered P2/P3 recovery. A live retry must refuse
+				// instead of auto-checkpointing it.
+				protDir := filepath.Join(b.dataDir, "state", "protection")
+				protCP := filepath.Join(b.dataDir, "protected", "protection.head")
+				adminDir := filepath.Join(b.dataDir, "state", "delegation-admin-audit")
+				adminCP := filepath.Join(b.dataDir, "protected", "delegation-admin-audit.head")
+				protInsp, err := dp.InspectRecovery(protDir, protCP, b.keys.Sign)
+				if err != nil || !protInsp.Ahead {
+					t.Fatalf("protection ahead after checkpoint failure = %+v, %v", protInsp, err)
+				}
+				adminInsp, err := delegationadminaudit.InspectAllowAhead(adminDir, adminCP, b.keys.Sign)
+				if err != nil || !adminInsp.Ahead {
+					t.Fatalf("admin audit ahead after checkpoint failure = %+v, %v", adminInsp, err)
+				}
+				if reloaded, err := loadProtection(b.dataDir, b.cfg, b.keys); err == nil || reloaded != nil {
+					t.Fatal("restart accepted an unaudited downgrade with lagging checkpoints")
+				}
+				api.post(api.operator, body, 500)
+				protAfter, err := dp.InspectRecovery(protDir, protCP, b.keys.Sign)
+				if err != nil || !protAfter.Ahead {
+					t.Fatalf("live retry consumed protection checkpoint evidence = %+v, %v", protAfter, err)
+				}
+				adminAfter, err := delegationadminaudit.InspectAllowAhead(adminDir, adminCP, b.keys.Sign)
+				if err != nil || !adminAfter.Ahead || adminAfter.HeadSeq != adminInsp.HeadSeq || adminAfter.CheckpointSeq != adminInsp.CheckpointSeq {
+					t.Fatalf("live retry consumed admin checkpoint evidence: before=%+v after=%+v err=%v", adminInsp, adminAfter, err)
+				}
+				pending, perr := delegationwriteahead.ReadAll(b.dataDir, b.keys.Sign)
+				if perr != nil || len(pending) != 1 {
+					t.Fatalf("pending protection record after refused retry = %d, %v", len(pending), perr)
+				}
+				for _, rec := range adminAfter.Records {
+					if rec.Event.Kind == "storage_recovery" {
+						t.Fatal("live retry appended storage_recovery outside ordered recovery")
+					}
+				}
+				return
+			}
 			if tc.committed {
 				next := protectionNext(t, b, dp.Observe)
 				if next.Revision != 3 {
@@ -318,19 +376,12 @@ func TestProtectionLocalFailureAndRetry(t *testing.T) {
 				}
 				api.post(api.operator, protectionBody(t, next, b.keys.Sign, "later_change"), 409)
 			}
-			if before != b.beginInbound().selector || b.validateInbound(a.cfg.NodeID, e, w.Envelope).reason != "protected_required" {
-				t.Fatal("failed downgrade changed runtime")
-			}
 			if tc.name == "audit" {
 				if reloaded, err := loadProtection(b.dataDir, b.cfg, b.keys); err == nil || reloaded != nil {
 					t.Fatal("restart activated an unaudited downgrade")
 				}
 			}
-			if tc.name == "checkpoint" {
-				protectionAudit(t, b, 1)
-			} else {
-				protectionAudit(t, b, 0)
-			}
+			protectionAudit(t, b, 0)
 			for range 2 {
 				api.post(api.operator, body, 200)
 			}

@@ -10,6 +10,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationcaller"
 	"github.com/mmini-bot/a2a/internal/delegationissuance"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
+	"github.com/mmini-bot/a2a/internal/delegationprotection"
 	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
 	"github.com/mmini-bot/a2a/internal/delegationstatus"
 	"github.com/mmini-bot/a2a/internal/delegationwriteahead"
@@ -264,6 +265,62 @@ func resolveIssuancePending(opts *Options, st *state, p *delegationwriteahead.Pe
 	return nil
 }
 
+func resolveProtectionPending(opts *Options, st *state, p *delegationwriteahead.Pending) error {
+	dir, cp := storePaths(opts.DataDir, labelProtection)
+	insp, err := delegationprotection.InspectRecovery(dir, cp, opts.NodeKey)
+	if err != nil {
+		return fmt.Errorf("%w: %w: protection store inspect: %w", delegationprovisioning.ErrInconsistent,
+			delegationprovisioning.ErrStorageIntegrityFailure, err)
+	}
+	loc := p.Record.Locator
+	committed, cerr := delegationprotection.PendingProtectionCommitted(insp, loc.ProtectionRevision, loc.ProtectionDigest)
+	if cerr != nil {
+		return fmt.Errorf("%w: %w: %w", delegationprovisioning.ErrInconsistent,
+			delegationprovisioning.ErrStorageIntegrityFailure, cerr)
+	}
+	if !committed {
+		if err := delegationwriteahead.Remove(p.Path); err != nil {
+			return err
+		}
+		st.recordPendingResolved("protection_apply")
+		st.warn(opts, "discarding pending protection_apply %s: protection revision %d is absent", p.Record.EventID, loc.ProtectionRevision)
+		return nil
+	}
+	if len(p.Events) == 0 {
+		return fmt.Errorf("%w: %w: pending protection record %s carries no events",
+			delegationprovisioning.ErrInconsistent, delegationprovisioning.ErrStorageIntegrityFailure, p.Record.EventID)
+	}
+	if err := withAdminStream(opts, func(s *delegationadminaudit.Stream) error {
+		for i := range p.Events {
+			pe := &p.Events[i]
+			if pe.Event == nil {
+				return fmt.Errorf("%w: pending protection event is nil", delegationprovisioning.ErrStorageIntegrityFailure)
+			}
+			if err := appendRecordedEventToStream(s, opts, pe.Event, pe.Digest, "protection_pending_event_conflict"); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if faultAfterPendingEventAppend != nil {
+		if ferr := faultAfterPendingEventAppend("protection_apply", p.Event); ferr != nil {
+			return ferr
+		}
+	}
+	if faultBeforePendingEventRemoval != nil {
+		if ferr := faultBeforePendingEventRemoval("protection_apply", p.Event); ferr != nil {
+			return ferr
+		}
+	}
+	if err := delegationwriteahead.Remove(p.Path); err != nil {
+		return err
+	}
+	st.recordPendingResolved("protection_apply")
+	return nil
+}
+
 func p4(opts *Options, st *state) error {
 	if faultBeforeP4 != nil {
 		if err := faultBeforeP4(); err != nil {
@@ -315,6 +372,10 @@ func p4(opts *Options, st *state) error {
 			}
 		case delegationwriteahead.LocatorIssuance:
 			if err := resolveIssuancePending(opts, st, p); err != nil {
+				return err
+			}
+		case delegationwriteahead.LocatorProtection:
+			if err := resolveProtectionPending(opts, st, p); err != nil {
 				return err
 			}
 		case delegationwriteahead.LocatorRecovery:

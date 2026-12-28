@@ -456,6 +456,30 @@ func Offline(dataDir, since string) (*OfflineReport, error) {
 				report.addInconsistent("storage_integrity_failure", "admin-pending",
 					fmt.Sprintf("pending lifecycle record %s names manifest sequence %d", p.Record.EventID, loc.Sequence))
 			}
+		case delegationwriteahead.LocatorProtection:
+			si := stores["protection"]
+			if si == nil || !si.inspected {
+				report.addInconsistent("storage_integrity_failure", "protection",
+					fmt.Sprintf("pending protection record %s cannot be validated against store", p.Record.EventID))
+				continue
+			}
+			rev := loc.ProtectionRevision
+			if rev <= si.headSeq {
+				if rev == 0 || rev > uint64(len(si.prefix)) || si.prefix[rev-1] != loc.ProtectionDigest {
+					report.addInconsistent("storage_integrity_failure", "admin-pending",
+						fmt.Sprintf("pending protection record %s revision %d does not prefix the protection journal", p.Record.EventID, rev))
+					continue
+				}
+				for _, pe := range p.Events {
+					if pe.Event == nil {
+						continue
+					}
+					if existing, ok := adminIndex[pe.Event.EventID]; ok && existing != pe.Digest {
+						report.addInconsistent("storage_integrity_failure", "admin-audit",
+							fmt.Sprintf("conflicting admin audit bytes for event %s", pe.Event.EventID))
+					}
+				}
+			}
 		case delegationwriteahead.LocatorPolicy:
 			policyPendingBySeq[loc.PolicySeq] = append(policyPendingBySeq[loc.PolicySeq], *p)
 		case delegationwriteahead.LocatorIssuance, delegationwriteahead.LocatorActivation:

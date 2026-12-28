@@ -23,6 +23,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/delegationissuance"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
+	"github.com/mmini-bot/a2a/internal/delegationprotection"
 	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
 	"github.com/mmini-bot/a2a/internal/delegationstatus"
 	"github.com/mmini-bot/a2a/internal/delegationwriteahead"
@@ -2005,5 +2006,90 @@ func TestP6LoopOrderAndPostEvidenceStability(t *testing.T) {
 		if order[i] != want[i] {
 			t.Fatalf("P6 hook order = %v, want %v", order, want)
 		}
+	}
+}
+
+func TestRecoverAdminResolvesLargeProtectionPending(t *testing.T) {
+	f := newRecFixture(t, "r", delegationprovisioning.RoleReceiver)
+	protDir, protCP := storePaths(f.dir, labelProtection)
+	s, err := delegationprotection.OpenStore(protDir, protCP, f.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, _, err := s.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := head.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := *head
+	next.Revision++
+	next.PrevDigest = digest
+	next.IssuedAt = ids.Now()
+	next.Sig = ""
+	next.DefaultState = delegationprotection.Observe
+	next.Rules = nil
+	const names = "abcdefghijklmnopqrstuvwxyz0123456789"
+	name := func(i int) string {
+		return string([]byte{names[(i/len(names))%len(names)], names[i%len(names)]})
+	}
+	var raw []byte
+	for i := 0; i < 200; i++ {
+		next.Rules = append(next.Rules, delegationprotection.Rule{
+			Operation: "send.text", MessageKind: "msg.text",
+			RepresentedAgent: name(i / len(names)), DestinationAgent: name(i % len(names)),
+			State: delegationprotection.Observe,
+		})
+		b, serr := delegationprotection.Sign(&next, f.key)
+		if serr != nil {
+			next.Rules = next.Rules[:len(next.Rules)-1]
+			break
+		}
+		raw = b
+	}
+	if raw == nil || len(next.Rules) < 100 || len(raw) > delegationprotection.MaxChangeBytes {
+		t.Fatalf("large protection change rules=%d raw=%d", len(next.Rules), len(raw))
+	}
+	nextDigest, err := next.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminDir, adminCP := storePaths(f.dir, labelAdminAudit)
+	audit, err := delegationadminaudit.Open(adminDir, adminCP, f.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crash := errors.New("crash after large journal commit")
+	restore := delegationprotection.InjectFaultAfterJournalCommit(func(*delegationprotection.Change) error { return crash })
+	res, err := s.ApplyAudited(audit, raw, "enable_observe")
+	restore()
+	if !errors.Is(err, crash) || res == nil || res.Notice == nil || !res.Notice.Applied {
+		t.Fatalf("large apply = %+v, %v", res, err)
+	}
+	transitionCount := len(res.Events)
+	if err := errors.Join(s.Close(), audit.Close()); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := delegationwriteahead.ReadAll(f.dir, f.key)
+	if err != nil || len(pending) != 1 || len(pending[0].Events) != transitionCount {
+		t.Fatalf("pending after large crash = %d, %v", len(pending), err)
+	}
+	if _, err := RecoverAdmin(f.recoverOpts()); err != nil {
+		t.Fatalf("RecoverAdmin large protection pending: %v", err)
+	}
+	pending, err = delegationwriteahead.ReadAll(f.dir, f.key)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("pending after RecoverAdmin = %d, %v", len(pending), err)
+	}
+	events := 0
+	for _, rec := range adminRecords(t, f) {
+		if rec.Event.DetailDigest == nextDigest && rec.Event.Kind == "protection_state_change" {
+			events++
+		}
+	}
+	if events != transitionCount {
+		t.Fatalf("large protection audit events = %d, want %d", events, transitionCount)
 	}
 }

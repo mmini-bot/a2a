@@ -75,6 +75,36 @@ func protectedLoadNodeRoster(dataDir string, cfg *config.Config, nodeID string, 
 	return r, raw, nil
 }
 
+// protectedLoadNodeRosterReadOnly is protectedLoadNodeRoster without creating
+// roster directories or otherwise modifying the node; previews use it to keep
+// inspection read-only.
+func protectedLoadNodeRosterReadOnly(dataDir string, cfg *config.Config, nodeID string, nodeKey ed25519.PrivateKey) (*roster.Roster, []byte, error) {
+	kr, err := cfg.Keyring()
+	if err != nil {
+		return nil, nil, fmt.Errorf("pinned roster keys: %w", err)
+	}
+	if err := kr.SuccessorWindowProblem(); err != nil {
+		return nil, nil, err
+	}
+	rs, err := roster.OpenStoreReadOnly(dataDir, kr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("roster store: %w", err)
+	}
+	r, raw := rs.Current()
+	if r == nil || len(raw) == 0 {
+		return nil, nil, fmt.Errorf("%w: no roster installed (a2a roster install <file>)", delegationprovisioning.ErrInvalid)
+	}
+	node, ok := r.Lookup(nodeID)
+	if !ok {
+		return nil, nil, fmt.Errorf("%w: node %q is not in roster seq %d", delegationprovisioning.ErrInvalid, nodeID, r.Seq)
+	}
+	nodePub := nodeKey.Public().(ed25519.PublicKey)
+	if node.SignKey != identity.SignKeyString(nodePub) {
+		return nil, nil, fmt.Errorf("%w: loaded node signing key does not match roster seq %d", delegationprovisioning.ErrInvalid, r.Seq)
+	}
+	return r, raw, nil
+}
+
 func runProtectedCallerRequest(args []string, stdout, stderr io.Writer) error {
 	fs := protectedFS("caller request", stderr)
 	agent := fs.String("agent", "", "agent name")

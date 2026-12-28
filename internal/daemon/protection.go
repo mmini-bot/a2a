@@ -42,7 +42,7 @@ func (n *Node) beginInbound() inboundOperation {
 }
 
 func openProtectionAudit(dataDir string, keys *identity.Keys) (*delegationadminaudit.Stream, error) {
-	return delegationadminaudit.Open(
+	return delegationadminaudit.OpenNoRecovery(
 		filepath.Join(dataDir, "state", "delegation-admin-audit"),
 		filepath.Join(dataDir, "protected", "delegation-admin-audit.head"),
 		keys.Sign,
@@ -71,7 +71,7 @@ func loadProtection(dataDir string, cfg *config.Config, keys *identity.Keys) (*r
 	if keys == nil || len(keys.Sign) != ed25519.PrivateKeySize {
 		return nil, errors.New("missing node signing key for protection head")
 	}
-	s, err := delegationprotection.OpenStore(dir, cp, keys.Sign)
+	s, err := delegationprotection.OpenStoreNoRecovery(dir, cp, keys.Sign)
 	if err != nil {
 		return nil, err
 	}
@@ -132,23 +132,15 @@ func applyProtectionChange(dataDir string, cfg *config.Config, keys *identity.Ke
 	if err != nil || change.Revision < 2 || change.ReceiverNode != cfg.NodeID || !delegationadminaudit.ValidReason(reason) {
 		return nil, errProtectionInput
 	}
-	// A journal commit can precede an audit or checkpoint failure. Allow
-	// retrying that change, but never skip it by applying a later revision.
 	digest, err := change.Digest()
 	if err != nil {
 		return nil, errProtectionInput
-	}
-	if change.PrevDigest != activeDigest && digest != activeDigest {
-		return nil, delegationprotection.ErrConflict
-	}
-	if err := checkProtectionChangeProfile(dataDir, cfg, keys, change); err != nil {
-		return nil, err
 	}
 	auditStream, err := openProtectionAudit(dataDir, keys)
 	if err != nil {
 		return nil, err
 	}
-	store, err := delegationprotection.OpenStore(
+	store, err := delegationprotection.OpenStoreNoRecovery(
 		filepath.Join(dataDir, "state", "protection"),
 		filepath.Join(dataDir, "protected", "protection.head"),
 		keys.Sign,
@@ -162,6 +154,22 @@ func applyProtectionChange(dataDir string, cfg *config.Config, keys *identity.Ke
 	}
 	if !identity.ValidNodeID(current.ReceiverNode) || current.ReceiverNode != cfg.NodeID {
 		return nil, errors.Join(errors.New("invalid protection receiver for this node"), store.Close(), auditStream.Close())
+	}
+	curDigest, err := current.Digest()
+	if err != nil {
+		return nil, errors.Join(err, store.Close(), auditStream.Close())
+	}
+	// A journal append can commit before its audit or checkpoint publication
+	// fails. While the head is ahead of the last published digest, allow only
+	// retrying that pending change, never skipping it with a later revision.
+	if activeDigest != "" && curDigest != activeDigest && change.PrevDigest != activeDigest && digest != activeDigest {
+		return nil, errors.Join(delegationprotection.ErrConflict, store.Close(), auditStream.Close())
+	}
+	if err := delegationprotection.CheckExpectedPredecessor(current, change); err != nil {
+		return nil, errors.Join(err, store.Close(), auditStream.Close())
+	}
+	if err := checkProtectionChangeProfile(dataDir, cfg, keys, change); err != nil {
+		return nil, errors.Join(err, store.Close(), auditStream.Close())
 	}
 	res, err := store.ApplyAudited(auditStream, raw, reason)
 	var applied *appliedProtection
@@ -267,19 +275,17 @@ func checkProtectionChangeProfile(dataDir string, cfg *config.Config, keys *iden
 		return nil
 	}
 	if mode == delegationprovisioning.ModeContained {
-		if mode == delegationprovisioning.ModeContained {
-			prev, perr := delegationprovisioning.LoadProtectionHead(dataDir, keys.Sign)
-			if perr != nil || prev == nil {
-				return fmt.Errorf("%w: containment predecessor unavailable", delegationprovisioning.ErrProfileViolation)
-			}
-			pd, e1 := prev.Digest()
-			cd, e2 := change.Digest()
-			if e1 != nil || e2 != nil {
-				return delegationprotection.ErrInvalid
-			}
-			if pd != cd && delegationprotection.Downgrade(prev, change) == nil {
-				return fmt.Errorf("%w: contained mode accepts only protection downgrades", delegationprovisioning.ErrProfileViolation)
-			}
+		prev, perr := delegationprovisioning.LoadProtectionHead(dataDir, keys.Sign)
+		if perr != nil || prev == nil {
+			return fmt.Errorf("%w: containment predecessor unavailable", delegationprovisioning.ErrProfileViolation)
+		}
+		pd, e1 := prev.Digest()
+		cd, e2 := change.Digest()
+		if e1 != nil || e2 != nil {
+			return delegationprotection.ErrInvalid
+		}
+		if pd != cd && !delegationprotection.IsDowngradeOnly(prev, change) {
+			return fmt.Errorf("%w: contained mode accepts only protection downgrades", delegationprovisioning.ErrProfileViolation)
 		}
 	} else if mode != delegationprovisioning.ModeNormal {
 		return &delegationprovisioning.ModeRefusal{Mode: mode}

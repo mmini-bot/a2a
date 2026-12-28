@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"path/filepath"
 
 	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
 	dp "github.com/mmini-bot/a2a/internal/delegationprotection"
@@ -19,7 +20,7 @@ import (
 // intact for Verify, including its independent size and canonical form checks.
 func decodeProtectionRequest(r *http.Request, req *localapi.DelegationProtectionRequest) error {
 	const limit = dp.MaxChangeBytes + 128 // Wrapper and a reason of up to 64 bytes.
-	bad := apiErr(localapi.CodeBadRequest, "invalid delegation protection request")
+	bad := apiErr(localapi.CodeInvalidSuccessor, "invalid delegation protection request")
 	raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil || len(raw) > limit {
 		return bad
@@ -34,6 +35,33 @@ func decodeProtectionRequest(r *http.Request, req *localapi.DelegationProtection
 		return bad
 	}
 	return nil
+}
+
+// inspectProtectionHeadForValidation reads and audit-verifies the current
+// protection head through read-only inspection. It never opens a store handle
+// or advances a checkpoint.
+func inspectProtectionHeadForValidation(dataDir string, nodeKey ed25519.PrivateKey) (*dp.Change, *dp.Change, string, error) {
+	dir := filepath.Join(dataDir, "state", "protection")
+	cp := filepath.Join(dataDir, "protected", "protection.head")
+	insp, err := dp.InspectRecovery(dir, cp, nodeKey)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if insp.Head == nil {
+		return nil, nil, "", dp.ErrMissing
+	}
+	if insp.Head.Revision > 1 {
+		adminInsp, aerr := delegationadminaudit.InspectAllowAhead(
+			filepath.Join(dataDir, "state", "delegation-admin-audit"),
+			filepath.Join(dataDir, "protected", "delegation-admin-audit.head"), nodeKey)
+		if aerr != nil {
+			return nil, nil, "", aerr
+		}
+		if verr := dp.VerifyHeadAuditRecords(insp.Previous, insp.Head, insp.HeadDigest, adminInsp.Records); verr != nil {
+			return nil, nil, "", verr
+		}
+	}
+	return insp.Head, insp.Previous, insp.HeadDigest, nil
 }
 
 func (n *Node) apiDelegationProtection(r *http.Request) (any, error) {
@@ -52,6 +80,8 @@ func (n *Node) apiDelegationProtection(r *http.Request) (any, error) {
 	if _, credential := n.agents.Scope(req.Reason); credential {
 		return nil, apiErr(localapi.CodeBadRequest, "invalid delegation protection reason")
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	mode, containedRule, merr := n.currentDelegationMode()
 	if merr != nil {
 		return nil, apiErr(localapi.CodeInternal, "delegation mode unavailable: %v", merr)
@@ -61,26 +91,52 @@ func (n *Node) apiDelegationProtection(r *http.Request) (any, error) {
 			mode == delegationprovisioning.ModeProvisioning {
 			return nil, apiErr(localapi.CodeConflict, "protected delegation refused in %s mode", mode)
 		}
-		candidate, verr := dp.Verify(req.Change, n.keys.Sign.Public().(ed25519.PublicKey))
-		if verr != nil {
-			return nil, apiErr(localapi.CodeBadRequest, "invalid delegation protection change")
-		}
-		prev, perr := delegationprovisioning.LoadProtectionHead(n.dataDir, n.keys.Sign)
-		if perr != nil {
+		// Resolve any interrupted protection audit publication while holding
+		// p.mu so concurrent requests never observe the journal-committed,
+		// audit-incomplete window.
+		if _, rerr := dp.ResolvePendingProtectionAudit(n.dataDir, n.keys.Sign, nil); rerr != nil {
+			if errors.Is(rerr, delegationadminaudit.ErrConflict) {
+				return nil, apiErr(localapi.CodeIntegrityFailure, "delegation protection audit integrity failure")
+			}
 			return nil, apiErr(localapi.CodeInternal, "delegation protection storage unavailable")
 		}
-		if mode == delegationprovisioning.ModeContained {
-			if prev == nil {
-				return nil, apiErr(localapi.CodeInternal, "delegation protection storage unavailable")
+		candidate, verr := dp.Verify(req.Change, n.keys.Sign.Public().(ed25519.PublicKey))
+		if verr != nil || !delegationadminaudit.ValidReason(req.Reason) || candidate.Revision < 2 {
+			return nil, apiErr(localapi.CodeInvalidSuccessor, "invalid delegation protection change")
+		}
+		head, previous, curDigest, herr := inspectProtectionHeadForValidation(n.dataDir, n.keys.Sign)
+		if herr != nil {
+			return nil, apiErr(localapi.CodeInternal, "delegation protection storage unavailable")
+		}
+		if err := dp.CheckExpectedPredecessor(head, candidate); err != nil {
+			switch {
+			case errors.Is(err, dp.ErrStaleRevision):
+				return nil, apiErr(localapi.CodeStalePredecessor, "stale delegation protection predecessor")
+			case errors.Is(err, dp.ErrConflict):
+				return nil, apiErr(localapi.CodeRevisionConflict, "conflicting delegation protection revision")
+			default:
+				return nil, apiErr(localapi.CodeInvalidSuccessor, "invalid delegation protection successor")
 			}
-			pd, derr1 := prev.Digest()
-			cd, derr2 := candidate.Digest()
-			if derr1 != nil || derr2 != nil {
-				return nil, apiErr(localapi.CodeInternal, "delegation protection digest unavailable")
+		}
+		candDigest, derr := candidate.Digest()
+		if derr != nil {
+			return nil, apiErr(localapi.CodeInvalidSuccessor, "invalid delegation protection change")
+		}
+		exactRetry := candidate.Revision == head.Revision && candDigest == curDigest
+		if exactRetry {
+			if len(dp.Transitions(previous, head)) == 0 {
+				return nil, apiErr(localapi.CodeInvalidSuccessor, "invalid delegation protection successor")
 			}
-			if pd != cd && dp.Downgrade(prev, candidate) == nil {
-				return nil, apiErr(localapi.CodeConflict, "contained mode accepts only protection downgrades")
+		} else {
+			if cerr := dp.CheckSuccessor(head, candidate); cerr != nil {
+				return nil, apiErr(localapi.CodeInvalidSuccessor, "invalid delegation protection successor")
 			}
+			if len(dp.Transitions(head, candidate)) == 0 {
+				return nil, apiErr(localapi.CodeInvalidSuccessor, "invalid delegation protection successor")
+			}
+		}
+		if mode == delegationprovisioning.ModeContained && !exactRetry && !dp.IsDowngradeOnly(head, candidate) {
+			return nil, apiErr(localapi.CodeConflict, "contained mode accepts only protection downgrades")
 		}
 		policy := n.delegationPolicy
 		if policy == nil {
@@ -113,14 +169,19 @@ func (n *Node) apiDelegationProtection(r *http.Request) (any, error) {
 			return nil, apiErr(localapi.CodeConflict, "delegation protection change violates %s profile: %v", mode, err)
 		}
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	result, err := applyProtectionChange(n.dataDir, n.cfg, n.keys, req.Change, req.Reason, p.digest)
 	switch {
-	case errors.Is(err, errProtectionInput), errors.Is(err, dp.ErrNoTransition):
-		return nil, apiErr(localapi.CodeBadRequest, "invalid delegation protection change")
-	case errors.Is(err, dp.ErrStaleRevision), errors.Is(err, dp.ErrConflict), errors.Is(err, dp.ErrSuccessor), errors.Is(err, delegationadminaudit.ErrConflict):
-		return nil, apiErr(localapi.CodeConflict, "conflicting delegation protection change")
+	case errors.Is(err, delegationadminaudit.ErrConflict):
+		return nil, apiErr(localapi.CodeIntegrityFailure, "delegation protection audit integrity failure")
+	case errors.Is(err, dp.ErrStaleRevision):
+		return nil, apiErr(localapi.CodeStalePredecessor, "stale delegation protection predecessor")
+	case errors.Is(err, dp.ErrConflict):
+		return nil, apiErr(localapi.CodeRevisionConflict, "conflicting delegation protection revision")
+	case errors.Is(err, dp.ErrSuccessor), errors.Is(err, dp.ErrNoTransition),
+		errors.Is(err, errProtectionInput):
+		return nil, apiErr(localapi.CodeInvalidSuccessor, "invalid delegation protection successor")
+	case errors.Is(err, delegationprovisioning.ErrProfileViolation):
+		return nil, apiErr(localapi.CodeConflict, "delegation protection change violates the profile: %v", err)
 	case err != nil || result == nil || result.selector == nil:
 		return nil, apiErr(localapi.CodeInternal, "delegation protection storage unavailable")
 	}

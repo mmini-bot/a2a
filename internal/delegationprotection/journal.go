@@ -50,12 +50,21 @@ func CreateStore(dir, checkpointPath string, priv ed25519.PrivateKey, initialRaw
 	if err != nil || initial.Revision != 1 {
 		return nil, ErrInvalid
 	}
-	return openStore(dir, checkpointPath, priv, initial)
+	return openStore(dir, checkpointPath, priv, initial, true)
 }
 
 // OpenStore verifies existing storage and checkpoints a valid committed suffix.
 func OpenStore(dir, checkpointPath string, priv ed25519.PrivateKey) (*Store, error) {
-	return openStore(dir, checkpointPath, priv, nil)
+	return openStore(dir, checkpointPath, priv, nil, true)
+}
+
+// OpenStoreNoRecovery verifies existing storage like OpenStore, but refuses a
+// journal ahead of its checkpoint with ErrRecoveryPending instead of
+// publishing the checkpoint. Standalone and live paths outside the ordered
+// recovery of section 5.2 must use it so a lagging checkpoint remains
+// recovery evidence for a storage_recovery event.
+func OpenStoreNoRecovery(dir, checkpointPath string, priv ed25519.PrivateKey) (*Store, error) {
+	return openStore(dir, checkpointPath, priv, nil, false)
 }
 
 func checkFile(path string) error {
@@ -72,7 +81,7 @@ func checkFile(path string) error {
 	return nil
 }
 
-func openStore(dir, path string, priv ed25519.PrivateKey, initial *Change) (*Store, error) {
+func openStore(dir, path string, priv ed25519.PrivateKey, initial *Change, advanceCheckpoint bool) (*Store, error) {
 	create := initial != nil
 	if dir == "" || path == "" || !validPrivate(priv) {
 		return nil, ErrInvalid
@@ -162,7 +171,7 @@ func openStore(dir, path string, priv ed25519.PrivateKey, initial *Change) (*Sto
 		s.file.Close()
 		return nil, err
 	}
-	if err := s.replay(); err != nil {
+	if err := s.replay(advanceCheckpoint); err != nil {
 		s.file.Close()
 		return nil, err
 	}
@@ -319,7 +328,7 @@ func (s *Store) checkCurrent() error {
 	return nil
 }
 
-func (s *Store) replay() error {
+func (s *Store) replay(advanceCheckpoint bool) error {
 	cp, err := s.readCheckpoint()
 	if err != nil {
 		return err
@@ -357,6 +366,9 @@ func (s *Store) replay() error {
 	}
 	if s.head.Revision == cp.Revision {
 		return s.syncCheckpointDir()
+	}
+	if !advanceCheckpoint {
+		return ErrRecoveryPending
 	}
 	if err := fsutil.SyncFile(s.file); err != nil {
 		return err

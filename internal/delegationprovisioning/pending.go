@@ -15,6 +15,7 @@ const (
 	pendingLocatorRecovery   = delegationwriteahead.LocatorRecovery
 	pendingLocatorIssuance   = delegationwriteahead.LocatorIssuance
 	pendingLocatorActivation = delegationwriteahead.LocatorActivation
+	pendingLocatorProtection = delegationwriteahead.LocatorProtection
 )
 
 // AdminPendingDir returns the pending administrative operation directory.

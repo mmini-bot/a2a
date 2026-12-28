@@ -26,13 +26,21 @@ import (
 )
 
 const (
-	Version           = 1
-	maxPendingBytes   = 64 << 10
+	Version = 1
+	// maxPendingBytes bounds every pending record read or written. The largest
+	// supported atomic mutation is a protection change: MaxChangeBytes is
+	// 16 KiB and one canonical rule is at least 118 bytes, so a change carries
+	// at most 138 rules and at most 2*138+1 = 277 transitions when two
+	// disjoint rule sets are compared. Each transition event is at most
+	// delegationadminaudit.MaxEventBytes (8 KiB), or 10924 bytes base64, so
+	// 277 events plus JCS framing stay below 4 MiB.
+	maxPendingBytes   = 4 << 20
 	LocatorLifecycle  = "lifecycle_transition"
 	LocatorPolicy     = "policy_installation"
 	LocatorRecovery   = "storage_recovery"
 	LocatorIssuance   = "issuance"
 	LocatorActivation = "activation"
+	LocatorProtection = "protection_apply"
 )
 
 var (
@@ -55,22 +63,24 @@ func Path(dataDir, eventID string) string {
 
 // Locator names the durable mutation a pending audit event belongs to.
 type Locator struct {
-	Type          string                  `json:"type"`
-	Kind          string                  `json:"kind"`
-	Sequence      int64                   `json:"sequence"`
-	Prev          string                  `json:"prev"`
-	EntryDigest   string                  `json:"entry_digest"`
-	PolicySeq     uint64                  `json:"policy_seq"`
-	PolicyDigest  string                  `json:"policy_digest"`
-	Store         string                  `json:"store,omitempty"`
-	FromSeq       uint64                  `json:"from_seq,omitempty"`
-	FromDigest    string                  `json:"from_digest,omitempty"`
-	ToSeq         uint64                  `json:"to_seq,omitempty"`
-	ToDigest      string                  `json:"to_digest,omitempty"`
-	RequestID     string                  `json:"request_id,omitempty"`
-	Fingerprint   string                  `json:"fingerprint,omitempty"`
-	ApprovalBytes string                  `json:"approval_bytes,omitempty"`
-	Journals      []RecoveryJournalTarget `json:"journals,omitempty"`
+	Type               string                  `json:"type"`
+	Kind               string                  `json:"kind"`
+	Sequence           int64                   `json:"sequence"`
+	Prev               string                  `json:"prev"`
+	EntryDigest        string                  `json:"entry_digest"`
+	PolicySeq          uint64                  `json:"policy_seq"`
+	PolicyDigest       string                  `json:"policy_digest"`
+	Store              string                  `json:"store,omitempty"`
+	FromSeq            uint64                  `json:"from_seq,omitempty"`
+	FromDigest         string                  `json:"from_digest,omitempty"`
+	ToSeq              uint64                  `json:"to_seq,omitempty"`
+	ToDigest           string                  `json:"to_digest,omitempty"`
+	RequestID          string                  `json:"request_id,omitempty"`
+	Fingerprint        string                  `json:"fingerprint,omitempty"`
+	ApprovalBytes      string                  `json:"approval_bytes,omitempty"`
+	Journals           []RecoveryJournalTarget `json:"journals,omitempty"`
+	ProtectionRevision uint64                  `json:"protection_revision,omitempty"`
+	ProtectionDigest   string                  `json:"protection_digest,omitempty"`
 }
 
 // RecoveryJournalTarget names one journal of a multi-journal store (the
@@ -147,6 +157,9 @@ func ValidateLocatorEvents(loc Locator, events []*delegationadminaudit.Event) er
 	if loc.Type != LocatorActivation && loc.ApprovalBytes != "" {
 		return fmt.Errorf("%w: invalid pending locator approval bytes", ErrStorageIntegrityFailure)
 	}
+	if loc.Type != LocatorProtection && (loc.ProtectionRevision != 0 || loc.ProtectionDigest != "") {
+		return fmt.Errorf("%w: invalid pending locator protection fields", ErrStorageIntegrityFailure)
+	}
 	noExtra := func(allowStore, allowRecovery, allowRequest, allowFingerprint bool) bool {
 		if !allowStore && loc.Store != "" {
 			return false
@@ -221,6 +234,25 @@ func ValidateLocatorEvents(loc Locator, events []*delegationadminaudit.Event) er
 			!noExtra(false, false, true, false) {
 			return fmt.Errorf("%w: invalid issuance pending locator", ErrStorageIntegrityFailure)
 		}
+	case LocatorProtection:
+		if loc.Kind != "" || loc.Sequence != 0 || loc.Prev != "" || loc.EntryDigest != "" ||
+			loc.PolicySeq != 0 || loc.PolicyDigest != "" || loc.Store != "" ||
+			loc.FromSeq != 0 || loc.FromDigest != "" || loc.ToSeq != 0 || loc.ToDigest != "" ||
+			loc.RequestID != "" || loc.Fingerprint != "" || len(loc.Journals) > 0 ||
+			loc.ProtectionRevision < 2 || loc.ProtectionRevision >= 1<<53 ||
+			!digestRE.MatchString(loc.ProtectionDigest) {
+			return fmt.Errorf("%w: invalid protection pending locator", ErrStorageIntegrityFailure)
+		}
+		first := events[0]
+		for _, e := range events {
+			if e == nil || (e.Kind != "protection_state_change" && e.Kind != "protection_downgrade") ||
+				e.ProtectionRevision != loc.ProtectionRevision || e.DetailDigest != loc.ProtectionDigest ||
+				e.ReceiverNode != first.ReceiverNode || e.ActorKID != first.ActorKID ||
+				e.Domain != first.Domain || e.EventTime != first.EventTime || e.Reason != first.Reason ||
+				e.PolicySeq != 0 || e.SubjectNode != "" || e.SubjectAgent != "" || e.CredentialID != "" {
+				return fmt.Errorf("%w: invalid protection pending event", ErrStorageIntegrityFailure)
+			}
+		}
 	case LocatorActivation:
 		if !kidRE.MatchString(loc.Fingerprint) ||
 			(loc.Kind != "" && loc.Kind != ev.Kind) || loc.Sequence != 0 || loc.Prev != "" || loc.EntryDigest != "" ||
@@ -238,7 +270,15 @@ func ValidateLocatorEvents(loc Locator, events []*delegationadminaudit.Event) er
 		return fmt.Errorf("%w: unknown pending locator type %q", ErrStorageIntegrityFailure, loc.Type)
 	}
 	if len(events) > 1 {
-		if loc.Type == LocatorLifecycle && len(events) == 2 && ev.Kind == "lifecycle_transition" && events[1] != nil && events[1].Kind == "integrity_failure" {
+		if loc.Type == LocatorProtection {
+			seen := map[string]bool{}
+			for _, e := range events {
+				if e == nil || e.EventID == "" || seen[e.EventID] {
+					return fmt.Errorf("%w: invalid protection pending event set", ErrStorageIntegrityFailure)
+				}
+				seen[e.EventID] = true
+			}
+		} else if loc.Type == LocatorLifecycle && len(events) == 2 && ev.Kind == "lifecycle_transition" && events[1] != nil && events[1].Kind == "integrity_failure" {
 			extra := events[1]
 			if extra.EventID == ev.EventID || extra.ReceiverNode != ev.ReceiverNode ||
 				extra.ActorKID != ev.ActorKID || extra.Domain != ev.Domain {
@@ -312,11 +352,17 @@ func NewRecordWithEvents(rawEvents [][]byte, loc Locator, priv ed25519.PrivateKe
 	if err != nil {
 		return Record{}, nil, err
 	}
+	if len(raw) > maxPendingBytes {
+		return Record{}, nil, fmt.Errorf("%w: pending record exceeds %d bytes", ErrStorageIntegrityFailure, maxPendingBytes)
+	}
 	return rec, raw, nil
 }
 
 // Write stores a pending record with the node's private-file protection.
 func Write(dataDir, eventID string, raw []byte) error {
+	if len(raw) > maxPendingBytes {
+		return fmt.Errorf("%w: pending record exceeds %d bytes", ErrStorageIntegrityFailure, maxPendingBytes)
+	}
 	if _, err := secretfile.Write(Path(dataDir, eventID), raw, 0o600, secretfile.Key); err != nil {
 		return fmt.Errorf("%w: write pending record: %w", ErrStorageIntegrityFailure, err)
 	}
@@ -342,6 +388,9 @@ func Remove(path string) error {
 func Decode(raw []byte, name string, priv ed25519.PrivateKey) (Pending, error) {
 	if len(priv) != ed25519.PrivateKeySize {
 		return Pending{}, fmt.Errorf("%w: pending record requires node key", ErrStorageIntegrityFailure)
+	}
+	if len(raw) > maxPendingBytes {
+		return Pending{}, fmt.Errorf("%w: pending record %q is too large", ErrStorageIntegrityFailure, name)
 	}
 	var rec Record
 	if err := jcs.Unmarshal(raw, &rec); err != nil {

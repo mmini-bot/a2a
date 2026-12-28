@@ -193,19 +193,31 @@ type Stream struct {
 
 // Create initializes a new journal and signed genesis checkpoint.
 func Create(dir, checkpointPath string, priv ed25519.PrivateKey) (*Stream, error) {
-	return openStream(dir, checkpointPath, priv, true)
+	return openStream(dir, checkpointPath, priv, true, true)
 }
 
 // Open verifies existing storage and checkpoints any complete suffix.
 func Open(dir, checkpointPath string, priv ed25519.PrivateKey) (*Stream, error) {
-	s, err := openStream(dir, checkpointPath, priv, false)
+	return open(dir, checkpointPath, priv, true)
+}
+
+// OpenNoRecovery verifies existing storage like Open, but refuses a journal
+// ahead of its checkpoint with ErrJournalAhead instead of publishing the
+// checkpoint. Standalone and live paths outside the ordered recovery of
+// section 5.2 must use it so a lagging checkpoint remains recovery evidence.
+func OpenNoRecovery(dir, checkpointPath string, priv ed25519.PrivateKey) (*Stream, error) {
+	return open(dir, checkpointPath, priv, false)
+}
+
+func open(dir, checkpointPath string, priv ed25519.PrivateKey, advanceCheckpoint bool) (*Stream, error) {
+	s, err := openStream(dir, checkpointPath, priv, false, advanceCheckpoint)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrMissing
 	}
 	return s, err
 }
 
-func openStream(dir, path string, priv ed25519.PrivateKey, create bool) (*Stream, error) {
+func openStream(dir, path string, priv ed25519.PrivateKey, create, advanceCheckpoint bool) (*Stream, error) {
 	if dir == "" || path == "" {
 		return nil, invalid("storage path")
 	}
@@ -306,7 +318,7 @@ func openStream(dir, path string, priv ed25519.PrivateKey, create bool) (*Stream
 	cp, err := s.readCheckpoint()
 	if err == nil {
 		s.cpSeq, s.cpLink = cp.Seq, cp.Link
-		err = s.replay(cp)
+		err = s.replay(cp, advanceCheckpoint)
 	}
 	if err != nil {
 		s.file.Close()
@@ -315,7 +327,7 @@ func openStream(dir, path string, priv ed25519.PrivateKey, create bool) (*Stream
 	return s, nil
 }
 
-func (s *Stream) replay(cp checkpoint) error {
+func (s *Stream) replay(cp checkpoint, advanceCheckpoint bool) error {
 	reader := bufio.NewReaderSize(s.file, MaxRecordBytes+1)
 	for {
 		line, err := reader.ReadSlice('\n')
@@ -351,6 +363,9 @@ func (s *Stream) replay(cp checkpoint) error {
 		return ErrRollback
 	}
 	if s.head.Seq > cp.Seq {
+		if !advanceCheckpoint {
+			return ErrJournalAhead
+		}
 		if err := fsutil.SyncFile(s.file); err != nil {
 			return err
 		}

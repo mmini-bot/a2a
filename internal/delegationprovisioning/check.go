@@ -95,11 +95,14 @@ func RolesOf(m *Manifest) ([]Role, error) {
 // store exists, including that every non-genesis transition is audited. It
 // returns (nil, nil) when no protection store artifact exists.
 func LoadProtectionHead(dataDir string, nodeKey ed25519.PrivateKey) (*delegationprotection.Change, error) {
+	if _, err := delegationprotection.ResolvePendingProtectionAudit(dataDir, nodeKey, nil); err != nil {
+		return nil, fmt.Errorf("%w: protection pending recovery: %w", ErrStorageIntegrityFailure, err)
+	}
 	dir, cp := storePaths(dataDir, StoreProtection)
 	if !lstatExists(dir) && !lstatExists(cp) {
 		return nil, nil
 	}
-	s, err := delegationprotection.OpenStore(dir, cp, nodeKey)
+	s, err := delegationprotection.OpenStoreNoRecovery(dir, cp, nodeKey)
 	if err != nil {
 		return nil, fmt.Errorf("%w: protection store: %w", ErrStorageIntegrityFailure, err)
 	}
@@ -110,7 +113,7 @@ func LoadProtectionHead(dataDir string, nodeKey ed25519.PrivateKey) (*delegation
 		if !lstatExists(adminDir) || !lstatExists(adminCP) {
 			verifyErr = fmt.Errorf("%w: protection head audit: missing admin audit store", ErrStorageIntegrityFailure)
 		} else {
-			audit, aerr := delegationadminaudit.Open(adminDir, adminCP, nodeKey)
+			audit, aerr := delegationadminaudit.OpenNoRecovery(adminDir, adminCP, nodeKey)
 			if aerr != nil {
 				verifyErr = fmt.Errorf("%w: protection head audit: %w", ErrStorageIntegrityFailure, aerr)
 			} else {

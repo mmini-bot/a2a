@@ -151,7 +151,9 @@ func cloneChange(c *Change) *Change {
 		return nil
 	}
 	out := *c
-	out.Rules = append([]Rule(nil), c.Rules...)
+	if c.Rules != nil {
+		out.Rules = append([]Rule{}, c.Rules...)
+	}
 	return &out
 }
 

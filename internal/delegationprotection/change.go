@@ -193,6 +193,55 @@ func (c *Change) Digest() (string, error) {
 	return fmt.Sprintf("sha256:%x", sha256.Sum256(body)), nil
 }
 
+// CheckExpectedPredecessor classifies a verified candidate against the current
+// protected head without mutating storage. A lower revision or a successor
+// whose prev_digest does not name the current head is a stale predecessor
+// (ErrStaleRevision); the same revision with different content is a conflicting
+// fork (ErrConflict). An exact retry of the current head is accepted.
+func CheckExpectedPredecessor(current, candidate *Change) error {
+	curDigest, err := current.Digest()
+	if err != nil {
+		return ErrInvalid
+	}
+	candDigest, err := candidate.Digest()
+	if err != nil {
+		return ErrInvalid
+	}
+	switch {
+	case candidate.Revision < current.Revision:
+		return ErrStaleRevision
+	case candidate.Revision == current.Revision:
+		if candDigest != curDigest {
+			return ErrConflict
+		}
+		return nil
+	default:
+		if candidate.PrevDigest != curDigest {
+			return ErrStaleRevision
+		}
+		return nil
+	}
+}
+
+// IsDowngradeOnly reports whether next weakens prev on every effective
+// transition and changes at least one tuple or the default. Any upgrade,
+// fail-closed change or no-op is refused.
+func IsDowngradeOnly(prev, next *Change) bool {
+	if prev == nil || next == nil {
+		return false
+	}
+	transitions := Transitions(prev, next)
+	if len(transitions) == 0 {
+		return false
+	}
+	for _, tr := range transitions {
+		if !tr.Downgrade {
+			return false
+		}
+	}
+	return true
+}
+
 // CheckSuccessor requires independently verified changes.
 func CheckSuccessor(prev, next *Change) error {
 	digest, err := prev.Digest()

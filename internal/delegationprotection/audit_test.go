@@ -275,6 +275,36 @@ func TestApplyAuditedAuditsWhenCheckpointPublishFails(t *testing.T) {
 	}
 }
 
+func TestApplyAuditedConflictAppendsIntegrityFailure(t *testing.T) {
+	s := fresh(t)
+	audit, auditDir, auditCP := freshAuditStream(t, key)
+	c2 := next(t, genesis())
+	raw := signed(t, c2)
+	digest, err := c2.Digest()
+	must(t, err)
+	if _, err := s.ApplyAudited(audit, raw, "explicit_downgrade"); err != nil {
+		t.Fatal(err)
+	}
+	events, err := buildAuditEvents(genesis(), c2, digest, Transitions(genesis(), c2), "other_reason")
+	must(t, err)
+	wantDigest, err := events[0].Digest()
+	must(t, err)
+	if _, err := s.ApplyAudited(audit, raw, "other_reason"); !errors.Is(err, delegationadminaudit.ErrConflict) {
+		t.Fatalf("conflicting apply = %v, want ErrConflict", err)
+	}
+	must(t, audit.Close())
+	reopened, err := delegationadminaudit.Open(auditDir, auditCP, key)
+	must(t, err)
+	defer reopened.Close()
+	recs, err := reopened.Records()
+	must(t, err)
+	if len(recs) != 2 || recs[0].Event.Kind != "protection_downgrade" ||
+		recs[1].Event.Kind != "integrity_failure" || recs[1].Event.Reason != "audit_conflict" ||
+		recs[1].Event.DetailDigest != wantDigest {
+		t.Fatalf("audit stream after apply conflict = %+v", recs)
+	}
+}
+
 func TestVerifyHeadAuditRequiresEveryTransition(t *testing.T) {
 	for _, conflict := range []bool{false, true} {
 		initial := genesis()
