@@ -105,6 +105,14 @@ func holdDataDirLock(t *testing.T, dir string) {
 	t.Cleanup(lock.Release)
 }
 
+// runtimeReadyLockOwnerAvailable reports whether this platform exposes the
+// exclusive flock holder for the test's daemon lock. Platforms without that
+// capability must fall back to disk derivation instead of trusting ready.json.
+func runtimeReadyLockOwnerAvailable(dir string) bool {
+	holder, known := config.LockHolderPID(filepath.Join(dir, "run", "daemon.lock"))
+	return known && holder == os.Getpid()
+}
+
 func TestLiveRuntimeReadyRecordStrictValidation(t *testing.T) {
 	syncClockForLiveTest(t)
 	dir := newLiveTestDir(t)
@@ -118,11 +126,18 @@ func TestLiveRuntimeReadyRecordStrictValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A well-formed runtime record for a live process is accepted.
+	runtimeSupported := runtimeReadyLockOwnerAvailable(dir)
+	// A well-formed runtime record for a live process is accepted where lock
+	// ownership is available; otherwise the runtime record must fall back to
+	// disk derivation.
 	writeReadyRecord(t, dir, validRuntimeReadyRecord(t, dir, os.Getpid(), started, "normal", []string{"R"}))
 	live, err := Live(dir)
-	if err != nil || live.Source != "runtime" || live.Mode != "normal" || !live.Ready {
-		t.Fatalf("valid runtime record = %+v, %v", live, err)
+	if runtimeSupported {
+		if err != nil || live.Source != "runtime" || live.Mode != "normal" || !live.Ready {
+			t.Fatalf("valid runtime record = %+v, %v", live, err)
+		}
+	} else if err != nil || live.Source != "disk" || live.Mode != "unprovisioned" || live.Ready != disk.Ready {
+		t.Fatalf("valid runtime record without lock ownership = %+v, %v; want disk fallback", live, err)
 	}
 
 	fallback := func(t *testing.T, what string) {
@@ -310,8 +325,12 @@ func TestLiveRuntimeReadyRecordStrictValidation(t *testing.T) {
 		return rec
 	}
 	writeReadyRecord(t, dir, notReady())
-	if got, err := Live(dir); err != nil || got.Source != "runtime" || got.Ready || got.State != "not_ready" {
-		t.Fatalf("coherent not-ready runtime fixture = %+v, %v", got, err)
+	if got, err := Live(dir); runtimeSupported {
+		if err != nil || got.Source != "runtime" || got.Ready || got.State != "not_ready" {
+			t.Fatalf("coherent not-ready runtime fixture = %+v, %v", got, err)
+		}
+	} else {
+		fallback(t, "coherent not-ready runtime fixture without lock ownership")
 	}
 	writeMutated := func(t *testing.T, rec runtimeReadyRecord, mutate func(doc, readiness map[string]any)) {
 		t.Helper()
@@ -361,6 +380,38 @@ func TestLiveRuntimeReadyRecordStrictValidation(t *testing.T) {
 			fallback(t, tc.name)
 		})
 	}
+	// The nested readiness object itself must be present and non-null: an
+	// omitted or null report must never be reconstructed from top-level fields.
+	for _, tc := range []struct {
+		name   string
+		mutate func(doc map[string]any)
+	}{
+		{"omitted nested readiness object", func(doc map[string]any) { delete(doc, "readiness") }},
+		{"null nested readiness object", func(doc map[string]any) { doc["readiness"] = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(notReady())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(raw, &doc); err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(doc)
+			raw, err = json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := decodeRuntimeReadyRecord(raw); err == nil {
+				t.Fatalf("%s: decoder accepted invalid record: %s", tc.name, raw)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "run", "ready.json"), raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			fallback(t, tc.name)
+		})
+	}
 	// Restore the valid ready record for the remaining identity checks.
 	writeReadyRecord(t, dir, validRuntimeReadyRecord(t, dir, os.Getpid(), started, "normal", []string{"R"}))
 	// Blocker 1: if the platform cannot establish who holds the lock, the
@@ -394,6 +445,13 @@ func TestLiveRuntimeClockResampledOnEveryRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeReadyRecord(t, dir, validRuntimeReadyRecord(t, dir, os.Getpid(), started, "normal", []string{"R"}))
+	if !runtimeReadyLockOwnerAvailable(dir) {
+		live, err := Live(dir)
+		if err != nil || live.Source != "disk" {
+			t.Fatalf("runtime record without lock ownership = %+v, %v; want disk fallback", live, err)
+		}
+		return
+	}
 
 	synced := true
 	restore := delegationclock.SetOSClockForTest(func() (int, time.Duration, error) {
@@ -452,6 +510,13 @@ func TestLiveRuntimePolicyValidityWindow(t *testing.T) {
 			rec := validRuntimeReadyRecord(t, dir, os.Getpid(), started, "normal", []string{"S"})
 			rec.PolicyIssuedAt, rec.PolicyNotAfter = tc.issued, tc.notAfter
 			writeReadyRecord(t, dir, rec)
+			if !runtimeReadyLockOwnerAvailable(dir) {
+				live, err := Live(dir)
+				if err != nil || live.Source != "disk" {
+					t.Fatalf("runtime record without lock ownership = %+v, %v; want disk fallback", live, err)
+				}
+				return
+			}
 			live, err := Live(dir)
 			if err != nil {
 				t.Fatal(err)
@@ -480,6 +545,13 @@ func TestLiveRuntimeClockUsesCapturedStartupUncertainty(t *testing.T) {
 	rec := validRuntimeReadyRecord(t, dir, os.Getpid(), started, "normal", []string{"R"})
 	rec.ClockUncertaintyMS = 100
 	writeReadyRecord(t, dir, rec)
+	if !runtimeReadyLockOwnerAvailable(dir) {
+		live, err := Live(dir)
+		if err != nil || live.Source != "disk" {
+			t.Fatalf("runtime record without lock ownership = %+v, %v; want disk fallback", live, err)
+		}
+		return
+	}
 	// A disk configuration change to a looser threshold must not affect live
 	// sampling: the runtime record captured the effective startup threshold.
 	cfg, err := config.Load(dir)
@@ -527,6 +599,13 @@ func TestLiveRuntimeSenderPolicyWindowTransition(t *testing.T) {
 	rec.State, rec.Readiness.State = "not_ready", "not_ready"
 	rec.Reason, rec.Readiness.Reason = "policy_current: "+rec.Predicates[2].Detail, "policy_current: "+rec.Predicates[2].Detail
 	writeReadyRecord(t, dir, rec)
+	if !runtimeReadyLockOwnerAvailable(dir) {
+		live, err := Live(dir)
+		if err != nil || live.Source != "disk" {
+			t.Fatalf("runtime record without lock ownership = %+v, %v; want disk fallback", live, err)
+		}
+		return
+	}
 
 	later := now.Add(90 * time.Minute)
 	restore := SetNowForTest(func() time.Time { return later })
@@ -587,6 +666,13 @@ func TestLiveRuntimePolicyWindowTransitionAllRoles(t *testing.T) {
 			rec.State, rec.Readiness.State = "not_ready", "not_ready"
 			rec.Reason, rec.Readiness.Reason = "policy_current: "+rec.Predicates[pi].Detail, "policy_current: "+rec.Predicates[pi].Detail
 			writeReadyRecord(t, dir, rec)
+			if !runtimeReadyLockOwnerAvailable(dir) {
+				live, err := Live(dir)
+				if err != nil || live.Source != "disk" {
+					t.Fatalf("runtime record without lock ownership for roles %v = %+v, %v; want disk fallback", roles, live, err)
+				}
+				return
+			}
 
 			servicePredicates := []string{"caller_activation_verified", "issuer_loaded", "status_loaded", "receiver_loaded"}
 			checkService := func(t *testing.T, live *LiveReport) {

@@ -95,26 +95,17 @@ func runtimeReadyReport(dataDir string) (*runtimeReady, bool) {
 	if perr != nil || !actual.Truncate(time.Second).Equal(started.Truncate(time.Second)) {
 		return nil, false
 	}
-	var rep LiveReport
-	if rec.Readiness != nil {
-		rep = *rec.Readiness
-		if err := validateLiveReport(&rep); err != nil {
-			return nil, false
-		}
-		if rep.Mode != rec.Mode || rep.Ready != rec.Ready || rep.State != rec.State ||
-			rep.Reason != rec.Reason || !slices.Equal(rep.Roles, rec.Roles) ||
-			!slices.Equal(rep.Predicates, rec.Predicates) {
-			return nil, false
-		}
-	} else {
-		rep = LiveReport{
-			Version: ReportVersion, Mode: rec.Mode, Roles: rec.Roles,
-			Ready: rec.Ready, State: rec.State, Reason: rec.Reason,
-			Predicates: rec.Predicates,
-		}
-		if err := validateLiveReport(&rep); err != nil {
-			return nil, false
-		}
+	if rec.Readiness == nil {
+		return nil, false
+	}
+	rep := *rec.Readiness
+	if err := validateLiveReport(&rep); err != nil {
+		return nil, false
+	}
+	if rep.Mode != rec.Mode || rep.Ready != rec.Ready || rep.State != rec.State ||
+		rep.Reason != rec.Reason || !slices.Equal(rep.Roles, rec.Roles) ||
+		!slices.Equal(rep.Predicates, rec.Predicates) {
+		return nil, false
 	}
 	rep.Source = "runtime"
 	rep.Roles = append([]string{}, rep.Roles...)
@@ -171,6 +162,7 @@ func validateJSONToken(dec *json.Decoder, tok json.Token, typ reflect.Type) erro
 		}
 		fields := jsonFieldTypes(typ)
 		requiredBools := requiredBoolMembers(typ)
+		requiredObjects := requiredObjectMembers(typ)
 		seen := map[string]bool{}
 		for dec.More() {
 			keyTok, err := dec.Token()
@@ -202,6 +194,19 @@ func validateJSONToken(dec *json.Decoder, tok json.Token, typ reflect.Type) erro
 				}
 				continue
 			}
+			if slices.Contains(requiredObjects, key) {
+				valTok, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				if valTok == nil {
+					return fmt.Errorf("JSON member %q in ready record must be a non-null object", key)
+				}
+				if err := validateJSONToken(dec, valTok, fieldType); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := validateJSONValue(dec, fieldType); err != nil {
 				return err
 			}
@@ -212,6 +217,11 @@ func validateJSONToken(dec *json.Decoder, tok json.Token, typ reflect.Type) erro
 		for _, name := range requiredBools {
 			if !seen[name] {
 				return fmt.Errorf("ready record is missing required boolean member %q", name)
+			}
+		}
+		for _, name := range requiredObjects {
+			if !seen[name] {
+				return fmt.Errorf("ready record is missing required object member %q", name)
 			}
 		}
 	case '[':
@@ -243,6 +253,18 @@ func requiredBoolMembers(typ reflect.Type) []string {
 		return []string{"ready"}
 	case reflect.TypeOf(Predicate{}):
 		return []string{"ok"}
+	}
+	return nil
+}
+
+// requiredObjectMembers lists the members that must be present, non-null JSON
+// objects on a given schema type.
+func requiredObjectMembers(typ reflect.Type) []string {
+	for typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	if typ == reflect.TypeOf(runtimeReadyRecord{}) {
+		return []string{"readiness"}
 	}
 	return nil
 }
@@ -297,6 +319,9 @@ func decodeRuntimeReadyRecord(raw []byte) (runtimeReadyRecord, error) {
 	}
 	if _, err := time.Parse(time.RFC3339, rec.At); err != nil {
 		return rec, fmt.Errorf("ready record at %q is not RFC 3339", rec.At)
+	}
+	if rec.Readiness == nil {
+		return rec, errors.New("ready record has no nested readiness report")
 	}
 	if rec.Roles == nil {
 		return rec, errors.New("ready record has no roles array")

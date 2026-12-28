@@ -12,10 +12,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// LockHolderPID reports the process holding the flock on path by reading
+// LockHolderPID reports the process holding the write flock on path by reading
 // /proc/locks. It is a best-effort identity check for Linux: known is false
-// when the kernel does not expose the holder for this file (another platform,
-// an unsupported filesystem, or a lock type other than flock); callers must
+// when the kernel does not expose the exclusive holder for this file (another
+// platform, an unsupported filesystem, or a lock type other than flock); use of
+// a shared READ lock does not prove exclusive daemon ownership. Callers must
 // not accept a runtime record whose lock ownership is unknown.
 func LockHolderPID(path string) (pid int, known bool) {
 	fi, err := os.Stat(path)
@@ -33,7 +34,7 @@ func LockHolderPID(path string) (pid int, known bool) {
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 6 || fields[1] != "FLOCK" || fields[5] != wantDev {
+		if len(fields) < 6 || fields[1] != "FLOCK" || fields[3] != "WRITE" || fields[5] != wantDev {
 			continue
 		}
 		p, err := strconv.Atoi(fields[4])

@@ -159,6 +159,17 @@ func daemonSummaryView(t *testing.T, dir string) (bool, string, policyReadinessV
 	return sum.Ready, sum.ReadyState, sum.Readiness
 }
 
+// readinessSourceForRunningDaemon returns the source a live readiness check
+// must report while a daemon holds its lock: runtime where lock-owner identity
+// is available, otherwise disk fallback.
+func readinessSourceForRunningDaemon(dir string) string {
+	holder, known := config.LockHolderPID(filepath.Join(dir, "run", "daemon.lock"))
+	if known && holder > 0 {
+		return "runtime"
+	}
+	return "disk"
+}
+
 func assertPolicyExpired(t *testing.T, what string, ready bool, state string, view policyReadinessView) {
 	t.Helper()
 	if ready || state != "not_ready" || view.Ready || view.State != "not_ready" {
@@ -195,6 +206,7 @@ func TestPolicyCurrentRejectsPolicyExpiredBeforeStartup(t *testing.T) {
 	assertPolicyExpired(t, "disk summary", ready, state, sumView)
 
 	startReadinessDaemon(t, f.dir)
+	wantSource := readinessSourceForRunningDaemon(f.dir)
 	raw, err := os.ReadFile(filepath.Join(f.dir, "run", "ready.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -219,15 +231,15 @@ func TestPolicyCurrentRejectsPolicyExpiredBeforeStartup(t *testing.T) {
 	}
 
 	view = liveCheckView(t, f.dir)
-	if view.Source != "runtime" {
-		t.Fatalf("live check source with daemon = %q, want runtime", view.Source)
+	if view.Source != wantSource {
+		t.Fatalf("live check source with daemon = %q, want %s", view.Source, wantSource)
 	}
-	assertPolicyExpired(t, "runtime live check", view.Ready, view.State, view)
+	assertPolicyExpired(t, "live check with daemon", view.Ready, view.State, view)
 	ready, state, sumView = summaryView(t, f.dir)
-	if sumView.Source != "runtime" {
-		t.Fatalf("runtime summary source = %q, want runtime", sumView.Source)
+	if sumView.Source != wantSource {
+		t.Fatalf("summary source with daemon = %q, want %s", sumView.Source, wantSource)
 	}
-	assertPolicyExpired(t, "runtime summary", ready, state, sumView)
+	assertPolicyExpired(t, "summary with daemon", ready, state, sumView)
 	ready, state, apiView := daemonSummaryView(t, f.dir)
 	assertPolicyExpired(t, "daemon summary", ready, state, apiView)
 }
@@ -248,6 +260,7 @@ func TestPolicyCurrentRejectsPolicyExpiringAfterStartup(t *testing.T) {
 	enableSenderPolicySwitch(t, f.dir)
 
 	startReadinessDaemon(t, f.dir)
+	wantSource := readinessSourceForRunningDaemon(f.dir)
 	rawStart, err := os.ReadFile(filepath.Join(f.dir, "run", "ready.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -263,15 +276,15 @@ func TestPolicyCurrentRejectsPolicyExpiringAfterStartup(t *testing.T) {
 		t.Fatalf("startup policy_current = ok=%v result=%q detail=%q, want pass", ok, result, detail)
 	}
 	view := liveCheckView(t, f.dir)
-	if !view.Ready || view.Source != "runtime" || view.State != "ready" {
-		t.Fatalf("live before expiry = %+v, want runtime ready", view)
+	if !view.Ready || view.Source != wantSource || view.State != "ready" {
+		t.Fatalf("live before expiry = %+v, want %s ready", view, wantSource)
 	}
 	if ok, result, detail := view.policyCurrent(); !ok || result != "pass" {
 		t.Fatalf("live policy_current before expiry = ok=%v result=%q detail=%q, want pass", ok, result, detail)
 	}
 	ready, state, sumView := summaryView(t, f.dir)
-	if !ready || state != "ready" || !sumView.Ready || sumView.Source != "runtime" {
-		t.Fatalf("summary before expiry = ready %v state %q view %+v", ready, state, sumView)
+	if !ready || state != "ready" || !sumView.Ready || sumView.Source != wantSource {
+		t.Fatalf("summary before expiry = ready %v state %q view %+v, want %s", ready, state, sumView, wantSource)
 	}
 
 	// Advance the injectable evaluation time past the policy window without
@@ -279,15 +292,15 @@ func TestPolicyCurrentRejectsPolicyExpiringAfterStartup(t *testing.T) {
 	setNow(notAfter.Add(time.Second))
 
 	view = liveCheckView(t, f.dir)
-	if view.Source != "runtime" {
-		t.Fatalf("live check source after expiry = %q, want runtime", view.Source)
+	if view.Source != wantSource {
+		t.Fatalf("live check source after expiry = %q, want %s", view.Source, wantSource)
 	}
-	assertPolicyExpired(t, "runtime live check", view.Ready, view.State, view)
+	assertPolicyExpired(t, "live check after expiry", view.Ready, view.State, view)
 	ready, state, sumView = summaryView(t, f.dir)
-	if sumView.Source != "runtime" {
-		t.Fatalf("summary source after expiry = %q, want runtime", sumView.Source)
+	if sumView.Source != wantSource {
+		t.Fatalf("summary source after expiry = %q, want %s", sumView.Source, wantSource)
 	}
-	assertPolicyExpired(t, "runtime summary", ready, state, sumView)
+	assertPolicyExpired(t, "summary after expiry", ready, state, sumView)
 	ready, state, apiView := daemonSummaryView(t, f.dir)
 	assertPolicyExpired(t, "daemon summary", ready, state, apiView)
 
@@ -334,6 +347,7 @@ func TestPolicyCurrentRecoversWhenPolicyBecomesValidAfterStartup(t *testing.T) {
 	}
 
 	startReadinessDaemon(t, f.dir)
+	wantSource := readinessSourceForRunningDaemon(f.dir)
 	rawStart, err := os.ReadFile(filepath.Join(f.dir, "run", "ready.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -357,19 +371,19 @@ func TestPolicyCurrentRecoversWhenPolicyBecomesValidAfterStartup(t *testing.T) {
 	}
 
 	view := liveCheckView(t, f.dir)
-	if view.Source != "runtime" || view.Ready || view.State != "not_ready" {
-		t.Fatalf("live before issued_at = %+v, want runtime not_ready", view)
+	if view.Source != wantSource || view.Ready || view.State != "not_ready" {
+		t.Fatalf("live before issued_at = %+v, want %s not_ready", view, wantSource)
 	}
 	if ok, result, detail := view.predicate("caller_activation_verified"); !ok || result != "pass" {
 		t.Fatalf("live caller_activation_verified before issued_at = ok=%v result=%q detail=%q, want pass", ok, result, detail)
 	}
 
 	// The policy window becomes valid: live check re-evaluates temporal
-	// validity and activation from the runtime record without restarting.
+	// validity and activation without restarting the daemon.
 	setNow(issued.Add(time.Minute))
 	view = liveCheckView(t, f.dir)
-	if view.Source != "runtime" || !view.Ready || view.State != "ready" {
-		t.Fatalf("live after issued_at = %+v, want runtime ready", view)
+	if view.Source != wantSource || !view.Ready || view.State != "ready" {
+		t.Fatalf("live after issued_at = %+v, want %s ready", view, wantSource)
 	}
 	for _, name := range []string{"policy_current", "caller_activation_verified"} {
 		if ok, result, detail := view.predicate(name); !ok || result != "pass" {
@@ -377,8 +391,8 @@ func TestPolicyCurrentRecoversWhenPolicyBecomesValidAfterStartup(t *testing.T) {
 		}
 	}
 	ready, state, sumView := summaryView(t, f.dir)
-	if !ready || state != "ready" || !sumView.Ready || sumView.Source != "runtime" {
-		t.Fatalf("summary after issued_at = ready %v state %q view %+v", ready, state, sumView)
+	if !ready || state != "ready" || !sumView.Ready || sumView.Source != wantSource {
+		t.Fatalf("summary after issued_at = ready %v state %q view %+v, want %s", ready, state, sumView, wantSource)
 	}
 	ready, state, apiView := daemonSummaryView(t, f.dir)
 	if !ready || state != "ready" || !apiView.Ready {

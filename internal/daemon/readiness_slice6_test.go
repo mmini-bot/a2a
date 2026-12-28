@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mmini-bot/a2a/internal/config"
 	"github.com/mmini-bot/a2a/internal/delegationcheck"
 	"github.com/mmini-bot/a2a/internal/delegationclock"
 	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
@@ -20,6 +21,14 @@ import (
 	"github.com/mmini-bot/a2a/internal/localapi"
 	"github.com/mmini-bot/a2a/internal/service"
 )
+
+// daemonRuntimeReadyAvailable reports whether this platform exposes the
+// exclusive flock holder for the running daemon's lock. Platforms without that
+// capability must report disk-derived readiness instead of trusting ready.json.
+func daemonRuntimeReadyAvailable(dir string) bool {
+	holder, known := config.LockHolderPID(filepath.Join(dir, "run", "daemon.lock"))
+	return known && holder > 0
+}
 
 func TestDefaultOffReadinessUnchangedAndCreatesNoProtectedArtifacts(t *testing.T) {
 	listen := freeAddr(t)
@@ -320,12 +329,16 @@ func TestDaemonClockReaderFailureReadiness(t *testing.T) {
 		t.Fatalf("ready.json: %v\n%s", err, b)
 	}
 	check(t, "ready.json", liveRep{Ready: rec.Ready, State: rec.State, Predicates: rec.Predicates})
+	wantSource := "disk"
+	if daemonRuntimeReadyAvailable(n.dir) {
+		wantSource = "runtime"
+	}
 	live, err := delegationcheck.Live(n.dir)
 	if err != nil {
 		t.Fatalf("live: %v", err)
 	}
-	if live.Source != "runtime" {
-		t.Fatalf("live source = %q, want runtime while daemon holds lock: %+v", live.Source, live)
+	if live.Source != wantSource {
+		t.Fatalf("live source = %q, want %s: %+v", live.Source, wantSource, live)
 	}
 	check(t, "live", liveRep{Ready: live.Ready, State: live.State, Source: live.Source, Predicates: func() []struct {
 		Name   string `json:"name"`
@@ -350,8 +363,8 @@ func TestDaemonClockReaderFailureReadiness(t *testing.T) {
 	if err != nil {
 		t.Fatalf("summary: %v", err)
 	}
-	if sum.Ready || sum.ReadyState != "not_ready" || sum.Readiness == nil || sum.Readiness.Source != "runtime" {
-		t.Fatalf("summary readiness = ready %v state %q readiness %+v", sum.Ready, sum.ReadyState, sum.Readiness)
+	if sum.Ready || sum.ReadyState != "not_ready" || sum.Readiness == nil || sum.Readiness.Source != wantSource {
+		t.Fatalf("summary readiness = ready %v state %q readiness %+v, want source %s", sum.Ready, sum.ReadyState, sum.Readiness, wantSource)
 	}
 	liveSum := liveRep{Ready: sum.Readiness.Ready, State: sum.Readiness.State, Source: sum.Readiness.Source}
 	for _, p := range sum.Readiness.Predicates {
@@ -423,19 +436,30 @@ func TestLiveReadinessPrefersRunningDaemonRuntimeReadyFile(t *testing.T) {
 	if _, err := fsutil.WriteJSONAtomic(filepath.Join(n.dir, "config.json"), &diskCfg, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	runtimeSupported := daemonRuntimeReadyAvailable(n.dir)
 	live, err := delegationcheck.Live(n.dir)
 	if err != nil {
 		t.Fatalf("live: %v", err)
 	}
-	if !live.Ready || live.Source != "runtime" {
-		t.Fatalf("live after config change = ready %v source %q, want runtime ready", live.Ready, live.Source)
+	if runtimeSupported {
+		if !live.Ready || live.Source != "runtime" {
+			t.Fatalf("live after config change = ready %v source %q, want runtime ready", live.Ready, live.Source)
+		}
+	} else if live.Ready || live.Source != "disk" || live.State != "not_ready" {
+		t.Fatalf("live after config change without lock ownership = ready %v state %q source %q, want disk fallback not_ready",
+			live.Ready, live.State, live.Source)
 	}
 	sum, err := delegationcheck.Summary(n.dir)
 	if err != nil {
 		t.Fatalf("summary: %v", err)
 	}
-	if !sum.Ready || sum.ReadyState != "ready" || sum.Readiness == nil || sum.Readiness.Source != "runtime" {
-		t.Fatalf("summary after config change = ready %v state %q readiness %+v", sum.Ready, sum.ReadyState, sum.Readiness)
+	if runtimeSupported {
+		if !sum.Ready || sum.ReadyState != "ready" || sum.Readiness == nil || sum.Readiness.Source != "runtime" {
+			t.Fatalf("summary after config change = ready %v state %q readiness %+v", sum.Ready, sum.ReadyState, sum.Readiness)
+		}
+	} else if sum.Ready || sum.ReadyState != "not_ready" || sum.Readiness == nil || sum.Readiness.Source != "disk" {
+		t.Fatalf("summary after config change without lock ownership = ready %v state %q readiness %+v, want disk fallback not_ready",
+			sum.Ready, sum.ReadyState, sum.Readiness)
 	}
 	cancel()
 	select {
@@ -512,12 +536,22 @@ func TestLiveReadinessUsesStartupClockUncertaintyAfterConfigChange(t *testing.T)
 		t.Fatal(err)
 	}
 	maxError.Store(int64(500 * time.Millisecond))
+	runtimeSupported := daemonRuntimeReadyAvailable(n.dir)
+	wantSource := "disk"
+	if runtimeSupported {
+		wantSource = "runtime"
+	}
 	live, err := delegationcheck.Live(n.dir)
 	if err != nil {
 		t.Fatalf("live: %v", err)
 	}
-	if live.Source != "runtime" || live.Ready || live.State != "not_ready" {
-		t.Fatalf("live after config change = source %q ready %v state %q, want runtime not_ready: %+v",
+	if runtimeSupported {
+		if live.Source != wantSource || live.Ready || live.State != "not_ready" {
+			t.Fatalf("live after config change = source %q ready %v state %q, want runtime not_ready: %+v",
+				live.Source, live.Ready, live.State, live)
+		}
+	} else if live.Source != wantSource || !live.Ready || live.State != "ready" {
+		t.Fatalf("live after config change without lock ownership = source %q ready %v state %q, want disk ready: %+v",
 			live.Source, live.Ready, live.State, live)
 	}
 	found := false
@@ -526,16 +560,24 @@ func TestLiveReadinessUsesStartupClockUncertaintyAfterConfigChange(t *testing.T)
 			continue
 		}
 		found = true
-		if p.OK || p.Result != "fail" {
-			t.Fatalf("clock predicate after config change = %+v, want fail", p)
+		if runtimeSupported {
+			if p.OK || p.Result != "fail" {
+				t.Fatalf("clock predicate after config change = %+v, want fail", p)
+			}
+		} else if !p.OK || p.Result != "pass" {
+			t.Fatalf("clock predicate after config change without lock ownership = %+v, want disk pass", p)
 		}
 	}
 	if !found {
 		t.Fatalf("missing clock_synchronized predicate: %+v", live)
 	}
 	sum, err := delegationcheck.Summary(n.dir)
-	if err != nil || sum.Ready || sum.ReadyState != "not_ready" || sum.Readiness == nil || sum.Readiness.Source != "runtime" {
-		t.Fatalf("summary after config change = %+v, %v", sum, err)
+	if runtimeSupported {
+		if err != nil || sum.Ready || sum.ReadyState != "not_ready" || sum.Readiness == nil || sum.Readiness.Source != wantSource {
+			t.Fatalf("summary after config change = %+v, %v", sum, err)
+		}
+	} else if err != nil || !sum.Ready || sum.ReadyState != "ready" || sum.Readiness == nil || sum.Readiness.Source != wantSource {
+		t.Fatalf("summary after config change without lock ownership = %+v, %v", sum, err)
 	}
 
 	cancel()
@@ -656,20 +698,24 @@ func TestDaemonClockReaderFailureAfterStartupLiveReadiness(t *testing.T) {
 	if !startup.Ready || startup.State != "ready" {
 		t.Fatalf("startup snapshot not ready: %s", rawReady)
 	}
+	wantSource := "disk"
+	if daemonRuntimeReadyAvailable(n.dir) {
+		wantSource = "runtime"
+	}
 	live, err := delegationcheck.Live(n.dir)
 	if err != nil {
 		t.Fatalf("live before failure: %v", err)
 	}
-	if live.Source != "runtime" {
-		t.Fatalf("live source = %q, want runtime: %+v", live.Source, live)
+	if live.Source != wantSource {
+		t.Fatalf("live source = %q, want %s: %+v", live.Source, wantSource, live)
 	}
 	check(t, "live before failure", fromLive(live), true)
 	sum, err := delegationcheck.Summary(n.dir)
 	if err != nil || sum.Readiness == nil {
 		t.Fatalf("summary before failure: %+v, %v", sum, err)
 	}
-	if sum.Readiness.Source != "runtime" {
-		t.Fatalf("summary source = %q, want runtime", sum.Readiness.Source)
+	if sum.Readiness.Source != wantSource {
+		t.Fatalf("summary source = %q, want %s", sum.Readiness.Source, wantSource)
 	}
 	check(t, "summary before failure", fromLive(sum.Readiness), true)
 
@@ -710,8 +756,8 @@ func TestDaemonClockReaderFailureAfterStartupLiveReadiness(t *testing.T) {
 	if err != nil {
 		t.Fatalf("live after failure: %v", err)
 	}
-	if live.Source != "runtime" {
-		t.Fatalf("live after failure source = %q, want runtime", live.Source)
+	if live.Source != wantSource {
+		t.Fatalf("live after failure source = %q, want %s", live.Source, wantSource)
 	}
 	check(t, "live after failure", fromLive(live), false)
 	sum, err = delegationcheck.Summary(n.dir)
@@ -841,6 +887,10 @@ func TestDaemonPolicyValidityTransitionsAllRoles(t *testing.T) {
 				}
 			}()
 
+			wantSource := "disk"
+			if daemonRuntimeReadyAvailable(n.dir) {
+				wantSource = "runtime"
+			}
 			assertReadiness := func(what string, wantReady bool, wantDetail string) {
 				t.Helper()
 				check := func(view string, rep *delegationcheck.LiveReport) {
@@ -880,10 +930,10 @@ func TestDaemonPolicyValidityTransitionsAllRoles(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s live: %v", what, err)
 				}
-				if live.Source != "runtime" {
-					t.Fatalf("%s live source = %q, want runtime", what, live.Source)
+				if live.Source != wantSource {
+					t.Fatalf("%s live source = %q, want %s", what, live.Source, wantSource)
 				}
-				check("runtime", live)
+				check("live", live)
 				disk, err := delegationcheck.LiveWithOptions(n.dir, delegationcheck.LiveOptions{DiskOnly: true})
 				if err != nil {
 					t.Fatalf("%s disk: %v", what, err)
@@ -896,8 +946,8 @@ func TestDaemonPolicyValidityTransitionsAllRoles(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s summary: %v", what, err)
 				}
-				if sum.Readiness == nil || sum.Readiness.Source != "runtime" {
-					t.Fatalf("%s summary readiness source = %+v, want runtime", what, sum.Readiness)
+				if sum.Readiness == nil || sum.Readiness.Source != wantSource {
+					t.Fatalf("%s summary readiness source = %+v, want %s", what, sum.Readiness, wantSource)
 				}
 				check("summary", sum.Readiness)
 			}
