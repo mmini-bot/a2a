@@ -25,12 +25,19 @@ func AdminPendingDir(dataDir string) string {
 type pendingLocator = delegationwriteahead.Locator
 type pendingRecord = delegationwriteahead.Record
 
+type pendingEventOnDisk struct {
+	event  *delegationadminaudit.Event
+	raw    []byte
+	digest string
+}
+
 type pendingOnDisk struct {
 	path         string
 	rec          pendingRecord
 	event        *delegationadminaudit.Event
 	raw          []byte
 	digest       string
+	events       []pendingEventOnDisk
 	entryIndex   int
 	discard      bool
 	eventPresent bool
@@ -59,8 +66,15 @@ func readPendingRecords(dataDir string, priv ed25519.PrivateKey) ([]pendingOnDis
 	}
 	out := make([]pendingOnDisk, 0, len(all))
 	for _, p := range all {
+		events := make([]pendingEventOnDisk, 0, len(p.Events))
+		if len(p.Events) == 0 && p.Event != nil {
+			events = append(events, pendingEventOnDisk{event: p.Event, raw: p.Raw, digest: p.Digest})
+		}
+		for i := range p.Events {
+			events = append(events, pendingEventOnDisk{event: p.Events[i].Event, raw: p.Events[i].Raw, digest: p.Events[i].Digest})
+		}
 		out = append(out, pendingOnDisk{
-			path: p.Path, rec: p.Record, event: p.Event, raw: p.Raw, digest: p.Digest,
+			path: p.Path, rec: p.Record, event: p.Event, raw: p.Raw, digest: p.Digest, events: events,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {

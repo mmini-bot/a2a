@@ -79,6 +79,7 @@ type Config struct {
 	NodeID                       string `json:"node_id"`
 	DelegationPolicyEnabled      bool   `json:"delegation_policy_enabled,omitempty"`
 	DelegationPolicyKey          string `json:"delegation_policy_key,omitempty"`
+	DelegationDomain             string `json:"delegation_domain,omitempty"`
 	DelegationStatusEnabled      bool   `json:"delegation_status_enabled,omitempty"`
 	DelegationStatusRuleID       string `json:"delegation_status_rule_id,omitempty"`
 	DelegationIssuerEnabled      bool   `json:"delegation_issuer_enabled,omitempty"`

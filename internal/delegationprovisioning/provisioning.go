@@ -28,9 +28,10 @@ var (
 	ErrProvisioningIncomplete   = errors.New("provisioning_incomplete")
 	ErrPolicyKeyChanged         = errors.New("policy_key_changed")
 	ErrConflict                 = delegationadminaudit.ErrConflict
-	// ErrCallerRequestVerifierUnavailable refuses a nonempty staging/delegation
-	// directory until slice 4 implements the strict caller registration verifier.
+	// ErrCallerRequestVerifierUnavailable is retained for compatibility; slice
+	// 4 replaces it with the strict caller request verifier.
 	ErrCallerRequestVerifierUnavailable = errors.New("caller_request_verifier_unavailable")
+	ErrStagedRequestNotListed           = errors.New("staged_caller_request_not_listed")
 	ErrProfileViolation                 = errors.New("profile_violation")
 )
 

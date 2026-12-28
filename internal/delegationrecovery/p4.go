@@ -7,6 +7,7 @@ import (
 
 	"github.com/mmini-bot/a2a/internal/credential"
 	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
+	"github.com/mmini-bot/a2a/internal/delegationcaller"
 	"github.com/mmini-bot/a2a/internal/delegationissuance"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
@@ -282,6 +283,29 @@ func p4(opts *Options, st *state) error {
 		return fmt.Errorf("%w: %w: pending records: %w", delegationprovisioning.ErrInconsistent,
 			delegationprovisioning.ErrStorageIntegrityFailure, err)
 	}
+	if changed, aerr := delegationcaller.ResumePendingActivation(delegationcaller.ResumeOptions{
+		DataDir: opts.DataDir, NodeID: opts.NodeID, NodeKey: opts.NodeKey,
+		PolicyPublicKey: opts.PolicyPublicKey, Pending: all,
+		Warn: func(w string) { st.warn(opts, "%s", w) },
+	}); aerr != nil {
+		if errors.Is(aerr, delegationcaller.ErrAdminOperationIncomplete) {
+			return adminOperationIncomplete("a2a protected caller activate --approval <approval> --reason <reason>", "%v", aerr)
+		}
+		return aerr
+	} else if changed {
+		st.recordPendingResolved("activation")
+	}
+	if remaining, rerr := delegationwriteahead.ReadAll(opts.DataDir, opts.NodeKey); rerr != nil {
+		return fmt.Errorf("%w: %w: pending records: %w", delegationprovisioning.ErrInconsistent,
+			delegationprovisioning.ErrStorageIntegrityFailure, rerr)
+	} else {
+		for i := range remaining {
+			if remaining[i].Record.Locator.Type == delegationwriteahead.LocatorActivation {
+				return fmt.Errorf("%w: unresolved activation pending record %s remains after activation recovery",
+					ErrUnsupportedLocator, remaining[i].Record.EventID)
+			}
+		}
+	}
 	for i := range all {
 		p := &all[i]
 		switch p.Record.Locator.Type {
@@ -300,8 +324,8 @@ func p4(opts *Options, st *state) error {
 			return fmt.Errorf("%w: unresolved lifecycle pending record %s remains after lifecycle reconciliation",
 				delegationprovisioning.ErrStorageIntegrityFailure, p.Record.EventID)
 		case delegationwriteahead.LocatorActivation:
-			return fmt.Errorf("%w: activation pending locator is reserved for a later slice (event %s)",
-				ErrUnsupportedLocator, p.Record.EventID)
+			// Resolved as a group above.
+			continue
 		default:
 			return fmt.Errorf("%w: unsupported pending locator type %q",
 				delegationprovisioning.ErrStorageIntegrityFailure, p.Record.Locator.Type)

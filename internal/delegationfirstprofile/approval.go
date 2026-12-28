@@ -3,7 +3,9 @@ package delegationfirstprofile
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"regexp"
 	"strings"
 	"unicode"
@@ -67,6 +69,27 @@ func SignApproval(a *Approval, policyPrivate ed25519.PrivateKey) ([]byte, error)
 	}
 	return raw, nil
 }
+
+// Digest is SHA-256 over the canonical JCS approval object without its sig
+// member, prefixed "sha256:". It is the approval digest displayed by caller
+// approve and recorded in activation bodies.
+func (a *Approval) Digest() (string, error) {
+	if a == nil {
+		return "", invalidf("nil approval")
+	}
+	if err := validateApprovalFields(a, false); err != nil {
+		return "", err
+	}
+	body, err := approvalBodyBytes(a)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(body)
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
+}
+
+// ApprovalDigest returns a.Digest().
+func ApprovalDigest(a *Approval) (string, error) { return a.Digest() }
 
 // VerifyApproval decodes an approval strictly and verifies its signature under
 // policyKey.

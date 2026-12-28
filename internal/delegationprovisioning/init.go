@@ -3,10 +3,12 @@ package delegationprovisioning
 import (
 	"crypto/ed25519"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/mmini-bot/a2a/internal/config"
 	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
+	"github.com/mmini-bot/a2a/internal/delegationcaller"
 	"github.com/mmini-bot/a2a/internal/delegationclock"
 	"github.com/mmini-bot/a2a/internal/delegationfirstprofile"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
@@ -276,13 +278,25 @@ func Init(opts InitOptions) (*InitResult, error) {
 			}
 		}
 		stores := StoresForRoles(roles)
+		staged, serr := delegationcaller.ListStagedRequests(opts.DataDir, delegationcaller.VerifyRequestOptions{
+			NodeID: opts.NodeID, NodeKey: opts.NodeKey, Roster: r, Policy: policy,
+			Now: stagingNow(), Unexpired: true,
+		})
+		if serr != nil {
+			return nil, serr
+		}
+		digests := make([]string, 0, len(staged))
+		for _, item := range staged {
+			digests = append(digests, item.Digest)
+		}
+		sort.Strings(digests)
 		begin := Entry{
 			Kind:                 KindBegin,
 			Profile:              profile,
 			Roles:                roleStrings(roles),
 			PolicyKeyFingerprint: policyFP,
 			PolicyDigest:         policyDigest,
-			StagedRequestDigests: []string{},
+			StagedRequestDigests: digests,
 			IntendedStores:       storeStrings(stores),
 		}
 		m, err = NewManifest(opts.DataDir, opts.NodeID, opts.NodeKey)
@@ -290,6 +304,9 @@ func Init(opts InitOptions) (*InitResult, error) {
 			return nil, err
 		}
 		if _, err := appendManifestEntry(m, begin); err != nil {
+			return nil, err
+		}
+		if err := ReconcileStagedRequests(m, opts.DataDir, opts.NodeID, opts.NodeKey, r, policy); err != nil {
 			return nil, err
 		}
 	} else {
@@ -309,9 +326,6 @@ func Init(opts InitOptions) (*InitResult, error) {
 		if begin.PolicyDigest != policyDigest {
 			return nil, fmt.Errorf("%w: manifest policy digest %s does not match the supplied policy %s",
 				ErrPolicyKeyChanged, begin.PolicyDigest, policyDigest)
-		}
-		if len(begin.StagedRequestDigests) > 0 {
-			return nil, fmt.Errorf("%w: begin lists staged caller requests but the caller request verifier is unavailable", ErrCallerRequestVerifierUnavailable)
 		}
 		beginRoles, rerr := rolesFromStrings(begin.Roles)
 		if rerr != nil {
@@ -336,7 +350,13 @@ func Init(opts InitOptions) (*InitResult, error) {
 		}
 		switch mode {
 		case ModeProvisioning:
+			if err := ReconcileStagedRequests(m, opts.DataDir, opts.NodeID, opts.NodeKey, r, policy); err != nil {
+				return nil, err
+			}
 		case ModeNormal:
+			if err := ReconcileStagedRequests(m, opts.DataDir, opts.NodeID, opts.NodeKey, r, policy); err != nil {
+				return nil, err
+			}
 			recoverEstablished = true
 		default:
 			return nil, &ModeRefusal{Mode: mode}

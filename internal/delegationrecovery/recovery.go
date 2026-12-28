@@ -246,10 +246,6 @@ func p1(opts *Options) (*state, error) {
 	actorKID := identity.Fingerprint(opts.NodeKey.Public().(ed25519.PublicKey))
 	for i := range all {
 		p := &all[i]
-		if p.Record.Locator.Type == delegationwriteahead.LocatorActivation {
-			return nil, fmt.Errorf("%w: activation pending locator is reserved for a later slice (event %s)",
-				ErrUnsupportedLocator, p.Record.EventID)
-		}
 		if p.Record.Locator.Type == delegationwriteahead.LocatorRecovery {
 			label, ok := canonicalRecoveryLabel(p.Record.Locator.Store)
 			if !ok || !st.recoverySet[label] {

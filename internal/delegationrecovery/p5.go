@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
+	"github.com/mmini-bot/a2a/internal/delegationcaller"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
 )
@@ -56,6 +57,10 @@ func p5(opts *Options, st *state) error {
 	storeOpts := provisioningStoreOptions(opts, st)
 	if err := delegationprovisioning.CrossCheckStores(st.manifest, storeOpts); err != nil {
 		return err
+	}
+	if err := delegationcaller.VerifyInstalledActivations(opts.DataDir, opts.NodeID, opts.NodeKey, opts.PolicyPublicKey, head); err != nil {
+		return fmt.Errorf("%w: %w: activation verification: %w", delegationprovisioning.ErrInconsistent,
+			delegationprovisioning.ErrStorageIntegrityFailure, err)
 	}
 	return nil
 }

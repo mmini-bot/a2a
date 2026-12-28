@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/delegationcaller"
 	"github.com/mmini-bot/a2a/internal/delegationclock"
 	"github.com/mmini-bot/a2a/internal/delegationfirstprofile"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
@@ -33,7 +34,7 @@ import (
 
 func runProtected(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return usageErr("usage: a2a protected keygen | policy candidate|sign|verify | rule scope-digest | init | recover --admin ...")
+		return usageErr("usage: a2a protected keygen | policy candidate|sign|verify|install | rule scope-digest | caller request|approve|activate | init | recover --admin ...")
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
@@ -43,12 +44,14 @@ func runProtected(args []string, stdout, stderr io.Writer) error {
 		return runProtectedPolicy(rest, stdout, stderr)
 	case "rule":
 		return runProtectedRule(rest, stdout, stderr)
+	case "caller":
+		return runProtectedCaller(rest, stdout, stderr)
 	case "init":
 		return runProtectedInit(rest, stdout, stderr)
 	case "recover":
 		return runProtectedRecover(rest, stdout, stderr)
 	default:
-		return usageErr("unknown protected subcommand %q (only: keygen, policy, rule, init, recover)", sub)
+		return usageErr("unknown protected subcommand %q (only: keygen, policy, rule, caller, init, recover)", sub)
 	}
 }
 
@@ -354,7 +357,7 @@ func runProtectedKeygen(args []string, stdout, stderr io.Writer) error {
 
 func runProtectedPolicy(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return usageErr("usage: a2a protected policy candidate|sign|verify ...")
+		return usageErr("usage: a2a protected policy candidate|sign|verify|install ...")
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
@@ -364,8 +367,10 @@ func runProtectedPolicy(args []string, stdout, stderr io.Writer) error {
 		return runProtectedPolicySign(rest, stdout, stderr)
 	case "verify":
 		return runProtectedPolicyVerify(rest, stdout, stderr)
+	case "install":
+		return runProtectedPolicyInstall(rest, stdout, stderr)
 	default:
-		return usageErr("unknown protected policy subcommand %q (only: candidate, sign, verify)", sub)
+		return usageErr("unknown protected policy subcommand %q (only: candidate, sign, verify, install)", sub)
 	}
 }
 
@@ -406,6 +411,11 @@ func runProtectedPolicySign(args []string, stdout, stderr io.Writer) error {
 	approvalsDir := fs.String("approvals", "", "directory of approval JSON files")
 	prevPath := fs.String("prev", "", "signed predecessor policy")
 	ledgerPath := fs.String("ledger", "", "approval ledger JSONL")
+	defDir := os.Getenv("A2A_DATA_DIR")
+	if defDir == "" {
+		defDir = config.Current()
+	}
+	dd := fs.String("data-dir", defDir, "data directory holding the caller approval ledger")
 	out := fs.String("out", "", "signed policy output file (default stdout)")
 	if err := protectedParse(fs, args); err != nil {
 		return err
@@ -456,7 +466,27 @@ func runProtectedPolicySign(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return withCode(ExitRejected, err)
 	}
-	ledger, err := protectedLoadLedger(*ledgerPath, policyPub)
+	ledgerFile := *ledgerPath
+	if ledgerFile == "" {
+		var candidates []string
+		if *dd != "" {
+			candidates = append(candidates, delegationcaller.LedgerPath(*dd))
+		}
+		if *approvalsDir != "" {
+			clean := filepath.Clean(*approvalsDir)
+			candidates = append(candidates,
+				filepath.Join(filepath.Dir(clean), "protected", "caller-approval-ledger.jsonl"),
+				filepath.Join(clean, "protected", "caller-approval-ledger.jsonl"))
+		}
+		candidates = append(candidates, delegationcaller.LedgerPath("."))
+		for _, candidate := range candidates {
+			if _, lerr := os.Stat(candidate); lerr == nil {
+				ledgerFile = candidate
+				break
+			}
+		}
+	}
+	ledger, err := protectedLoadLedger(ledgerFile, policyPub)
 	if err != nil {
 		return withCode(ExitRejected, err)
 	}

@@ -1222,8 +1222,8 @@ func TestStagingRefusesUnverifiedRequests(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(StagingDir(n.dir), "req1.json"), []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Init(n.initOpts(RoleSender)); !errors.Is(err, ErrCallerRequestVerifierUnavailable) {
-		t.Fatalf("init with staged request = %v, want caller_request_verifier_unavailable", err)
+	if _, err := Init(n.initOpts(RoleSender)); err == nil {
+		t.Fatal("init with tampered staged request succeeded")
 	}
 	if _, err := os.Stat(ManifestPath(n.dir)); !os.IsNotExist(err) {
 		t.Fatalf("refused init wrote a manifest: %v", err)
@@ -1243,8 +1243,8 @@ func TestStagingRefusesUnverifiedRequests(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(StagingDir(extra.dir), "extra.json"), []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Init(extra.initOpts(RoleSender)); !errors.Is(err, ErrCallerRequestVerifierUnavailable) {
-		t.Fatalf("resume with staged file = %v, want caller_request_verifier_unavailable", err)
+	if _, err := Init(extra.initOpts(RoleSender)); !errors.Is(err, ErrStagedRequestNotListed) {
+		t.Fatalf("resume with staged file = %v, want staged_caller_request_not_listed", err)
 	}
 }
 
