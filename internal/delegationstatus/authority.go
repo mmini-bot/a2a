@@ -46,6 +46,21 @@ type Heads struct {
 	PolicyDigest string
 }
 
+// Digest returns the canonical JCS digest of the heads document used as the
+// status_change detail digest for SetHeads.
+func (h Heads) Digest() (string, error) {
+	raw, err := jcs.Marshal(struct {
+		RosterSeq    int64  `json:"roster_seq"`
+		RosterDigest string `json:"roster_digest"`
+		PolicySeq    int64  `json:"policy_seq"`
+		PolicyDigest string `json:"policy_digest"`
+	}{h.RosterSeq, h.RosterDigest, h.PolicySeq, h.PolicyDigest})
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(raw)), nil
+}
+
 // Record includes the digest of the complete canonical signed document.
 type Record struct {
 	credential.CredentialV2
@@ -364,6 +379,19 @@ func (a *Authority) RecordCount() int {
 }
 
 // CredentialByRequestID returns the unique canonical signed document and its digest.
+// CredentialRecordByID returns a registered credential record by id, if any.
+func (a *Authority) CredentialRecordByID(id string) (*Record, bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	r, ok := a.records[id]
+	if !ok {
+		return nil, false
+	}
+	cp := r
+	cp.Scope = slices.Clone(r.Scope)
+	return &cp, true
+}
+
 func (a *Authority) CredentialByRequestID(requestID string) ([]byte, string, error) {
 	if ids.ValidateUUIDv7(requestID) != nil {
 		return nil, "", ErrInvalid

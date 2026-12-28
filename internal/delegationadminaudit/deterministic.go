@@ -5,10 +5,14 @@ import (
 	"encoding/binary"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/jcs"
 )
 
 // deterministicUUIDv7 builds the UUIDv7 used by deterministic administrative
@@ -162,4 +166,198 @@ func NewIntegrityFailureEventAt(nodeID, actorKID, domain, reason, detail, eventT
 		return nil, err
 	}
 	return ev, nil
+}
+
+// CredentialIssuanceEventID returns the deterministic UUIDv7 event identifier
+// of a credential_issuance event. The identifier is derived from the
+// credential id and the event time.
+func CredentialIssuanceEventID(credentialID, eventTime string) (string, error) {
+	if !validID(credentialID) {
+		return "", invalid("credential issuance event identity")
+	}
+	at, err := parseEventTime("event_time", eventTime)
+	if err != nil {
+		return "", err
+	}
+	return deterministicUUIDv7(at, "delegation-credential-issuance-v1\n"+credentialID), nil
+}
+
+// NewCredentialIssuanceEvent builds the canonical credential_issuance event.
+func NewCredentialIssuanceEvent(nodeID, actorKID, domain, subjectNode, subjectAgent, credentialID, detailDigest, eventTime, reason string) (*Event, error) {
+	if !kidRE.MatchString(actorKID) || !ValidReason(reason) || !validText(domain) ||
+		!identity.ValidNodeID(nodeID) || !identity.ValidNodeID(subjectNode) ||
+		!identity.ValidAgentName(subjectAgent) || !digestRE.MatchString(detailDigest) {
+		return nil, invalid("credential issuance event fields")
+	}
+	id, err := CredentialIssuanceEventID(credentialID, eventTime)
+	if err != nil {
+		return nil, err
+	}
+	ev := &Event{
+		V: 1, Type: EventType, EventID: id, EventTime: eventTime,
+		ReceiverNode: nodeID, ActorKID: actorKID, Kind: "credential_issuance",
+		Domain: domain, SubjectNode: subjectNode, SubjectAgent: subjectAgent,
+		CredentialID: credentialID, Reason: reason, DetailDigest: detailDigest,
+	}
+	if _, err := ev.Canonical(); err != nil {
+		return nil, err
+	}
+	return ev, nil
+}
+
+// CredentialRevocationEventID returns the deterministic UUIDv7 event identifier
+// of a credential_revocation event derived from the committed status journal
+// entry digest.
+func CredentialRevocationEventID(statusEntryDigest, eventTime string) (string, error) {
+	if !digestRE.MatchString(statusEntryDigest) {
+		return "", invalid("credential revocation event identity")
+	}
+	at, err := parseEventTime("event_time", eventTime)
+	if err != nil {
+		return "", err
+	}
+	return deterministicUUIDv7(at, "delegation-credential-revocation-v1\n"+statusEntryDigest), nil
+}
+
+// NewCredentialRevocationEvent builds the canonical credential_revocation event.
+func NewCredentialRevocationEvent(nodeID, actorKID, domain, subjectNode, subjectAgent, credentialID, statusEntryDigest, eventTime, reason string) (*Event, error) {
+	if !kidRE.MatchString(actorKID) || !ValidReason(reason) || !validText(domain) ||
+		!identity.ValidNodeID(nodeID) || !identity.ValidNodeID(subjectNode) ||
+		!identity.ValidAgentName(subjectAgent) || !digestRE.MatchString(statusEntryDigest) {
+		return nil, invalid("credential revocation event fields")
+	}
+	id, err := CredentialRevocationEventID(statusEntryDigest, eventTime)
+	if err != nil {
+		return nil, err
+	}
+	ev := &Event{
+		V: 1, Type: EventType, EventID: id, EventTime: eventTime,
+		ReceiverNode: nodeID, ActorKID: actorKID, Kind: "credential_revocation",
+		Domain: domain, SubjectNode: subjectNode, SubjectAgent: subjectAgent,
+		CredentialID: credentialID, Reason: reason, DetailDigest: statusEntryDigest,
+	}
+	if _, err := ev.Canonical(); err != nil {
+		return nil, err
+	}
+	return ev, nil
+}
+
+// validStoreIdentity accepts an opaque status store identity: either the
+// digest produced by StatusStoreIdentity or a legacy short identity string.
+// It deliberately does not apply the 128-byte component text limit to a
+// composite; callers building an identity from components validate each
+// component through StatusStoreIdentity.
+func validStoreIdentity(s string) bool {
+	return len(s) > 0 && len(s) <= 2048 && utf8.ValidString(s) &&
+		strings.IndexFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) < 0
+}
+
+// StatusStoreIdentity returns the unambiguous canonical digest identity of one
+// status store configuration. Domain and rule_id are validated individually
+// with their own 128-byte limits, so long but valid policy identifiers do not
+// overflow a composite string check.
+func StatusStoreIdentity(domain, issuer, ruleID, statusNode, statusKID string) (string, error) {
+	if !validText(domain) || !validText(ruleID) || !identity.ValidNodeID(issuer) ||
+		!identity.ValidNodeID(statusNode) || !kidRE.MatchString(statusKID) {
+		return "", invalid("status store identity")
+	}
+	raw, err := jcs.Marshal(struct {
+		Domain     string `json:"domain"`
+		Issuer     string `json:"issuer"`
+		RuleID     string `json:"rule_id"`
+		StatusNode string `json:"status_node"`
+		StatusKID  string `json:"status_kid"`
+	}{domain, issuer, ruleID, statusNode, statusKID})
+	if err != nil {
+		return "", invalid("status store identity")
+	}
+	return digest(raw), nil
+}
+
+// StatusChangeEventID returns the deterministic UUIDv7 event identifier of an
+// operator status_change event (design section 11.2): the identifier derives
+// from the status store identity, the policy sequence, the mutation kind and
+// the detail digest, independent of eventTime, so repeated operator toggles
+// have distinct identities and a retry regenerates the same event id.
+func StatusChangeEventID(store string, policySeq uint64, kind, detailDigest, eventTime string) (string, error) {
+	if !validStoreIdentity(store) || policySeq >= 1<<53 || !ValidReason(kind) || !digestRE.MatchString(detailDigest) {
+		return "", invalid("status change event identity")
+	}
+	if _, err := parseEventTime("event_time", eventTime); err != nil {
+		return "", err
+	}
+	payload := "delegation-status-admin-event-v1\n" +
+		store + "\n" + strconv.FormatUint(policySeq, 10) + "\n" + kind + "\n" + detailDigest
+	return deterministicUUIDv7(time.Unix(0, 0).UTC(), payload), nil
+}
+
+// AutomaticStatusChangeEventID returns the deterministic UUIDv7 event
+// identifier of an automatic status mutation (design sections 5.2 and 11.2):
+// the identifier derives only from the status store identity, the policy
+// sequence and the kind, separate from operator toggle identities.
+func AutomaticStatusChangeEventID(store string, policySeq uint64, kind, eventTime string) (string, error) {
+	if !validStoreIdentity(store) || policySeq >= 1<<53 || !ValidReason(kind) {
+		return "", invalid("automatic status change event identity")
+	}
+	if _, err := parseEventTime("event_time", eventTime); err != nil {
+		return "", err
+	}
+	payload := "delegation-status-auto-event-v1\n" +
+		store + "\n" + strconv.FormatUint(policySeq, 10) + "\n" + kind
+	return deterministicUUIDv7(time.Unix(0, 0).UTC(), payload), nil
+}
+
+func newStatusChangeEvent(nodeID, actorKID, domain, subjectNode, subjectAgent, store, reason string, policySeq uint64, detailDigest, eventTime, id string, err error) (*Event, error) {
+	if err != nil {
+		return nil, err
+	}
+	ev := &Event{
+		V: 1, Type: EventType, EventID: id, EventTime: eventTime,
+		ReceiverNode: nodeID, ActorKID: actorKID, Kind: "status_change",
+		Domain: domain, SubjectNode: subjectNode, SubjectAgent: subjectAgent,
+		PolicySeq: policySeq, Reason: reason, DetailDigest: detailDigest,
+	}
+	if _, err := ev.Canonical(); err != nil {
+		return nil, err
+	}
+	return ev, nil
+}
+
+func validateStatusChangeEventFields(nodeID, actorKID, domain, subjectNode, subjectAgent, store, reason string, policySeq uint64, detailDigest string) error {
+	if !kidRE.MatchString(actorKID) || !ValidReason(reason) || !validText(domain) ||
+		!identity.ValidNodeID(nodeID) || !digestRE.MatchString(detailDigest) {
+		return invalid("status change event fields")
+	}
+	if subjectNode != "" && !identity.ValidNodeID(subjectNode) || subjectAgent != "" && !identity.ValidAgentName(subjectAgent) {
+		return invalid("status change subject fields")
+	}
+	if !validStoreIdentity(store) || policySeq >= 1<<53 {
+		return invalid("status change event identity")
+	}
+	return nil
+}
+
+// NewStatusChangeEvent builds the canonical operator status_change event.
+func NewStatusChangeEvent(nodeID, actorKID, domain, subjectNode, subjectAgent, store, reason string, policySeq uint64, detailDigest, eventTime string) (*Event, error) {
+	if err := validateStatusChangeEventFields(nodeID, actorKID, domain, subjectNode, subjectAgent, store, reason, policySeq, detailDigest); err != nil {
+		return nil, err
+	}
+	id, err := StatusChangeEventID(store, policySeq, reason, detailDigest, eventTime)
+	if err != nil {
+		return nil, err
+	}
+	return newStatusChangeEvent(nodeID, actorKID, domain, subjectNode, subjectAgent, store, reason, policySeq, detailDigest, eventTime, id, nil)
+}
+
+// NewAutomaticStatusChangeEvent builds the canonical automatic status_change
+// event for normal-mode P6 SetHeads and SetRuleEnabled(false) mutations.
+func NewAutomaticStatusChangeEvent(nodeID, actorKID, domain, subjectNode, subjectAgent, store, reason string, policySeq uint64, detailDigest, eventTime string) (*Event, error) {
+	if err := validateStatusChangeEventFields(nodeID, actorKID, domain, subjectNode, subjectAgent, store, reason, policySeq, detailDigest); err != nil {
+		return nil, err
+	}
+	id, err := AutomaticStatusChangeEventID(store, policySeq, reason, eventTime)
+	if err != nil {
+		return nil, err
+	}
+	return newStatusChangeEvent(nodeID, actorKID, domain, subjectNode, subjectAgent, store, reason, policySeq, detailDigest, eventTime, id, nil)
 }

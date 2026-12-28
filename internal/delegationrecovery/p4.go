@@ -166,6 +166,41 @@ func appendIntegrityFailureBytes(s *delegationadminaudit.Stream, ev *delegationa
 	return nil
 }
 
+// pendingIssuanceAuditAbsent refuses to discard a pending issuance record
+// when the admin audit stream already contains evidence for it: an event with
+// the pending event id of any kind whose canonical digest differs (or matches
+// while issuance is absent), or a credential_issuance event for the same
+// credential id.
+func pendingIssuanceAuditAbsent(opts *Options, p *delegationwriteahead.Pending) error {
+	dir, cp := storePaths(opts.DataDir, labelAdminAudit)
+	records, err := delegationadminaudit.Inspect(dir, cp, opts.NodeKey)
+	if err != nil {
+		return fmt.Errorf("%w: %w: pending issuance admin audit inspect: %w", delegationprovisioning.ErrInconsistent,
+			delegationprovisioning.ErrStorageIntegrityFailure, err)
+	}
+	for i := range records {
+		ev := &records[i].Event
+		sameID := ev.EventID == p.Record.EventID
+		sameCredential := ev.Kind == "credential_issuance" && ev.CredentialID == p.Event.CredentialID
+		if !sameID && !sameCredential {
+			continue
+		}
+		if sameID && !sameCredential {
+			d, derr := ev.Digest()
+			if derr != nil {
+				return fmt.Errorf("%w: pending issuance audit digest: %w", delegationprovisioning.ErrStorageIntegrityFailure, derr)
+			}
+			if d == p.Digest {
+				return fmt.Errorf("%w: %w: pending credential_issuance %s already recorded", delegationprovisioning.ErrInconsistent,
+					delegationprovisioning.ErrStorageIntegrityFailure, p.Record.EventID)
+			}
+		}
+		return fmt.Errorf("%w: %w: pending credential_issuance %s conflicts with recorded %s event %s", delegationprovisioning.ErrInconsistent,
+			delegationprovisioning.ErrStorageIntegrityFailure, p.Record.EventID, ev.Kind, ev.EventID)
+	}
+	return nil
+}
+
 func resolveIssuancePending(opts *Options, st *state, p *delegationwriteahead.Pending) error {
 	if !st.recoverySet[labelStatus] || !st.recoverySet[labelIssuance] {
 		return fmt.Errorf("%w: issuance locator requires both status and issuance stores in the recovery set",
@@ -187,6 +222,9 @@ func resolveIssuancePending(opts *Options, st *state, p *delegationwriteahead.Pe
 		return fmt.Errorf("%w: issuance store close: %w", delegationprovisioning.ErrStorageIntegrityFailure, closeErr)
 	}
 	if rec == nil {
+		if err := pendingIssuanceAuditAbsent(opts, p); err != nil {
+			return err
+		}
 		if err := delegationwriteahead.Remove(p.Path); err != nil {
 			return err
 		}
@@ -321,6 +359,56 @@ func resolveProtectionPending(opts *Options, st *state, p *delegationwriteahead.
 	return nil
 }
 
+func resolveStatusPending(opts *Options, st *state, p *delegationwriteahead.Pending) error {
+	if !st.recoverySet[labelStatus] {
+		return fmt.Errorf("%w: status locator requires the status store in the recovery set",
+			delegationprovisioning.ErrStorageIntegrityFailure)
+	}
+	dir, cp := storePaths(opts.DataDir, labelStatus)
+	insp, err := delegationstatus.InspectRecovery(dir, cp, opts.NodeKey)
+	if err != nil {
+		return fmt.Errorf("%w: %w: status store inspect: %w", delegationprovisioning.ErrInconsistent,
+			delegationprovisioning.ErrStorageIntegrityFailure, err)
+	}
+	loc := p.Record.Locator
+	present := false
+	for _, d := range insp.PrefixDigests {
+		if d == loc.EntryDigest {
+			present = true
+			break
+		}
+	}
+	if !present {
+		if err := delegationwriteahead.Remove(p.Path); err != nil {
+			return err
+		}
+		st.recordPendingResolved("status")
+		st.warn(opts, "discarding pending %s %s: status entry %s is absent",
+			p.Event.Kind, p.Record.EventID, loc.EntryDigest)
+		return nil
+	}
+	if err := withAdminStream(opts, func(s *delegationadminaudit.Stream) error {
+		return appendRecordedEventToStream(s, opts, p.Event, p.Digest, "status_pending_event_conflict")
+	}); err != nil {
+		return err
+	}
+	if faultAfterPendingEventAppend != nil {
+		if ferr := faultAfterPendingEventAppend("status", p.Event); ferr != nil {
+			return ferr
+		}
+	}
+	if faultBeforePendingEventRemoval != nil {
+		if ferr := faultBeforePendingEventRemoval("status", p.Event); ferr != nil {
+			return ferr
+		}
+	}
+	if err := delegationwriteahead.Remove(p.Path); err != nil {
+		return err
+	}
+	st.recordPendingResolved("status")
+	return nil
+}
+
 func p4(opts *Options, st *state) error {
 	if faultBeforeP4 != nil {
 		if err := faultBeforeP4(); err != nil {
@@ -372,6 +460,10 @@ func p4(opts *Options, st *state) error {
 			}
 		case delegationwriteahead.LocatorIssuance:
 			if err := resolveIssuancePending(opts, st, p); err != nil {
+				return err
+			}
+		case delegationwriteahead.LocatorStatus:
+			if err := resolveStatusPending(opts, st, p); err != nil {
 				return err
 			}
 		case delegationwriteahead.LocatorProtection:

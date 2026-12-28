@@ -299,12 +299,22 @@ func p6(opts *Options, st *state) error {
 		ctx.Pass = pass
 		st.result.P6Passes = pass
 		changedIntent := false
+		changedAuto := false
 		outstanding := false
 		// Automatic mutations (status SetHeads/SetRuleEnabled) are part of
 		// normal-mode P6 only (design sections 5.2 and 11.2).
-		if st.mode == delegationprovisioning.ModeNormal && opts.Hooks.AutomaticMutations != nil {
-			if _, err := opts.Hooks.AutomaticMutations(ctx); err != nil {
+		if st.mode == delegationprovisioning.ModeNormal {
+			changed, err := automaticMutations(opts, st, ctx)
+			if err != nil {
 				return err
+			}
+			changedAuto = changed
+			if opts.Hooks.AutomaticMutations != nil {
+				extra, err := opts.Hooks.AutomaticMutations(ctx)
+				if err != nil {
+					return err
+				}
+				changedAuto = changedAuto || extra
 			}
 		}
 		if opts.Hooks.IntentReconciliation != nil {
@@ -321,7 +331,7 @@ func p6(opts *Options, st *state) error {
 				return err
 			}
 		}
-		if !changedIntent && !outstanding {
+		if !changedAuto && !changedIntent && !outstanding {
 			return nil
 		}
 	}

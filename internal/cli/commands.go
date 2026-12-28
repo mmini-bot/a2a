@@ -25,6 +25,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/audit"
 	"github.com/mmini-bot/a2a/internal/config"
 	"github.com/mmini-bot/a2a/internal/daemon"
+	"github.com/mmini-bot/a2a/internal/delegationauditexport"
 	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
 	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/identity"
@@ -1899,16 +1900,88 @@ func rosterInstall(dataDir, file string, bootstrapSeq uint64, stdout io.Writer) 
 
 func runAudit(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return usageErr("usage: a2a audit verify|trace <msg_id>|export")
+		return usageErr("usage: a2a audit show --stream admin|receiver | verify [--export F --roster R --roster-trust K] | trace <msg_id> | export [--stream admin|receiver --out FILE]")
 	}
 	sub, args := args[0], args[1:]
 	fs, dd, js := newFlags("audit "+sub, stderr)
+	if sub == "export" {
+		fs.Usage = func() {
+			fmt.Fprintln(fs.Output(), "usage: a2a audit export --stream admin|receiver --out FILE [--data-dir DIR]")
+			fmt.Fprintln(fs.Output(), "The attestation time is the last exported event time (Unix epoch for an empty stream), not the export creation time.")
+			fmt.Fprintln(fs.Output(), "Build fails without writing an artifact when the export would exceed 64 MiB.")
+			fs.PrintDefaults()
+		}
+	}
+	stream := fs.String("stream", "", "delegation audit stream: admin or receiver")
+	outPath := fs.String("out", "", "export output file")
+	exportPath := fs.String("export", "", "delegation audit export file to verify")
+	rosterPath := fs.String("roster", "", "roster JSON for export verification")
+	trustPath := fs.String("roster-trust", "", "roster trust JSON for export verification")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
 	switch sub {
+	case "show":
+		if len(pos) != 0 {
+			return usageErr("usage: a2a audit show --stream admin|receiver --json")
+		}
+		if *stream != delegationauditexport.StreamAdmin && *stream != delegationauditexport.StreamReceiver {
+			return usageErr("--stream must be admin or receiver")
+		}
+		res, err := delegationauditexport.Show(*dd, *stream)
+		if err != nil {
+			return err
+		}
+		if *js {
+			return printJSON(stdout, res)
+		}
+		for _, ev := range res.Events {
+			fmt.Fprintln(stdout, string(ev))
+		}
+		return nil
 	case "verify":
+		if *exportPath != "" {
+			if len(pos) != 0 {
+				return usageErr("usage: a2a audit verify --export F --roster R --roster-trust K [--json]")
+			}
+			if *rosterPath == "" || *trustPath == "" {
+				return usageErr("--roster and --roster-trust are required with --export")
+			}
+			rosterDoc, _, err := protectedAuthenticateRoster(*rosterPath, *trustPath)
+			if err != nil {
+				return withCode(ExitRejected, err)
+			}
+			f, err := os.Open(*exportPath)
+			if err != nil {
+				return err
+			}
+			raw, rerr := io.ReadAll(io.LimitReader(f, delegationauditexport.MaxExportBytes+1))
+			cerr := f.Close()
+			if rerr != nil {
+				return rerr
+			}
+			if cerr != nil {
+				return cerr
+			}
+			rep, verr := delegationauditexport.Verify(raw, rosterDoc)
+			if *js {
+				if perr := printJSON(stdout, rep); perr != nil {
+					return perr
+				}
+			} else {
+				if rep.OK {
+					fmt.Fprintf(stdout, "audit export verify: OK stream=%s node=%s seq=%d link=%s records=%d\n", rep.Stream, rep.Node, rep.Seq, rep.Link, rep.Records)
+				} else {
+					fmt.Fprintf(stdout, "audit export verify: FAIL stream=%s node=%s seq=%d records=%d problems=%s\n", rep.Stream, rep.Node, rep.Seq, rep.Records, strings.Join(rep.Problems, "; "))
+				}
+				fmt.Fprintf(stdout, "note: %s\n", delegationauditexport.ChecklistLimitNote)
+			}
+			if verr != nil {
+				return withCode(ExitError, verr)
+			}
+			return nil
+		}
 		rep, err := audit.Verify(*dd)
 		if err != nil {
 			return err
@@ -1958,6 +2031,23 @@ func runAudit(args []string, stdout, stderr io.Writer) error {
 		}
 		return printJSON(stdout, res)
 	case "export":
+		if *stream != "" || *outPath != "" {
+			if *stream != delegationauditexport.StreamAdmin && *stream != delegationauditexport.StreamReceiver {
+				return usageErr("--stream must be admin or receiver")
+			}
+			if *outPath == "" {
+				return usageErr("--out is required with --stream")
+			}
+			raw, err := delegationauditexport.Build(*dd, *stream)
+			if err != nil {
+				return err
+			}
+			if _, err := fsutil.WriteFileAtomic(*outPath, raw, 0o644); err != nil {
+				return err
+			}
+			fmt.Fprintf(stdout, "exported %s stream to %s\n", *stream, *outPath)
+			return nil
+		}
 		st, err := store.ReadOnly(*dd)
 		if err != nil {
 			return err

@@ -415,6 +415,73 @@ func (s *Store) RecordCount() (int, error) {
 	return s.a.RecordCount(), nil
 }
 
+// Config returns the immutable store configuration.
+func (s *Store) Config() Config { return s.a.cfg }
+
+// PreviewEntryDigest returns the digest of the status journal entry that the
+// given mutation would append next, without mutating the store. The digest is
+// the SHA-256 of the complete signed journal line including its newline, the
+// same value used by the checkpoint hash chain.
+func (s *Store) PreviewEntryDigest(kind string, value any) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkCurrent(); err != nil {
+		return "", err
+	}
+	line, err := s.line(kind, value)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(line)), nil
+}
+
+// IsRevokedID reports whether the credential id is revoked.
+func (s *Store) IsRevokedID(id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkCurrent(); err != nil {
+		return false, err
+	}
+	s.a.mu.RLock()
+	defer s.a.mu.RUnlock()
+	return s.a.revokedIDs[id], nil
+}
+
+// IsRevokedKID reports whether the key id is revoked.
+func (s *Store) IsRevokedKID(kid string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkCurrent(); err != nil {
+		return false, err
+	}
+	s.a.mu.RLock()
+	defer s.a.mu.RUnlock()
+	return s.a.revokedKIDs[kid], nil
+}
+
+// IsAgentDisabled reports whether the agent is disabled.
+func (s *Store) IsAgentDisabled(agent string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkCurrent(); err != nil {
+		return false, err
+	}
+	s.a.mu.RLock()
+	defer s.a.mu.RUnlock()
+	return s.a.disabledAgents[agent], nil
+}
+
+// CredentialRecordByID returns a registered credential record by id.
+func (s *Store) CredentialRecordByID(id string) (*Record, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkCurrent(); err != nil {
+		return nil, false, err
+	}
+	r, ok := s.a.CredentialRecordByID(id)
+	return r, ok, nil
+}
+
 // CredentialByRequestID checks durable state before reconstructing a retry.
 func (s *Store) CredentialByRequestID(requestID string) ([]byte, string, error) {
 	s.mu.Lock()

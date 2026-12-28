@@ -155,16 +155,30 @@ func statusConfigForRecovery(opts *Options) (delegationstatus.Config, error) {
 		return delegationstatus.Config{}, err
 	}
 	var rule *delegationpolicy.Rule
+	var disabled *delegationpolicy.Rule
 	for i := range p.Rules {
 		r := &p.Rules[i]
-		if !r.Enabled || r.Issuer != opts.NodeID || r.StatusNode != opts.NodeID {
+		if r.Issuer != opts.NodeID || r.StatusNode != opts.NodeID {
 			continue
 		}
-		if rule != nil {
-			return delegationstatus.Config{}, fmt.Errorf("%w: multiple enabled issuer status rules for node %s",
-				delegationprovisioning.ErrInvalid, opts.NodeID)
+		if opts.StatusRuleID != "" && opts.StatusRuleID != r.RuleID {
+			continue
 		}
-		rule = r
+		if r.Enabled {
+			if rule != nil {
+				return delegationstatus.Config{}, fmt.Errorf("%w: multiple enabled issuer status rules for node %s",
+					delegationprovisioning.ErrInvalid, opts.NodeID)
+			}
+			rule = r
+		} else if disabled == nil {
+			disabled = r
+		}
+	}
+	if rule == nil {
+		// Contained/released policy may disable the issuer's rule; the status
+		// store genesis config still names that rule so pending issuance
+		// records resolve in P4 without issuer or status keys.
+		rule = disabled
 	}
 	if rule == nil {
 		return delegationstatus.Config{}, fmt.Errorf("%w: policy has no enabled rule where node %s is issuer and status_node",
