@@ -482,7 +482,7 @@ func Offline(dataDir, since string) (*OfflineReport, error) {
 			}
 		case delegationwriteahead.LocatorPolicy:
 			policyPendingBySeq[loc.PolicySeq] = append(policyPendingBySeq[loc.PolicySeq], *p)
-		case delegationwriteahead.LocatorIssuance, delegationwriteahead.LocatorActivation:
+		case delegationwriteahead.LocatorIssuance, delegationwriteahead.LocatorActivation, delegationwriteahead.LocatorStatus:
 			// Admin pending only; P4 resolves these against recovered stores.
 		}
 	}

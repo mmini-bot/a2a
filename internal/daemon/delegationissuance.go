@@ -13,11 +13,14 @@ import (
 
 	"github.com/mmini-bot/a2a/internal/auth"
 	"github.com/mmini-bot/a2a/internal/credential"
+	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
 	"github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/delegationissuance"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	dp "github.com/mmini-bot/a2a/internal/delegationprotection"
 	"github.com/mmini-bot/a2a/internal/delegationstatus"
+	"github.com/mmini-bot/a2a/internal/delegationstatusaudit"
+	"github.com/mmini-bot/a2a/internal/delegationwriteahead"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/localapi"
@@ -271,8 +274,23 @@ func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store
 	if err != nil {
 		return unavailable()
 	}
+	auditRequired, aerr := n.signedStatusAuditRequired()
+	if aerr != nil {
+		return unavailable()
+	}
 	var signed []byte
+	var pendingEvent *delegationadminaudit.Event
+	var pendingDigest string
 	if existing == nil {
+		// A previous attempt may have published a pending issuance record for
+		// this request before failing prior to Issue. Reconcile that record
+		// before minting a new credential id: an orphan record carrying a
+		// different credential id would make P4 reject the later successful
+		// registration on restart. Discard only when both durable issuance and
+		// registration are proven absent; otherwise refuse while unresolved.
+		if err := n.reconcilePendingIssuanceForNew(ch.RequestID, status, auditRequired); err != nil {
+			return unavailable()
+		}
 		if _, _, err := status.CredentialByRequestID(ch.RequestID); !errors.Is(err, delegationstatus.ErrUnknown) {
 			return unavailable()
 		}
@@ -281,36 +299,123 @@ func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store
 		if err != nil || status.CheckIssuance(c, now) != nil {
 			return unavailable()
 		}
+		if auditRequired {
+			if err := n.checkStatusAuditReader(); err != nil {
+				return unavailable()
+			}
+			_, credDigest, _, err := canonicalCredential(signed)
+			if err != nil {
+				return unavailable()
+			}
+			cfg := status.Config()
+			ev, err := delegationadminaudit.NewCredentialIssuanceEvent(n.cfg.NodeID, n.statusAuditActor(), cfg.Domain,
+				c.SubjectNode, c.SubjectAgent, c.ID, credDigest, ids.Now(), "credential_issuance")
+			if err != nil {
+				return unavailable()
+			}
+			rawEvent, err := ev.Canonical()
+			if err != nil {
+				return unavailable()
+			}
+			evDigest, err := ev.Digest()
+			if err != nil {
+				return unavailable()
+			}
+			loc := delegationwriteahead.Locator{
+				Type: delegationwriteahead.LocatorIssuance, Kind: "credential_issuance",
+				RequestID: ch.RequestID,
+			}
+			rec, recRaw, err := delegationwriteahead.NewRecord(rawEvent, loc, n.keys.Sign)
+			if err != nil {
+				return unavailable()
+			}
+			if err := delegationwriteahead.Write(n.dataDir, rec.EventID, recRaw); err != nil {
+				return unavailable()
+			}
+			pendingEvent, pendingDigest = ev, evDigest
+			if faultAfterIssuancePendingWrite != nil {
+				if err := faultAfterIssuancePendingWrite(ev); err != nil {
+					return unavailable()
+				}
+			}
+		}
 	}
 	// Commit issuance first so status never advertises an uncommitted credential.
 	// A crash before registration leaves a permanent gap. Never mint on retry.
 	rec, created, err := delegationissuance.Issue(n.delegationIssuance, req, now)
 	switch {
 	case errors.Is(err, delegationissuance.ErrConflict):
+		n.discardPendingIssuance(pendingEvent)
 		http.Error(w, localapi.CodeConflict, http.StatusConflict)
 		return nil
 	case errors.Is(err, delegationissuance.ErrUnknown), errors.Is(err, delegationissuance.ErrMismatch),
 		errors.Is(err, delegationissuance.ErrConsumed), errors.Is(err, delegationissuance.ErrExpired),
 		errors.Is(err, delegationissuance.ErrNotYetValid):
+		n.discardPendingIssuance(pendingEvent)
 		http.Error(w, "bad_query", http.StatusBadRequest)
 		return nil
 	case err != nil:
+		// Preserve pending credential_issuance evidence on any uncertain
+		// issuance outcome; P4 resolves it after lookup of durable state.
 		return unavailable()
 	}
 	if created {
-		registered, err := status.RegisterCredential(signed)
-		if err != nil {
+		if faultAfterIssuanceCommit != nil {
+			if ferr := faultAfterIssuanceCommit(pendingEvent); ferr != nil {
+				return unavailable()
+			}
+		}
+		registered, regErr := status.RegisterCredential(signed)
+		if regErr != nil && registrationOutcomeUncertain(regErr) {
+			// A storage failure can happen after the registration journal
+			// entry is durable. Keep the pending record and let P3/P4 decide
+			// whether the credential was registered; never emit a false
+			// committed_unregistered event from an uncertain outcome.
+			return unavailable()
+		}
+		if auditRequired && pendingEvent != nil {
+			if aerr := n.finalizeIssuanceAudit(pendingEvent, pendingDigest, regErr == nil); aerr != nil {
+				return unavailable()
+			}
+		}
+		if regErr != nil {
 			return unavailable()
 		}
 		n.audit(map[string]any{"side": "issuer", "event": "delegation_credential_issued", "id": registered.ID, "credential_digest": registered.CredentialDigest})
 	} else {
-		signed, _, err = status.CredentialByRequestID(ch.RequestID)
+		var digest string
+		signed, digest, err = status.CredentialByRequestID(ch.RequestID)
 		if err != nil {
 			return unavailable()
 		}
 		c, err := credential.VerifyV2(signed, n.issuerSigningKey.Public().(ed25519.PublicKey))
 		if err != nil || status.CheckIssuance(c, now) != nil {
 			return unavailable()
+		}
+		if auditRequired {
+			// A retry that returns a credential must first resolve the
+			// pending audit record under the strict reader preflight.
+			if err := n.checkStatusAuditReader(); err != nil {
+				return unavailable()
+			}
+			credEvent, unregistered, aerr := n.issuanceAuditState(c.ID, digest)
+			if aerr != nil || unregistered {
+				return unavailable()
+			}
+			pending, perr := n.pendingIssuanceForRequest(ch.RequestID)
+			if perr != nil {
+				return unavailable()
+			}
+			if pending != nil {
+				if pending.Event.CredentialID != c.ID || pending.Event.DetailDigest != digest {
+					return unavailable()
+				}
+				if ferr := n.finalizeIssuanceAudit(pending.Event, pending.Digest, true); ferr != nil {
+					return unavailable()
+				}
+			} else if !credEvent {
+				return unavailable()
+			}
 		}
 	}
 	resp := &delegationexchange.IssueResponse{
@@ -325,6 +430,111 @@ func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store
 		return unavailable()
 	}
 	return raw
+}
+
+// registrationOutcomeUncertain reports whether a RegisterCredential error may
+// have followed a durable status journal commit. Validation, conflict and
+// closed-store refusals happen before any mutation and are definitive.
+func registrationOutcomeUncertain(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, delegationstatus.ErrInvalid) || errors.Is(err, delegationstatus.ErrConflict) ||
+		errors.Is(err, delegationstatus.ErrClosed) {
+		return false
+	}
+	return true
+}
+
+func (n *Node) discardPendingIssuance(ev *delegationadminaudit.Event) {
+	if ev == nil {
+		return
+	}
+	_ = delegationwriteahead.Remove(delegationwriteahead.Path(n.dataDir, ev.EventID))
+}
+
+func (n *Node) pendingIssuanceForRequest(requestID string) (*delegationwriteahead.Pending, error) {
+	all, err := delegationwriteahead.ReadAll(n.dataDir, n.keys.Sign)
+	if err != nil {
+		return nil, err
+	}
+	var found *delegationwriteahead.Pending
+	for i := range all {
+		if all[i].Record.Locator.Type != delegationwriteahead.LocatorIssuance ||
+			all[i].Record.Locator.RequestID != requestID {
+			continue
+		}
+		if found != nil {
+			return nil, errors.New("multiple pending issuance records for request")
+		}
+		p := all[i]
+		found = &p
+	}
+	return found, nil
+}
+
+// reconcilePendingIssuanceForNew resolves a pre-existing pending issuance
+// record for requestID before a new credential id may be created. It removes
+// the record only when durable issuance and status registration are both
+// proven absent (and, when audit is required, the admin audit stream is
+// readable and has no recorded event for the pending credential). Any
+// unresolved or uncertain state leaves the pending record in place and makes
+// the caller refuse with 503 without issuing a credential.
+func (n *Node) reconcilePendingIssuanceForNew(requestID string, status *delegationstatus.Store, auditRequired bool) error {
+	pending, err := n.pendingIssuanceForRequest(requestID)
+	if err != nil || pending == nil {
+		return err
+	}
+	if pending.Event == nil {
+		return errors.New("pending issuance record is missing its event")
+	}
+	rec, err := n.delegationIssuance.LookupIssuance(requestID)
+	if err != nil {
+		return err
+	}
+	if rec != nil {
+		return errors.New("pending issuance exists alongside a durable issuance record")
+	}
+	if _, _, err := status.CredentialByRequestID(requestID); err == nil {
+		return errors.New("pending issuance exists alongside a registered credential")
+	} else if !errors.Is(err, delegationstatus.ErrUnknown) {
+		return err
+	}
+	if auditRequired {
+		if err := n.checkStatusAuditReader(); err != nil {
+			return err
+		}
+		credEvent, committedUnregistered, err := n.issuanceAuditState(pending.Event.CredentialID, pending.Event.DetailDigest)
+		if err != nil {
+			return err
+		}
+		if credEvent || committedUnregistered {
+			return errors.New("pending issuance evidence already exists in the admin audit stream")
+		}
+	}
+	return delegationwriteahead.Remove(pending.Path)
+}
+
+// issuanceAuditState reads the strict admin audit stream and reports whether
+// the credential_issuance event is present and whether committed_unregistered
+// was recorded for this credential digest (a permanent refusal marker).
+func (n *Node) issuanceAuditState(credentialID, credentialDigest string) (credentialEvent bool, committedUnregistered bool, err error) {
+	recs, err := delegationadminaudit.Inspect(
+		filepath.Join(n.dataDir, "state", "delegation-admin-audit"),
+		filepath.Join(n.dataDir, "protected", "delegation-admin-audit.head"), n.keys.Sign)
+	if err != nil {
+		return false, false, err
+	}
+	for i := range recs {
+		ev := &recs[i].Event
+		switch {
+		case ev.Kind == "credential_issuance" && ev.CredentialID == credentialID && ev.DetailDigest == credentialDigest:
+			credentialEvent = true
+		case ev.Kind == "integrity_failure" && ev.Reason == "committed_unregistered" && ev.DetailDigest == credentialDigest:
+			committedUnregistered = true
+		}
+	}
+	return credentialEvent, committedUnregistered, nil
 }
 
 func (n *Node) issueCredential(q *delegationexchange.IssueQuery, ch *delegationexchange.IssueChallenge, now, end time.Time) *credential.CredentialV2 {
@@ -342,4 +552,73 @@ func (n *Node) issueCredential(q *delegationexchange.IssueQuery, ch *delegatione
 		Scope: []string{a.Operation}, Operation: a.Operation, MessageKind: a.MessageKind, RequestID: a.RequestID, ActionDigest: ch.ActionDigest,
 		SingleUse: true, IssuedAt: ids.Format(issued), NotBefore: ids.Format(issued), NotAfter: ids.Format(end),
 	}
+}
+
+// Fault-injection seams for tests. Nothing in production installs them.
+var (
+	faultAfterIssuancePendingWrite func(*delegationadminaudit.Event) error
+	faultAfterIssuanceCommit       func(*delegationadminaudit.Event) error
+)
+
+func (n *Node) finalizeIssuanceAudit(ev *delegationadminaudit.Event, digest string, registered bool) error {
+	dir := filepath.Join(n.dataDir, "state", "delegation-admin-audit")
+	cp := filepath.Join(n.dataDir, "protected", "delegation-admin-audit.head")
+	s, err := delegationadminaudit.OpenNoRecovery(dir, cp, n.keys.Sign)
+	if err != nil {
+		return err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = s.Close()
+		}
+	}()
+	if _, _, err := s.Head(); err != nil {
+		return err
+	}
+	if faultBeforeIssuanceAuditAppend != nil {
+		if err := faultBeforeIssuanceAuditAppend(ev); err != nil {
+			return err
+		}
+	}
+	if err := delegationstatusaudit.AppendEventWithActor(s, n.cfg.NodeID, n.statusAuditActor(), ev, digest, "issuance_pending_event_conflict"); err != nil {
+		return err
+	}
+	if !registered {
+		fev := mustIntegrityFailure(n, ev)
+		if fev == nil {
+			return fmt.Errorf("committed_unregistered integrity failure event")
+		}
+		if err := delegationstatusaudit.AppendIntegrityFailureBytes(s, fev); err != nil {
+			return err
+		}
+	}
+	if faultBeforeIssuancePendingRemoval != nil {
+		if err := faultBeforeIssuancePendingRemoval(ev); err != nil {
+			return err
+		}
+	}
+	if err := delegationwriteahead.Remove(delegationwriteahead.Path(n.dataDir, ev.EventID)); err != nil {
+		return err
+	}
+	closed = true
+	return s.Close()
+}
+
+var (
+	faultBeforeIssuanceAuditAppend    func(*delegationadminaudit.Event) error
+	faultBeforeIssuancePendingRemoval func(*delegationadminaudit.Event) error
+)
+
+func mustIntegrityFailure(n *Node, ev *delegationadminaudit.Event) *delegationadminaudit.Event {
+	detail := ev.DetailDigest
+	if detail == "" {
+		detail = ev.EventID
+	}
+	fev, err := delegationadminaudit.NewIntegrityFailureEvent(n.cfg.NodeID, n.statusAuditActor(),
+		"protected-delegation", "committed_unregistered", detail, ev.EventTime, "committed_unregistered\n"+ev.EventID)
+	if err != nil {
+		return nil
+	}
+	return fev
 }

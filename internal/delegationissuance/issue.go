@@ -68,7 +68,24 @@ func Issue(s *Store, req *delegationexchange.IssueRequest, now time.Time) (*Issu
 		}
 		return nil, false, err
 	}
+	if faultAfterConsume != nil {
+		if err := faultAfterConsume(); err != nil {
+			return nil, false, err
+		}
+	}
 	return s.RecordIssuance(requestID, requestDigest, ch.Challenge, ch.ActionDigest, now)
+}
+
+// Fault-injection seam for tests. Nothing in production installs it.
+var faultAfterConsume func() error
+
+// InjectFaultAfterConsume installs a seam that runs after the challenge
+// consumption marker is committed and before the issuance record append. The
+// returned function restores the previous seam.
+func InjectFaultAfterConsume(fn func() error) (restore func()) {
+	prev := faultAfterConsume
+	faultAfterConsume = fn
+	return func() { faultAfterConsume = prev }
 }
 
 func classifyExisting(rec *IssuanceRecord, requestDigest string) (*IssuanceRecord, bool, error) {

@@ -42,6 +42,7 @@ type provisioningNode struct {
 	roster        *roster.Roster
 	rosterRaw     []byte
 	senderCaller  ed25519.PrivateKey
+	issueCaller   ed25519.PrivateKey
 }
 
 func writeTestEd25519Key(t *testing.T, path string, priv ed25519.PrivateKey) {
@@ -142,6 +143,10 @@ func newProvisioningNode(t *testing.T, id string) *provisioningNode {
 	if err != nil {
 		t.Fatal(err)
 	}
+	issueCallerPub, issueCallerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	policyPub, policyPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -158,7 +163,7 @@ func newProvisioningNode(t *testing.T, id string) *provisioningNode {
 				AudienceNode: "peer1", DestinationAgent: "dest-peer1", Operation: "send.text", MessageKind: "msg.text",
 				MaxLifetimeSeconds: 60, Freshness: "fresh", StatusNode: "hub1", StatusKey: ruleKey()},
 			{RuleID: "rule-issue", Enabled: true, Issuer: id, IssuerKey: issuerKeyStr,
-				SubjectNode: "peer2", SubjectAgent: "rep-peer2", CallerKey: ruleKey(), RepresentedAgent: "rep-peer2",
+				SubjectNode: "peer2", SubjectAgent: "rep-peer2", CallerKey: identity.SignKeyString(issueCallerPub), RepresentedAgent: "rep-peer2",
 				AudienceNode: "peer1", DestinationAgent: "dest-peer1b", Operation: "send.text", MessageKind: "msg.text",
 				MaxLifetimeSeconds: 60, Freshness: "fresh", StatusNode: id, StatusKey: statusKeyStr},
 			{RuleID: "rule-recv", Enabled: true, Issuer: "hub2", IssuerKey: ruleKey(),
@@ -190,7 +195,7 @@ func newProvisioningNode(t *testing.T, id string) *provisioningNode {
 	return &provisioningNode{dir: dir, cfg: loaded, keys: keys, policyPub: policyPub,
 		policyPriv: policyPriv, policy: verified, policyRaw: policyRaw, policyDigest: policyDigest,
 		rosterNodes: rosterNodes, rosterSigners: rosterSigners, roster: r, rosterRaw: rawRoster,
-		senderCaller: senderCallerPriv}
+		senderCaller: senderCallerPriv, issueCaller: issueCallerPriv}
 }
 
 func (n *provisioningNode) provision(t *testing.T, roles ...delegationprovisioning.Role) {
@@ -472,6 +477,9 @@ func TestProvisionedStoresOpenWithRealLoaders(t *testing.T) {
 	t.Run("issuer", func(t *testing.T) {
 		n := newProvisioningNode(t, "n1")
 		n.provision(t, delegationprovisioning.RoleIssuer)
+		if err := n.check(); err != nil {
+			t.Fatalf("recover/P6 before status load: %v", err)
+		}
 		n.cfg.ProtectionEnabled = true
 		n.cfg.DelegationPolicyEnabled = true
 		n.cfg.DelegationIssuerEnabled = true

@@ -48,6 +48,10 @@ type recFixture struct {
 }
 
 func newRecFixture(t *testing.T, id string, roles ...delegationprovisioning.Role) *recFixture {
+	return newRecFixtureWith(t, id, nil, roles...)
+}
+
+func newRecFixtureWith(t *testing.T, id string, mutate func(*delegationpolicy.Policy, *config.Config), roles ...delegationprovisioning.Role) *recFixture {
 	t.Helper()
 	dir := t.TempDir()
 	capPub, capPriv, err := ed25519.GenerateKey(rand.Reader)
@@ -139,6 +143,9 @@ func newRecFixture(t *testing.T, id string, roles ...delegationprovisioning.Role
 				AudienceNode: id, DestinationAgent: "dest-" + id, Operation: "send.text", MessageKind: "msg.text",
 				MaxLifetimeSeconds: 60, Freshness: "fresh", StatusNode: "hub2", StatusKey: ruleKey()},
 		},
+	}
+	if mutate != nil {
+		mutate(policy, cfg)
 	}
 	policyRaw, err := delegationpolicy.Sign(policy, policyPriv)
 	if err != nil {

@@ -41,6 +41,7 @@ const (
 	LocatorIssuance   = "issuance"
 	LocatorActivation = "activation"
 	LocatorProtection = "protection_apply"
+	LocatorStatus     = "status"
 )
 
 var (
@@ -233,6 +234,16 @@ func ValidateLocatorEvents(loc Locator, events []*delegationadminaudit.Event) er
 			loc.PolicySeq != 0 || loc.PolicyDigest != "" ||
 			!noExtra(false, false, true, false) {
 			return fmt.Errorf("%w: invalid issuance pending locator", ErrStorageIntegrityFailure)
+		}
+	case LocatorStatus:
+		if loc.Kind != ev.Kind ||
+			(loc.Kind != "credential_issuance" && loc.Kind != "credential_revocation" && loc.Kind != "status_change") ||
+			!digestRE.MatchString(loc.EntryDigest) ||
+			loc.Sequence != 0 || loc.Prev != "" ||
+			loc.PolicySeq != ev.PolicySeq || loc.PolicyDigest != "" ||
+			!noExtra(false, false, false, false) || len(loc.Journals) > 0 ||
+			loc.ProtectionRevision != 0 || loc.ProtectionDigest != "" || loc.ApprovalBytes != "" {
+			return fmt.Errorf("%w: invalid status pending locator", ErrStorageIntegrityFailure)
 		}
 	case LocatorProtection:
 		if loc.Kind != "" || loc.Sequence != 0 || loc.Prev != "" || loc.EntryDigest != "" ||

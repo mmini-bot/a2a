@@ -132,6 +132,12 @@ func (e *Event) Validate() error {
 		if e.SubjectNode == "" || e.SubjectAgent == "" || credential && !validID(e.CredentialID) {
 			return invalid("caller or credential")
 		}
+	case "status_change":
+		subject = true
+		policy = true
+		if e.DetailDigest == "" {
+			return invalid("status_change")
+		}
 	case "policy_installation":
 		policy = true
 		if e.PolicySeq == 0 || e.DetailDigest == "" {

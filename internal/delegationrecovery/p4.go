@@ -321,6 +321,56 @@ func resolveProtectionPending(opts *Options, st *state, p *delegationwriteahead.
 	return nil
 }
 
+func resolveStatusPending(opts *Options, st *state, p *delegationwriteahead.Pending) error {
+	if !st.recoverySet[labelStatus] {
+		return fmt.Errorf("%w: status locator requires the status store in the recovery set",
+			delegationprovisioning.ErrStorageIntegrityFailure)
+	}
+	dir, cp := storePaths(opts.DataDir, labelStatus)
+	insp, err := delegationstatus.InspectRecovery(dir, cp, opts.NodeKey)
+	if err != nil {
+		return fmt.Errorf("%w: %w: status store inspect: %w", delegationprovisioning.ErrInconsistent,
+			delegationprovisioning.ErrStorageIntegrityFailure, err)
+	}
+	loc := p.Record.Locator
+	present := false
+	for _, d := range insp.PrefixDigests {
+		if d == loc.EntryDigest {
+			present = true
+			break
+		}
+	}
+	if !present {
+		if err := delegationwriteahead.Remove(p.Path); err != nil {
+			return err
+		}
+		st.recordPendingResolved("status")
+		st.warn(opts, "discarding pending %s %s: status entry %s is absent",
+			p.Event.Kind, p.Record.EventID, loc.EntryDigest)
+		return nil
+	}
+	if err := withAdminStream(opts, func(s *delegationadminaudit.Stream) error {
+		return appendRecordedEventToStream(s, opts, p.Event, p.Digest, "status_pending_event_conflict")
+	}); err != nil {
+		return err
+	}
+	if faultAfterPendingEventAppend != nil {
+		if ferr := faultAfterPendingEventAppend("status", p.Event); ferr != nil {
+			return ferr
+		}
+	}
+	if faultBeforePendingEventRemoval != nil {
+		if ferr := faultBeforePendingEventRemoval("status", p.Event); ferr != nil {
+			return ferr
+		}
+	}
+	if err := delegationwriteahead.Remove(p.Path); err != nil {
+		return err
+	}
+	st.recordPendingResolved("status")
+	return nil
+}
+
 func p4(opts *Options, st *state) error {
 	if faultBeforeP4 != nil {
 		if err := faultBeforeP4(); err != nil {
@@ -372,6 +422,10 @@ func p4(opts *Options, st *state) error {
 			}
 		case delegationwriteahead.LocatorIssuance:
 			if err := resolveIssuancePending(opts, st, p); err != nil {
+				return err
+			}
+		case delegationwriteahead.LocatorStatus:
+			if err := resolveStatusPending(opts, st, p); err != nil {
 				return err
 			}
 		case delegationwriteahead.LocatorProtection:

@@ -14,6 +14,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/auth"
 	dx "github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
+	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
 	"github.com/mmini-bot/a2a/internal/delegationstatus"
 	"github.com/mmini-bot/a2a/internal/identity"
 )
@@ -77,18 +78,65 @@ func (n *Node) loadDelegationStatus() (*delegationstatus.Store, error) {
 		return nil, err
 	}
 	cfg := delegationstatus.Config{Domain: p.Domain, Issuer: rule.Issuer, RuleID: rule.RuleID, StatusNode: n.cfg.NodeID, StatusKID: identity.Fingerprint(pub)}
-	store, err := delegationstatus.OpenStore(filepath.Join(n.dataDir, "state", "delegation-status"), filepath.Join(n.dataDir, "protected", "delegation-status.head"), n.keys.Sign, cfg)
+	statusDir := filepath.Join(n.dataDir, "state", "delegation-status")
+	statusCP := filepath.Join(n.dataDir, "protected", "delegation-status.head")
+	mode, _, _ := n.currentDelegationMode()
+	provisioned := !(mode == "" || mode == delegationprovisioning.ModeUnprovisioned)
+	if provisioned {
+		// Recovery belongs to P1-P5; the provisioned loader verifies a clean
+		// store read-only and refuses to repair a lagging or partial store.
+		insp, ierr := delegationstatus.InspectRecovery(statusDir, statusCP, n.keys.Sign)
+		if ierr != nil {
+			return nil, fmt.Errorf("inspect delegation status before load: %w", ierr)
+		}
+		if insp.NeedsRecovery {
+			return nil, fmt.Errorf("%w: %w: delegation status storage requires recovery before load",
+				delegationprovisioning.ErrInconsistent, delegationprovisioning.ErrStorageIntegrityFailure)
+		}
+	}
+	store, err := delegationstatus.OpenStore(statusDir, statusCP, n.keys.Sign, cfg)
 	if err != nil {
 		return nil, err
 	}
 	heads := delegationstatus.Heads{RosterSeq: p.RosterSeq, RosterDigest: p.RosterDigest, PolicySeq: p.Seq, PolicyDigest: digest}
-	// Disabled policy persists a disable. Enabled policy preserves the operator setting.
-	if err = store.SetHeads(heads); err == nil && !rule.Enabled {
-		err = store.SetRuleEnabled(false)
-	}
-	if err != nil {
-		store.Close()
-		return nil, err
+	// Provisioned nodes apply automatic SetHeads and SetRuleEnabled(false)
+	// mutations exclusively in normal-mode P6 under the write-ahead audit
+	// protocol (design sections 5.2 and 11.2). The loader is a read-only
+	// verification of the state P6 produced; it never mutates the store.
+	// The legacy unprovisioned path keeps its load-time behaviour so existing
+	// non-manifest deployments and tests remain unchanged.
+	if !provisioned {
+		// Disabled policy persists a disable. Enabled policy preserves the operator setting.
+		if err = store.SetHeads(heads); err == nil && !rule.Enabled {
+			err = store.SetRuleEnabled(false)
+		}
+		if err != nil {
+			store.Close()
+			return nil, err
+		}
+	} else {
+		cur, herr := store.CopyHeads()
+		if herr != nil {
+			store.Close()
+			return nil, fmt.Errorf("verify delegation status heads: %w", herr)
+		}
+		if cur != heads {
+			store.Close()
+			return nil, fmt.Errorf("%w: %w: delegation status heads %+v disagree with policy heads %+v; run protected recovery so normal P6 applies SetHeads",
+				delegationprovisioning.ErrInconsistent, delegationprovisioning.ErrStorageIntegrityFailure, cur, heads)
+		}
+		if !rule.Enabled {
+			enabled, rerr := store.RuleEnabled()
+			if rerr != nil {
+				store.Close()
+				return nil, fmt.Errorf("verify delegation status rule state: %w", rerr)
+			}
+			if enabled {
+				store.Close()
+				return nil, fmt.Errorf("%w: %w: delegation status rule is enabled while the installed policy disables it; run protected recovery so normal P6 applies SetRuleEnabled(false)",
+					delegationprovisioning.ErrInconsistent, delegationprovisioning.ErrStorageIntegrityFailure)
+			}
+		}
 	}
 	n.statusSigningKey = key
 	n.statusRulePolicyAllowed = rule.Enabled

@@ -29,7 +29,11 @@ import (
 
 func issueChallengeQuery(t *testing.T, p *delegationpolicy.Policy) dx.IssueQuery {
 	t.Helper()
-	rule := p.Rules[0]
+	return issueChallengeQueryForRule(t, p, &p.Rules[0])
+}
+
+func issueChallengeQueryForRule(t *testing.T, p *delegationpolicy.Policy, rule *delegationpolicy.Rule) dx.IssueQuery {
+	t.Helper()
 	callerPub, err := identity.ParseSignKey(rule.CallerKey)
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +43,7 @@ func issueChallengeQuery(t *testing.T, p *delegationpolicy.Policy) dx.IssueQuery
 		t.Fatal(err)
 	}
 	rid := ids.UUIDv7()
-	return dx.IssueQuery{V: 1, Type: dx.IssueQueryType, Domain: p.Domain, Issuer: "b", RuleID: rule.RuleID,
+	return dx.IssueQuery{V: 1, Type: dx.IssueQueryType, Domain: p.Domain, Issuer: rule.Issuer, RuleID: rule.RuleID,
 		CallerKID: identity.Fingerprint(callerPub),
 		Action: dx.Action{V: 1, Type: dx.ActionType, Domain: p.Domain, RequestID: rid, IdempotencyKey: rid,
 			SubjectNode: rule.SubjectNode, SubjectAgent: rule.SubjectAgent, RepresentedAgent: rule.RepresentedAgent,
@@ -143,7 +147,7 @@ func TestDelegationIssueChallenge(t *testing.T) {
 	q := issueChallengeQuery(t, p)
 	body, _ := json.Marshal(q)
 	w := httptest.NewRecorder()
-	b.handleDelegationIssueChallenge(w, httptest.NewRequest("POST", delegationIssueChallengePath, nil), "a", body, &auth.Fields{})
+	b.handleDelegationIssueChallenge(w, httptest.NewRequest("POST", delegationIssueChallengePath, nil), q.Action.SubjectNode, body, &auth.Fields{})
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", w.Code, w.Body.String())
 	}
@@ -326,10 +330,15 @@ func issuePost(b *reachNode, peer string, body []byte) *httptest.ResponseRecorde
 
 func signedIssue(t *testing.T, b *reachNode, caller ed25519.PrivateKey) (*dx.IssueRequest, []byte) {
 	t.Helper()
-	q := issueChallengeQuery(t, b.delegationPolicy)
+	return signedIssueForRule(t, b, caller, &b.delegationPolicy.Rules[0])
+}
+
+func signedIssueForRule(t *testing.T, b *reachNode, caller ed25519.PrivateKey, rule *delegationpolicy.Rule) (*dx.IssueRequest, []byte) {
+	t.Helper()
+	q := issueChallengeQueryForRule(t, b.delegationPolicy, rule)
 	body, _ := json.Marshal(q)
 	w := httptest.NewRecorder()
-	b.handleDelegationIssueChallenge(w, httptest.NewRequest("POST", delegationIssueChallengePath, nil), "a", body, &auth.Fields{})
+	b.handleDelegationIssueChallenge(w, httptest.NewRequest("POST", delegationIssueChallengePath, nil), q.Action.SubjectNode, body, &auth.Fields{})
 	if w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
 	}
