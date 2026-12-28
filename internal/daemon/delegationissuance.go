@@ -107,6 +107,11 @@ func (n *Node) issueQueryCheck(peerID string, q *delegationexchange.IssueQuery, 
 	if p == nil || rule == nil || n.cfg == nil {
 		return zero, http.StatusServiceUnavailable
 	}
+	// The authenticated peer must be the action subject even when the policy
+	// window or status eligibility would otherwise classify the request first.
+	if peerID != q.Action.SubjectNode {
+		return zero, http.StatusBadRequest
+	}
 	start, e1 := ids.Parse(p.IssuedAt)
 	end, e2 := ids.Parse(p.NotAfter)
 	if e1 != nil || e2 != nil || ids.Format(start) != p.IssuedAt || ids.Format(end) != p.NotAfter ||
@@ -176,11 +181,11 @@ func (n *Node) refusalBody(domain, peerID, requestDigest, at string) ([]byte, er
 func (n *Node) handleDelegationIssueChallenge(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
 	status, _ := n.delegationStatus.(*delegationstatus.Store)
 	if !n.delegationAllowsNormalEndpoint() || !n.issuanceReady() || status == nil || n.protection == nil {
-		http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable)
+		http.Error(w, "verification_unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	bad := func() { http.Error(w, "bad_query", http.StatusBadRequest) }
-	unavailable := func() { http.Error(w, "delegation_unavailable", http.StatusServiceUnavailable) }
+	unavailable := func() { http.Error(w, "verification_unavailable", http.StatusServiceUnavailable) }
 	q, err := delegationexchange.ParseIssueQuery(body)
 	if err != nil {
 		bad()
@@ -332,11 +337,21 @@ func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store
 	if err != nil {
 		return unavailable()
 	}
+	// The authenticated peer binding and static query binding are enforced
+	// before any replay lookup, independently of replay freshness or status
+	// eligibility, so another peer cannot obtain a credential or refusal.
+	policyEnd, code := n.issueQueryCheck(peerID, q, now, selector)
+	if code == http.StatusBadRequest {
+		return bad()
+	}
+	if code != 0 {
+		return unavailable()
+	}
 	existing, err := n.delegationIssuance.LookupIssuance(ch.RequestID)
 	if err != nil {
 		return unavailable()
 	}
-	var end time.Time
+	end := policyEnd
 	if existing == nil {
 		// Existing refused entries re-serve their signed 403 before eligibility
 		// is reclassified, so a persisted refusal is stable across restarts.
@@ -354,13 +369,6 @@ func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store
 			}
 			return raw, http.StatusForbidden
 		}
-		policyEnd, code := n.issueQueryCheck(peerID, q, now, selector)
-		if code == http.StatusBadRequest {
-			return bad()
-		}
-		if code != 0 {
-			return unavailable()
-		}
 		start, e1 := ids.Parse(ch.IssuedAt)
 		deadline, e2 := ids.Parse(ch.NotAfter)
 		reqTime, e3 := ids.Parse(req.CreatedAt)
@@ -371,7 +379,6 @@ func (n *Node) commitIssue(w http.ResponseWriter, status *delegationstatus.Store
 		if now.Sub(reqTime).Abs() > 5*time.Second || reqTime.Before(start.Add(-5*time.Second)) || reqTime.After(deadline.Add(5*time.Second)) {
 			return bad()
 		}
-		end = policyEnd
 		eligibility, eerr := status.Eligibility(n.issueEligibilityCredential(q), now)
 		if eerr != nil {
 			return unavailable()

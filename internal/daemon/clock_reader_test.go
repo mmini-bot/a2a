@@ -136,7 +136,7 @@ func TestIssuerReaderFailureWithClockSwitchesOff(t *testing.T) {
 		b.handleDelegationIssueChallenge(w, httptest.NewRequest("POST", delegationIssueChallengePath, nil), "a", body, &auth.Fields{})
 		return w
 	}
-	if w := call(); w.Code != http.StatusServiceUnavailable || w.Body.String() != "delegation_unavailable\n" {
+	if w := call(); w.Code != http.StatusServiceUnavailable || w.Body.String() != "verification_unavailable\n" {
 		t.Fatalf("issuer challenge with failed reader: %d %q", w.Code, w.Body.String())
 	}
 	forceClockSynchronized(t, true)

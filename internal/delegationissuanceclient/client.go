@@ -43,6 +43,11 @@ var (
 
 type Call func(ctx context.Context, path string, body []byte) ([]byte, error)
 
+// errNotDispatched marks a transport failure proven to precede any possible
+// dispatch of the issue request. Transports may also mark such an error by
+// wrapping ErrNotSent or by implementing interface{ NotSent() bool }.
+var errNotDispatched = errors.New("delegation issuance request not dispatched")
+
 type Result struct {
 	Query         *dx.IssueQuery
 	ChallengeRaw  []byte
@@ -176,6 +181,14 @@ func validSignedRevoked(e *dx.DelegationError, q *dx.IssueQuery, requestDigest s
 	return e.Domain == q.Domain && e.From == q.Issuer && e.To == q.Action.SubjectNode
 }
 
+func transportNotSent(err error) bool {
+	if errors.Is(err, errNotDispatched) || errors.Is(err, ErrNotSent) {
+		return true
+	}
+	var marked interface{ NotSent() bool }
+	return errors.As(err, &marked) && marked.NotSent()
+}
+
 func stageTransport(class error, path string, err error) error {
 	if errors.Is(err, ErrTransport) {
 		return fmt.Errorf("%w: %w", class, err)
@@ -229,7 +242,7 @@ func Issue(ctx context.Context, q *dx.IssueQuery, p *delegationpolicy.Policy, r 
 	// Keep verification independent of buffers owned by the transport.
 	post := func(path string, body []byte) ([]byte, error) {
 		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("%w: %s: %w", ErrTransport, path, err)
+			return nil, fmt.Errorf("%w: %s: %w: %w", ErrTransport, path, errNotDispatched, err)
 		}
 		data, err := call(ctx, path, bytes.Clone(body))
 		if err != nil {
@@ -277,6 +290,9 @@ func Issue(ctx context.Context, q *dx.IssueQuery, p *delegationpolicy.Policy, r 
 		}
 		if signedRefusal(err) != nil {
 			return nil, fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
+		}
+		if transportNotSent(err) {
+			return nil, stageTransport(ErrNotSent, "/v1/delegation/issue", err)
 		}
 		return nil, stageTransport(ErrOutcomeUnknown, "/v1/delegation/issue", err)
 	}

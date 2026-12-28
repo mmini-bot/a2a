@@ -1,6 +1,7 @@
 package delegationissuanceclient
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -155,6 +156,133 @@ func TestIssueSignedRefusalClassification(t *testing.T) {
 		res, err := Issue(t.Context(), fx.query, &fx.policy, &fx.rule, fx.caller, fx.issuerPub,
 			func() time.Time { return fx.now }, tr.call)
 		if res != nil || errors.Is(err, ErrRefused) || !errors.Is(err, ErrOutcomeUnknown) || Classify(err) != "issuance_outcome_unknown" || len(tr.paths) != 2 {
+			t.Fatalf("res=%v err=%v class=%q paths=%v", res, err, Classify(err), tr.paths)
+		}
+	})
+}
+
+type notSentTransportError struct{ err error }
+
+func (e notSentTransportError) Error() string { return e.err.Error() }
+func (e notSentTransportError) Unwrap() error { return e.err }
+func (notSentTransportError) NotSent() bool   { return true }
+
+func TestIssueTimingScriptedAdvancingClock(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		delay time.Duration
+	}{
+		{"50ms", 50 * time.Millisecond},
+		{"1500ms", 1500 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newIssueFixture(t)
+			tr := newIssueTransport(t, fx)
+			base := fx.now
+			readings := []time.Time{base, base.Add(4 * time.Second), base.Add(9 * time.Second)}
+			reads := 0
+			clock := func() time.Time {
+				if reads >= len(readings) {
+					t.Fatalf("unexpected extra clock read %d", reads+1)
+				}
+				v := readings[reads]
+				reads++
+				return v
+			}
+			t1, t2 := readings[1], readings[2]
+			tr.response = func(body []byte) ([]byte, error) {
+				return tr.respond(body, fx.issuer, func(c *credential.CredentialV2) {
+					c.IssuedAt = ids.Format(t2)
+					c.NotBefore = ids.Format(t2.Add(tc.delay))
+					c.NotAfter = ids.Format(t2.Add(30 * time.Second))
+				}, func(resp *dx.IssueResponse) {
+					resp.IssuedAt = ids.Format(t2)
+				})
+			}
+			startAt := time.Now()
+			res, err := Issue(t.Context(), fx.query, &fx.policy, &fx.rule, fx.caller, fx.issuerPub, clock, tr.call)
+			elapsed := time.Since(startAt)
+			if err != nil {
+				t.Fatalf("Issue: %v", err)
+			}
+			if reads != 3 {
+				t.Fatalf("clock reads = %d, want t0/t1/t2", reads)
+			}
+			if len(tr.bodies) != 2 {
+				t.Fatalf("transport calls = %d, want 2", len(tr.bodies))
+			}
+			req, err := dx.ParseIssueRequest(tr.bodies[1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if req.CreatedAt != ids.Format(t1) {
+				t.Fatalf("request created_at = %s, want fresh t1 %s", req.CreatedAt, ids.Format(t1))
+			}
+			if res.Response.IssuedAt != ids.Format(t2) {
+				t.Fatalf("response issued_at = %s, want fresh t2 %s", res.Response.IssuedAt, ids.Format(t2))
+			}
+			want := ids.Format(t2.Add(tc.delay))
+			if res.Credential.NotBefore != want {
+				t.Fatalf("NotBefore = %s, want %s", res.Credential.NotBefore, want)
+			}
+			if elapsed < tc.delay-20*time.Millisecond {
+				t.Fatalf("returned in %v before NotBefore wait %v", elapsed, tc.delay)
+			}
+			if elapsed > tc.delay+2*time.Second {
+				t.Fatalf("waited too long: %v for %v", elapsed, tc.delay)
+			}
+		})
+	}
+}
+
+func TestIssuePreDispatchFailureIsNotSent(t *testing.T) {
+	t.Run("canceled before challenge", func(t *testing.T) {
+		fx := newIssueFixture(t)
+		tr := newIssueTransport(t, fx)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		res, err := Issue(ctx, fx.query, &fx.policy, &fx.rule, fx.caller, fx.issuerPub, func() time.Time { return fx.now }, tr.call)
+		if res != nil || !errors.Is(err, ErrNotSent) || errors.Is(err, ErrOutcomeUnknown) || Classify(err) != "not_sent" || len(tr.paths) != 0 {
+			t.Fatalf("res=%v err=%v class=%q paths=%v", res, err, Classify(err), tr.paths)
+		}
+	})
+	t.Run("canceled before issue transport", func(t *testing.T) {
+		fx := newIssueFixture(t)
+		tr := newIssueTransport(t, fx)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		call := func(c context.Context, path string, body []byte) ([]byte, error) {
+			raw, err := tr.call(c, path, body)
+			if path == issueChallengePath && err == nil {
+				cancel()
+			}
+			return raw, err
+		}
+		res, err := Issue(ctx, fx.query, &fx.policy, &fx.rule, fx.caller, fx.issuerPub, func() time.Time { return fx.now }, call)
+		if res != nil || !errors.Is(err, ErrNotSent) || errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, context.Canceled) || Classify(err) != "not_sent" || len(tr.paths) != 1 {
+			t.Fatalf("res=%v err=%v class=%q paths=%v", res, err, Classify(err), tr.paths)
+		}
+	})
+	t.Run("transport skips issue call", func(t *testing.T) {
+		fx := newIssueFixture(t)
+		tr := newIssueTransport(t, fx)
+		call := func(c context.Context, path string, body []byte) ([]byte, error) {
+			if path == issuePath {
+				return nil, notSentTransportError{context.Canceled}
+			}
+			return tr.call(c, path, body)
+		}
+		res, err := Issue(t.Context(), fx.query, &fx.policy, &fx.rule, fx.caller, fx.issuerPub, func() time.Time { return fx.now }, call)
+		if res != nil || !errors.Is(err, ErrNotSent) || errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, context.Canceled) || Classify(err) != "not_sent" || len(tr.paths) != 1 {
+			t.Fatalf("res=%v err=%v class=%q paths=%v", res, err, Classify(err), tr.paths)
+		}
+	})
+	t.Run("canceled during issue transport stays unknown", func(t *testing.T) {
+		fx := newIssueFixture(t)
+		tr := newIssueTransport(t, fx)
+		tr.response = func([]byte) ([]byte, error) { return nil, context.Canceled }
+		res, err := Issue(t.Context(), fx.query, &fx.policy, &fx.rule, fx.caller, fx.issuerPub, func() time.Time { return fx.now }, tr.call)
+		if res != nil || !errors.Is(err, ErrOutcomeUnknown) || errors.Is(err, ErrNotSent) || Classify(err) != "issuance_outcome_unknown" || len(tr.paths) != 2 {
 			t.Fatalf("res=%v err=%v class=%q paths=%v", res, err, Classify(err), tr.paths)
 		}
 	})

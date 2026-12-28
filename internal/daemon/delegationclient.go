@@ -52,6 +52,10 @@ func (n *Node) issueTransport(peerID string) client.Call {
 		}
 		raw, err := n.call(ctx, peer, http.MethodPost, path, body)
 		if err != nil {
+			var notSent interface{ NotSent() bool }
+			if errors.As(err, &notSent) && notSent.NotSent() {
+				return nil, fmt.Errorf("%w: %w", client.ErrNotSent, err)
+			}
 			var sr *signedRefusalError
 			if errors.As(err, &sr) {
 				if de, perr := dx.ParseDelegationError(sr.body); perr == nil {

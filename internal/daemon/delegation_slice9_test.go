@@ -20,10 +20,13 @@ import (
 	dx "github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/delegationissuance"
 	client "github.com/mmini-bot/a2a/internal/delegationissuanceclient"
+	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	dp "github.com/mmini-bot/a2a/internal/delegationprotection"
 	ds "github.com/mmini-bot/a2a/internal/delegationstatus"
 	"github.com/mmini-bot/a2a/internal/fsutil"
+	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 func verifyIssuerRefusal(t *testing.T, b *reachNode, rec *httptest.ResponseRecorder, method, path, peer, nonce, domain, digest string) *dx.DelegationError {
@@ -199,6 +202,9 @@ func TestEligibilityOrderOnStaleOrOutsideWithDisabledRule(t *testing.T) {
 				}
 				if h := w.Header().Get(auth.HeaderName); h != "" {
 					t.Fatalf("503 carried a response signature: %q", h)
+				}
+				if body := w.Body.String(); !strings.Contains(body, "verification_unavailable") || strings.Contains(body, "delegation_unavailable") {
+					t.Fatalf("503 body code = %q, want verification_unavailable", body)
 				}
 				if strings.Contains(w.Body.String(), "delegation.error") {
 					t.Fatalf("503 carried signed refusal body: %s", w.Body.String())
@@ -538,6 +544,375 @@ func TestSenderSignedRefusalThroughPeer(t *testing.T) {
 		}
 		if !strings.Contains(issuanceJournal(t, b), `"kind":"refused"`) {
 			t.Fatalf("refused entry missing: %s", issuanceJournal(t, b))
+		}
+	})
+}
+
+func issuePairWithEndpoints(t *testing.T, state dp.State, capPolicy bool, endpoints ...string) (*reachNode, *reachNode, ed25519.PrivateKey, *ds.Store) {
+	t.Helper()
+	pub, caller, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs := newRosterSigner(t)
+	a := newReachNodeWith(t, "a", rs.pub, false)
+	b := newReachNodeWith(t, "b", rs.pub, false)
+	if len(endpoints) == 0 {
+		endpoints = []string{"https://127.0.0.1:8443"}
+	}
+	rs.publish([]roster.Node{a.pub, withListen(b.pub, endpoints...)}, a, b)
+	installProtection(t, b, state)
+	statusKey, err := identity.GenerateCoordinatorKey(filepath.Join(b.dataDir, "keys", "delegation-status.ed25519"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusPub, err := identity.ParseSignKey(statusKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuerPub, err := identity.GenerateCoordinatorKey(filepath.Join(b.dataDir, "keys", "delegation-issuer.ed25519"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := installCapabilityPolicy(t, b, func(p *delegationpolicy.Policy) {
+		p.Rules[0].CallerKey = identity.SignKeyString(pub)
+		p.Rules[0].StatusNode, p.Rules[0].StatusKey = "b", statusKey
+		if capPolicy {
+			p.NotAfter = ids.Format(time.Now().Add(20 * time.Second))
+		}
+		p.Rules[0].Issuer = "b"
+		p.Rules[0].IssuerKey = issuerPub
+	})
+	store, err := delegationissuance.CreateStore(filepath.Join(b.dataDir, "state", "delegation-issuance"),
+		filepath.Join(b.dataDir, "protected", "delegation-issuance.head"), b.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b.cfg.DelegationIssuerEnabled = true
+	b.cfg.DelegationIssuerRuleID = "text"
+	issuer, rule, err := b.loadDelegationIssuance()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.delegationIssuance, b.issuanceRule = issuer, rule
+	t.Cleanup(func() { _ = issuer.Close() })
+
+	status, err := ds.CreateStore(filepath.Join(b.dataDir, "state", "delegation-status"),
+		filepath.Join(b.dataDir, "protected", "delegation-status.head"), b.keys.Sign,
+		ds.Config{Domain: p.Domain, Issuer: "b", RuleID: "text", StatusNode: "b", StatusKID: identity.Fingerprint(statusPub)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := status.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b.cfg.DelegationStatusEnabled = true
+	b.cfg.DelegationStatusRuleID = "text"
+	status, err = b.loadDelegationStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = status.Close() })
+	b.delegationStatus = status
+	a.delegationPolicy = b.delegationPolicy
+	return a, b, caller, status
+}
+
+func TestIssueReplayRequiresAuthenticatedPeer(t *testing.T) {
+	t.Run("existing issuance", func(t *testing.T) {
+		b, caller, status := issueNode(t, dp.RequiredFresh, false)
+		_, raw := signedIssue(t, b, caller)
+		first := issuePost(b, "a", raw)
+		if first.Code != http.StatusOK {
+			t.Fatalf("first issuance = %d %s", first.Code, first.Body.String())
+		}
+		issuerPub := issueSigningKey(t, b).Public().(ed25519.PublicKey)
+		firstResp, err := dx.VerifyIssueResponse(first.Body.Bytes(), issuerPub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrong := issuePost(b, "other", raw)
+		if wrong.Code != http.StatusBadRequest {
+			t.Fatalf("other peer replay = %d %s, want 400", wrong.Code, wrong.Body.String())
+		}
+		if strings.Contains(wrong.Body.String(), "credential") {
+			t.Fatalf("other peer received credential: %s", wrong.Body.String())
+		}
+		replay := issuePost(b, "a", raw)
+		if replay.Code != http.StatusOK {
+			t.Fatalf("subject replay = %d %s", replay.Code, replay.Body.String())
+		}
+		resp, err := dx.VerifyIssueResponse(replay.Body.Bytes(), issuerPub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(resp.Credential, firstResp.Credential) || resp.RequestDigest != firstResp.RequestDigest {
+			t.Fatal("subject replay changed credential")
+		}
+		if n, err := status.RecordCount(); err != nil || n != 1 {
+			t.Fatalf("status records = %d, %v", n, err)
+		}
+	})
+	t.Run("persisted refusal", func(t *testing.T) {
+		b, caller, status := issueNode(t, dp.RequiredFresh, false)
+		_, raw := signedIssue(t, b, caller)
+		if err := status.SetRuleEnabled(false); err != nil {
+			t.Fatal(err)
+		}
+		first := issuePost(b, "a", raw)
+		if first.Code != http.StatusForbidden {
+			t.Fatalf("first refusal = %d %s", first.Code, first.Body.String())
+		}
+		body := bytes.Clone(first.Body.Bytes())
+		wrong := issuePost(b, "other", raw)
+		if wrong.Code != http.StatusBadRequest || strings.Contains(wrong.Body.String(), "delegation.error") {
+			t.Fatalf("other peer refusal replay = %d %s, want 400", wrong.Code, wrong.Body.String())
+		}
+		if w := issuePost(b, "a", raw); w.Code != http.StatusForbidden || !bytes.Equal(w.Body.Bytes(), body) {
+			t.Fatalf("subject refusal replay = %d %q, want same 403", w.Code, w.Body.String())
+		}
+		dir := filepath.Join(b.dataDir, "state", "delegation-issuance")
+		cp := filepath.Join(b.dataDir, "protected", "delegation-issuance.head")
+		if err := b.delegationIssuance.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := delegationissuance.OpenStore(dir, cp, b.keys.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = reopened.Close() })
+		b.delegationIssuance = reopened
+		if wrong := issuePost(b, "other", raw); wrong.Code != http.StatusBadRequest {
+			t.Fatalf("other peer after restart = %d %s, want 400", wrong.Code, wrong.Body.String())
+		}
+		if w := issuePost(b, "a", raw); w.Code != http.StatusForbidden || !bytes.Equal(w.Body.Bytes(), body) {
+			t.Fatalf("subject refusal replay after restart = %d %q, want same 403", w.Code, w.Body.String())
+		}
+	})
+}
+
+func TestSignedRefusalTerminalAcrossEndpoints(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"unsigned 403 next", http.StatusForbidden, "unsigned forbidden"},
+		{"service error next", http.StatusServiceUnavailable, "service unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b, caller, status := issuePairWithEndpoints(t, dp.RequiredFresh, false,
+				"https://first.test", "https://second.test")
+			p := b.delegationPolicy
+			r := &p.Rules[0]
+			now := time.Now().UTC()
+			q, err := client.NewQuery(p, r, caller, issueChallengeQuery(t, p).Action, "", strings.Repeat("ab", 32), now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pb, ok := a.peer("b")
+			if !ok {
+				t.Fatal("missing peer")
+			}
+			var firstHits, secondHits int
+			httpClient := a.httpClient(pb, b.pub.TLSSPKI)
+			httpClient.Transport = relayRoundTrip(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Host {
+				case "first.test":
+					firstHits++
+					defer req.Body.Close()
+					rec := httptest.NewRecorder()
+					b.peerMux().ServeHTTP(rec, req)
+					return rec.Result(), nil
+				case "second.test":
+					secondHits++
+					return &http.Response{StatusCode: tc.status, Header: http.Header{},
+						Body: io.NopCloser(strings.NewReader(tc.body)), Request: req}, nil
+				default:
+					t.Fatalf("unexpected endpoint host %q", req.URL.Host)
+					return nil, nil
+				}
+			})
+			transport := a.issueTransport("b")
+			call := func(ctx context.Context, path string, body []byte) ([]byte, error) {
+				raw, err := transport(ctx, path, body)
+				if path == delegationIssueChallengePath && err == nil {
+					if serr := status.DisableAgent(r.SubjectAgent); serr != nil {
+						t.Errorf("disable agent: %v", serr)
+					}
+				}
+				return raw, err
+			}
+			issuerKey := issueSigningKey(t, b).Public().(ed25519.PublicKey)
+			res, err := client.Issue(t.Context(), q, p, r, caller, issuerKey, func() time.Time { return time.Now().UTC() }, call)
+			if res != nil || !errors.Is(err, client.ErrRefused) || client.Classify(err) != "refused" {
+				t.Fatalf("res=%v err=%v class=%q", res, err, client.Classify(err))
+			}
+			if firstHits != 2 || secondHits != 0 {
+				t.Fatalf("endpoint hits first=%d second=%d, want first=2 second=0", firstHits, secondHits)
+			}
+		})
+	}
+}
+
+func TestIssueCancellationBeforeOutboundSessionIsNotSent(t *testing.T) {
+	a, b, caller, _ := issuePair(t, dp.RequiredFresh, false)
+	p := b.delegationPolicy
+	r := &p.Rules[0]
+	now := time.Now().UTC()
+	q, err := client.NewQuery(p, r, caller, issueChallengeQuery(t, p).Action, "", strings.Repeat("ab", 32), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := a.issueTransport("b")
+	call := func(ctx context.Context, path string, body []byte) ([]byte, error) {
+		if path != delegationIssuePath {
+			return transport(ctx, path, body)
+		}
+		for i := 0; i < cap(a.outSem); i++ {
+			a.outSem <- struct{}{}
+		}
+		defer func() {
+			for i := 0; i < cap(a.outSem); i++ {
+				<-a.outSem
+			}
+		}()
+		tctx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+		defer cancel()
+		return transport(tctx, path, body)
+	}
+	issuerKey := issueSigningKey(t, b).Public().(ed25519.PublicKey)
+	res, err := client.Issue(t.Context(), q, p, r, caller, issuerKey, func() time.Time { return time.Now().UTC() }, call)
+	if res != nil || err == nil || !errors.Is(err, client.ErrNotSent) || errors.Is(err, client.ErrOutcomeUnknown) || client.Classify(err) != "not_sent" {
+		t.Fatalf("res=%v err=%v class=%q", res, err, client.Classify(err))
+	}
+	journal := issuanceJournal(t, b)
+	if strings.Contains(journal, `"kind":"issuance"`) || strings.Contains(journal, `"kind":"refused"`) {
+		t.Fatalf("pre-dispatch cancellation committed an issue outcome: %s", journal)
+	}
+}
+
+func TestCompetingIssueRequestDigestsOneDurableOutcome(t *testing.T) {
+	competing := func(t *testing.T, raw []byte, caller ed25519.PrivateKey) ([]byte, []byte) {
+		t.Helper()
+		req, err := dx.ParseIssueRequest(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		created, err := ids.Parse(req.CreatedAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		alt := *req
+		alt.CreatedAt = ids.Format(created.Add(time.Millisecond))
+		altRaw, err := dx.SignIssueRequest(&alt, caller)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw, altRaw
+	}
+	postPair := func(t *testing.T, b *reachNode, raw, altRaw []byte) (*httptest.ResponseRecorder, *httptest.ResponseRecorder) {
+		t.Helper()
+		r1 := make(chan *httptest.ResponseRecorder, 1)
+		r2 := make(chan *httptest.ResponseRecorder, 1)
+		go func() { r1 <- issuePost(b, "a", raw) }()
+		go func() { r2 <- issuePost(b, "a", altRaw) }()
+		return <-r1, <-r2
+	}
+	reopenStore := func(t *testing.T, b *reachNode) *delegationissuance.Store {
+		t.Helper()
+		dir := filepath.Join(b.dataDir, "state", "delegation-issuance")
+		cp := filepath.Join(b.dataDir, "protected", "delegation-issuance.head")
+		if err := b.delegationIssuance.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := delegationissuance.OpenStore(dir, cp, b.keys.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = reopened.Close() })
+		b.delegationIssuance = reopened
+		return reopened
+	}
+	t.Run("issued", func(t *testing.T) {
+		b, caller, status := issueNode(t, dp.RequiredFresh, false)
+		req, raw := signedIssue(t, b, caller)
+		raw, altRaw := competing(t, raw, caller)
+		w1, w2 := postPair(t, b, raw, altRaw)
+		winner, loser := w1, w2
+		winningRaw, losingRaw := raw, altRaw
+		if w2.Code == http.StatusOK {
+			winner, loser = w2, w1
+			winningRaw, losingRaw = altRaw, raw
+		}
+		if winner.Code != http.StatusOK || loser.Code != http.StatusConflict {
+			t.Fatalf("competing statuses = %d, %d; want 200 and 409", w1.Code, w2.Code)
+		}
+		issuerPub := issueSigningKey(t, b).Public().(ed25519.PublicKey)
+		firstResp, err := dx.VerifyIssueResponse(winner.Body.Bytes(), issuerPub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reopened := reopenStore(t, b)
+		if got := strings.Count(issuanceJournal(t, b), `"kind":"issuance"`); got != 1 {
+			t.Fatalf("durable issuance entries = %d, want 1", got)
+		}
+		if got := strings.Count(issuanceJournal(t, b), `"kind":"refused"`); got != 0 {
+			t.Fatalf("durable refused entries = %d, want 0", got)
+		}
+		ch, _ := dx.ParseIssueChallenge(req.Challenge)
+		rec, err := reopened.LookupIssuance(ch.RequestID)
+		if err != nil || rec == nil || rec.RequestDigest != firstResp.RequestDigest {
+			t.Fatalf("issuance after restart = %+v, %v", rec, err)
+		}
+		replay := issuePost(b, "a", winningRaw)
+		if replay.Code != http.StatusOK {
+			t.Fatalf("winning replay = %d %s", replay.Code, replay.Body.String())
+		}
+		resp, err := dx.VerifyIssueResponse(replay.Body.Bytes(), issuerPub)
+		if err != nil || !bytes.Equal(resp.Credential, firstResp.Credential) {
+			t.Fatalf("winning replay changed credential: %v", err)
+		}
+		if other := issuePost(b, "a", losingRaw); other.Code != http.StatusConflict {
+			t.Fatalf("losing replay = %d %s, want 409", other.Code, other.Body.String())
+		}
+		if n, err := status.RecordCount(); err != nil || n != 1 {
+			t.Fatalf("status records = %d, %v", n, err)
+		}
+	})
+	t.Run("refused", func(t *testing.T) {
+		b, caller, status := issueNode(t, dp.RequiredFresh, false)
+		_, raw := signedIssue(t, b, caller)
+		if err := status.SetRuleEnabled(false); err != nil {
+			t.Fatal(err)
+		}
+		raw, altRaw := competing(t, raw, caller)
+		w1, w2 := postPair(t, b, raw, altRaw)
+		winner, loser := w1, w2
+		winningRaw, losingRaw := raw, altRaw
+		if w2.Code == http.StatusForbidden {
+			winner, loser = w2, w1
+			winningRaw, losingRaw = altRaw, raw
+		}
+		if winner.Code != http.StatusForbidden || loser.Code != http.StatusBadRequest {
+			t.Fatalf("competing statuses = %d, %d; want 403 and 400", w1.Code, w2.Code)
+		}
+		body := bytes.Clone(winner.Body.Bytes())
+		reopenStore(t, b)
+		if got := strings.Count(issuanceJournal(t, b), `"kind":"refused"`); got != 1 {
+			t.Fatalf("durable refused entries = %d, want 1", got)
+		}
+		if got := strings.Count(issuanceJournal(t, b), `"kind":"issuance"`); got != 0 {
+			t.Fatalf("durable issuance entries = %d, want 0", got)
+		}
+		if replay := issuePost(b, "a", winningRaw); replay.Code != http.StatusForbidden || !bytes.Equal(replay.Body.Bytes(), body) {
+			t.Fatalf("winning refusal replay = %d %q, want same 403", replay.Code, replay.Body.String())
+		}
+		if other := issuePost(b, "a", losingRaw); other.Code != http.StatusBadRequest {
+			t.Fatalf("losing refusal replay = %d %s, want 400", other.Code, other.Body.String())
 		}
 	})
 }

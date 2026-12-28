@@ -511,6 +511,13 @@ func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p 
 		if path != capabilityPath || !refused {
 			n.endpointFailed(p, base, err, refused, path == "/v1/probe", floor)
 		}
+		// An authenticated delegation refusal is a definitive answer for an
+		// issuance request: a later endpoint must not replace it with an
+		// unsigned denial or a service failure.
+		var signedRefusal *signedRefusalError
+		if errors.As(err, &signedRefusal) && (path == delegationIssueChallengePath || path == delegationIssuePath) {
+			return nil, &serviceError{err: signedRefusal}
+		}
 		if errors.As(err, &denial) {
 			denial = err.(*deniedError)
 			refusal = err
