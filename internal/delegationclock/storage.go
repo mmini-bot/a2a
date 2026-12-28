@@ -39,6 +39,11 @@ type checkpoint struct {
 
 var digestPattern = regexp.MustCompile("^sha256:[0-9a-f]{64}$")
 
+// faultAfterPreviousPublication is a test seam for a crash after .previous is
+// durable and before the new floor is published. Nothing in production
+// installs it.
+var faultAfterPreviousPublication func() error
+
 func digest(raw []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(raw)) }
 
 func strict(raw []byte, dst any, names ...string) bool {
@@ -242,8 +247,10 @@ func (m *Monitor) load() error {
 		_, err = fsutil.SyncDir(filepath.Dir(m.cpPath))
 		return err
 	}
-	// Only one write can be outstanding. The signed digest authenticates the
-	// previous bytes. Allow a flag transition at an unchanged floor.
+	// Only one write can be outstanding. The .previous file holds floor bytes
+	// whose digest is authenticated through the signed checkpoint or a signed
+	// pending locator; the .previous file itself is not independently signed.
+	// Allow a flag transition at an unchanged floor.
 	if m.seq != cp.Seq+1 {
 		return ErrCorrupt
 	}
@@ -322,8 +329,17 @@ func (m *Monitor) advance(t time.Time, pending bool) error {
 		return err
 	}
 	if m.seq != 0 {
+		// Publish .previous before the new floor. These are floor bytes whose
+		// digest is authenticated through the signed checkpoint or a signed
+		// pending locator, not independently signed; a crash here leaves
+		// checkpoint=floor=N with .previous=N.
 		if _, err = fsutil.WriteFileAtomic(m.path+".previous", m.raw, 0600); err != nil {
 			return err
+		}
+		if faultAfterPreviousPublication != nil {
+			if err = faultAfterPreviousPublication(); err != nil {
+				return err
+			}
 		}
 	}
 	if _, err = fsutil.WriteFileAtomic(m.path, raw, 0600); err != nil {

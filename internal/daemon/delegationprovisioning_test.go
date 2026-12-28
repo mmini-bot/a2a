@@ -552,3 +552,196 @@ func TestDaemonStartupRefusesChangedRosterPolicyMismatch(t *testing.T) {
 		t.Fatalf("startup roster mismatch = %v, want policy_key_changed or inconsistent", err)
 	}
 }
+
+func daemonStorageSnapshot(t *testing.T, dataDir string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, sub := range []string{"protected", "state"} {
+		root := filepath.Join(dataDir, sub)
+		err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			if info.IsDir() {
+				return nil
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(dataDir, path)
+			if err != nil {
+				return err
+			}
+			out[rel] = string(raw)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return out
+}
+
+func TestDaemonStartupCorruptAuditLeavesManifestAndStoresUnchanged(t *testing.T) {
+	for _, nextMode := range []string{"promotable", "discardable"} {
+		for _, auditMode := range []string{"corrupt", "rolled_back"} {
+			t.Run(nextMode+"/"+auditMode, func(t *testing.T) {
+				n := newProvisioningNode(t, "n1")
+				n.provision(t, delegationprovisioning.RoleSender)
+				curPath := delegationprovisioning.ManifestPath(n.dir)
+				nextPath := delegationprovisioning.ManifestNextPath(n.dir)
+				origCur, err := os.ReadFile(curPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch nextMode {
+				case "promotable":
+					m, err := delegationprovisioning.Open(n.dir, n.cfg.NodeID, n.keys.Sign)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := m.Append(delegationprovisioning.Entry{Kind: delegationprovisioning.KindContainment, RuleID: "rule-1"}); err != nil {
+						t.Fatal(err)
+					}
+					nextRaw, err := os.ReadFile(curPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(curPath, origCur, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(nextPath, nextRaw, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				case "discardable":
+					if err := os.WriteFile(nextPath, []byte(`{"stray":true}`), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				adminDir := filepath.Join(n.dir, "state", "delegation-admin-audit")
+				adminCP := filepath.Join(n.dir, "protected", "delegation-admin-audit.head")
+				journalPath := filepath.Join(adminDir, "admin.journal")
+				switch auditMode {
+				case "corrupt":
+					raw, err := os.ReadFile(journalPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(journalPath, append(raw, []byte("corrupt\n")...), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				case "rolled_back":
+					oldJournal, err := os.ReadFile(journalPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					stream, err := delegationadminaudit.Open(adminDir, adminCP, n.keys.Sign)
+					if err != nil {
+						t.Fatal(err)
+					}
+					ev := &delegationadminaudit.Event{
+						V: 1, Type: delegationadminaudit.EventType, EventID: ids.UUIDv7(), EventTime: ids.Now(),
+						ReceiverNode: n.cfg.NodeID, ActorKID: n.keys.KeyID(), Kind: "integrity_failure",
+						Domain: "protected-delegation", Reason: "injected",
+						DetailDigest: "sha256:" + strings.Repeat("00", 32),
+					}
+					if _, err := stream.Append(*ev); err != nil {
+						_ = stream.Close()
+						t.Fatal(err)
+					}
+					if err := stream.Close(); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(journalPath, oldJournal, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				before := daemonStorageSnapshot(t, n.dir)
+				err = Run(context.Background(), n.dir, "test", io.Discard)
+				if err == nil || !errors.Is(err, delegationprovisioning.ErrStorageIntegrityFailure) {
+					t.Fatalf("daemon startup with %s audit = %v, want storage_integrity_failure", auditMode, err)
+				}
+				after := daemonStorageSnapshot(t, n.dir)
+				if len(before) != len(after) {
+					t.Fatalf("storage file count changed: before %d after %d", len(before), len(after))
+				}
+				for name, want := range before {
+					if got, ok := after[name]; !ok || got != want {
+						t.Fatalf("storage file %s changed during refused startup", name)
+					}
+				}
+				if _, err := os.Stat(nextPath); err != nil {
+					t.Fatalf("manifest .next was not preserved: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestDaemonStartupMissingAdminAuditEstablishedRefusesBeforeManifestChange(t *testing.T) {
+	for _, nextMode := range []string{"promotable", "discardable"} {
+		t.Run(nextMode, func(t *testing.T) {
+			n := newProvisioningNode(t, "n1")
+			n.provision(t, delegationprovisioning.RoleSender)
+			curPath := delegationprovisioning.ManifestPath(n.dir)
+			nextPath := delegationprovisioning.ManifestNextPath(n.dir)
+			origCur, err := os.ReadFile(curPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch nextMode {
+			case "promotable":
+				m, err := delegationprovisioning.Open(n.dir, n.cfg.NodeID, n.keys.Sign)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := m.Append(delegationprovisioning.Entry{Kind: delegationprovisioning.KindContainment, RuleID: "rule-1"}); err != nil {
+					t.Fatal(err)
+				}
+				nextRaw, err := os.ReadFile(curPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(curPath, origCur, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(nextPath, nextRaw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "discardable":
+				if err := os.WriteFile(nextPath, []byte(`{"stray":true}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			adminDir := filepath.Join(n.dir, "state", "delegation-admin-audit")
+			adminCP := filepath.Join(n.dir, "protected", "delegation-admin-audit.head")
+			if err := os.RemoveAll(adminDir); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(adminCP); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			before := daemonStorageSnapshot(t, n.dir)
+			err = Run(context.Background(), n.dir, "test", io.Discard)
+			if err == nil || !errors.Is(err, delegationprovisioning.ErrStorageIntegrityFailure) {
+				t.Fatalf("daemon startup with total admin audit loss = %v, want storage_integrity_failure", err)
+			}
+			if !errors.Is(err, delegationprovisioning.ErrInconsistent) {
+				t.Fatalf("daemon startup with total admin audit loss = %v, want inconsistent", err)
+			}
+			after := daemonStorageSnapshot(t, n.dir)
+			if len(before) != len(after) {
+				t.Fatalf("storage file count changed: before %d after %d", len(before), len(after))
+			}
+			for name, want := range before {
+				if got, ok := after[name]; !ok || got != want {
+					t.Fatalf("storage file %s changed during refused startup", name)
+				}
+			}
+			if _, err := os.Stat(nextPath); err != nil {
+				t.Fatalf("manifest .next was not preserved: %v", err)
+			}
+		})
+	}
+}

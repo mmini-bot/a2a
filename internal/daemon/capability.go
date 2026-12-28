@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/auth"
 	"github.com/mmini-bot/a2a/internal/config"
+	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
 	"github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	"github.com/mmini-bot/a2a/internal/delegationprotection"
@@ -35,6 +37,32 @@ func loadDelegationPolicy(dataDir string, cfg *config.Config, keys *identity.Key
 	s, err := delegationpolicy.OpenStore(filepath.Join(dataDir, "state", "delegation-policy"), filepath.Join(dataDir, "protected", "delegation-policy.head"), keys.Sign, pub)
 	if err != nil {
 		return nil, err
+	}
+	adminDir := filepath.Join(dataDir, "state", "delegation-admin-audit")
+	adminCP := filepath.Join(dataDir, "protected", "delegation-admin-audit.head")
+	_, dirErr := os.Stat(adminDir)
+	_, cpErr := os.Stat(adminCP)
+	adminExists := dirErr == nil && cpErr == nil
+	manifestExists := false
+	if _, merr := os.Stat(filepath.Join(dataDir, "protected", "provisioning.json")); merr == nil {
+		manifestExists = true
+	}
+	if adminExists || manifestExists {
+		if !adminExists {
+			return nil, errors.New("missing admin audit store for policy chain audit")
+		}
+		audit, aerr := delegationadminaudit.Open(adminDir, adminCP, keys.Sign)
+		if aerr != nil {
+			return nil, aerr
+		}
+		verr := s.VerifyPolicyChainAudit(audit)
+		aerr = audit.Close()
+		if verr != nil {
+			return nil, fmt.Errorf("delegation policy chain audit: %w", verr)
+		}
+		if aerr != nil {
+			return nil, aerr
+		}
 	}
 	p, err := s.VerifiedHead()
 	if err != nil || p == nil {

@@ -42,6 +42,7 @@ const forkFileName = "fork.json"
 // and dot-files) so a policy file cannot hide under a wrong name.
 type Store struct {
 	dir, checkpointPath string
+	nodeID              string
 	checkpointParent    os.FileInfo
 	priv                ed25519.PrivateKey
 	policyKey           ed25519.PublicKey
@@ -176,6 +177,10 @@ func (s *Store) install(p *Policy, raw []byte, head *Policy) (*Policy, error) {
 	}
 	return s.claimPending(p, raw)
 }
+
+// Close releases any handle resources. The policy store opens files per
+// operation, so Close is a no-op provided for symmetry with the other stores.
+func (s *Store) Close() error { return nil }
 
 // VerifiedHead returns the checkpointed policy head after verifying the
 // complete signed chain under the store lock. It refuses rollback and an

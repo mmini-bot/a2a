@@ -11,6 +11,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationfirstprofile"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
+	"github.com/mmini-bot/a2a/internal/delegationrecovery"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/roster"
 )
@@ -26,6 +27,12 @@ import (
 // when the admin audit store exists, and the absence of unrecorded store
 // artifacts.
 func checkDelegationProvisioning(dataDir string, cfg *config.Config, keys *identity.Keys, log *slog.Logger) error {
+	// Read-only admin audit preflight runs before any recovery-capable manifest
+	// opener so corrupt or rolled-back audit leaves manifest, .next files and
+	// all stores byte-for-byte unchanged.
+	if err := delegationrecovery.PreflightAdminAudit(dataDir, keys.Sign); err != nil {
+		return err
+	}
 	m, err := delegationprovisioning.Open(dataDir, cfg.NodeID, keys.Sign)
 	if err != nil {
 		return err
@@ -67,11 +74,18 @@ func checkDelegationProvisioning(dataDir string, cfg *config.Config, keys *ident
 			return err
 		}
 		begin := m.Begin()
-		opts := delegationprovisioning.StoreOptions{
+		_, rerr := delegationrecovery.Run(delegationrecovery.Options{
 			DataDir: dataDir, NodeID: cfg.NodeID, NodeKey: keys.Sign,
-			PolicyPublicKey: policyPub, Profile: begin.Profile, StatusRuleID: cfg.DelegationStatusRuleID,
-		}
-		return delegationprovisioning.CrossCheckStores(m, opts)
+			PolicyPublicKey: policyPub, Profile: begin.Profile,
+			StatusRuleID: cfg.DelegationStatusRuleID, IssuerRuleID: cfg.DelegationIssuerRuleID,
+			Switches: delegationprovisioning.SwitchesFromConfig(cfg),
+			Warn: func(w string) {
+				if log != nil {
+					log.Warn("protected recovery", "warning", w)
+				}
+			},
+		})
+		return rerr
 	default:
 		return fmt.Errorf("%w: unknown provisioning mode %q", delegationprovisioning.ErrStorageIntegrityFailure, mode)
 	}
@@ -84,6 +98,9 @@ func checkDelegationProvisioning(dataDir string, cfg *config.Config, keys *ident
 func checkDelegationRosterBinding(dataDir string, cfg *config.Config, keys *identity.Keys, rs *roster.Store, policy *delegationpolicy.Policy) error {
 	if rs == nil {
 		return nil
+	}
+	if err := delegationrecovery.PreflightAdminAudit(dataDir, keys.Sign); err != nil {
+		return err
 	}
 	m, err := delegationprovisioning.Open(dataDir, cfg.NodeID, keys.Sign)
 	if err != nil {

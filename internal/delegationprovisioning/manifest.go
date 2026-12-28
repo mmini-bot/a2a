@@ -787,6 +787,94 @@ func Open(dataDir, nodeID string, priv ed25519.PrivateKey) (*Manifest, error) {
 	base.entries = next
 	return base, nil
 }
+
+func manifestNodeID(raw []byte) (string, error) {
+	v, err := jcs.Decode(raw)
+	if err != nil {
+		return "", fmt.Errorf("%w: manifest JSON: %v", ErrStorageIntegrityFailure, err)
+	}
+	arr, ok := v.([]any)
+	if !ok || len(arr) == 0 {
+		return "", fmt.Errorf("%w: manifest is not a nonempty list", ErrStorageIntegrityFailure)
+	}
+	obj, ok := arr[0].(map[string]any)
+	if !ok {
+		return "", fmt.Errorf("%w: manifest begin is not an object", ErrStorageIntegrityFailure)
+	}
+	nodeID, ok := obj["node_id"].(string)
+	if !ok || !identity.ValidNodeID(nodeID) {
+		return "", fmt.Errorf("%w: manifest begin node id", ErrStorageIntegrityFailure)
+	}
+	return nodeID, nil
+}
+
+func readOnlyManifestEntries(path string, priv ed25519.PrivateKey) ([]Entry, error) {
+	raw, err := readManifestFile(path)
+	if err != nil {
+		return nil, err
+	}
+	nodeID, err := manifestNodeID(raw)
+	if err != nil {
+		return nil, err
+	}
+	return parseManifest(raw, nodeID, priv)
+}
+
+func adminAuditRecordedOrEstablished(entries []Entry) bool {
+	if len(entries) == 0 {
+		return false
+	}
+	for _, e := range entries {
+		if e.Kind == KindStoreCreated && e.Store == string(StoreAdminAudit) {
+			return true
+		}
+	}
+	switch (&Manifest{entries: entries}).Mode() {
+	case ModeNormal, ModeContained, ModeReleased, ModeRetired:
+		return true
+	}
+	return false
+}
+
+// InspectAdminAuditEstablished reports, without modifying protected storage,
+// whether a current or pending (.next) signed manifest records creation of the
+// admin audit store or has reached a lifecycle mode past provisioning. It is
+// used by read-only preflight when both admin audit artifacts are absent so
+// total loss of an established audit store refuses before manifest promotion
+// or discard. A malformed or unverifiable .next is ignored here; the normal
+// manifest opener applies its own section 4.2 rules.
+func InspectAdminAuditEstablished(dataDir string, priv ed25519.PrivateKey) (bool, error) {
+	if dataDir == "" || len(priv) != ed25519.PrivateKeySize {
+		return false, ErrInvalid
+	}
+	curPath, nextPath := ManifestPath(dataDir), ManifestNextPath(dataDir)
+	_, curErr := os.Lstat(curPath)
+	curExists := curErr == nil
+	if curErr != nil && !os.IsNotExist(curErr) {
+		return false, fmt.Errorf("%w: current manifest: %v", ErrStorageIntegrityFailure, curErr)
+	}
+	_, nextErr := os.Lstat(nextPath)
+	nextExists := nextErr == nil
+	if nextErr != nil && !os.IsNotExist(nextErr) {
+		return false, fmt.Errorf("%w: provisioning.json.next: %v", ErrStorageIntegrityFailure, nextErr)
+	}
+	if curExists {
+		entries, err := readOnlyManifestEntries(curPath, priv)
+		if err != nil {
+			return false, fmt.Errorf("%w: current manifest unverifiable: %v", ErrStorageIntegrityFailure, err)
+		}
+		if adminAuditRecordedOrEstablished(entries) {
+			return true, nil
+		}
+	}
+	if nextExists {
+		if entries, err := readOnlyManifestEntries(nextPath, priv); err == nil && adminAuditRecordedOrEstablished(entries) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func readManifestFile(path string) ([]byte, error) {
 	fi, err := os.Lstat(path)
 	if err != nil {

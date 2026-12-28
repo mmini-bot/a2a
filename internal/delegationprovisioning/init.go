@@ -10,6 +10,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationclock"
 	"github.com/mmini-bot/a2a/internal/delegationfirstprofile"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
+	"github.com/mmini-bot/a2a/internal/delegationwriteahead"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/jcs"
 	"github.com/mmini-bot/a2a/internal/roster"
@@ -232,6 +233,13 @@ func Init(opts InitOptions) (*InitResult, error) {
 	if err := CheckStagingAvailable(opts.DataDir); err != nil {
 		return nil, err
 	}
+	// Init is an operation-locked administrative mutation (the CLI holds
+	// run/daemon.lock). Cleanup of abandoned write-ahead pending temporaries
+	// is an explicit caller-owned step here; read-only inspections never
+	// delete them.
+	if err := delegationwriteahead.CleanupAbandonedTemps(opts.DataDir); err != nil {
+		return nil, err
+	}
 
 	m, err := Open(opts.DataDir, opts.NodeID, opts.NodeKey)
 	if err != nil {
@@ -380,7 +388,12 @@ func Init(opts InitOptions) (*InitResult, error) {
 		if name == StoreAdminAudit || m.hasStoreCreated(name) {
 			continue
 		}
-		digest, err := EnsureStoreForResumption(storeOpts, name)
+		var digest string
+		if name == StorePolicy {
+			digest, err = ensurePolicyGenesisAudited(m, storeOpts, policy, policyDigest)
+		} else {
+			digest, err = EnsureStoreForResumption(storeOpts, name)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -486,53 +499,13 @@ func syncAuditLifecycle(m *Manifest, opts StoreOptions) error {
 }
 
 // syncAuditPolicy ensures the admin audit stream contains the exact genesis
-// policy_installation event.
+// policy_installation event through the audited installation path.
 func syncAuditPolicy(m *Manifest, opts StoreOptions, policy *delegationpolicy.Policy, policyDigest string) error {
 	if m == nil || policy == nil {
 		return fmt.Errorf("%w: missing manifest or policy for admin audit", ErrInvalid)
 	}
-	s, err := openAdminAuditStream(opts)
-	if err != nil {
-		return err
-	}
-	defer s.Close()
-	records, err := s.Records()
-	if err != nil {
-		return fmt.Errorf("%w: %w: admin audit records: %w", ErrInconsistent, ErrStorageIntegrityFailure, err)
-	}
-	actorKID := identity.Fingerprint(opts.NodeKey.Public().(ed25519.PublicKey))
-	wantEvent, err := PolicyInstallationEvent(policy, m.NodeID(), actorKID, policyDigest, "bootstrap")
-	if err != nil {
-		return err
-	}
-	wantDigest, err := wantEvent.Digest()
-	if err != nil {
-		return err
-	}
-	found := false
-	for _, rec := range records {
-		if rec.Event.Kind != "policy_installation" {
-			continue
-		}
-		if rec.Event.EventID == wantEvent.EventID {
-			d, derr := rec.Event.Digest()
-			if derr != nil || d != wantDigest || rec.Event.DetailDigest != policyDigest || rec.Event.PolicySeq != uint64(policy.Seq) {
-				return fmt.Errorf("%w: %w: policy_installation event does not match policy seq %d", ErrInconsistent, ErrStorageIntegrityFailure, policy.Seq)
-			}
-			found = true
-		} else if rec.Event.PolicySeq == uint64(policy.Seq) {
-			return fmt.Errorf("%w: %w: conflicting policy_installation event for seq %d", ErrInconsistent, ErrStorageIntegrityFailure, policy.Seq)
-		}
-	}
-	if !found {
-		_ = s.Close()
-		if err := publishPolicyAuditEvent(m, opts, policy, policyDigest); err != nil {
-			return fmt.Errorf("%w: %w", ErrInconsistent, err)
-		}
-		return nil
-	}
-	_ = s.Close()
-	return nil
+	_, err := ensurePolicyGenesisAudited(m, opts, policy, policyDigest)
+	return err
 }
 
 // syncAudit makes the admin audit stream match the manifest: lifecycle
