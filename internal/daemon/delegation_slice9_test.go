@@ -1168,3 +1168,54 @@ func TestCompetingIssueRequestDigestsOneDurableOutcome(t *testing.T) {
 		}
 	})
 }
+
+func TestSignedRefusalTerminalWhenCancelledAcrossEndpoints(t *testing.T) {
+	a, b, caller, status := issuePairWithEndpoints(t, dp.RequiredFresh, false,
+		"https://first.test", "https://second.test")
+	p := b.delegationPolicy
+	r := &p.Rules[0]
+	if err := status.DisableAgent(r.SubjectAgent); err != nil {
+		t.Fatalf("disable agent: %v", err)
+	}
+	now := time.Now().UTC()
+	q, err := client.NewQuery(p, r, caller, issueChallengeQuery(t, p).Action, "", strings.Repeat("ab", 32), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pb, ok := a.peer("b")
+	if !ok {
+		t.Fatal("missing peer")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var firstHits, secondHits int
+	httpClient := a.httpClient(pb, b.pub.TLSSPKI)
+	httpClient.Transport = relayRoundTrip(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Host {
+		case "first.test":
+			firstHits++
+			_ = req.Body.Close()
+			return nil, errors.New("dial first endpoint failed")
+		case "second.test":
+			secondHits++
+			rec := httptest.NewRecorder()
+			b.peerMux().ServeHTTP(rec, req)
+			cancel()
+			return rec.Result(), nil
+		default:
+			t.Fatalf("unexpected endpoint host %q", req.URL.Host)
+			return nil, nil
+		}
+	})
+	issuerKey := issueSigningKey(t, b).Public().(ed25519.PublicKey)
+	res, err := client.Issue(t.Context(), q, p, r, caller, issuerKey, func() time.Time { return time.Now().UTC() },
+		func(callCtx context.Context, path string, body []byte) ([]byte, error) {
+			return a.issueTransport("b")(ctx, path, body)
+		})
+	if res != nil || err == nil || client.Classify(err) != "refused" {
+		t.Fatalf("res=%v err=%v class=%q", res, err, client.Classify(err))
+	}
+	if firstHits != 1 || secondHits != 1 {
+		t.Fatalf("endpoint hits first=%d second=%d, want 1 and 1", firstHits, secondHits)
+	}
+}

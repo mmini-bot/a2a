@@ -500,6 +500,14 @@ func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p 
 			n.endpointOK(p, base)
 			return rb, nil
 		}
+		var signedRefusal *signedRefusalError
+		isSignedRefusal := errors.As(err, &signedRefusal)
+		// An authenticated delegation refusal is a definitive answer for an
+		// issuance request: even when cancellation races the response, it
+		// must not be masked by an earlier transport failure.
+		if isSignedRefusal && (path == delegationIssueChallengePath || path == delegationIssuePath) {
+			return nil, &serviceError{err: signedRefusal}
+		}
 		var notSent *notSentError
 		isPreDispatch := errors.As(err, &notSent)
 		if ctx.Err() != nil {
@@ -526,19 +534,11 @@ func (n *Node) callOnce(ctx context.Context, c *http.Client, listen []string, p 
 			// and the caller waits out the window the peer asked for.
 			return nil, err
 		}
-		var signedRefusal *signedRefusalError
-		isSignedRefusal := errors.As(err, &signedRefusal)
 		// Refusing an optional capability route says nothing about sync.
 		// An authenticated application refusal (verified 403) is terminal and
 		// says the endpoint is healthy: do not back it off.
 		if !isSignedRefusal && (path != capabilityPath || !refused) {
 			n.endpointFailed(p, base, err, refused, path == "/v1/probe", floor)
-		}
-		// An authenticated delegation refusal is a definitive answer for an
-		// issuance request: a later endpoint must not replace it with an
-		// unsigned denial or a service failure.
-		if isSignedRefusal && (path == delegationIssueChallengePath || path == delegationIssuePath) {
-			return nil, &serviceError{err: signedRefusal}
 		}
 		if isPreDispatch {
 			// This endpoint was never dialled. Remember it only while no
