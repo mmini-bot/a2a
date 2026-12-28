@@ -271,11 +271,7 @@ func runProtectedKeygen(args []string, stdout, stderr io.Writer) error {
 	// never by a lexical "keys" basename. Inspect mode read-only before taking
 	// run/daemon.lock so an invalid lifecycle state refuses without creating or
 	// modifying persistent state; then lock and re-check before publishing.
-	dirPath, err := resolveKeygenDestination(*dir)
-	if err != nil {
-		return withCode(ExitRejected, err)
-	}
-	nodeDir, hasNode, err := findKeygenNodeDataDir(dirPath)
+	dirPath, nodeDir, hasNode, err := resolveKeygenNodeDir(*dir)
 	if err != nil {
 		return withCode(ExitRejected, err)
 	}
@@ -294,7 +290,7 @@ func runProtectedKeygen(args []string, stdout, stderr io.Writer) error {
 		}
 		defer release()
 		var merr error
-		mode, merr = protectedModeForDataDir(nodeDir)
+		mode, merr = protectedKeygenInspectMode(nodeDir)
 		if merr != nil {
 			return withCode(ExitRejected, merr)
 		}

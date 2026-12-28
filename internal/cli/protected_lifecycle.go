@@ -2,6 +2,7 @@ package cli
 
 import (
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -290,18 +291,50 @@ func resolveKeygenDestination(dir string) (string, error) {
 	}
 }
 
+// keygenNodeConfigMarkerPresent reports whether dir/config.json is a
+// node-specific a2a configuration rather than an unrelated project file that
+// happens to share the name. A node configuration carries a valid node_id and
+// the random init marker recorded by config.Init.
+func keygenNodeConfigMarkerPresent(dir string) (bool, error) {
+	path := filepath.Join(dir, "config.json")
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	var probe struct {
+		NodeID string `json:"node_id"`
+		Marker string `json:"marker"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return false, nil
+	}
+	return identity.ValidNodeID(probe.NodeID) && strings.TrimSpace(probe.Marker) != "", nil
+}
+
 // keygenNodeMarkerPresent reports whether dir carries persistent markers of an
 // initialized node: a provisioning manifest (current or scratch), lifecycle
-// lock, config file, init marker, identity key files, or surviving protected
-// artifacts. Enabled delegation switches are covered because they live in the
-// config file, which is itself a marker. Errors fail closed instead of being
-// treated as absence.
+// lock, node-specific configuration, init marker, identity key files, or
+// surviving protected artifacts. Enabled delegation switches are covered
+// because they live in the config file, which is itself a marker. Errors fail
+// closed instead of being treated as absence.
 func keygenNodeMarkerPresent(dir string) (bool, error) {
 	markers := []string{
 		delegationprovisioning.ManifestPath(dir),
 		delegationprovisioning.ManifestNextPath(dir),
 		filepath.Join(dir, "run", "daemon.lock"),
-		filepath.Join(dir, "config.json"),
 		filepath.Join(dir, "a2a.marker"),
 		filepath.Join(dir, "keys", "node.ed25519"),
 		filepath.Join(dir, "keys", "node.x25519"),
@@ -314,6 +347,13 @@ func keygenNodeMarkerPresent(dir string) (bool, error) {
 		} else if !os.IsNotExist(err) {
 			return false, err
 		}
+	}
+	hasConfig, err := keygenNodeConfigMarkerPresent(dir)
+	if err != nil {
+		return false, err
+	}
+	if hasConfig {
+		return true, nil
 	}
 	for _, path := range []string{filepath.Join(dir, "protected"), filepath.Join(dir, "state", "protection")} {
 		if _, err := os.Lstat(path); err == nil {
@@ -342,10 +382,8 @@ func keygenNodeMarkerPresent(dir string) (bool, error) {
 }
 
 // findKeygenNodeDataDir identifies a node data directory by its persistent
-// contents walking up from the resolved destination. Symlinked aliases
-// therefore resolve to their real node directory, and initialized nodes are
-// recognized even before their first daemon start or when the manifest is
-// missing.
+// contents walking up a candidate path. Initialized nodes are recognized even
+// before their first daemon start or when the manifest is missing.
 func findKeygenNodeDataDir(resolved string) (string, bool, error) {
 	cur := filepath.Clean(resolved)
 	for {
@@ -364,21 +402,90 @@ func findKeygenNodeDataDir(resolved string) (string, bool, error) {
 	}
 }
 
+func sameKeygenNodeDir(a, b string) (bool, error) {
+	aInfo, aErr := os.Stat(a)
+	bInfo, bErr := os.Stat(b)
+	if aErr == nil && bErr == nil {
+		return os.SameFile(aInfo, bInfo), nil
+	}
+	if aErr != nil && !os.IsNotExist(aErr) {
+		return false, aErr
+	}
+	if bErr != nil && !os.IsNotExist(bErr) {
+		return false, bErr
+	}
+	norm := func(p string) string {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return filepath.Clean(p)
+		}
+		return filepath.Clean(abs)
+	}
+	return norm(a) == norm(b), nil
+}
+
+// findKeygenNodeDataDirForDestination checks both the lexical original path
+// ancestry and the symlink-resolved ancestry for node markers. A symlinked
+// keys directory can move one ancestry out of the node while the other still
+// identifies it, so neither ancestry may collapse to "no node" when the other
+// identifies an initialized node. Two different node identities refuse.
+func findKeygenNodeDataDirForDestination(original, resolved string) (string, bool, error) {
+	origNode, origHas, err := findKeygenNodeDataDir(original)
+	if err != nil {
+		return "", false, err
+	}
+	resNode, resHas, err := findKeygenNodeDataDir(resolved)
+	if err != nil {
+		return "", false, err
+	}
+	if origHas && resHas {
+		same, err := sameKeygenNodeDir(origNode, resNode)
+		if err != nil {
+			return "", false, err
+		}
+		if !same {
+			return "", false, fmt.Errorf("conflicting node data directories in keygen destination: original ancestry %q and resolved ancestry %q", origNode, resNode)
+		}
+		return origNode, true, nil
+	}
+	if origHas {
+		return origNode, true, nil
+	}
+	if resHas {
+		return resNode, true, nil
+	}
+	return "", false, nil
+}
+
+// resolveKeygenNodeDir resolves the keygen destination and discovers its node
+// data directory across both the original and resolved path ancestry.
+func resolveKeygenNodeDir(dir string) (dirPath, nodeDir string, hasNode bool, err error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", "", false, err
+	}
+	resolved, err := resolveKeygenDestination(abs)
+	if err != nil {
+		return "", "", false, err
+	}
+	node, has, err := findKeygenNodeDataDirForDestination(abs, resolved)
+	if err != nil {
+		return "", "", false, err
+	}
+	return resolved, node, has, nil
+}
+
 // protectedModeForKeygenDir finds a node data directory by contents for a
 // keygen --dir and derives its lifecycle mode.
 func protectedModeForKeygenDir(dir string) (delegationprovisioning.Mode, error) {
-	resolved, err := resolveKeygenDestination(dir)
-	if err != nil {
-		return "", err
-	}
-	nodeDir, hasNode, err := findKeygenNodeDataDir(resolved)
+	_, nodeDir, hasNode, err := resolveKeygenNodeDir(dir)
 	if err != nil {
 		return "", err
 	}
 	if !hasNode {
 		return delegationprovisioning.ModeUnprovisioned, nil
 	}
-	return protectedModeForDataDir(nodeDir)
+	return protectedKeygenInspectMode(nodeDir)
 }
 
 func refuseProtectedMode(mode delegationprovisioning.Mode, allowed ...delegationprovisioning.Mode) error {

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
@@ -544,6 +545,170 @@ func TestIsKeygenNodeKeysDirUsesFileIdentity(t *testing.T) {
 	same, err = isKeygenNodeKeysDir(renamed, filepath.Join(renamed, "keys", "..", "keys"))
 	if err != nil || !same {
 		t.Fatalf("normalized non-existing keys destination: same=%v err=%v", same, err)
+	}
+}
+
+func externalizeKeysDir(t *testing.T, nodeDir string) string {
+	t.Helper()
+	keysDir := filepath.Join(nodeDir, "keys")
+	ext := filepath.Join(t.TempDir(), "external-keys")
+	if err := os.Rename(keysDir, ext); err != nil {
+		if err := os.MkdirAll(ext, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		entries, rerr := os.ReadDir(keysDir)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			info, ierr := ent.Info()
+			if ierr != nil {
+				t.Fatal(ierr)
+			}
+			raw, rerr := os.ReadFile(filepath.Join(keysDir, ent.Name()))
+			if rerr != nil {
+				t.Fatal(rerr)
+			}
+			if werr := os.WriteFile(filepath.Join(ext, ent.Name()), raw, info.Mode().Perm()); werr != nil {
+				t.Fatal(werr)
+			}
+		}
+		if rerr := os.RemoveAll(keysDir); rerr != nil {
+			t.Fatal(rerr)
+		}
+	}
+	if err := os.Symlink(ext, keysDir); err != nil {
+		t.Fatal(err)
+	}
+	return ext
+}
+
+func TestProtectedKeygenRefusesContainedWithExternalKeysSymlink(t *testing.T) {
+	f := newSlice5CLIFixture(t)
+	f.writeSwitches(t, func(c *config.Config) {
+		c.DelegationReceiverEnabled = false
+		c.ProtectionEnabled = true
+		c.DelegationPolicyEnabled = true
+		c.DelegationClockEnabled = true
+	})
+	code, out, errs := runCLI(t, "protected", "contain", "--rule", "rule-one", "--reason", "compromise", "--data-dir", f.dir)
+	if code != ExitOK {
+		t.Fatalf("contain: code %d out %q err %q", code, out, errs)
+	}
+	ext := externalizeKeysDir(t, f.dir)
+	code, out, errs = runCLI(t, "protected", "keygen", "--purpose", "status", "--dir", filepath.Join(f.dir, "keys"))
+	if code == ExitOK || !strings.Contains(out+errs, "contained") {
+		t.Fatalf("keygen via externally symlinked keys on contained node: code %d out %q err %q", code, out, errs)
+	}
+	for _, name := range []string{"delegation-status.ed25519", "delegation-status.ed25519.pub"} {
+		if _, err := os.Lstat(filepath.Join(ext, name)); !os.IsNotExist(err) {
+			t.Fatalf("refused keygen left %s in external keys directory: %v", name, err)
+		}
+	}
+}
+
+func TestProtectedKeygenNormalStatusMismatchExternalKeysSymlink(t *testing.T) {
+	f := newProtectedInitFixture(t)
+	kid := identity.Fingerprint(f.policyPub)
+	code, out, errs := runCLI(t, "protected", "init", "--roles", "issuer",
+		"--expect-policy-kid", kid, "--policy", f.policyPath, "--data-dir", f.dir)
+	if code != ExitOK {
+		t.Fatalf("protected init issuer: code %d out %q err %q", code, out, errs)
+	}
+	ext := externalizeKeysDir(t, f.dir)
+	before := snapshotTree(t, ext)
+	code, out, errs = runCLI(t, "protected", "keygen", "--purpose", "status", "--dir", filepath.Join(f.dir, "keys"))
+	if code == ExitOK || !strings.Contains(errs, "status_key") {
+		t.Fatalf("keygen status mismatch via external keys symlink: code %d out %q err %q", code, out, errs)
+	}
+	assertTreeUnchanged(t, "refused keygen status mismatch external keys", before, snapshotTree(t, ext))
+	for _, name := range []string{"delegation-status.ed25519", "delegation-status.ed25519.pub"} {
+		if _, err := os.Lstat(filepath.Join(ext, name)); !os.IsNotExist(err) {
+			t.Fatalf("refused keygen left %s in external keys directory: %v", name, err)
+		}
+	}
+}
+
+func TestFindKeygenNodeRejectsConflictingAncestries(t *testing.T) {
+	nodeA := t.TempDir()
+	nodeB := t.TempDir()
+	if err := os.WriteFile(filepath.Join(nodeA, "a2a.marker"), []byte("node-a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(nodeB, "keys"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nodeB, "keys", "node.ed25519"), []byte("node-b-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(nodeB, "keys"), filepath.Join(nodeA, "keys")); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err := resolveKeygenNodeDir(filepath.Join(nodeA, "keys"))
+	if err == nil || !strings.Contains(err.Error(), "conflicting node data directories") {
+		t.Fatalf("conflicting node ancestries: err = %v", err)
+	}
+}
+
+func TestProtectedKeygenIgnoresUnrelatedAncestorConfig(t *testing.T) {
+	project := t.TempDir()
+	if err := os.WriteFile(filepath.Join(project, "config.json"),
+		[]byte(`{"name":"unrelated-project","version":1,"entry":"src/index.js"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(project, "tools", "keys")
+	code, out, errs := runCLI(t, "protected", "keygen", "--purpose", "status", "--dir", dest)
+	if code != ExitOK {
+		t.Fatalf("keygen under unrelated ancestor config.json: code %d out %q err %q", code, out, errs)
+	}
+	for _, name := range []string{"delegation-status.ed25519", "delegation-status.ed25519.pub"} {
+		if _, err := os.Lstat(filepath.Join(dest, name)); err != nil {
+			t.Fatalf("keygen did not publish %s: %v", name, err)
+		}
+	}
+}
+
+func TestProtectedKeygenDoesNotPromoteManifestNextBeforeRefusal(t *testing.T) {
+	f := newProtectedInitFixture(t)
+	kid := identity.Fingerprint(f.policyPub)
+	code, out, errs := runCLI(t, "protected", "init", "--roles", "issuer",
+		"--expect-policy-kid", kid, "--policy", f.policyPath, "--data-dir", f.dir)
+	if code != ExitOK {
+		t.Fatalf("protected init issuer: code %d out %q err %q", code, out, errs)
+	}
+	manifestPath := delegationprovisioning.ManifestPath(f.dir)
+	full, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(full, &entries); err != nil || len(entries) < 2 {
+		t.Fatalf("manifest entries: %v (%d)", err, len(entries))
+	}
+	parts := make([][]byte, len(entries)-1)
+	for i := range parts {
+		parts[i] = entries[i]
+	}
+	prefix := append([]byte("["), bytes.Join(parts, []byte(","))...)
+	prefix = append(prefix, ']')
+	if err := os.WriteFile(manifestPath, prefix, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nextPath := delegationprovisioning.ManifestNextPath(f.dir)
+	if err := os.WriteFile(nextPath, full, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshotTree(t, f.dir)
+	code, out, errs = runCLI(t, "protected", "keygen", "--purpose", "status", "--dir", filepath.Join(f.dir, "keys"))
+	if code == ExitOK || !strings.Contains(errs, "status_key") {
+		t.Fatalf("keygen with pending valid .next: code %d out %q err %q", code, out, errs)
+	}
+	assertTreeUnchanged(t, "refused keygen with pending .next", before, snapshotTree(t, f.dir))
+	if _, err := os.Lstat(nextPath); err != nil {
+		t.Fatalf("pending .next was not preserved: %v", err)
 	}
 }
 
