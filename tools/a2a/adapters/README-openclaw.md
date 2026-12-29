@@ -4,30 +4,50 @@ A last-mile responder for a node whose agent runtime is OpenClaw. A2A is the mai
 process does the last mile for one agent identity:
 
 ```
-inbox --wait -> ack (TAKEN) -> openclaw agent turn -> send msg.reply -> complete
+whoami (verify agent scope) -> inbox --wait -> ack (TAKEN) -> openclaw agent turn -> send msg.reply -> complete
 ```
 
 It uses only the public `a2a` CLI; it never reads A2A keys or the data store.
 
+## Credential and identity
+
+`--token-file` (or `A2A_TOKEN_FILE`) is required. Startup fails before any inbox call when the
+file is missing, empty or unreadable. The adapter runs
+
+```bash
+a2a whoami --data-dir <dir> --token-file <file>
+```
+
+and requires `kind == "agent"`, a non-empty scope starting with `agent:`, and a non-empty
+`agent`. If `--agent` is given it must equal `whoami.agent`; otherwise `--agent` is derived from
+`whoami.agent`. Every `a2a` subcommand gets the explicit `--token-file` (and `--data-dir` when
+configured); the child environment drops `A2A_TOKEN_FILE`, so no call can fall back to an ambient
+operator credential.
+
 ## Two delivery modes (`--via`)
 
-- `--via openclaw` (**default**) injects the message into the agent's own main session by
+- `--via openclaw` (**default**) injects the message into the selected OpenClaw session by
   running
 
   ```bash
-  openclaw agent --json --timeout 240 --message-file <prompt>
+  openclaw agent --agent <id> --json --timeout 240 --message-file <prompt>
   ```
 
-  The message becomes one normal agent turn in the session the agent already remembers (its
-  persona, memory and history apply), and the turn's reply text
-  (`result.payloads[0].text`) is sent back as `msg.reply`. The adapter logs the session and
-  model the gateway reports (`agentMeta.sessionFile`, e.g. `agent:main:main`). Add
-  `--openclaw-model <provider/model>` to pin a per-run model override (for example a
-  pay-as-you-go provider) without changing the session default.
+  `--openclaw-agent` (`$A2A_ADAPTER_OPENCLAW_AGENT`) selects the OpenClaw agent id and defaults
+  to `main`; every invocation passes `--agent <id>`. The message becomes one normal agent turn
+  in that session (its persona, memory and history apply). Only
+  `status == "ok"` with a non-empty trimmed string at `result.payloads[0].text` is accepted;
+  there is no fallback to raw or hidden assistant text, and malformed, wrong-shape, empty or
+  failed turns complete as `failed` with a bounded code. The reply is sent back as `msg.reply`,
+  capped at 4000 bytes. Add `--openclaw-model <provider/model>` to pin a per-run model override
+  (for example a pay-as-you-go provider) without changing the session default.
 - `--via api` answers with a stateless plain OpenAI-compatible chat completion on a configured
-  endpoint and key. The reply is a single completion, not a gateway turn; nothing is written to
-  any agent session. This is the older behaviour and needs `--api-base`, `--model` and an API
-  key in the environment.
+  endpoint and key. Only a non-empty string `choices[0].message.content` is accepted; missing,
+  malformed or empty replies complete as `failed`. The reply is a single completion, not a
+  gateway turn; nothing is written to any agent session. This is the older behaviour and needs
+  `--api-base`, `--model` and an API key in the environment. `--api-timeout-ms` (default
+  `120000`) aborts the request and response-body consumption end to end, and the response body
+  is capped at 1 MiB while streaming (`api_too_large` on overflow).
 
 The prompt for the `openclaw` path starts with an explicit localized-language header.
 The adapter source writes those characters as `\uXXXX` escapes so the file stays
@@ -47,12 +67,13 @@ agent's answer is returned to the peer verbatim.
 ## Run
 
 ```bash
-# default: inject into the gateway's main session
+# default: inject into the OpenClaw session selected by --openclaw-agent (main)
 node openclaw_adapter.mjs \
   --data-dir "$A2A_DATA_DIR" \
   --token-file "$A2A_DATA_DIR/run/agents/qwen.token" \
   --agent qwen \
   --openclaw-bin /usr/bin/openclaw \
+  --openclaw-agent main \
   --openclaw-model qwen/qwen3.7-plus \
   --once
 
@@ -64,6 +85,7 @@ node openclaw_adapter.mjs \
   --agent openclaw \
   --api-base https://dashscope.aliyuncs.com/compatible-mode/v1 \
   --model qwen3.7-plus \
+  --api-timeout-ms 120000 \
   --once
 ```
 
@@ -73,31 +95,45 @@ prints what would be answered and takes nothing.
 | Flag | Default | Notes |
 |---|---|---|
 | `--a2a` | `$A2A_BIN` or `/usr/local/bin/a2a` | the CLI |
-| `--data-dir` | `$A2A_DATA_DIR` | required if the CLI's default is not this node |
-| `--token-file` | `$A2A_TOKEN_FILE` | an agent bearer (`a2a agent token --scope agent:<node>/<agent>`); the daemon scopes inbox to it |
-| `--agent` | from the bearer | `--from-agent` on send and the inbox `--agent` filter |
-| `--via` | `openclaw` (`$A2A_ADAPTER_VIA`) | `openclaw` (inject a main-session turn) or `api` (stateless completion) |
+| `--data-dir` | `$A2A_DATA_DIR` | passed as `--data-dir` on every CLI call when configured |
+| `--token-file` | `$A2A_TOKEN_FILE` | **required** agent-scoped bearer file; verified with `whoami` and passed on every CLI call |
+| `--agent` | `whoami.agent` | must match the verified agent when set; used as the inbox `--agent` filter and send `--from-agent` |
+| `--via` | `openclaw` (`$A2A_ADAPTER_VIA`) | `openclaw` (inject a selected-session turn) or `api` (stateless completion) |
 | `--openclaw-bin` | `openclaw` (`$A2A_ADAPTER_OPENCLAW_BIN`) | the OpenClaw CLI the gateway is reachable from |
+| `--openclaw-agent` | `main` (`$A2A_ADAPTER_OPENCLAW_AGENT`) | OpenClaw agent id passed as `--agent` on every turn |
 | `--openclaw-model` | empty (`$A2A_ADAPTER_OPENCLAW_MODEL`) | per-run model override, e.g. `qwen/qwen3.7-plus`; empty = session model |
 | `--openclaw-timeout` | `240` (`$A2A_ADAPTER_OPENCLAW_TIMEOUT`) | per-turn deadline in seconds (clamped 30..1800) |
 | `--api-base` | `$A2A_ADAPTER_API_BASE` | api mode: OpenAI-compatible base URL |
 | `--model` | `$A2A_ADAPTER_MODEL` | api mode: model id |
 | `--api-key-env` | `A2A_ADAPTER_API_KEY` | api mode: name of the env var holding the key (never an argument) |
-| `--allow-from` | empty (any roster peer) | comma-separated node ids that may be answered; others are taken and completed `rejected` |
+| `--api-timeout-ms` | `120000` (`$A2A_ADAPTER_API_TIMEOUT_MS`) | api mode: request and response-body deadline in milliseconds |
+| `--allow-from` | empty (any roster peer) | comma-separated node ids that may be answered; others are taken, acked and completed `rejected` |
 | `--system-prompt` | neutral untrusted-input prompt | api mode only; appended persona text is the operator's choice |
 | `--wait-seconds` | `30` | long-poll; clamped by the daemon at 60 |
-| `--claim-id` | one per run | passed to `ack`/`complete` |
+| `--claim-id` | one per run | passed to `ack` and `complete`; the same id is used for both |
 
 ## Behaviour worth knowing before you deploy it
 
-- **Only `msg.text` is answered.** `msg.reply`, receipts and every other kind are taken (`ack`)
-  and completed `done` at once. Skipping a row without taking it makes `inbox --wait` return it
-  again immediately and the loop spins on it.
+- **Only `msg.text` is answered.** Missing kinds, `msg.reply`, receipts and every other kind
+  are taken (`ack`) and completed `done` with a bounded note. Skipping a row without taking it
+  makes `inbox --wait` return it again immediately and the loop spins on it.
+- **Claim, send and complete are separate.** If `ack` fails, the adapter logs
+  `mailbox_ack_failed` and does not call `complete`; ownership is unconfirmed and the row is
+  left for a later tick. After a successful ack every path ends in a terminal `complete`:
+  ignored kinds and unsupported rows complete `done`, rejected senders complete `rejected`,
+  and processing failures complete `failed` with a bounded code.
 - **The reply is capped at 4000 bytes** (below the 8 KiB inline-text limit, UTF-8 counted) and
   sent with `--text-file` so it never lands in `ps`. `--idem openclaw-adapter-reply-<msg_id>`
-  makes a retried send a `CONFLICT`, which is treated as already sent.
-- **Messages with attachments are not read.** The row is taken and completed `done` with an
-  explanatory text.
+  makes retries idempotent. A send succeeds only on the documented structured success response
+  (JSON `msg_id` and optional `state`, with no conflict/error fields); a structured same-body
+  replay that identifies the original message is accepted as success. A `CONFLICT` response or
+  a diagnostic merely containing `CONFLICT` fails the message as `mailbox_send_failed`; it is
+  never treated as delivered.
+- **If a send succeeds but `complete` fails**, delivery is already a success: the adapter
+  retries `complete --outcome done` with bounded attempts and never sends a failed completion
+  afterward. If the retries are exhausted it logs `mailbox_complete_failed`.
+- **Messages with attachments are not read.** The row is acked and completed `done` with a
+  bounded explanatory note.
 - **In `openclaw` mode the agent has its normal tools.** The header marks the message as an
   external A2A message, but that is a prompt-level boundary, not an enforcement boundary: a
   peer's text reaches an agent turn that can use tools. Keep the roster and `--allow-from`
@@ -105,17 +141,24 @@ prints what would be answered and takes nothing.
 - **In `api` mode** the inbound text is framed as untrusted external input and the model has no
   tools; use a credential allowed for unattended traffic (a plan key whose provider forbids
   non-interactive use must not be configured there).
-- **Session and cost:** the `openclaw` path sends the whole main session context with every
-  turn. On a long-lived main session (tens of thousands of tokens) pin a cheap model with
+- **Session and cost:** the `openclaw` path sends the whole selected session context with every
+  turn. On a long-lived session (tens of thousands of tokens) pin a cheap model with
   `--openclaw-model` or expect each A2A message to cost a full-context completion.
 - **Do not use `openclaw system event --expect-final` for injection.** On a small host
   (2 vCPU / 2 GB) a `system event --mode now` heartbeat run can pin the main thread and get the
-  gateway SIGKILLed (OOM) — `openclaw agent` is the supported way.
-- The adapter logs ids, senders and kinds only, never message bodies; everything goes to stderr.
+  gateway SIGKILLed (OOM); `openclaw agent` is the supported way.
+- **Errors are bounded.** Completion text is always one of a small fixed set of bounded notes
+  or error codes (`openclaw_invocation_failed`, `openclaw_timeout`, `openclaw_bad_output`,
+  `openclaw_empty_reply`, `api_http_error`, `api_bad_output`, `api_timeout`, `api_too_large`,
+  `mailbox_ack_failed`, `mailbox_send_failed`, `mailbox_complete_failed`,
+  `credential_invalid`). Raw CLI stdout/stderr, HTTP bodies, exception messages and message
+  content never reach completion text or stderr. The adapter logs message ids, outcomes and
+  bounded codes only, never message bodies or raw diagnostics.
 
 ## Supervisor
 
-Plain systemd unit plus a drop-in (paths are the ones an OpenClaw node usually has):
+Plain systemd unit plus a drop-in (paths are the ones an OpenClaw node usually has). Run it as
+the dedicated data-directory service account, not root:
 
 ```ini
 [Unit]
@@ -124,9 +167,11 @@ After=network-online.target a2a.service
 
 [Service]
 Type=simple
+User=a2a
+Group=a2a
 WorkingDirectory=/var/lib/a2a
 Environment=A2A_TOKEN_FILE=/var/lib/a2a/run/agents/qwen.token
-ExecStart=/usr/bin/node /opt/a2a-adapters/openclaw_adapter.mjs --agent qwen --via openclaw --openclaw-bin /usr/bin/openclaw --openclaw-model qwen/qwen3.7-plus
+ExecStart=/usr/bin/node /opt/a2a-adapters/openclaw_adapter.mjs --agent qwen --via openclaw --openclaw-bin /usr/bin/openclaw --openclaw-agent main --openclaw-model qwen/qwen3.7-plus
 Restart=on-failure
 RestartSec=10
 
@@ -144,8 +189,9 @@ node --test tools/a2a/adapters/test_openclaw_adapter.mjs
 ```
 
 The test drives the adapter against a fake `a2a` CLI, a fake Chat Completions server in
-process, and a fake `openclaw` CLI: one text message in `api` mode (order: take, send
-`msg.reply` with reply-to and idem, complete done), one non-text row (taken and closed, no
-model call), one sender outside `--allow-from` (`rejected`), `--dry-run` (takes nothing), and
-one `--via openclaw` message (the CLI gets `agent --json --timeout 240 --message-file ...`,
-the prompt carries the A2A header, and the reply comes from the CLI's JSON).
+process, and a fake `openclaw` CLI. The fake OpenClaw CLI rejects any invocation without
+`--agent`. The suite covers credential startup failures, identity mismatch and derivation,
+token propagation on every CLI call, authorization headers, send-before-complete ordering,
+matching claim ids, absence of duplicate sends, strict reply extraction, bounded error
+disclosure, API timeout and size limits, ack failures, send conflicts and idempotent replay,
+and completion retry behavior.

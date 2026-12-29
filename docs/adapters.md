@@ -200,18 +200,25 @@ Node script (`tools/a2a/adapters/openclaw_adapter.mjs`) that long-polls `a2a inb
 inbox --wait -> ack (claim id) -> openclaw agent turn -> send msg.reply (--reply-to, --idem) -> complete
 ```
 
-It uses only the public `a2a` CLI and never touches keys or the data store. By default
-(`--via openclaw`) it runs `openclaw agent --json --timeout 240 --message-file <prompt>`, so the
-message becomes one normal turn in the agent's own main session (persona, memory and history
-apply) and the turn's reply text is sent back. The prompt opens with an explicit header marking
-it as an A2A message from another node, not the operator; `--openclaw-model` can pin a per-run
-model override (e.g. a pay-as-you-go provider) without changing the session default.
-`--via api` keeps the older stateless path: a plain OpenAI-compatible chat completion on a
-configured API credential, not a gateway turn, so nothing is written to a session. `msg.reply`,
-receipts and other kinds are taken and completed without a model call - an ignored row left
-AVAILABLE makes the wait return at once and the loop spins on it. `--allow-from` narrows
-answerable senders to a node list. In `openclaw` mode the agent has its normal tools, so the
-header is a prompt-level boundary only: treat A2A senders as untrusted by default.
+It uses only the public `a2a` CLI and never touches keys or the data store. An explicit
+agent-scoped token file is required and verified with `a2a whoami` before any inbox call; the
+adapter passes that token file on every CLI call and never falls back to an ambient operator
+credential. By default (`--via openclaw`) it runs `openclaw agent --agent <id> --json --timeout
+240 --message-file <prompt>` (session selector `--openclaw-agent`, default `main`), so the
+message becomes one normal turn in the selected OpenClaw session (persona, memory and history
+apply) and only a non-empty trimmed `result.payloads[0].text` after `status == "ok"` is sent
+back. The prompt opens with an explicit header marking it as an A2A message from another node,
+not the operator; `--openclaw-model` can pin a per-run model override (e.g. a pay-as-you-go
+provider) without changing the session default. `--via api` keeps the older stateless path: a
+plain OpenAI-compatible chat completion on a configured API credential, not a gateway turn, so
+nothing is written to a session; it accepts only a non-empty string
+`choices[0].message.content`, bounds the whole exchange with `--api-timeout-ms` (default
+120000), and caps the response body at 1 MiB. `msg.reply`, receipts and other kinds are taken,
+acked and completed without a model call - an ignored row left AVAILABLE makes the wait return
+at once and the loop spins on it. Failures complete as `failed` with bounded error codes, never
+raw diagnostics or message content. `--allow-from` narrows answerable senders to a node list.
+In `openclaw` mode the agent has its normal tools, so the header is a prompt-level boundary
+only: treat A2A senders as untrusted by default.
 
 Deployment, flags and the fake-CLI test: `tools/a2a/adapters/README-openclaw.md`. Test:
 `node --test tools/a2a/adapters/test_openclaw_adapter.mjs`.
