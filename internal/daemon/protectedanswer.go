@@ -60,14 +60,16 @@ func (n *Node) verifyProtectedAnswer(o *store.OutRecord, a store.Answer) (*envel
 	if err != nil || parseErr != nil || now.CheckIssuancePlausible(at) != nil || at.Before(created.Add(-delegationclock.FutureAllowance-delegationclock.MaxUncertainty)) {
 		return nil, errors.New("implausible protected receipt time")
 	}
-	if (o.State == envelope.Expired || o.State == envelope.Accepted || o.State == envelope.Rejected ||
-		o.State == envelope.FailedUndelivered) && !at.Before(o.Deadline) {
+	// The signed-before-deadline rule applies uniformly to every terminal
+	// receipt stage and every row state (design 8.4). A receipt signed at or
+	// after the deadline leaves the row and its intent unchanged.
+	if !at.Before(o.Deadline) {
 		return nil, errors.New("protected receipt signed after deadline")
 	}
 	if rc.Stage == envelope.StageAccepted {
 		digest, err := protectedEnvelopeDigest(o.Envelope)
 		if err != nil || digest != o.Protected.EnvelopeDigest || rc.Detail != "delegation.v1 "+digest ||
-			!at.Before(o.Deadline) || at.Sub(created) > delegationclock.MaxProofAge {
+			at.Sub(created) > delegationclock.MaxProofAge {
 			return nil, errors.New("protected admission binding mismatch")
 		}
 	}
@@ -156,7 +158,7 @@ func (n *Node) applyFinalProtectedEvidence(o *store.OutRecord, a store.Answer, t
 		if !sameProtectedOffer(r, o) {
 			return errOutMoved
 		}
-		if hasReceipt(r, raw) || rowHasReceiptDigest(r, raw, digest) {
+		if hasReceipt(r, raw) || rowHasReceiptDigest(r, digest) {
 			return delegationintents.ErrNoChange
 		}
 		if len(r.Evidence) >= delegationintents.MaxEvidence {
@@ -183,10 +185,7 @@ func (n *Node) applyFinalProtectedEvidence(o *store.OutRecord, a store.Answer, t
 	return nil
 }
 
-func rowHasReceiptDigest(r *store.OutRecord, raw []byte, digest string) bool {
-	if delegationintents.ReceiptDigest(raw) != digest {
-		return true
-	}
+func rowHasReceiptDigest(r *store.OutRecord, digest string) bool {
 	for _, have := range r.Receipts {
 		if delegationintents.ReceiptDigest(have) == digest {
 			return true

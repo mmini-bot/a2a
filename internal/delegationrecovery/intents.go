@@ -30,6 +30,10 @@ func wrapIntentError(err error) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, delegationintents.ErrConflictPublication) &&
+		!errors.Is(err, delegationintents.ErrConflict) {
+		return err
+	}
 	if errors.Is(err, delegationprovisioning.ErrStorageIntegrityFailure) || errors.Is(err, delegationprovisioning.ErrInconsistent) {
 		return err
 	}

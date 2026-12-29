@@ -633,9 +633,65 @@ func sameJSON(a, b []byte) bool {
 // encodeRecord is the exact bytes a record is written as (the same form
 // fsutil.WriteJSONAtomic writes), so a readback can compare against it.
 func encodeRecord(v any) ([]byte, error) {
+	switch r := v.(type) {
+	case *OutRecord:
+		if r != nil {
+			return encodeOutRecord(r)
+		}
+	case OutRecord:
+		return encodeOutRecord(&r)
+	}
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+// encodeOutRecord serializes one outbox row while preserving its receipt,
+// evidence and protected-credential RawMessage fields byte-for-byte. Receipt
+// digests are taken over the raw receiver-signed bytes, so re-indenting those
+// bytes on disk would change every digest across a restart.
+func encodeOutRecord(r *OutRecord) ([]byte, error) {
+	cp := *r
+	if r.Protected != nil {
+		b := *r.Protected
+		cp.Protected = &b
+	}
+	var raws [][]byte
+	placeholder := func(raw json.RawMessage) json.RawMessage {
+		if len(raw) == 0 {
+			return raw
+		}
+		token, _ := json.Marshal(fmt.Sprintf("__a2a_outbox_raw_%d__", len(raws)))
+		raws = append(raws, append([]byte(nil), raw...))
+		return json.RawMessage(token)
+	}
+	if r.Receipts != nil {
+		cp.Receipts = make([]json.RawMessage, len(r.Receipts))
+		for i := range r.Receipts {
+			cp.Receipts[i] = placeholder(r.Receipts[i])
+		}
+	}
+	if r.Evidence != nil {
+		cp.Evidence = make([]json.RawMessage, len(r.Evidence))
+		for i := range r.Evidence {
+			cp.Evidence[i] = placeholder(r.Evidence[i])
+		}
+	}
+	if cp.Protected != nil {
+		cp.Protected.CredentialRaw = placeholder(r.Protected.CredentialRaw)
+	}
+	b, err := json.MarshalIndent(&cp, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	for i, raw := range raws {
+		token, _ := json.Marshal(fmt.Sprintf("__a2a_outbox_raw_%d__", i))
+		if !bytes.Contains(b, token) {
+			return nil, fmt.Errorf("outbox raw field %d placeholder missing", i)
+		}
+		b = bytes.Replace(b, token, raw, 1)
 	}
 	return append(b, '\n'), nil
 }

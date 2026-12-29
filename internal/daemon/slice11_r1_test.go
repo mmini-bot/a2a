@@ -1065,17 +1065,38 @@ func TestSlice11R1HandlerAttestationAcceptedAnchorAndSecondConflict(t *testing.T
 		t.Fatalf("send inconsistent = %d %s", sentInc.Code, sentInc.Body)
 	}
 	it := f.intent(rid)
+	itInc := f.intent(ridInc)
 	credNA, err := ids.Parse(it.CredentialNotAfter)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Wait until the credential has expired and the row deadline passed.
-	for time.Now().UTC().Before(credNA.Add(150 * time.Millisecond)) {
+	credNAInc, err := ids.Parse(itInc.CredentialNotAfter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	effective := credNA
+	if credNAInc.After(effective) {
+		effective = credNAInc
+	}
+	// Wait until both credentials have expired and both row deadlines passed,
+	// then verify both intents reached admission_unresolved before requesting
+	// attestations. Waiting for only the first credential was flaky.
+	for time.Now().UTC().Before(effective.Add(150 * time.Millisecond)) {
 		time.Sleep(25 * time.Millisecond)
 	}
-	f.s.expireProtected(time.Now().UTC())
-	if st, resp, _ := f.status(f.agentToken, rid, ""); st != 200 || resp.State != delegationintents.StateAdmissionUnresolved {
-		t.Fatalf("expired status = %d %+v", st, resp)
+	waitUntil := time.Now().Add(5 * time.Second)
+	for {
+		f.s.expireProtected(time.Now().UTC())
+		st1, resp1, _ := f.status(f.agentToken, rid, "")
+		st2, resp2, _ := f.status(f.agentToken, ridInc, "")
+		if st1 == 200 && resp1.State == delegationintents.StateAdmissionUnresolved &&
+			st2 == 200 && resp2.State == delegationintents.StateAdmissionUnresolved {
+			break
+		}
+		if time.Now().After(waitUntil) {
+			t.Fatalf("expired statuses = %d %+v / %d %+v", st1, resp1, st2, resp2)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 	// An inconsistent attestation on admission_unresolved opens a conflict.
 	if _, _, err := f.s.delegationIntents.AttestRequest(ridInc); err != nil {

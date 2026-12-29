@@ -26,11 +26,11 @@ func (m *Manager) eventTime() time.Time {
 func appendAuditEvent(stream *delegationadminaudit.Stream, ev *delegationadminaudit.Event) error {
 	d, err := ev.Digest()
 	if err != nil {
-		return fmt.Errorf("%w: audit event digest: %v", ErrStorageIntegrityFailure, err)
+		return fmt.Errorf("%w: audit event digest: %w", ErrStorageIntegrityFailure, err)
 	}
 	have, found, err := stream.LookupDigest(ev.EventID)
 	if err != nil {
-		return fmt.Errorf("%w: admin audit lookup: %v", ErrStorageIntegrityFailure, err)
+		return fmt.Errorf("%w: admin audit lookup: %w", ErrStorageIntegrityFailure, err)
 	}
 	if found {
 		if have != d {
@@ -42,9 +42,21 @@ func appendAuditEvent(stream *delegationadminaudit.Stream, ev *delegationadminau
 		if errors.Is(err, ErrConflict) {
 			return fmt.Errorf("%w: %w: conflicting event bytes for %s", ErrStorageIntegrityFailure, ErrConflict, ev.EventID)
 		}
-		return fmt.Errorf("%w: admin audit append: %v", ErrStorageIntegrityFailure, err)
+		return fmt.Errorf("%w: admin audit append: %w", ErrStorageIntegrityFailure, err)
 	}
 	return nil
+}
+
+// conflictPublicationError marks a failure to publish conflict events that is
+// not conflicting event bytes. CloseConflict turns it into the
+// conflict_publication_pending refusal and offline sender recovery preserves
+// it for the close-conflict command path; conflicting bytes stay an integrity
+// failure.
+func conflictPublicationError(err error) error {
+	if err == nil || errors.Is(err, ErrConflict) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrConflictPublication, err)
 }
 
 // publishAuditEventsLocked publishes every conflict integrity_failure event
@@ -96,17 +108,17 @@ func (m *Manager) publishAuditEventsLocked(requestID string) error {
 	}
 	stream, err := m.openAdminRead()
 	if err != nil {
-		return fmt.Errorf("%w: admin audit open: %v", ErrStorageIntegrityFailure, err)
+		return conflictPublicationError(fmt.Errorf("%w: admin audit open: %w", ErrStorageIntegrityFailure, err))
 	}
 	var outErr error
 	for _, ev := range events {
 		if err := appendAuditEvent(stream, ev); err != nil {
-			outErr = err
+			outErr = conflictPublicationError(err)
 			break
 		}
 	}
 	if cerr := stream.Close(); outErr == nil && cerr != nil {
-		outErr = fmt.Errorf("%w: admin audit close: %v", ErrStorageIntegrityFailure, cerr)
+		outErr = conflictPublicationError(fmt.Errorf("%w: admin audit close: %w", ErrStorageIntegrityFailure, cerr))
 	}
 	return outErr
 }

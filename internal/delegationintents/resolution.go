@@ -161,6 +161,16 @@ func (m *Manager) ResolveAttestation(requestID string, raw []byte, reason string
 	eventTime := ids.Format(now)
 	resDetail := attDigest
 	publish := func() error { return m.publishAuditEventsLocked(requestID) }
+	// An attestation whose digest is already named in the journal is
+	// already-reviewed evidence (design 8.4): suppress it exactly like a
+	// duplicate receipt so replaying an inconsistent attestation after
+	// conflict closure (or restart) never reopens a conflict.
+	if cur.Named[attDigest] {
+		if err := publish(); err != nil {
+			return nil, err
+		}
+		return m.journal.Intent(requestID)
+	}
 	switch cur.State {
 	case StateAdmissionUnresolved:
 		switch att.Result {
@@ -265,7 +275,7 @@ func (m *Manager) CloseConflict(requestID, reason string) (*Intent, error) {
 			return nil, err
 		}
 		return nil, &RefusalError{Code: RefusalConflictPublication,
-			Message: fmt.Sprintf("conflict event publication is pending: %v", err)}
+			Message: "conflict event publication is pending"}
 	}
 	var rowUnlock func()
 	if cur.MsgID != "" {

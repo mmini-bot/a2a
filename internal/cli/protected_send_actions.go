@@ -66,7 +66,15 @@ func runProtectedSendAction(dataDir, action, requestID, reason, attestationPath,
 		return withCode(ExitRejected, err)
 	}
 	if err := delegationrecovery.RunSenderRecovery(dataDir, cfg.NodeID, keys.Sign); err != nil {
-		return withCode(ExitRejected, err)
+		// close-conflict owns the publication gate. A pending conflict event
+		// publication must reach CloseConflict so it returns the documented
+		// conflict_publication_pending refusal; conflicting event bytes remain
+		// integrity failures and abort here.
+		if action != "close-conflict" ||
+			!errors.Is(err, delegationintents.ErrConflictPublication) ||
+			errors.Is(err, delegationintents.ErrConflict) {
+			return withCode(ExitRejected, err)
+		}
 	}
 	r, _, err := protectedLoadNodeRosterReadOnly(dataDir, cfg, cfg.NodeID, keys.Sign)
 	if err != nil {

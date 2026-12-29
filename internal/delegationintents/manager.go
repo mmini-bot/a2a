@@ -738,7 +738,11 @@ func (m *Manager) conflictEventsPublished(intent *Intent) (bool, error) {
 }
 
 func (m *Manager) openAdminRead() (*delegationadminaudit.Stream, error) {
-	return delegationadminaudit.Open(
+	// Live evidence publication and publication checks must never advance a
+	// lagging admin audit checkpoint: a journal ahead of its checkpoint is
+	// ordered recovery evidence (section 5.2 / 8.4). Only the recovery paths
+	// in delegationrecovery use the recovery-capable Open.
+	return delegationadminaudit.OpenNoRecovery(
 		stateDir(m.dataDir, "delegation-admin-audit"),
 		protectedFile(m.dataDir, "delegation-admin-audit.head"), m.nodeKey)
 }
