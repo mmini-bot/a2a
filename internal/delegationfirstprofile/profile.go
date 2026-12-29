@@ -43,6 +43,55 @@ func CheckRosterPins(p *delegationpolicy.Policy, rosterRaw []byte, r *roster.Ros
 	return nil
 }
 
+// CheckRosterPinsWithHistory accepts either the exact roster pin match or an
+// authenticated pure renewal of the roster the policy pinned. In the renewal
+// case pinnedRaw is the raw document of the roster at policy.RosterSeq as
+// returned by the authenticated roster store history: its digest must equal
+// policy.RosterDigest, it must parse to policy.RosterSeq, the current roster
+// must be newer, and the two documents must have identical content (only seq,
+// prev, issued_at and signatures may differ). Any other difference is refused.
+func CheckRosterPinsWithHistory(p *delegationpolicy.Policy, rosterRaw []byte, r *roster.Roster, pinnedRaw []byte) error {
+	if p == nil || r == nil || len(rosterRaw) == 0 {
+		return invalidf("a policy, raw roster and authenticated roster are required")
+	}
+	if err := CheckRosterPins(p, rosterRaw, r); err == nil {
+		return nil
+	}
+	if len(pinnedRaw) == 0 {
+		return invalidf("policy roster_seq %d is not the authenticated roster seq %d, and the authenticated pinned roster raw is required for a pure renewal",
+			p.RosterSeq, r.Seq)
+	}
+	pinnedDigest, err := roster.Hash(pinnedRaw)
+	if err != nil {
+		return invalidf("pinned roster digest: %v", err)
+	}
+	if p.RosterDigest != pinnedDigest {
+		return invalidf("policy roster_digest %s does not match the pinned roster digest %s", p.RosterDigest, pinnedDigest)
+	}
+	if p.RosterSeq <= 0 {
+		return invalidf("policy roster_seq %d is not a valid pinned roster sequence", p.RosterSeq)
+	}
+	pinned, err := roster.Parse(pinnedRaw)
+	if err != nil {
+		return invalidf("pinned roster: %v", err)
+	}
+	if uint64(p.RosterSeq) != pinned.Seq {
+		return invalidf("policy roster_seq %d does not match the pinned roster seq %d", p.RosterSeq, pinned.Seq)
+	}
+	if r.Seq <= pinned.Seq {
+		return invalidf("policy roster_seq %d pins roster seq %d, and the authenticated roster seq %d is not newer",
+			p.RosterSeq, pinned.Seq, r.Seq)
+	}
+	same, err := roster.SameContent(pinnedRaw, rosterRaw)
+	if err != nil {
+		return invalidf("roster content comparison: %v", err)
+	}
+	if !same {
+		return invalidf("roster content changed after policy roster_seq %d; only a pure renewal with identical content is accepted", p.RosterSeq)
+	}
+	return nil
+}
+
 // CheckPolicy checks a policy against the authenticated roster for the
 // first-deployment profile: rule shape, one enabled rule per issuer node,
 // distinct enabled selector scopes, key separation, and selector scope.

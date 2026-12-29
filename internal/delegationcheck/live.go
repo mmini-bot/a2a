@@ -337,10 +337,16 @@ func policyStructuralReadOnly(dataDir string, cfg *config.Config, keys *identity
 	if err != nil {
 		return nil, "", err
 	}
-	if p.RosterSeq != int64(r.Seq) || p.RosterDigest != digest {
-		return nil, "", errors.New("stale_heads: installed policy does not match the installed roster")
+	var pinnedRaw []byte
+	if p.RosterSeq > 0 {
+		if b, gerr := rs.Get(uint64(p.RosterSeq)); gerr == nil {
+			pinnedRaw = b
+		}
 	}
-	if err := delegationfirstprofile.CheckRosterPins(p, raw, r); err != nil {
+	if err := delegationfirstprofile.CheckRosterPinsWithHistory(p, raw, r, pinnedRaw); err != nil {
+		if p.RosterSeq != int64(r.Seq) || p.RosterDigest != digest {
+			return nil, "", fmt.Errorf("stale_heads: installed policy does not match the installed roster: %v", err)
+		}
 		return nil, "", fmt.Errorf("policy roster pins: %v", err)
 	}
 	if err := delegationfirstprofile.CheckPolicy(p, r); err != nil {

@@ -159,9 +159,11 @@ func (n *Node) apiDelegationProtection(r *http.Request) (any, error) {
 				roles, _ = delegationprovisioning.RolesOf(m)
 			}
 		}
+		pinnedRaw := authenticatedPinnedRosterRaw(n.rs, policy)
 		if err := delegationprovisioning.CheckNode(delegationprovisioning.NodeCheckOptions{
 			DataDir: n.dataDir, NodeID: n.cfg.NodeID, NodeKey: n.keys.Sign,
-			Policy: policy, Roster: r, RosterRaw: raw, Mode: mode, Roles: roles,
+			Policy: policy, Roster: r, RosterRaw: raw, PinnedRosterRaw: pinnedRaw,
+			Mode: mode, Roles: roles,
 			Protection: candidate, Switches: delegationprovisioning.SwitchesFromConfig(n.cfg),
 			ContainedRuleID: containedRule,
 			StatusRuleID:    n.cfg.DelegationStatusRuleID, IssuerRuleID: n.cfg.DelegationIssuerRuleID,

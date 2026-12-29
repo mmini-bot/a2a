@@ -72,13 +72,42 @@ func loadDelegationPolicy(dataDir string, cfg *config.Config, keys *identity.Key
 }
 
 func (n *Node) policyRosterCurrent() bool {
-	if n.rs == nil {
+	if n == nil || n.rs == nil || n.delegationPolicy == nil {
 		return false
 	}
 	current, raw := n.rs.Current()
-	digest, err := roster.Hash(raw)
 	seq := n.rs.Seq()
-	return current != nil && len(raw) > 0 && err == nil && seq > 0 && seq <= 1<<53-1 && current.Seq == seq && int64(seq) == n.delegationPolicy.RosterSeq && digest == n.delegationPolicy.RosterDigest
+	if current == nil || len(raw) == 0 || seq == 0 || seq > 1<<53-1 || current.Seq != seq {
+		return false
+	}
+	digest, err := roster.Hash(raw)
+	if err != nil {
+		return false
+	}
+	policy := n.delegationPolicy
+	if int64(seq) == policy.RosterSeq && digest == policy.RosterDigest {
+		return true
+	}
+	if policy.RosterSeq <= 0 || int64(seq) <= policy.RosterSeq {
+		return false
+	}
+	// A pure renewal keeps the pinned policy usable only when the pinned
+	// roster from authenticated history still hashes to the policy digest and
+	// differs from the current roster only in envelope fields.
+	pinnedRaw, err := n.rs.Get(uint64(policy.RosterSeq))
+	if err != nil {
+		return false
+	}
+	pinnedDigest, err := roster.Hash(pinnedRaw)
+	if err != nil || pinnedDigest != policy.RosterDigest {
+		return false
+	}
+	pinned, err := roster.Parse(pinnedRaw)
+	if err != nil || pinned.Seq != uint64(policy.RosterSeq) {
+		return false
+	}
+	same, err := roster.SameContent(pinnedRaw, raw)
+	return err == nil && same
 }
 
 func (n *Node) handleDelegationCapabilities(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {

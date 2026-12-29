@@ -14,12 +14,17 @@ import (
 
 // NodeCheckOptions gathers the node predicates passed to firstprofile.Check.
 type NodeCheckOptions struct {
-	DataDir          string
-	NodeID           string
-	NodeKey          ed25519.PrivateKey
-	Policy           *delegationpolicy.Policy
-	Roster           *roster.Roster
-	RosterRaw        []byte
+	DataDir   string
+	NodeID    string
+	NodeKey   ed25519.PrivateKey
+	Policy    *delegationpolicy.Policy
+	Roster    *roster.Roster
+	RosterRaw []byte
+	// PinnedRosterRaw is the optional authenticated raw document of the
+	// roster at Policy.RosterSeq (from roster.Store.Get). When supplied,
+	// CheckNode accepts an exact pin match or a pure renewal of that pinned
+	// roster; when absent, the exact pin check is unchanged.
+	PinnedRosterRaw []byte
 	Mode             Mode
 	Roles            []Role
 	Protection       *delegationprotection.Change
@@ -48,7 +53,14 @@ func CheckNode(opts NodeCheckOptions) error {
 		return fmt.Errorf("%w: policy and roster are required for role predicates", ErrInvalid)
 	}
 	if len(opts.RosterRaw) > 0 {
-		if err := delegationfirstprofile.CheckRosterPins(opts.Policy, opts.RosterRaw, opts.Roster); err != nil {
+		pinnedRaw := opts.PinnedRosterRaw
+		var err error
+		if len(pinnedRaw) > 0 {
+			err = delegationfirstprofile.CheckRosterPinsWithHistory(opts.Policy, opts.RosterRaw, opts.Roster, pinnedRaw)
+		} else {
+			err = delegationfirstprofile.CheckRosterPins(opts.Policy, opts.RosterRaw, opts.Roster)
+		}
+		if err != nil {
 			return fmt.Errorf("%w: %w", ErrProfileViolation, err)
 		}
 	}

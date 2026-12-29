@@ -43,20 +43,21 @@ import (
 // protectedHandlerFixture is a real three-node sender/issuer/receiver fixture
 // driven through the protected send/status handlers and sync path.
 type protectedHandlerFixture struct {
-	t           *testing.T
-	s           *reachNode
-	i           *reachNode
-	r           *reachNode
-	policy      *delegationpolicy.Policy
-	policyPriv  ed25519.PrivateKey
-	caller      ed25519.PrivateKey
-	callerPub   ed25519.PublicKey
-	rule        delegationpolicy.Rule
-	statusStore *ds.Store
-	mux         *http.ServeMux
-	opToken     string
-	agentToken  string
-	otherToken  string
+	t            *testing.T
+	s            *reachNode
+	i            *reachNode
+	r            *reachNode
+	policy       *delegationpolicy.Policy
+	policyPriv   ed25519.PrivateKey
+	caller       ed25519.PrivateKey
+	callerPub    ed25519.PublicKey
+	rule         delegationpolicy.Rule
+	statusStore  *ds.Store
+	mux          *http.ServeMux
+	opToken      string
+	agentToken   string
+	otherToken   string
+	rosterSigner *rosterSigner
 }
 
 func installProtectionForCaller(t *testing.T, n *reachNode, state dp.State) {
@@ -295,9 +296,10 @@ func newProtectedHandlerFixtureLife(t *testing.T, maxLife int) *protectedHandler
 	return &protectedHandlerFixture{
 		t: t, s: s, i: i, r: r, policy: p, policyPriv: policyPriv,
 		caller: callerPriv, callerPub: callerPub, rule: p.Rules[0], statusStore: status, mux: mux,
-		opToken:    readTokenFile(t, filepath.Join(s.dataDir, "run", "api.token")),
-		agentToken: readTokenFile(t, filepath.Join(s.dataDir, "run", "agents", "caller.token")),
-		otherToken: readTokenFile(t, filepath.Join(s.dataDir, "run", "agents", "other.token")),
+		opToken:      readTokenFile(t, filepath.Join(s.dataDir, "run", "api.token")),
+		agentToken:   readTokenFile(t, filepath.Join(s.dataDir, "run", "agents", "caller.token")),
+		otherToken:   readTokenFile(t, filepath.Join(s.dataDir, "run", "agents", "other.token")),
+		rosterSigner: rs,
 	}
 }
 

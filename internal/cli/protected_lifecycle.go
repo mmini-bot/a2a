@@ -826,9 +826,16 @@ func rosterProfileViolationCheck(dataDir string, cfg *config.Config, rs *roster.
 		fail("protection", err)
 		return
 	}
+	var pinnedRaw []byte
+	if policy.RosterSeq > 0 {
+		if b, gerr := rs.Get(uint64(policy.RosterSeq)); gerr == nil {
+			pinnedRaw = b
+		}
+	}
 	checkErr := delegationprovisioning.CheckNode(delegationprovisioning.NodeCheckOptions{
 		DataDir: dataDir, NodeID: cfg.NodeID, NodeKey: keys.Sign,
-		Policy: policy, Roster: r, RosterRaw: raw, Mode: mode, Roles: roles,
+		Policy: policy, Roster: r, RosterRaw: raw, PinnedRosterRaw: pinnedRaw,
+		Mode: mode, Roles: roles,
 		Protection: prot, Switches: switches,
 		ContainedRuleID: delegationprovisioning.ContainedRuleID(m),
 		StatusRuleID:    cfg.DelegationStatusRuleID, IssuerRuleID: cfg.DelegationIssuerRuleID,

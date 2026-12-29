@@ -654,7 +654,8 @@ func (n *Node) acceptInbound(peerID string, w envelope.Wrapper, path string) (an
 			} else if msgID != "" {
 				func() {
 					defer func() { _ = recover() }()
-					ans.Receipt, _ = n.makeReceipt(peerID, msgID, envelope.StageRejected, "", ans.Reason)
+					ans.Receipt, _ = n.makeReceiptFor(&store.InRecord{From: peerID, MsgID: msgID, Kind: kind},
+						envelope.StageRejected, "", ans.Reason)
 				}()
 			}
 		}
@@ -1393,6 +1394,9 @@ type envOpts struct {
 	Delegation                                                   string
 	Deadline                                                     time.Time
 	Refs                                                         []envelope.BlobRef
+	// RosterSeq pins the envelope roster sequence when nonzero; protected
+	// receipts keep using the installed policy's pinned roster sequence.
+	RosterSeq uint64
 }
 
 // makeEnvelope builds, encrypts and signs an envelope to a roster peer.
@@ -1412,10 +1416,14 @@ func (n *Node) makeEnvelope(to string, kind envelope.Kind, plain []byte, content
 	if err != nil {
 		return nil, nil, err
 	}
+	rosterSeq := n.rs.Seq()
+	if o.RosterSeq != 0 {
+		rosterSeq = o.RosterSeq
+	}
 	e := &envelope.Envelope{V: envelope.Version, MsgID: ids.UUIDv7(), From: n.cfg.NodeID, FromAgent: o.FromAgent,
 		To: to, ToAgent: o.ToAgent, Kind: kind, CorrelationID: o.CorrelationID, InReplyTo: o.InReplyTo,
 		IdempotencyKey: o.IdempotencyKey, Delegation: o.Delegation, CreatedAt: ids.Now(), Deadline: ids.Format(o.Deadline),
-		RosterSeq: n.rs.Seq(), Payload: p, PayloadHash: envelope.PayloadHash(plain), PayloadRefs: o.Refs}
+		RosterSeq: rosterSeq, Payload: p, PayloadHash: envelope.PayloadHash(plain), PayloadRefs: o.Refs}
 	// The agent the envelope names signs it with its own key when this host
 	// holds one (batch nineteen, part B). The host key still signs for an agent
 	// with no key, unless require_agent_keys says it may not.
@@ -1442,8 +1450,12 @@ func (n *Node) makeReceiptFor(r *store.InRecord, stage, outcome, detail string) 
 	if r.Path == pathHub && r.Deadline.After(deadline) {
 		deadline = r.Deadline
 	}
+	var rosterSeq uint64
+	if envelope.IsProtectedKind(r.Kind) && n.delegationPolicy != nil && n.delegationPolicy.RosterSeq > 0 {
+		rosterSeq = uint64(n.delegationPolicy.RosterSeq)
+	}
 	_, raw, err := n.makeEnvelope(r.From, envelope.KindReceipt, plain, "application/json",
-		envOpts{InReplyTo: r.MsgID, CorrelationID: stage, Deadline: deadline})
+		envOpts{InReplyTo: r.MsgID, CorrelationID: stage, Deadline: deadline, RosterSeq: rosterSeq})
 	return raw, err
 }
 
