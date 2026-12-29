@@ -874,7 +874,6 @@ func (f *threeNodeCLIFixture) createAdmissionUnresolved(t *testing.T, rid string
 		t.Fatal(err)
 	}
 	credDigest = delegationattestation.ReceiptDigest(credRaw)
-	rid = rid
 	b := delegationintents.Bindings{
 		RequestID: rid, ActionDigest: actionDigest, Domain: "example.test", RuleID: "rule-one", Issuer: "i",
 		SubjectNode: "s", SubjectAgent: "caller", RepresentedAgent: "caller",

@@ -549,7 +549,7 @@ func (f *rotationThreeNodeFixture) sendAccepted(t *testing.T, label string) loca
 
 func (f *rotationThreeNodeFixture) outboxRows(t *testing.T, node string) int {
 	t.Helper()
-	entries, err := os.ReadDir(filepath.Join(f.dirs[node], "outbox"))
+	entries, err := os.ReadDir(filepath.Join(f.dirs[node], "state", "outbox"))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return 0
@@ -636,6 +636,9 @@ func TestProtectedIssuerRotationThreeNodesWithSendsAndProbe(t *testing.T) {
 	f := newRotationThreeNodeFixture(t)
 	// A protected send completes before the rotation.
 	before := f.sendAccepted(t, "before issuer rotation")
+	if f.outboxRows(t, "s") == 0 {
+		t.Fatal("outbox helper did not detect the accepted row")
+	}
 	if before.ReceiptDigest == "" {
 		t.Fatal("before issuer rotation send had no receipt digest")
 	}
@@ -767,6 +770,9 @@ func TestProtectedIssuerRotationThreeNodesWithSendsAndProbe(t *testing.T) {
 func TestCallerRotationThreeNodesWithSendsAndRestart(t *testing.T) {
 	f := newRotationThreeNodeFixture(t)
 	before := f.sendAccepted(t, "before caller rotation")
+	if f.outboxRows(t, "s") == 0 {
+		t.Fatal("outbox helper did not detect the accepted row")
+	}
 	if before.ReceiptDigest == "" {
 		t.Fatal("before caller rotation send had no receipt digest")
 	}
