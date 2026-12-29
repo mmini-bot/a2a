@@ -108,7 +108,14 @@ func (n *Node) recordAttempts(recs []*store.OutRecord, path string, protected bo
 	wraps := make([]envelope.Wrapper, 0, len(recs))
 	for _, o := range recs {
 		var w envelope.Wrapper
-		werr := n.st.UpdateOut(o.MsgID, func(r *store.OutRecord) error {
+		update := n.st.UpdateOut
+		if protected && n.delegationIntents != nil {
+			update = func(id string, fn func(*store.OutRecord) error) error {
+				_, err := n.delegationIntents.UpdateProtectedRow(id, fn)
+				return err
+			}
+		}
+		werr := update(o.MsgID, func(r *store.OutRecord) error {
 			// A responder hands out the current row, not the pendingFor snapshot.
 			if protected {
 				if !sameProtectedOffer(r, o) || !r.State.Undelivered() || r.Attempts != o.Attempts {

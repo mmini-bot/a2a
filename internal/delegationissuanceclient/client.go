@@ -48,6 +48,15 @@ type Call func(ctx context.Context, path string, body []byte) ([]byte, error)
 // wrapping ErrNotSent or by implementing interface{ NotSent() bool }.
 var errNotDispatched = errors.New("delegation issuance request not dispatched")
 
+// Hooks let the caller record the requested intent entry between the
+// challenge and the issue request (design 8.2 step 6).
+type Hooks struct {
+	// BeforeIssue runs after the challenge is verified and the issue request
+	// is signed, immediately before the issue request is sent. A non-nil
+	// error aborts the exchange without sending the issue request.
+	BeforeIssue func(ch *dx.IssueChallenge, chRaw []byte, req *dx.IssueRequest, reqRaw []byte, reqDigest string) error
+}
+
 type Result struct {
 	Query         *dx.IssueQuery
 	ChallengeRaw  []byte
@@ -215,6 +224,12 @@ func refusalError(err error) error {
 // most 5 s after t2 and t2 precedes NotAfter; Issue then waits for NotBefore
 // (within the context deadline) before returning so the caller can prepare.
 func Issue(ctx context.Context, q *dx.IssueQuery, p *delegationpolicy.Policy, r *delegationpolicy.Rule, caller ed25519.PrivateKey, issuerKey ed25519.PublicKey, clock func() time.Time, call Call) (*Result, error) {
+	return IssueWithHooks(ctx, q, p, r, caller, issuerKey, clock, call, nil)
+}
+
+// IssueWithHooks is Issue with a callback between the challenge and the issue
+// request.
+func IssueWithHooks(ctx context.Context, q *dx.IssueQuery, p *delegationpolicy.Policy, r *delegationpolicy.Rule, caller ed25519.PrivateKey, issuerKey ed25519.PublicKey, clock func() time.Time, call Call, hooks *Hooks) (*Result, error) {
 	if ctx == nil || call == nil {
 		return nil, fmt.Errorf("%w: %w: missing context or transport", ErrNotSent, ErrInvalid)
 	}
@@ -282,6 +297,11 @@ func Issue(ctx context.Context, q *dx.IssueQuery, p *delegationpolicy.Policy, r 
 	reqDigest, err := req.Digest()
 	if err != nil {
 		return nil, stageInvalidCause(ErrNotSent, "request", err)
+	}
+	if hooks != nil && hooks.BeforeIssue != nil {
+		if herr := hooks.BeforeIssue(ch, bytes.Clone(chRaw), req, bytes.Clone(reqRaw), reqDigest); herr != nil {
+			return nil, fmt.Errorf("%w: before issue: %w", ErrNotSent, herr)
+		}
 	}
 	respRaw, err := post("/v1/delegation/issue", reqRaw)
 	if err != nil {

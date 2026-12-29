@@ -361,3 +361,117 @@ func NewAutomaticStatusChangeEvent(nodeID, actorKID, domain, subjectNode, subjec
 	}
 	return newStatusChangeEvent(nodeID, actorKID, domain, subjectNode, subjectAgent, store, reason, policySeq, detailDigest, eventTime, id, nil)
 }
+
+// IntentConflictBody is the canonical body of one intent evidence conflict.
+// Its JCS bytes are the detail digest of the integrity_failure event stored
+// in the conflict entry.
+type IntentConflictBody struct {
+	RequestID  string `json:"request_id"`
+	Digest     string `json:"digest"`
+	PriorState string `json:"prior_state"`
+	EventTime  string `json:"event_time"`
+}
+
+// CanonicalConflictBody validates and JCS-encodes the conflict body.
+func CanonicalConflictBody(b IntentConflictBody) ([]byte, error) {
+	if !validID(b.RequestID) || !digestRE.MatchString(b.Digest) || !validText(b.PriorState) {
+		return nil, invalid("intent conflict body")
+	}
+	if _, err := parseEventTime("event_time", b.EventTime); err != nil {
+		return nil, err
+	}
+	raw, err := jcs.Marshal(b)
+	if err != nil {
+		return nil, invalid("intent conflict body encoding")
+	}
+	return raw, nil
+}
+
+// IntentConflictBodyDigest returns the sha256 digest of the canonical body.
+func IntentConflictBodyDigest(b IntentConflictBody) (string, error) {
+	raw, err := CanonicalConflictBody(b)
+	if err != nil {
+		return "", err
+	}
+	return digest(raw), nil
+}
+
+// IntentConflictEventID returns the deterministic UUIDv7 identifier of an
+// intent evidence conflict integrity_failure event. The millisecond field is
+// eventTime and the remaining bits come from the SHA-256 of
+// "delegation-intent-conflict-v1\n<request_id>\n<digest>".
+func IntentConflictEventID(requestID, digestValue, eventTime string) (string, error) {
+	if !validID(requestID) || !digestRE.MatchString(digestValue) {
+		return "", invalid("intent conflict event identity")
+	}
+	at, err := parseEventTime("event_time", eventTime)
+	if err != nil {
+		return "", err
+	}
+	return deterministicUUIDv7(at, "delegation-intent-conflict-v1\n"+requestID+"\n"+digestValue), nil
+}
+
+// NewIntentConflictEvent builds the canonical integrity_failure event for an
+// intent evidence conflict from its body. Its complete canonical bytes are
+// stored in the conflict intent entry so publication never depends on current
+// configuration.
+func NewIntentConflictEvent(nodeID, actorKID string, body IntentConflictBody) (*Event, []byte, error) {
+	bodyRaw, err := CanonicalConflictBody(body)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !identity.ValidNodeID(nodeID) || !kidRE.MatchString(actorKID) {
+		return nil, nil, invalid("intent conflict event fields")
+	}
+	id, err := IntentConflictEventID(body.RequestID, body.Digest, body.EventTime)
+	if err != nil {
+		return nil, nil, err
+	}
+	e := &Event{
+		V: 1, Type: EventType, EventID: id, EventTime: body.EventTime,
+		ReceiverNode: nodeID, ActorKID: actorKID, Kind: "integrity_failure",
+		Domain: "protected-delegation", Reason: "evidence_conflict",
+		DetailDigest: digest(bodyRaw),
+	}
+	raw, err := e.Canonical()
+	if err != nil {
+		return nil, nil, err
+	}
+	return e, raw, nil
+}
+
+// SendResolutionEventID returns the deterministic UUIDv7 identifier of one
+// send_resolution event (abandon, resolve or close).
+func SendResolutionEventID(requestID, resolution, detailDigest, eventTime string) (string, error) {
+	if !validID(requestID) || !validText(resolution) || !digestRE.MatchString(detailDigest) {
+		return "", invalid("send resolution event identity")
+	}
+	at, err := parseEventTime("event_time", eventTime)
+	if err != nil {
+		return "", err
+	}
+	return deterministicUUIDv7(at, "delegation-send-resolution-v1\n"+requestID+"\n"+resolution+"\n"+detailDigest), nil
+}
+
+// NewSendResolutionEvent builds the canonical send_resolution event for an
+// abandon, resolve or close of a sender intent.
+func NewSendResolutionEvent(nodeID, actorKID, requestID, resolution, detailDigest, eventTime, reason string) (*Event, []byte, error) {
+	if !identity.ValidNodeID(nodeID) || !kidRE.MatchString(actorKID) || !ValidReason(reason) ||
+		!digestRE.MatchString(detailDigest) || !validText(resolution) {
+		return nil, nil, invalid("send resolution event fields")
+	}
+	id, err := SendResolutionEventID(requestID, resolution, detailDigest, eventTime)
+	if err != nil {
+		return nil, nil, err
+	}
+	e := &Event{
+		V: 1, Type: EventType, EventID: id, EventTime: eventTime,
+		ReceiverNode: nodeID, ActorKID: actorKID, Kind: "send_resolution",
+		Domain: "protected-delegation", Reason: reason, DetailDigest: detailDigest,
+	}
+	raw, err := e.Canonical()
+	if err != nil {
+		return nil, nil, err
+	}
+	return e, raw, nil
+}

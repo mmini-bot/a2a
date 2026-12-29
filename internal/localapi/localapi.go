@@ -48,6 +48,8 @@ const (
 	CodeRevisionConflict = "revision_conflict"
 	CodeInvalidSuccessor = "invalid_successor"
 	CodeIntegrityFailure = "integrity_failure"
+	// Protected intent send/status errors (design 8.2, 8.7).
+	CodeRequestConflict = "request_conflict"
 	// The two L3 policy refusals (ARCH-342). Both answer HTTP 422 and CLI
 	// exit 8 POLICY_REFUSED; nothing is queued for either.
 	CodeL3PayloadForbidden   = "L3_PAYLOAD_FORBIDDEN"
@@ -320,6 +322,35 @@ type BroadcastSkip struct {
 	Peer    string `json:"peer"`
 	Code    string `json:"code"`
 	Message string `json:"message"`
+}
+
+// ProtectedSendRequest is POST /local/v1/protected/send.
+type ProtectedSendRequest struct {
+	RuleID          string `json:"rule_id"`
+	RequestID       string `json:"request_id"`
+	Text            string `json:"text"`
+	DeadlineSeconds int64  `json:"deadline_seconds"`
+}
+
+// ProtectedSendResponse is the answer to POST /local/v1/protected/send and
+// GET /local/v1/protected/status. It carries only state, attempt, ids, digests,
+// credential reference and deadline (plus a refusal reason when refused).
+type ProtectedSendResponse struct {
+	RequestID                string `json:"request_id,omitempty"`
+	MsgID                    string `json:"msg_id,omitempty"`
+	RuleID                   string `json:"rule_id,omitempty"`
+	State                    string `json:"state"`
+	Attempt                  int    `json:"attempt"`
+	ActionDigest             string `json:"action_digest,omitempty"`
+	LogicalDigest            string `json:"logical_digest,omitempty"`
+	CredentialID             string `json:"credential_id,omitempty"`
+	CredentialDigest         string `json:"credential_digest,omitempty"`
+	ReceiptDigest            string `json:"receipt_digest,omitempty"`
+	AttestationDigest        string `json:"attestation_digest,omitempty"`
+	AttestationRequestDigest string `json:"attestation_request_digest,omitempty"`
+	Deadline                 string `json:"deadline,omitempty"`
+	Reason                   string `json:"reason,omitempty"`
+	SupersededBy             string `json:"superseded_by,omitempty"`
 }
 
 // SendResponse is the answer to send. Recipients and Skipped are set on a

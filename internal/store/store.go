@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -75,6 +76,9 @@ type ProtectedBinding struct {
 	CredentialID     string    `json:"credential_id"`
 	ProofID          string    `json:"proof_id"`
 	CredentialExpiry time.Time `json:"credential_expiry"`
+	// CredentialRaw is the verbatim issuer-signed credential needed by an
+	// admission attestation request after a restart.
+	CredentialRaw json.RawMessage `json:"credential,omitempty"`
 }
 
 // OutRecord is one outbox row and the sender's audit row for it.
@@ -128,9 +132,13 @@ type OutRecord struct {
 	HubGeneration string            `json:"hub_generation,omitempty"`
 	Receipts      []json.RawMessage `json:"receipts,omitempty"` // receiver-signed, verbatim
 	ReceiptStages []string          `json:"receipt_stages,omitempty"`
-	History       []Transition      `json:"history"`
-	Envelope      json.RawMessage   `json:"envelope"`
-	Protected     *ProtectedBinding `json:"protected,omitempty"`
+	// Evidence holds additional distinct verified receipts (up to eight) on
+	// a final protected row. It never changes State, Reason, AcceptedAt or
+	// Receipts, the original delivery result.
+	Evidence  []json.RawMessage `json:"evidence,omitempty"`
+	History   []Transition      `json:"history"`
+	Envelope  json.RawMessage   `json:"envelope"`
+	Protected *ProtectedBinding `json:"protected,omitempty"`
 }
 
 // Claim is the idempotency claim of one accepted message. It is stored inside
@@ -282,6 +290,9 @@ type Store struct {
 	journaled      map[string]bool // keys the journal replayed
 	warnings       []string        // journal problems, logged at start-up
 	outboxTerminal func(*OutRecord)
+	// outboxPurgeGate, when set, adds the Stage 4.1 protected-row purge rule.
+	// It is called with the store lock held and must not call Store methods.
+	outboxPurgeGate func(*OutRecord, time.Time) bool
 }
 
 // ErrNotFound is returned for unknown records.
@@ -524,6 +535,13 @@ func safe(id string) string {
 var ErrNotDurable = errors.New("written, not proven durable")
 
 func (s *Store) write(path string, v any) error {
+	return s.writeMode(path, v, false)
+}
+
+// writeMode writes v and, when requireFull is set, refuses a durability verdict
+// weaker than DurabilityFull (a platform without directory sync cannot prove a
+// protected row or its receipt-derived state).
+func (s *Store) writeMode(path string, v any, requireFull bool) error {
 	if s.readOnly {
 		return errors.New("store opened read-only")
 	}
@@ -531,8 +549,75 @@ func (s *Store) write(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	_, err = fsutil.WriteFileAtomic(path, b, 0o600)
-	return err
+	d, err := fsutil.WriteFileAtomic(path, b, 0o600)
+	if err != nil {
+		return err
+	}
+	if requireFull && d != fsutil.DurabilityFull {
+		return fmt.Errorf("%w: directory durability unavailable", ErrNotDurable)
+	}
+	return nil
+}
+
+// SyncOut rewrites the complete current row for id and syncs it, proving the
+// in-memory record durable. It is the retry used after ErrNotDurable.
+func (s *Store) SyncOut(id string) error {
+	if s.readOnly {
+		return ErrNotDurable
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.out[id]
+	if !ok {
+		return ErrNotFound
+	}
+	return s.writeMode(s.outPath(id), r, true)
+}
+
+// ConfirmOutboxDurable re-syncs the outbox directory and its parent and
+// re-verifies every loaded row's canonical bytes. Recovery calls it before
+// consuming anything receipt-derived: a visible row is not proof of durability.
+func (s *Store) ConfirmOutboxDurable() error {
+	if s.readOnly {
+		return errors.New("store opened read-only")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d, err := fsutil.SyncDir(filepath.Join(s.dir, "outbox")); err != nil {
+		return err
+	} else if d != fsutil.DurabilityFull {
+		return fmt.Errorf("outbox directory durability unavailable: %v", d)
+	}
+	if d, err := fsutil.SyncDir(s.dir); err != nil {
+		return err
+	} else if d != fsutil.DurabilityFull {
+		return fmt.Errorf("outbox parent directory durability unavailable: %v", d)
+	}
+	for id, r := range s.out {
+		want, err := encodeRecord(r)
+		if err != nil {
+			return err
+		}
+		got, err := os.ReadFile(s.outPath(id))
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(got, want) {
+			return fmt.Errorf("outbox row %s does not match its durable bytes", id)
+		}
+	}
+	return nil
+}
+
+// SetOutboxPurgeGate installs the protected-row purge predicate. nil keeps the
+// historical store-only floors.
+func (s *Store) SetOutboxPurgeGate(fn func(*OutRecord, time.Time) bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.outboxPurgeGate = fn
+	s.mu.Unlock()
 }
 
 // sameJSON reports whether a and b are the same JSON text aside from
@@ -549,11 +634,342 @@ func sameJSON(a, b []byte) bool {
 // encodeRecord is the exact bytes a record is written as (the same form
 // fsutil.WriteJSONAtomic writes), so a readback can compare against it.
 func encodeRecord(v any) ([]byte, error) {
+	switch r := v.(type) {
+	case *OutRecord:
+		if r != nil {
+			return encodeOutRecord(r)
+		}
+	case OutRecord:
+		return encodeOutRecord(&r)
+	}
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return nil, err
 	}
 	return append(b, '\n'), nil
+}
+
+// outRecordWire is the explicit on-disk shape of OutRecord. Its fields and
+// JSON tags mirror OutRecord exactly; raw fields are validated and written
+// verbatim by writeWireField rather than re-indented or substituted as text.
+type outRecordWire struct {
+	MsgID            string               `json:"msg_id"`
+	Peer             string               `json:"peer"`
+	Kind             envelope.Kind        `json:"kind"`
+	IsReceipt        bool                 `json:"is_receipt,omitempty"`
+	ReceiptFor       string               `json:"receipt_for,omitempty"`
+	FromAgent        string               `json:"from_agent,omitempty"`
+	ToAgent          string               `json:"to_agent,omitempty"`
+	CorrelationID    string               `json:"correlation_id,omitempty"`
+	IdempotencyKey   string               `json:"idempotency_key,omitempty"`
+	PayloadHash      string               `json:"payload_hash"`
+	BlobHashes       []string             `json:"blob_hashes,omitempty"`
+	ContentType      string               `json:"content_type"`
+	ContentTypeKnown bool                 `json:"content_type_known"`
+	CreatedAt        string               `json:"created_at"`
+	Deadline         time.Time            `json:"deadline"`
+	State            envelope.SenderState `json:"state"`
+	Attempts         int                  `json:"attempts"`
+	RetryCount       int                  `json:"retry_count,omitempty"`
+	NextAttempt      time.Time            `json:"next_attempt,omitempty"`
+	FirstAttemptAt   string               `json:"first_attempt_at,omitempty"`
+	LastAttemptAt    string               `json:"last_attempt_at,omitempty"`
+	Path             string               `json:"path,omitempty"`
+	AcceptedAt       string               `json:"accepted_at,omitempty"`
+	ProcessedAt      string               `json:"processed_at,omitempty"`
+	Outcome          string               `json:"outcome,omitempty"`
+	OutcomeAt        string               `json:"outcome_at,omitempty"`
+	OutcomeDetail    string               `json:"outcome_detail,omitempty"`
+	Reason           string               `json:"reason,omitempty"`
+	RequirePath      bool                 `json:"require_path,omitempty"`
+	HubDeposited     time.Time            `json:"hub_deposited,omitempty"`
+	HubNext          time.Time            `json:"hub_next,omitempty"`
+	HubGeneration    string               `json:"hub_generation,omitempty"`
+	Receipts         []json.RawMessage    `json:"receipts,omitempty"`
+	ReceiptStages    []string             `json:"receipt_stages,omitempty"`
+	Evidence         []json.RawMessage    `json:"evidence,omitempty"`
+	History          []Transition         `json:"history"`
+	Envelope         prettyRaw            `json:"envelope"`
+	Protected        *protectedWire       `json:"protected,omitempty"`
+}
+
+// prettyRaw is a raw JSON value rendered with the historical indented layout
+// (the envelope is not signature-hashed from its stored formatting, unlike
+// receipts, evidence and credentials, which stay byte-for-byte verbatim).
+type prettyRaw json.RawMessage
+
+type protectedWire struct {
+	Domain           string          `json:"domain"`
+	RuleID           string          `json:"rule_id"`
+	Issuer           string          `json:"issuer"`
+	SubjectAgent     string          `json:"subject_agent"`
+	Operation        string          `json:"operation"`
+	MessageKind      string          `json:"message_kind"`
+	RosterDigest     string          `json:"roster_digest"`
+	PolicySeq        uint64          `json:"policy_seq"`
+	PolicyDigest     string          `json:"policy_digest"`
+	EnvelopeDigest   string          `json:"envelope_digest"`
+	ActionDigest     string          `json:"action_digest"`
+	CredentialDigest string          `json:"credential_digest"`
+	CredentialID     string          `json:"credential_id"`
+	ProofID          string          `json:"proof_id"`
+	CredentialExpiry time.Time       `json:"credential_expiry"`
+	CredentialRaw    json.RawMessage `json:"credential,omitempty"`
+}
+
+var (
+	rawMessageType    = reflect.TypeOf(json.RawMessage(nil))
+	rawSliceType      = reflect.TypeOf([]json.RawMessage(nil))
+	prettyRawType     = reflect.TypeOf(prettyRaw(nil))
+	protectedWireType = reflect.TypeOf(protectedWire{})
+)
+
+func validateRawObject(field string, raw json.RawMessage) error {
+	if len(raw) == 0 || !bytes.Equal(bytes.TrimSpace(raw), raw) {
+		return fmt.Errorf("outbox %s: expected a valid JSON object without surrounding whitespace", field)
+	}
+	if raw[0] != '{' || raw[len(raw)-1] != '}' || !json.Valid(raw) {
+		return fmt.Errorf("outbox %s: expected a valid JSON object", field)
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return fmt.Errorf("outbox %s: %w", field, err)
+	}
+	return nil
+}
+
+func toOutRecordWire(r *OutRecord) (*outRecordWire, error) {
+	w := &outRecordWire{
+		MsgID: r.MsgID, Peer: r.Peer, Kind: r.Kind, IsReceipt: r.IsReceipt,
+		ReceiptFor: r.ReceiptFor, FromAgent: r.FromAgent, ToAgent: r.ToAgent,
+		CorrelationID: r.CorrelationID, IdempotencyKey: r.IdempotencyKey,
+		PayloadHash: r.PayloadHash, BlobHashes: r.BlobHashes,
+		ContentType: r.ContentType, ContentTypeKnown: r.ContentTypeKnown,
+		CreatedAt: r.CreatedAt, Deadline: r.Deadline, State: r.State,
+		Attempts: r.Attempts, RetryCount: r.RetryCount, NextAttempt: r.NextAttempt,
+		FirstAttemptAt: r.FirstAttemptAt, LastAttemptAt: r.LastAttemptAt,
+		Path: r.Path, AcceptedAt: r.AcceptedAt, ProcessedAt: r.ProcessedAt,
+		Outcome: r.Outcome, OutcomeAt: r.OutcomeAt, OutcomeDetail: r.OutcomeDetail,
+		Reason: r.Reason, RequirePath: r.RequirePath, HubDeposited: r.HubDeposited,
+		HubNext: r.HubNext, HubGeneration: r.HubGeneration,
+		Receipts: r.Receipts, ReceiptStages: r.ReceiptStages, Evidence: r.Evidence,
+		History: r.History, Envelope: prettyRaw(r.Envelope),
+	}
+	for i, raw := range w.Receipts {
+		if err := validateRawObject(fmt.Sprintf("receipts[%d]", i), raw); err != nil {
+			return nil, err
+		}
+	}
+	for i, raw := range w.Evidence {
+		if err := validateRawObject(fmt.Sprintf("evidence[%d]", i), raw); err != nil {
+			return nil, err
+		}
+	}
+	if r.Envelope != nil && !json.Valid(r.Envelope) {
+		return nil, fmt.Errorf("outbox envelope: invalid JSON")
+	}
+	if r.Protected != nil {
+		p := r.Protected
+		w.Protected = &protectedWire{
+			Domain: p.Domain, RuleID: p.RuleID, Issuer: p.Issuer,
+			SubjectAgent: p.SubjectAgent, Operation: p.Operation,
+			MessageKind: p.MessageKind, RosterDigest: p.RosterDigest,
+			PolicySeq: p.PolicySeq, PolicyDigest: p.PolicyDigest,
+			EnvelopeDigest: p.EnvelopeDigest, ActionDigest: p.ActionDigest,
+			CredentialDigest: p.CredentialDigest, CredentialID: p.CredentialID,
+			ProofID: p.ProofID, CredentialExpiry: p.CredentialExpiry,
+			CredentialRaw: p.CredentialRaw,
+		}
+		if len(p.CredentialRaw) > 0 {
+			if err := validateRawObject("protected.credential", p.CredentialRaw); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return w, nil
+}
+
+func jsonFieldInfo(f reflect.StructField) (name string, omitEmpty, skip bool) {
+	tag := f.Tag.Get("json")
+	if tag == "-" {
+		return "", false, true
+	}
+	parts := strings.Split(tag, ",")
+	name = parts[0]
+	if name == "" {
+		name = f.Name
+	}
+	for _, opt := range parts[1:] {
+		if opt == "omitempty" {
+			omitEmpty = true
+		}
+	}
+	return name, omitEmpty, false
+}
+
+func isEmptyWireValue(v reflect.Value) bool {
+	switch v.Kind() {
+	case reflect.Bool:
+		return !v.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return v.Int() == 0
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return v.Uint() == 0
+	case reflect.Float32, reflect.Float64:
+		return v.Float() == 0
+	case reflect.String:
+		return v.Len() == 0
+	case reflect.Slice, reflect.Map, reflect.Array:
+		return v.Len() == 0
+	case reflect.Ptr, reflect.Interface:
+		return v.IsNil()
+	}
+	return false
+}
+
+func writeWireStruct(buf *bytes.Buffer, v reflect.Value, level int) error {
+	t := v.Type()
+	buf.WriteString("{\n")
+	written := 0
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if f.PkgPath != "" {
+			continue
+		}
+		name, omitEmpty, skip := jsonFieldInfo(f)
+		if skip {
+			continue
+		}
+		fv := v.Field(i)
+		if omitEmpty && isEmptyWireValue(fv) {
+			continue
+		}
+		if written > 0 {
+			buf.WriteString(",\n")
+		}
+		buf.WriteString(strings.Repeat("  ", level+1))
+		key, err := json.Marshal(name)
+		if err != nil {
+			return err
+		}
+		buf.Write(key)
+		buf.WriteString(": ")
+		if err := writeWireField(buf, fv, level+1); err != nil {
+			return err
+		}
+		written++
+	}
+	if written > 0 {
+		buf.WriteByte('\n')
+	}
+	buf.WriteString(strings.Repeat("  ", level))
+	buf.WriteByte('}')
+	return nil
+}
+
+func writePrettyJSON(buf *bytes.Buffer, compact []byte, level int) error {
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, compact, "", "  "); err != nil {
+		return err
+	}
+	b := pretty.Bytes()
+	for i, c := range b {
+		if i > 0 && b[i-1] == '\n' {
+			buf.WriteString(strings.Repeat("  ", level))
+		}
+		buf.WriteByte(c)
+	}
+	return nil
+}
+
+func writeWireField(buf *bytes.Buffer, v reflect.Value, level int) error {
+	if v.Type() == prettyRawType {
+		if v.IsNil() {
+			buf.WriteString("null")
+			return nil
+		}
+		compact, err := json.Marshal(json.RawMessage(v.Bytes()))
+		if err != nil {
+			return err
+		}
+		return writePrettyJSON(buf, compact, level)
+	}
+	if v.Type() == rawMessageType {
+		if v.IsNil() {
+			buf.WriteString("null")
+			return nil
+		}
+		buf.Write(v.Bytes())
+		return nil
+	}
+	if v.Type() == rawSliceType {
+		if v.IsNil() {
+			buf.WriteString("null")
+			return nil
+		}
+		buf.WriteByte('[')
+		if v.Len() == 0 {
+			buf.WriteByte(']')
+			return nil
+		}
+		buf.WriteByte('\n')
+		for i := 0; i < v.Len(); i++ {
+			if i > 0 {
+				buf.WriteString(",\n")
+			}
+			buf.WriteString(strings.Repeat("  ", level+1))
+			elem := v.Index(i)
+			if elem.IsNil() {
+				return fmt.Errorf("outbox raw value %d: expected a valid JSON object", i)
+			}
+			buf.Write(elem.Bytes())
+		}
+		buf.WriteByte('\n')
+		buf.WriteString(strings.Repeat("  ", level))
+		buf.WriteByte(']')
+		return nil
+	}
+	if v.Kind() == reflect.Ptr && v.Type().Elem() == protectedWireType {
+		if v.IsNil() {
+			buf.WriteString("null")
+			return nil
+		}
+		return writeWireStruct(buf, v.Elem(), level)
+	}
+	if v.Type() == protectedWireType {
+		return writeWireStruct(buf, v, level)
+	}
+	compact, err := json.Marshal(v.Interface())
+	if err != nil {
+		return err
+	}
+	return writePrettyJSON(buf, compact, level)
+}
+
+// encodeOutRecord serializes one outbox row structurally while preserving its
+// receipt, evidence and protected-credential RawMessage fields byte-for-byte
+// (the envelope keeps its historical indented layout, not the input bytes).
+// Receipt digests are taken over the raw receiver-signed bytes, so re-indenting
+// those bytes on disk would change every digest across a restart. Raw values
+// are validated as JSON objects without surrounding whitespace before
+// embedding; user strings are ordinary JSON string fields and can never
+// collide with them.
+func encodeOutRecord(r *OutRecord) ([]byte, error) {
+	w, err := toOutRecordWire(r)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	if err := writeWireStruct(&buf, reflect.ValueOf(w).Elem(), 0); err != nil {
+		return nil, err
+	}
+	// A raw value that is valid standalone can exceed the decoder's nesting
+	// limit once embedded, so validate the complete record before writing it.
+	if !json.Valid(buf.Bytes()) {
+		return nil, fmt.Errorf("outbox record: encoded row is not valid JSON")
+	}
+	buf.WriteByte('\n')
+	return buf.Bytes(), nil
 }
 
 // confirmOutboxDurableLocked reads the outbox file back and syncs its
@@ -581,8 +997,10 @@ func (s *Store) confirmOutboxDurableLocked(id string, raw []byte) error {
 	if !bytes.Equal(body, want) {
 		return fmt.Errorf("%w: outbox file does not match the receipt", ErrNotDurable)
 	}
-	if _, err := fsutil.SyncDir(filepath.Join(s.dir, "outbox")); err != nil {
+	if d, err := fsutil.SyncDir(filepath.Join(s.dir, "outbox")); err != nil {
 		return fmt.Errorf("%w: %w", ErrNotDurable, err)
+	} else if d != fsutil.DurabilityFull {
+		return fmt.Errorf("%w: outbox directory durability unavailable", ErrNotDurable)
 	}
 	return nil
 }
@@ -607,7 +1025,7 @@ func (s *Store) PutOutDurable(r *OutRecord) error {
 		}
 		return nil
 	}
-	err := s.writeChecked(s.outPath(r.MsgID), r)
+	err := s.writeCheckedMode(s.outPath(r.MsgID), r, true)
 	if err != nil && !errors.Is(err, ErrNotDurable) {
 		return err
 	}
@@ -623,7 +1041,11 @@ func (s *Store) PutOutDurable(r *OutRecord) error {
 // the result is ErrNotDurable wrapped with the cause. Otherwise the write did
 // not take effect and the plain error is returned.
 func (s *Store) writeChecked(path string, v any) error {
-	err := s.write(path, v)
+	return s.writeCheckedMode(path, v, false)
+}
+
+func (s *Store) writeCheckedMode(path string, v any, requireFull bool) error {
+	err := s.writeMode(path, v, requireFull)
 	if err == nil || s.readOnly {
 		return err
 	}
@@ -645,6 +1067,7 @@ func cloneOut(r *OutRecord) *OutRecord {
 		c.Envelope = bytes.Clone(r.Envelope)
 	}
 	c.Receipts = append([]json.RawMessage(nil), r.Receipts...)
+	c.Evidence = append([]json.RawMessage(nil), r.Evidence...)
 	c.History = append([]Transition(nil), r.History...)
 	return &c
 }
@@ -799,8 +1222,10 @@ func (s *Store) GetOut(id string) (*OutRecord, bool) {
 }
 
 // SetOutboxTerminalHook installs a callback invoked once when an outbox row
-// first reaches a terminal state. The callback runs with the store lock held
-// and must not call back into Store methods.
+// first reaches a terminal state. The callback runs after the store lock is
+// released and must not call back into Store methods. A handler that needs to
+// reconcile intents or evidence must defer that work to its caller instead of
+// running it in this hook.
 func (s *Store) SetOutboxTerminalHook(fn func(*OutRecord)) {
 	if s == nil {
 		return
@@ -812,6 +1237,16 @@ func (s *Store) SetOutboxTerminalHook(fn func(*OutRecord)) {
 
 // UpdateOut applies fn to an outbox row and persists it if fn returns nil.
 func (s *Store) UpdateOut(id string, fn func(r *OutRecord) error) error {
+	return s.updateOutMode(id, fn, false)
+}
+
+// UpdateOutDurable is UpdateOut for protected rows whose receipt-derived state
+// requires full directory durability; a weaker verdict returns ErrNotDurable.
+func (s *Store) UpdateOutDurable(id string, fn func(r *OutRecord) error) error {
+	return s.updateOutMode(id, fn, true)
+}
+
+func (s *Store) updateOutMode(id string, fn func(r *OutRecord) error, requireFull bool) error {
 	s.mu.Lock()
 	cur, ok := s.out[id]
 	if !ok {
@@ -824,7 +1259,7 @@ func (s *Store) UpdateOut(id string, fn func(r *OutRecord) error) error {
 		s.mu.Unlock()
 		return err
 	}
-	werr := s.writeChecked(s.outPath(id), c)
+	werr := s.writeCheckedMode(s.outPath(id), c, requireFull)
 	if werr != nil && !errors.Is(werr, ErrNotDurable) {
 		s.mu.Unlock()
 		return werr
@@ -1227,6 +1662,10 @@ purgeRows:
 		if r.Kind == envelope.KindProtected || r.Protected != nil || r.State == envelope.Expired {
 			if now.Sub(at) <= DedupWindow || !now.After(r.Deadline.Add(60*time.Second)) ||
 				(r.Protected != nil && !now.After(r.Protected.CredentialExpiry.Add(60*time.Second))) {
+				continue
+			}
+			if s.outboxPurgeGate != nil && (r.Kind == envelope.KindProtected || r.Protected != nil) &&
+				!s.outboxPurgeGate(cloneOut(r), now) {
 				continue
 			}
 		}

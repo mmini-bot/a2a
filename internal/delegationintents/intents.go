@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -121,6 +122,8 @@ type Store struct {
 	accepted                      unsignedCheckpoint
 	pending                       bool
 	cleanupErr                    error
+	entries                       []Entry
+	idx                           *journalIndex
 }
 
 // Create initializes a new empty intent journal and its signed genesis
@@ -187,6 +190,7 @@ func openStore(dir, path string, priv ed25519.PrivateKey, create bool) (*Store, 
 		lockPath:       filepath.Join(dir, ".lock"),
 		priv:           bytes.Clone(priv),
 		prefix:         sha256.New(),
+		idx:            newIndex(),
 	}
 	journal := filepath.Join(dir, "intents.journal")
 	if err := checkDirectory(dir, create); err != nil {
@@ -366,9 +370,16 @@ func (s *Store) replay() error {
 		if err != nil {
 			return err
 		}
-		if !s.accept(line) {
+		raw := bytes.TrimSuffix(line, []byte{'\n'})
+		pub := s.priv.Public().(ed25519.PublicKey)
+		e, ok := decodeEntry(raw, pub)
+		if !ok || e.Seq != s.seq+1 {
 			return fmt.Errorf("%w at byte %d", ErrCorrupt, s.size)
 		}
+		if err := s.idx.apply(e, digestBytes(raw), pub); err != nil {
+			return fmt.Errorf("%w at byte %d: %v", ErrCorrupt, s.size, err)
+		}
+		s.entries = append(s.entries, e)
 		s.advance(line)
 		if s.seq == cp.Seq && s.digest() != cp.Digest {
 			return ErrCorrupt
@@ -471,11 +482,12 @@ func decodeEntry(line []byte, pub ed25519.PublicKey) (Entry, bool) {
 
 func (s *Store) accept(line []byte) bool {
 	raw := bytes.TrimSuffix(line, []byte{'\n'})
-	e, ok := decodeEntry(raw, s.priv.Public().(ed25519.PublicKey))
+	pub := s.priv.Public().(ed25519.PublicKey)
+	e, ok := decodeEntry(raw, pub)
 	if !ok || e.Seq != s.seq+1 {
 		return false
 	}
-	return true
+	return validateTypedEntry(e, pub) == nil
 }
 
 // Append appends one canonical journal entry and updates the signed checkpoint.
@@ -508,6 +520,14 @@ func (s *Store) Append(kind string, payload any) (uint64, error) {
 	if len(line)+1 > maxLine {
 		return 0, ErrInvalid
 	}
+	pub := s.priv.Public().(ed25519.PublicKey)
+	if err := validateTypedEntry(entry, pub); err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	entryDigest := digestBytes(line)
+	if err := s.idx.validateTransition(entry, entryDigest, pub); err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
 	if err := s.checkCheckpointLocation(false); err != nil {
 		return 0, err
 	}
@@ -518,12 +538,122 @@ func (s *Store) Append(kind string, payload any) (uint64, error) {
 	if err != nil {
 		return 0, errors.Join(err, s.rollbackAppend())
 	}
+	if err := s.idx.apply(entry, entryDigest, pub); err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	s.entries = append(s.entries, entry)
 	s.advance(line)
 	s.pending = true
 	if err := s.repair(); err != nil {
 		return 0, err
 	}
 	return entry.Seq, nil
+}
+
+// Entries returns copies of all journal entries in sequence order.
+func (s *Store) Entries() ([]Entry, error) {
+	unlock, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := s.repair(); err != nil {
+		return nil, err
+	}
+	out := make([]Entry, len(s.entries))
+	copy(out, s.entries)
+	return out, nil
+}
+
+// Intent returns a copy of the rebuilt state of one request id.
+func (s *Store) Intent(requestID string) (*Intent, error) {
+	unlock, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := s.repair(); err != nil {
+		return nil, err
+	}
+	return cloneIntent(s.idx.intents[requestID]), nil
+}
+
+// Intents returns copies of all intents in request-id order.
+func (s *Store) Intents() ([]*Intent, error) {
+	unlock, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := s.repair(); err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(s.idx.intents))
+	for k := range s.idx.intents {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]*Intent, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, cloneIntent(s.idx.intents[k]))
+	}
+	return out, nil
+}
+
+// LatestByLogical returns the most recent intent with logical digest L.
+func (s *Store) LatestByLogical(logical string) (string, bool, error) {
+	unlock, err := s.lock()
+	if err != nil {
+		return "", false, err
+	}
+	defer unlock()
+	if err := s.repair(); err != nil {
+		return "", false, err
+	}
+	var bestID string
+	var bestSeq uint64
+	for id, i := range s.idx.intents {
+		if i.LogicalDigest == logical && i.FirstSeq >= bestSeq {
+			if bestSeq == 0 || i.FirstSeq > bestSeq || (i.FirstSeq == bestSeq && id > bestID) {
+				bestID, bestSeq = id, i.FirstSeq
+			}
+		}
+	}
+	return bestID, bestID != "", nil
+}
+
+// IntentsByLogical returns all intents with logical digest L in request-id
+// order.
+func (s *Store) IntentsByLogical(logical string) ([]*Intent, error) {
+	unlock, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := s.repair(); err != nil {
+		return nil, err
+	}
+	all, _ := s.intentsLocked()
+	var out []*Intent
+	for _, i := range all {
+		if i.LogicalDigest == logical {
+			out = append(out, i)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) intentsLocked() ([]*Intent, []string) {
+	keys := make([]string, 0, len(s.idx.intents))
+	for k := range s.idx.intents {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]*Intent, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, cloneIntent(s.idx.intents[k]))
+	}
+	return out, keys
 }
 
 // Sequence returns the committed journal sequence.
