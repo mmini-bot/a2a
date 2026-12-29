@@ -12,6 +12,15 @@ and no `protected/provisioning.json`, the node runs ordinary transport,
 credential version 1, revocation and the local API exactly as before, and
 creates no protected artifact.
 
+Protected delegation needs an OS clock reader on S, I and R. Linux uses
+`adjtimex` and macOS uses `ntp_adjtime`; both apply the same fail-closed rules,
+accepting a sample only when `STA_UNSYNC` is clear and the reported `maxerror`
+(in microseconds from `ntp_adjtime` on macOS) is within the configured
+uncertainty. A reader failure (including a nonzero Darwin `ntp_adjtime`
+return) is unsynchronized with
+no fallback. Windows has no OS clock reader, so protected initialization and
+checks refuse there.
+
 ## 1. Upgrade with switches off
 
 1. Back up each data directory, its roster history and its keys, and keep the

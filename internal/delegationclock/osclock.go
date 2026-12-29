@@ -6,8 +6,8 @@ import (
 	"time"
 )
 
-// STAUnsync is the Linux adjtimex status flag that marks the clock as not
-// synchronized with its time source.
+// STAUnsync is the Linux adjtimex and Darwin ntp_adjtime status flag that
+// marks the clock as not synchronized with its time source.
 const STAUnsync = 0x40
 
 // ErrNoClockReader is the typed unsupported-platform error. A platform without
