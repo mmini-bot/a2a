@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A row written before the hub fields existed omits them; a row written by
@@ -62,5 +63,67 @@ func TestConfirmOutboxDurableAcceptsLegacyAndInterimHubForms(t *testing.T) {
 	}
 	if err := fresh2.ConfirmOutboxDurable(); err == nil {
 		t.Fatal("tampered row accepted")
+	}
+}
+
+func TestConfirmOutboxDurableRejectsIncompleteRow(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutOut(testRow("incomplete")); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "state", "outbox", "incomplete.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing := strings.Replace(string(raw), "  \"attempts\": 0,\n", "", 1)
+	if missing == string(raw) {
+		t.Fatal("test row has no attempts field to remove")
+	}
+	if err := os.WriteFile(path, []byte(missing), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fresh.ConfirmOutboxDurable(); err == nil {
+		t.Fatal("row missing a required serialized field was accepted")
+	}
+}
+
+func TestOutboxWireKeepsHistoricalNextAttemptAndRoundTripsHub(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := testRow("hub-values")
+	row.HubDeposited = time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC)
+	row.HubNext = time.Date(2026, 12, 29, 6, 5, 0, 0, time.UTC)
+	if err := st.PutOut(row); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "state", "outbox", "hub-values.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "\"next_attempt\": \"0001-01-01T00:00:00Z\"") {
+		t.Fatalf("zero next_attempt is no longer serialized historically: %s", raw)
+	}
+	if !strings.Contains(string(raw), "\"hub_deposited\": \"2026-12-29T06:00:00Z\"") {
+		t.Fatalf("nonzero hub_deposited missing: %s", raw)
+	}
+	fresh, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fresh.ConfirmOutboxDurable(); err != nil {
+		t.Fatalf("round-tripped hub values refused: %v", err)
 	}
 }

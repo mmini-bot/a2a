@@ -604,16 +604,13 @@ func (s *Store) ConfirmOutboxDurable() error {
 		}
 		if !bytes.Equal(got, want) {
 			// Rows written before the hub fields existed omit them; rows
-			// written by builds that serialized their zero times include
-			// them. Both decode to the same record, so compare the canonical
-			// encoding of what the file decodes to against what memory holds.
-			var onDisk OutRecord
-			if jerr := json.Unmarshal(got, &onDisk); jerr == nil {
-				if canon, cerr := encodeRecord(&onDisk); cerr == nil && bytes.Equal(canon, want) {
-					continue
-				}
+			// written by builds whose wire struct serialized zero hub times
+			// include them explicitly. Accept exactly those two encodings of
+			// the in-memory row and nothing else.
+			legacy, lerr := encodeOutRecordZeroHub(r)
+			if lerr != nil || !bytes.Equal(got, legacy) {
+				return fmt.Errorf("outbox row %s does not match its durable bytes", id)
 			}
-			return fmt.Errorf("outbox row %s does not match its durable bytes", id)
 		}
 	}
 	return nil
@@ -840,7 +837,12 @@ func isEmptyWireValue(v reflect.Value) bool {
 	return false
 }
 
-func writeWireStruct(buf *bytes.Buffer, v reflect.Value, level int) error {
+// wireOptions controls deterministic historical encodings. zeroHub keeps the
+// pre-fix serialization that wrote zero hub timestamps explicitly; it is used
+// only to recognize rows written in that window.
+type wireOptions struct{ zeroHub bool }
+
+func writeWireStruct(buf *bytes.Buffer, v reflect.Value, level int, opts wireOptions) error {
 	t := v.Type()
 	buf.WriteString("{\n")
 	written := 0
@@ -854,7 +856,8 @@ func writeWireStruct(buf *bytes.Buffer, v reflect.Value, level int) error {
 			continue
 		}
 		fv := v.Field(i)
-		if (omitEmpty && isEmptyWireValue(fv)) || (omitZero && fv.IsZero()) {
+		keepZeroHub := opts.zeroHub && (f.Name == "HubDeposited" || f.Name == "HubNext")
+		if (omitEmpty && isEmptyWireValue(fv)) || (omitZero && fv.IsZero() && !keepZeroHub) {
 			continue
 		}
 		if written > 0 {
@@ -867,7 +870,7 @@ func writeWireStruct(buf *bytes.Buffer, v reflect.Value, level int) error {
 		}
 		buf.Write(key)
 		buf.WriteString(": ")
-		if err := writeWireField(buf, fv, level+1); err != nil {
+		if err := writeWireField(buf, fv, level+1, opts); err != nil {
 			return err
 		}
 		written++
@@ -895,7 +898,7 @@ func writePrettyJSON(buf *bytes.Buffer, compact []byte, level int) error {
 	return nil
 }
 
-func writeWireField(buf *bytes.Buffer, v reflect.Value, level int) error {
+func writeWireField(buf *bytes.Buffer, v reflect.Value, level int, opts wireOptions) error {
 	if v.Type() == prettyRawType {
 		if v.IsNil() {
 			buf.WriteString("null")
@@ -947,10 +950,10 @@ func writeWireField(buf *bytes.Buffer, v reflect.Value, level int) error {
 			buf.WriteString("null")
 			return nil
 		}
-		return writeWireStruct(buf, v.Elem(), level)
+		return writeWireStruct(buf, v.Elem(), level, opts)
 	}
 	if v.Type() == protectedWireType {
-		return writeWireStruct(buf, v, level)
+		return writeWireStruct(buf, v, level, opts)
 	}
 	compact, err := json.Marshal(v.Interface())
 	if err != nil {
@@ -967,13 +970,21 @@ func writeWireField(buf *bytes.Buffer, v reflect.Value, level int) error {
 // are validated as JSON objects without surrounding whitespace before
 // embedding; user strings are ordinary JSON string fields and can never
 // collide with them.
-func encodeOutRecord(r *OutRecord) ([]byte, error) {
+func encodeOutRecord(r *OutRecord) ([]byte, error) { return encodeOutRecordWith(r, wireOptions{}) }
+
+// encodeOutRecordZeroHub is the exact encoding written by builds whose wire
+// struct serialized zero hub timestamps (the legacy-compatibility window).
+func encodeOutRecordZeroHub(r *OutRecord) ([]byte, error) {
+	return encodeOutRecordWith(r, wireOptions{zeroHub: true})
+}
+
+func encodeOutRecordWith(r *OutRecord, opts wireOptions) ([]byte, error) {
 	w, err := toOutRecordWire(r)
 	if err != nil {
 		return nil, err
 	}
 	var buf bytes.Buffer
-	if err := writeWireStruct(&buf, reflect.ValueOf(w).Elem(), 0); err != nil {
+	if err := writeWireStruct(&buf, reflect.ValueOf(w).Elem(), 0, opts); err != nil {
 		return nil, err
 	}
 	// A raw value that is valid standalone can exceed the decoder's nesting
