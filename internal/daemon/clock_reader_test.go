@@ -35,8 +35,18 @@ func createDelegationClockForTest(t *testing.T, n *reachNode) {
 func forceClockSynchronized(t *testing.T, synchronized bool) {
 	t.Helper()
 	old := readClockSynchronization
+	oldSample := readClockSample
 	readClockSynchronization = func(time.Duration) bool { return synchronized }
-	t.Cleanup(func() { readClockSynchronization = old })
+	readClockSample = func(limit time.Duration) (time.Duration, bool) {
+		if !synchronized {
+			return 0, false
+		}
+		return limit, true
+	}
+	t.Cleanup(func() {
+		readClockSynchronization = old
+		readClockSample = oldSample
+	})
 }
 
 func TestLoadDelegationClockNoLongerAutoCreates(t *testing.T) {

@@ -99,7 +99,7 @@ type rotationThreeNodeFixture struct {
 
 func newRotationThreeNodeFixture(t *testing.T) *rotationThreeNodeFixture {
 	t.Helper()
-	restoreClock := delegationclock.SetOSClockForTest(func() (int, time.Duration, error) { return 0, 0, nil }, true)
+	restoreClock := delegationclock.SetOSClockForTest(func() (int, time.Duration, error) { return 0, time.Millisecond, nil }, true)
 	t.Cleanup(restoreClock)
 	restoreJitter := exchange.SetStartupJitterForTest(func() time.Duration { return 0 })
 	t.Cleanup(restoreJitter)
