@@ -1200,12 +1200,39 @@ test('raw ALREADY_COMPLETED diagnostics are not accepted as completion', async (
   }
 });
 
-test('structured ALREADY_COMPLETED code is accepted as idempotent completion', async () => {
-  const cases = [
-    ['exit0-stdout-json', { exit: 0, stdout: JSON.stringify({ status: 409, code: 'ALREADY_COMPLETED' }) + '\n', stderr: '' }],
-    ['exit1-stderr-json', { exit: 1, stdout: '', stderr: JSON.stringify({ code: 'ALREADY_COMPLETED' }) + '\n' }],
+test('documented ALREADY_COMPLETED response is the only accepted idempotent completion', async () => {
+  const accept = { exit: 0, stdout: JSON.stringify({ status: 409, code: 'ALREADY_COMPLETED' }) + '\n', stderr: '' };
+  {
+    const dir = tempDir();
+    const token = makeToken(dir);
+    const fake = writeFakeCli(dir, [
+      { msg_id: 'm-complete-idem', from: 'alpha', kind: 'msg.text', text: 'ping', state: 'AVAILABLE' },
+    ], { agent: 'openclaw', behavior: { complete: accept } });
+    const api = await startChatApi('pong');
+    try {
+      const result = await runAdapter(adapterArgs(fake, token, [
+        '--agent', 'openclaw', '--via', 'api', '--api-base', api.url,
+        '--model', 'fake-model', '--once', '--claim-id', 'claim-complete-idem',
+      ]), { FAKE_A2A_DIR: dir, A2A_ADAPTER_API_KEY: 'test-key' });
+      assert.equal(result.code, 0, 'documented replay: ' + result.stderr);
+      const calls = readCalls(fake);
+      assertAllCallsCarryToken(calls, token);
+      assert.equal(calls.filter((c) => c.cmd === 'send').length, 1, 'documented replay');
+      const completes = calls.filter((c) => c.cmd === 'complete');
+      assert.equal(completes.length, 1, 'documented replay');
+      assert.equal(completes[0].flags['--outcome'], 'done', 'documented replay');
+      assert.match(result.stderr, /done msg=m-complete-idem/, 'documented replay');
+    } finally {
+      await api.close();
+    }
+  }
+  const rejectCases = [
+    ['stderr-only-exit1', { exit: 1, stdout: '', stderr: JSON.stringify({ code: 'ALREADY_COMPLETED' }) + '\n' }],
+    ['stderr-json-exit0', { exit: 0, stdout: '', stderr: JSON.stringify({ status: 409, code: 'ALREADY_COMPLETED' }) + '\n' }],
+    ['contradictory-status', { exit: 0, stdout: JSON.stringify({ status: 200, code: 'ALREADY_COMPLETED' }) + '\n', stderr: '' }],
+    ['extra-field', { exit: 0, stdout: JSON.stringify({ status: 409, code: 'ALREADY_COMPLETED', msg_id: 'other' }) + '\n', stderr: '' }],
   ];
-  for (const [name, completeBehavior] of cases) {
+  for (const [name, completeBehavior] of rejectCases) {
     const dir = tempDir();
     const token = makeToken(dir);
     const fake = writeFakeCli(dir, [
@@ -1217,15 +1244,10 @@ test('structured ALREADY_COMPLETED code is accepted as idempotent completion', a
         '--agent', 'openclaw', '--via', 'api', '--api-base', api.url,
         '--model', 'fake-model', '--once', '--claim-id', 'claim-complete-idem',
       ]), { FAKE_A2A_DIR: dir, A2A_ADAPTER_API_KEY: 'test-key' });
-      assert.equal(result.code, 0, name + ': ' + result.stderr);
+      assert.notEqual(result.code, 0, name + ': expected nonzero exit');
+      assert.match(result.stderr, /mailbox_complete_failed/, name);
       const calls = readCalls(fake);
-      assertAllCallsCarryToken(calls, token);
-      assert.equal(calls.filter((c) => c.cmd === 'send').length, 1, name);
-      const completes = calls.filter((c) => c.cmd === 'complete');
-      assert.equal(completes.length, 1, name);
-      assert.equal(completes[0].flags['--outcome'], 'done', name);
-      assert.equal(completes[0].flags['--text'], 'answered', name);
-      assert.match(result.stderr, /done msg=m-complete-idem/, name);
+      assert.equal(calls.filter((c) => c.cmd === 'complete').length, 3, name);
     } finally {
       await api.close();
     }

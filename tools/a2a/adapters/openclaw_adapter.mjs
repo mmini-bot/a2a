@@ -392,15 +392,14 @@ class Adapter {
     const run = await this.a2aRun([
       'complete', msgId, '--outcome', outcome, '--text', text, '--claim-id', this.claimId, '--json',
     ]);
-    const parsedOut = tryParseJson(run.stdout);
-    const parsedErr = tryParseJson(run.stderr);
-    for (const value of [parsedOut, parsedErr]) {
-      if (isPlainObject(value) && value.code === 'ALREADY_COMPLETED') return;
-    }
     if (!run.ok) throw fail('mailbox_complete_failed');
-    if (!isPlainObject(parsedOut) || jsonIndicatesFailure(parsedOut)) {
-      throw fail('mailbox_complete_failed');
+    const parsedOut = tryParseJson(run.stdout);
+    if (!isPlainObject(parsedOut)) throw fail('mailbox_complete_failed');
+    if (parsedOut.status === 409 && parsedOut.code === 'ALREADY_COMPLETED' &&
+        Object.keys(parsedOut).every((k) => k === 'status' || k === 'code')) {
+      return;
     }
+    if (jsonIndicatesFailure(parsedOut)) throw fail('mailbox_complete_failed');
     if (parsedOut.msg_id !== msgId || parsedOut.state !== 'COMPLETED') {
       throw fail('mailbox_complete_failed');
     }
