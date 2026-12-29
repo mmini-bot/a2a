@@ -709,7 +709,73 @@ func runWhoami(args []string, stdout, stderr io.Writer) error {
 	return printJSON(stdout, who)
 }
 
+// requiredBoolFlag is a flag.Value that never implements IsBoolFlag: the flag
+// package therefore consumes the next argument (or the =value form), so a bare
+// --enabled is a usage error and can never silently parse as true.
+type requiredBoolFlag struct {
+	set   bool
+	value bool
+}
+
+func (b *requiredBoolFlag) String() string {
+	if !b.set {
+		return ""
+	}
+	if b.value {
+		return "true"
+	}
+	return "false"
+}
+
+func (b *requiredBoolFlag) Set(s string) error {
+	switch s {
+	case "true":
+		b.value = true
+	case "false":
+		b.value = false
+	default:
+		return fmt.Errorf("must be true or false, got %q", s)
+	}
+	b.set = true
+	return nil
+}
+
+// runStatusRule implements `a2a status rule --enabled=false|true`, the
+// emergency stop/clear switch for the protected delegation status rule on I.
+func runStatusRule(args []string, stdout, stderr io.Writer) error {
+	fs, dd, js := newFlags("status rule", stderr)
+	var enabled requiredBoolFlag
+	fs.Var(&enabled, "enabled", "explicit boolean value true or false (enable or disable the installed status rule)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return usageErr("unexpected positional argument %q", pos[0])
+	}
+	if !enabled.set {
+		return usageErr("--enabled=true|false is required")
+	}
+	c, err := client(*dd)
+	if err != nil {
+		return err
+	}
+	var res localapi.DelegationStatusRuleResponse
+	if err := c.Do("POST", "/local/v1/delegation/status/rule",
+		&localapi.DelegationStatusRuleRequest{Enabled: enabled.value}, &res); err != nil {
+		return err
+	}
+	if *js {
+		return printJSON(stdout, res)
+	}
+	fmt.Fprintf(stdout, "rule_enabled: %t\nrevocation_sequence: %d\n", res.Enabled, res.RevocationSequence)
+	return nil
+}
+
 func runStatus(args []string, stdout, stderr io.Writer) error {
+	if len(args) > 0 && args[0] == "rule" {
+		return runStatusRule(args[1:], stdout, stderr)
+	}
 	fs, dd, js := newFlags("status", stderr)
 	corr := fs.String("corr", "", "only this correlation id")
 	all := fs.Bool("all", false, "include receipt envelopes")

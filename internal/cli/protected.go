@@ -34,7 +34,7 @@ import (
 
 func runProtected(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return usageErr("usage: a2a protected keygen | policy candidate|sign|verify|install | rule scope-digest | caller request|approve|activate | protection apply | admission attest --in F --reason CODE | init | recover --admin | contain | retire | issuer activate | check --offline|--live | summary ...")
+		return usageErr("usage: a2a protected keygen | policy candidate|sign|verify|install | rule scope-digest | caller request|approve|activate | protection apply | admission attest --in F --reason CODE | init | recover --admin | contain | retire | issuer activate | probe --rule RULE_ID | check --offline|--live | summary ...")
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
@@ -56,6 +56,8 @@ func runProtected(args []string, stdout, stderr io.Writer) error {
 		return runProtectedRetire(rest, stdout, stderr)
 	case "issuer":
 		return runProtectedIssuer(rest, stdout, stderr)
+	case "probe":
+		return runProtectedProbe(rest, stdout, stderr)
 	case "check":
 		return runProtectedCheck(rest, stdout, stderr)
 	case "summary":
@@ -65,7 +67,7 @@ func runProtected(args []string, stdout, stderr io.Writer) error {
 	case "admission":
 		return runProtectedAdmission(rest, stdout, stderr)
 	default:
-		return usageErr("unknown protected subcommand %q (only: keygen, policy, rule, caller, protection, admission, init, recover, contain, retire, issuer, check, summary)", sub)
+		return usageErr("unknown protected subcommand %q (only: keygen, policy, rule, caller, protection, admission, init, recover, contain, retire, issuer, probe, check, summary)", sub)
 	}
 }
 

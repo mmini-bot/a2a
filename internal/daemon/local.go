@@ -1488,6 +1488,14 @@ func (n *Node) registerDelegationOperatorRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /local/v1/protected/summary", n.local(n.apiProtectedSummary))
 	mux.HandleFunc("POST /local/v1/protected/send", n.local(n.apiProtectedSend))
 	mux.HandleFunc("GET /local/v1/protected/status", n.local(n.apiProtectedStatus))
+	// The probe route is registered only when protected provisioning is active;
+	// an unprovisioned/default-off node keeps its baseline local API with no
+	// probe route.
+	if n.delegationMode != delegationprovisioning.ModeUnprovisioned &&
+		n.delegationMode != delegationprovisioning.ModeProvisioning &&
+		n.delegationMode != delegationprovisioning.ModeRetired {
+		mux.HandleFunc("POST /local/v1/protected/probe", n.local(n.apiProtectedProbe))
+	}
 	mux.HandleFunc("POST /local/v1/delegation/protection", n.local(n.apiDelegationProtection))
 	mux.HandleFunc("POST /local/v1/delegation/status/credential", n.local(n.statusOperator("register delegation credential", n.apiStatusCredential)))
 	mux.HandleFunc("POST /local/v1/delegation/status/revoke", n.local(n.statusOperator("revoke delegation", n.apiStatusRevoke)))

@@ -148,6 +148,12 @@ func planLifecycleAudit(m *Manifest, opts StoreOptions) (*lifecyclePlan, error) 
 
 	for i := range pendingDisk {
 		p := &pendingDisk[i]
+		// Activation pending records are resolved by the activation paths in P4,
+		// which record the section 5.1 integrity_failure event before returning
+		// a digest conflict; the lifecycle plan must not preempt that branch.
+		if p.rec.Locator.Type == pendingLocatorActivation {
+			continue
+		}
 		for _, ev := range p.events {
 			if ev.event == nil {
 				continue
@@ -199,6 +205,9 @@ func planLifecycleAudit(m *Manifest, opts StoreOptions) (*lifecyclePlan, error) 
 				raw = p.raw
 			}
 			if !bytes.Equal(recordRaw[rec.Event.EventID], raw) {
+				if p.rec.Locator.Type == pendingLocatorActivation {
+					continue
+				}
 				return nil, fmt.Errorf("%w: %w: conflicting admin audit bytes for event %s",
 					ErrStorageIntegrityFailure, delegationadminaudit.ErrConflict, rec.Event.EventID)
 			}

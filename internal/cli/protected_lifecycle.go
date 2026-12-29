@@ -12,7 +12,9 @@ import (
 
 	"github.com/mmini-bot/a2a/internal/config"
 	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
+	"github.com/mmini-bot/a2a/internal/delegationcaller"
 	"github.com/mmini-bot/a2a/internal/delegationfirstprofile"
+	"github.com/mmini-bot/a2a/internal/delegationissuer"
 	"github.com/mmini-bot/a2a/internal/delegationlifecycle"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
@@ -628,7 +630,6 @@ func runProtectedIssuer(args []string, stdout, stderr io.Writer) error {
 	}
 	dd := fs.String("data-dir", defDir, "data directory")
 	js := fs.Bool("json", false, "JSON output")
-	_ = js
 	if err := protectedParse(fs, rest); err != nil {
 		return err
 	}
@@ -643,14 +644,118 @@ func runProtectedIssuer(args []string, stdout, stderr io.Writer) error {
 		return withCode(ExitRejected, err)
 	}
 	defer releaseLock()
-	mode, err := protectedModeForDataDir(*dd)
+	cfg, keys, policyPub, err := protectedLifecycleNode(*dd)
 	if err != nil {
 		return withCode(ExitRejected, err)
 	}
-	if err := refuseProtectedMode(mode, delegationprovisioning.ModeNormal); err != nil {
+	if err := delegationrecovery.PreflightAdminAudit(*dd, keys.Sign); err != nil {
 		return withCode(ExitRejected, err)
 	}
-	return withCode(ExitRejected, errors.New("issuer activate is not available in this slice"))
+	m, err := delegationprovisioning.Open(*dd, cfg.NodeID, keys.Sign)
+	if err != nil {
+		return withCode(ExitRejected, err)
+	}
+	if m == nil {
+		return withCode(ExitRejected, fmt.Errorf("%w: node is not provisioned", delegationprovisioning.ErrInvalid))
+	}
+	mode, err := delegationprovisioning.DeriveMode(m, *dd, delegationprovisioning.SwitchesFromConfig(cfg))
+	if err != nil {
+		return withCode(ExitRejected, err)
+	}
+	if mode != delegationprovisioning.ModeNormal {
+		return withCode(ExitRejected, &delegationprovisioning.ModeRefusal{Mode: mode})
+	}
+	roles, err := delegationprovisioning.RolesOf(m)
+	if err != nil {
+		return withCode(ExitRejected, err)
+	}
+	isIssuer := false
+	for _, r := range roles {
+		if r == delegationprovisioning.RoleIssuer {
+			isIssuer = true
+		}
+	}
+	if !isIssuer {
+		return withCode(ExitRejected, fmt.Errorf("%w: node does not hold the issuer role", delegationprovisioning.ErrProfileViolation))
+	}
+	recOpts := delegationrecovery.Options{
+		DataDir: *dd, NodeID: cfg.NodeID, NodeKey: keys.Sign, PolicyPublicKey: policyPub,
+		StatusRuleID: cfg.DelegationStatusRuleID, IssuerRuleID: cfg.DelegationIssuerRuleID,
+		Switches: delegationprovisioning.SwitchesFromConfig(cfg), Hooks: protectedLifecycleHooks,
+		Warn: func(w string) { fmt.Fprintf(stderr, "warning: %s\n", w) },
+	}
+	_, recErr := delegationrecovery.RecoverAdmin(recOpts)
+	if recErr != nil {
+		if !(errors.Is(recErr, delegationrecovery.ErrAdminOperationIncomplete) && strings.Contains(recErr.Error(), "protected issuer activate")) {
+			return withCode(ExitRejected, recErr)
+		}
+		// The pending issuer rotation is the partial operation this command
+		// resumes; Activate below continues it from the recorded bytes.
+	} else {
+		policy, perr := delegationcaller.LoadInstalledPolicy(*dd, cfg.NodeID, keys.Sign, policyPub)
+		if perr != nil {
+			return withCode(ExitRejected, perr)
+		}
+		r, rosterRaw, rerr := protectedLoadNodeRoster(*dd, cfg, cfg.NodeID, keys.Sign)
+		if rerr != nil {
+			return withCode(ExitRejected, rerr)
+		}
+		prot, prerr := delegationprovisioning.LoadProtectionHead(*dd, keys.Sign)
+		if prerr != nil {
+			return withCode(ExitRejected, prerr)
+		}
+		if err := delegationprovisioning.CheckNode(delegationprovisioning.NodeCheckOptions{
+			DataDir: *dd, NodeID: cfg.NodeID, NodeKey: keys.Sign,
+			Policy: policy, Roster: r, RosterRaw: rosterRaw, Mode: mode, Roles: roles,
+			Protection: prot, Switches: delegationprovisioning.SwitchesFromConfig(cfg),
+			ContainedRuleID: delegationprovisioning.ContainedRuleID(m),
+			StatusRuleID:    cfg.DelegationStatusRuleID, IssuerRuleID: cfg.DelegationIssuerRuleID,
+		}); err != nil {
+			return withCode(ExitRejected, err)
+		}
+	}
+	res, err := delegationissuer.Activate(delegationissuer.ActivationOptions{
+		DataDir: *dd, NodeID: cfg.NodeID, NodeKey: keys.Sign, PolicyPublicKey: policyPub,
+		Reason: *reason, StatusRuleID: cfg.DelegationStatusRuleID, IssuerRuleID: cfg.DelegationIssuerRuleID,
+	})
+	if err != nil {
+		return withCode(ExitRejected, err)
+	}
+	if _, rerr := delegationrecovery.Run(recOpts); rerr != nil {
+		return withCode(ExitRejected, rerr)
+	}
+	if *js {
+		return printJSON(stdout, struct {
+			FromFingerprint string `json:"from_fingerprint,omitempty"`
+			ToFingerprint   string `json:"to_fingerprint"`
+			EventID         string `json:"event_id,omitempty"`
+			EventDigest     string `json:"event_digest,omitempty"`
+			RetiredOldPath  string `json:"retired_old_path,omitempty"`
+			KeyPath         string `json:"key_path"`
+			PublicPath      string `json:"public_path"`
+			Resumed         bool   `json:"resumed"`
+			AlreadyActive   bool   `json:"already_active,omitempty"`
+			Reason          string `json:"reason"`
+		}{res.FromFingerprint, res.ToFingerprint, res.EventID, res.EventDigest,
+			res.RetiredOldPath, res.KeyPath, res.PublicPath, res.Resumed, res.AlreadyActive, *reason})
+	}
+	fmt.Fprintf(stdout, "from_fingerprint: %s\n", res.FromFingerprint)
+	fmt.Fprintf(stdout, "to_fingerprint: %s\n", res.ToFingerprint)
+	if res.EventID != "" {
+		fmt.Fprintf(stdout, "event_id: %s\n", res.EventID)
+		fmt.Fprintf(stdout, "event_digest: %s\n", res.EventDigest)
+	}
+	if res.RetiredOldPath != "" {
+		fmt.Fprintf(stdout, "retired_old_path: %s\n", res.RetiredOldPath)
+	}
+	fmt.Fprintf(stdout, "key_path: %s\npublic_path: %s\n", res.KeyPath, res.PublicPath)
+	if res.Resumed {
+		fmt.Fprintln(stdout, "resumed: true")
+	}
+	if res.AlreadyActive {
+		fmt.Fprintln(stdout, "already_active: true")
+	}
+	return nil
 }
 
 // rosterProfileViolationCheck is the offline roster-change hook: after a

@@ -62,6 +62,9 @@ func ResumePendingActivation(opts ResumeOptions) (bool, error) {
 			if ev.Event != nil && ev.Event.Kind == "caller_removal" {
 				skip = true
 			}
+			if ev.Event != nil && ev.Event.Kind == "key_rotation" && ev.Event.SubjectAgent == "" {
+				skip = true
+			}
 		}
 		if skip {
 			continue

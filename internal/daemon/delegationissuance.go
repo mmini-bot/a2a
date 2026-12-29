@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/auth"
@@ -16,6 +18,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
 	"github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/delegationissuance"
+	"github.com/mmini-bot/a2a/internal/delegationissuer"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	dp "github.com/mmini-bot/a2a/internal/delegationprotection"
 	"github.com/mmini-bot/a2a/internal/delegationstatus"
@@ -61,12 +64,27 @@ func (n *Node) loadDelegationIssuance() (*delegationissuance.Store, *delegationp
 	// A local issuer is co-located with the transport role, so it signs with a
 	// dedicated issuer key rather than the node signing key. The node key still
 	// authenticates transport and the local storage checkpoint.
-	key, err := identity.LoadEd25519(filepath.Join(n.dataDir, "keys", "delegation-issuer.ed25519"))
+	issuerKeyPath := filepath.Join(n.dataDir, "keys", "delegation-issuer.ed25519")
+	stagedIssuerMatches := func() bool {
+		raw, rerr := os.ReadFile(filepath.Join(n.dataDir, "keys", "delegation-issuer.next.pub"))
+		if rerr != nil {
+			return false
+		}
+		p, perr := identity.ParseSignKey(strings.TrimSpace(string(raw)))
+		return perr == nil && identity.SignKeyString(p) == rule.IssuerKey
+	}
+	key, err := identity.LoadEd25519(issuerKeyPath)
 	if err != nil {
+		if stagedIssuerMatches() {
+			return nil, nil, fmt.Errorf("load delegation issuer key: %w: rule %q names the staged issuer key; run `a2a protected issuer activate --reason CODE`", delegationissuer.ErrIssuerKeyNotActivated, rule.RuleID)
+		}
 		return nil, nil, fmt.Errorf("load delegation issuer key: %w", err)
 	}
 	pub := key.Public().(ed25519.PublicKey)
 	if rule.Issuer != n.cfg.NodeID || rule.IssuerKey != identity.SignKeyString(pub) {
+		if stagedIssuerMatches() {
+			return nil, nil, fmt.Errorf("%w: rule %q names the staged issuer key; run `a2a protected issuer activate --reason CODE`", delegationissuer.ErrIssuerKeyNotActivated, rule.RuleID)
+		}
 		return nil, nil, errors.New("issuance rule does not authorize local node and key")
 	}
 	if pub.Equal(n.keys.Sign.Public().(ed25519.PublicKey)) {

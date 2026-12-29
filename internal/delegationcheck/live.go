@@ -4,7 +4,9 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationclock"
 	"github.com/mmini-bot/a2a/internal/delegationfirstprofile"
 	"github.com/mmini-bot/a2a/internal/delegationissuance"
+	"github.com/mmini-bot/a2a/internal/delegationissuer"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	"github.com/mmini-bot/a2a/internal/delegationprotection"
 	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
@@ -499,12 +502,26 @@ func issuerLoaded(dataDir string, cfg *config.Config, keys *identity.Keys, polic
 	if err != nil {
 		return err
 	}
+	stagedMatches := func() bool {
+		raw, rerr := os.ReadFile(filepath.Join(dataDir, "keys", "delegation-issuer.next.pub"))
+		if rerr != nil {
+			return false
+		}
+		p, perr := identity.ParseSignKey(strings.TrimSpace(string(raw)))
+		return perr == nil && identity.SignKeyString(p) == rule.IssuerKey
+	}
 	key, err := identity.LoadEd25519(filepath.Join(dataDir, "keys", "delegation-issuer.ed25519"))
 	if err != nil {
+		if stagedMatches() {
+			return fmt.Errorf("%w: issuer rule %q names the staged issuer key", delegationissuer.ErrIssuerKeyNotActivated, rule.RuleID)
+		}
 		return fmt.Errorf("issuer key not loaded: %v", err)
 	}
 	pub := key.Public().(ed25519.PublicKey)
 	if identity.SignKeyString(pub) != rule.IssuerKey {
+		if stagedMatches() {
+			return fmt.Errorf("%w: issuer rule %q names the staged issuer key", delegationissuer.ErrIssuerKeyNotActivated, rule.RuleID)
+		}
 		return fmt.Errorf("loaded issuer key does not match rule %q", rule.RuleID)
 	}
 	if pub.Equal(keys.Sign.Public().(ed25519.PublicKey)) {
