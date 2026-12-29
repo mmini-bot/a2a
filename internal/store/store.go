@@ -603,6 +603,16 @@ func (s *Store) ConfirmOutboxDurable() error {
 			return err
 		}
 		if !bytes.Equal(got, want) {
+			// Rows written before the hub fields existed omit them; rows
+			// written by builds that serialized their zero times include
+			// them. Both decode to the same record, so compare the canonical
+			// encoding of what the file decodes to against what memory holds.
+			var onDisk OutRecord
+			if jerr := json.Unmarshal(got, &onDisk); jerr == nil {
+				if canon, cerr := encodeRecord(&onDisk); cerr == nil && bytes.Equal(canon, want) {
+					continue
+				}
+			}
 			return fmt.Errorf("outbox row %s does not match its durable bytes", id)
 		}
 	}
@@ -682,8 +692,8 @@ type outRecordWire struct {
 	OutcomeDetail    string               `json:"outcome_detail,omitempty"`
 	Reason           string               `json:"reason,omitempty"`
 	RequirePath      bool                 `json:"require_path,omitempty"`
-	HubDeposited     time.Time            `json:"hub_deposited,omitempty"`
-	HubNext          time.Time            `json:"hub_next,omitempty"`
+	HubDeposited     time.Time            `json:"hub_deposited,omitzero"`
+	HubNext          time.Time            `json:"hub_next,omitzero"`
 	HubGeneration    string               `json:"hub_generation,omitempty"`
 	Receipts         []json.RawMessage    `json:"receipts,omitempty"`
 	ReceiptStages    []string             `json:"receipt_stages,omitempty"`
@@ -789,10 +799,10 @@ func toOutRecordWire(r *OutRecord) (*outRecordWire, error) {
 	return w, nil
 }
 
-func jsonFieldInfo(f reflect.StructField) (name string, omitEmpty, skip bool) {
+func jsonFieldInfo(f reflect.StructField) (name string, omitEmpty, omitZero, skip bool) {
 	tag := f.Tag.Get("json")
 	if tag == "-" {
-		return "", false, true
+		return "", false, false, true
 	}
 	parts := strings.Split(tag, ",")
 	name = parts[0]
@@ -800,11 +810,14 @@ func jsonFieldInfo(f reflect.StructField) (name string, omitEmpty, skip bool) {
 		name = f.Name
 	}
 	for _, opt := range parts[1:] {
-		if opt == "omitempty" {
+		switch opt {
+		case "omitempty":
 			omitEmpty = true
+		case "omitzero":
+			omitZero = true
 		}
 	}
-	return name, omitEmpty, false
+	return name, omitEmpty, omitZero, false
 }
 
 func isEmptyWireValue(v reflect.Value) bool {
@@ -836,12 +849,12 @@ func writeWireStruct(buf *bytes.Buffer, v reflect.Value, level int) error {
 		if f.PkgPath != "" {
 			continue
 		}
-		name, omitEmpty, skip := jsonFieldInfo(f)
+		name, omitEmpty, omitZero, skip := jsonFieldInfo(f)
 		if skip {
 			continue
 		}
 		fv := v.Field(i)
-		if omitEmpty && isEmptyWireValue(fv) {
+		if (omitEmpty && isEmptyWireValue(fv)) || (omitZero && fv.IsZero()) {
 			continue
 		}
 		if written > 0 {
