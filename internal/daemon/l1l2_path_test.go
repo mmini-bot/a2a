@@ -289,6 +289,7 @@ func TestL1L2PathClassifier(t *testing.T) {
 		"https://10.0.0.1", "https://172.31.255.254", "https://192.168.0.1",
 		"https://169.254.169.254:9443", "https://[fe80::1]:9443",
 		"https://[fc00::1]", "https://[fdff::1]",
+		"https://[fd12:3456::1%25eth0]:9443", "https://[fe80::1%25eth0]:9443",
 		"https://100.64.0.1", "https://100.127.255.254",
 	}
 	for _, raw := range allowed {
@@ -306,6 +307,9 @@ func TestL1L2PathClassifier(t *testing.T) {
 		"", "//127.0.0.1:9443", "127.0.0.1:9443",
 		"http://127.0.0.1:9443", "https://127.0.0.1:9443/?q=1",
 		"https://127.0.0.1:9443/#frag", "https://user@127.0.0.1:9443",
+		"https://::1:9443", "https://[127.0.0.1]:9443",
+		"https://10.0.0.1:0", "https://10.0.0.1:65536", "https://10.0.0.1:99999",
+		"https://10.0.0.1:", "https://[2001:db8::1%25eth0]:9443",
 	}
 	for _, raw := range refused {
 		if l1l2ListenAllowed(raw) {
