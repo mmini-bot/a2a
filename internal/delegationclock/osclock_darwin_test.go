@@ -4,6 +4,7 @@ package delegationclock
 
 import (
 	"errors"
+	"math"
 	"testing"
 	"time"
 	"unsafe"
@@ -61,14 +62,13 @@ func TestDarwinTimexSampleMapsThroughReader(t *testing.T) {
 	var tx darwinTimex
 	tx.status = 0
 	tx.maxerror = 750 // microseconds
-	status, maxError := darwinTimexSample(&tx)
-	if status != 0 || maxError != 750*time.Microsecond {
-		t.Fatalf("darwinTimexSample = %d, %v; want 0, 750us", status, maxError)
+	status, maxError, serr := darwinTimexSample(&tx)
+	if serr != nil || status != 0 || maxError != 750*time.Microsecond {
+		t.Fatalf("darwinTimexSample = %d, %v, %v; want 0, 750us", status, maxError, serr)
 	}
 
 	restore := SetOSClockReaderForTest(func() (int, time.Duration, error) {
-		status, maxError := darwinTimexSample(&tx)
-		return status, maxError, nil
+		return darwinTimexSample(&tx)
 	})
 	defer restore()
 
@@ -83,7 +83,7 @@ func TestDarwinTimexSampleMapsThroughReader(t *testing.T) {
 	if got, err := ReadOSClockUncertainty(2 * time.Second); !errors.Is(err, ErrUnsynchronized) || got != 0 {
 		t.Fatalf("STA_UNSYNC sample = %v, %v; want ErrUnsynchronized", got, err)
 	}
-	status, maxError = darwinTimexSample(&tx)
+	status, maxError, _ = darwinTimexSample(&tx)
 	if EvaluateOSClock(status, maxError, 2*time.Second) {
 		t.Fatal("STA_UNSYNC sample accepted by EvaluateOSClock")
 	}
@@ -93,8 +93,23 @@ func TestDarwinTimexSampleMapsThroughReader(t *testing.T) {
 	if got, err := ReadOSClockUncertainty(2 * time.Second); !errors.Is(err, ErrUnsynchronized) || got != 0 {
 		t.Fatalf("over-limit sample = %v, %v; want ErrUnsynchronized", got, err)
 	}
-	status, maxError = darwinTimexSample(&tx)
+	status, maxError, _ = darwinTimexSample(&tx)
 	if EvaluateOSClock(status, maxError, 2*time.Second) {
 		t.Fatal("over-limit sample accepted by EvaluateOSClock")
+	}
+}
+
+func TestDarwinTimexSampleRejectsBadMaxerror(t *testing.T) {
+	for _, bad := range []int64{-1, math.MaxInt64/int64(time.Microsecond) + 1, math.MaxInt64} {
+		tx := darwinTimex{maxerror: bad}
+		if _, _, err := darwinTimexSample(&tx); err == nil {
+			t.Errorf("maxerror %d accepted", bad)
+		}
+	}
+	for _, good := range []int64{0, math.MaxInt64 / int64(time.Microsecond)} {
+		tx := darwinTimex{maxerror: good}
+		if _, got, err := darwinTimexSample(&tx); err != nil || got != time.Duration(good)*time.Microsecond {
+			t.Errorf("maxerror %d = %v, %v", good, got, err)
+		}
 	}
 }

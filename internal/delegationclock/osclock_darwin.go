@@ -4,6 +4,7 @@ package delegationclock
 
 import (
 	"fmt"
+	"math"
 	"syscall"
 	"time"
 	"unsafe"
@@ -48,12 +49,17 @@ type darwinTimex struct {
 }
 
 // darwinTimexSample extracts the status word and maximum error from a
-// populated Darwin struct timex. The maxerror field is in microseconds.
-func darwinTimexSample(tx *darwinTimex) (int, time.Duration) {
-	base := unsafe.Pointer(tx)
-	status := *(*int32)(unsafe.Add(base, darwinTimexStatusOffset))
-	maxerror := *(*int64)(unsafe.Add(base, darwinTimexMaxerrorOffset))
-	return int(status), time.Duration(maxerror) * time.Microsecond
+// populated Darwin struct timex. The maxerror field is in microseconds; a
+// negative or unrepresentable value is refused rather than allowed to wrap
+// into an apparently small uncertainty.
+func darwinTimexSample(tx *darwinTimex) (int, time.Duration, error) {
+	if tx == nil {
+		return 0, 0, fmt.Errorf("delegation clock: nil timex")
+	}
+	if tx.maxerror < 0 || tx.maxerror > math.MaxInt64/int64(time.Microsecond) {
+		return 0, 0, fmt.Errorf("delegation clock: invalid ntp_adjtime maxerror %d", tx.maxerror)
+	}
+	return int(tx.status), time.Duration(tx.maxerror) * time.Microsecond, nil
 }
 
 func readOSClockPlatform() (int, time.Duration, error) {
@@ -65,8 +71,7 @@ func readOSClockPlatform() (int, time.Duration, error) {
 	if r1 != 0 {
 		return 0, 0, fmt.Errorf("delegation clock: ntp_adjtime returned %d", r1)
 	}
-	status, maxError := darwinTimexSample(&tx)
-	return status, maxError, nil
+	return darwinTimexSample(&tx)
 }
 
 // checkOSClockReaderPlatform reports success because Darwin provides the
