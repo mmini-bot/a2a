@@ -143,7 +143,7 @@ func (r *Request) validateFields() error {
 		return invalid("request credential size")
 	}
 	if _, err := credential.ParseV2(r.Credential); err != nil {
-		return invalid("request credential: %v", err)
+		return invalid("request credential is invalid")
 	}
 	return nil
 }
@@ -210,7 +210,7 @@ func ParseRequest(raw []byte) (*Request, error) {
 	}
 	var r Request
 	if err := jcs.Unmarshal(raw, &r); err != nil {
-		return nil, invalid("request JSON: %v", err)
+		return nil, invalid("request JSON is invalid")
 	}
 	canon, err := jcs.Marshal(&r)
 	if err != nil || !bytes.Equal(canon, raw) {
@@ -302,7 +302,7 @@ func VerifyRequestForReceiver(raw []byte, localNode string, r *roster.Roster,
 	}
 	parsedCred, err := credential.ParseV2(credRaw)
 	if err != nil {
-		return nil, invalid("credential: %v", err)
+		return nil, invalid("credential is invalid")
 	}
 	if parsedCred.PolicySeq == 0 || parsedCred.PolicySeq >= 1<<53 {
 		return nil, invalid("credential policy sequence")
@@ -340,7 +340,7 @@ func VerifyRequestForReceiver(raw []byte, localNode string, r *roster.Roster,
 	}
 	cred, err := credential.VerifyV2(credRaw, issuerPub)
 	if err != nil {
-		return nil, invalid("credential signature: %v", err)
+		return nil, invalid("credential signature is invalid")
 	}
 	if cred.PolicySeq != parsedCred.PolicySeq || cred.PolicyDigest != parsedCred.PolicyDigest ||
 		cred.RuleID != rule.RuleID || cred.Issuer != rule.Issuer ||
@@ -491,7 +491,7 @@ func ParseAttestation(raw []byte) (*Attestation, error) {
 	}
 	var a Attestation
 	if err := jcs.Unmarshal(raw, &a); err != nil {
-		return nil, invalid("attestation JSON: %v", err)
+		return nil, invalid("attestation JSON is invalid")
 	}
 	return &a, nil
 }
@@ -611,8 +611,8 @@ func validHeads(h Heads) error {
 			if head.Digest != EmptyJournalDigest {
 				return invalid("seq 0 requires the empty journal digest")
 			}
-		} else if !digestRE.MatchString(head.Digest) {
-			return invalid("head digest syntax")
+		} else if head.Digest == EmptyJournalDigest || !digestRE.MatchString(head.Digest) {
+			return invalid("seq above 0 requires a nonempty journal digest")
 		}
 	}
 	return nil

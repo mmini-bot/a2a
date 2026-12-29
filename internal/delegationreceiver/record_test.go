@@ -10,6 +10,7 @@ import (
 
 	admission "github.com/mmini-bot/a2a/internal/delegationadmission"
 	audit "github.com/mmini-bot/a2a/internal/delegationaudit"
+	"github.com/mmini-bot/a2a/internal/delegationclock"
 	protection "github.com/mmini-bot/a2a/internal/delegationprotection"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
@@ -136,9 +137,13 @@ func TestBoundedAdmission(t *testing.T) {
 	expect(t, err, nil)
 	defer stream.Close()
 	dir := filepath.Join(root, "journal")
-	store, err := admission.Create(dir, filepath.Join(dir, "protected", "checkpoint"), signer, stream)
+	store, err := admission.CreateWithOptions(dir, filepath.Join(dir, "protected", "checkpoint"), signer, stream,
+		admission.WithClock(func() (delegationclock.TrustedTime, error) {
+			return delegationclock.NewTrusted(now.Add(time.Second), 0)
+		}))
 	expect(t, err, nil)
 	defer store.Close()
+	rec.ProofDeadline = rec.CredentialNotAfter
 	stored, created, err := store.Admit(rec, now.Add(time.Second))
 	expect(t, err, nil)
 	rec.Seq = 1

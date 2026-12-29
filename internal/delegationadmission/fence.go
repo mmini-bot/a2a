@@ -1,10 +1,12 @@
 package delegationadmission
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/mmini-bot/a2a/internal/delegationaudit"
 	"github.com/mmini-bot/a2a/internal/delegationclock"
@@ -138,6 +140,10 @@ func decodeFence(line []byte) (Fence, error) {
 	}
 	f.Audit, err = delegationaudit.Parse(wire.Audit)
 	if err != nil || f.validate() != nil {
+		return f, ErrCorrupt
+	}
+	canonical, err := jcs.Marshal(f)
+	if err != nil || !bytes.Equal(canonical, line) {
 		return f, ErrCorrupt
 	}
 	return f, nil
@@ -331,6 +337,12 @@ func fenceEvidence(f *Fence) evidenceRecord {
 }
 
 func evidenceDifferences(e evidenceRecord, in AttestInput) []string {
+	// Section 8.5 defines a matching hit through credential digest, action
+	// digest and msg_id. This implementation intentionally applies a stricter
+	// contract and compares every binding field carried by the evidence
+	// record (request, message, rule, action, credential identity, lifetime,
+	// subject and receiver); a difference in any of them is reported as
+	// inconsistent with the differing field names.
 	var out []string
 	add := func(name, have, want string) {
 		if have != want {
@@ -401,6 +413,17 @@ func (s *Store) Attest(in AttestInput, clock func() (delegationclock.TrustedTime
 		return historyIncomplete("untrusted clock reading")
 	}
 	trusted.Now = trusted.Now.UTC()
+	// Evaluate the expiry predicate at the same millisecond precision the
+	// signed attestation commits to: attested_at is formatted with
+	// ids.Format and uncertainty_ms is truncated to whole milliseconds. A
+	// nanosecond reading just above the boundary would otherwise be signed as
+	// a millisecond timestamp S rejects.
+	attestedAt, err := ids.Parse(ids.Format(trusted.Now))
+	if err != nil {
+		return historyIncomplete("attested_at: %v", err)
+	}
+	trusted.Now = attestedAt
+	trusted.Uncertainty = time.Duration(trusted.Uncertainty/time.Millisecond) * time.Millisecond
 	if err := s.syncPending(); err != nil {
 		return historyIncomplete("receiver audit publication: %v", err)
 	}
@@ -539,10 +562,13 @@ func (s *Store) Attest(in AttestInput, clock func() (delegationclock.TrustedTime
 	if sign == nil {
 		return fmt.Errorf("%w: missing attestation signer", ErrInvalid)
 	}
-	return sign(AttestOutcome{
+	if err := sign(AttestOutcome{
 		Result: "not_admitted", EvidenceJournal: "fence", EvidenceSeq: nf.Seq,
 		Heads: s.evidenceHeads(), Trusted: trusted, Fence: nf.clone(),
-	})
+	}); err != nil {
+		return historyIncomplete("signer: %v", err)
+	}
+	return nil
 }
 
 func (s *Store) repairFenceLocked(f *Fence) error {

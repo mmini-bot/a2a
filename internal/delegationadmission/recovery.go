@@ -73,13 +73,26 @@ func InspectRecovery(dir, checkpointPath string, priv ed25519.PrivateKey, _ *del
 	anyPartial := false
 	for i, j := range []struct {
 		name, journal, checkpoint string
+		valid                     func([]byte, uint64) bool
 	}{
-		{"admission", filepath.Join(dir, "admission.journal"), checkpointPath},
-		{"rejection", filepath.Join(dir, rejectionFileName), checkpointPath + ".rejections"},
-		{"outcome", filepath.Join(dir, outcomeFileName), checkpointPath + ".outcomes"},
-		{"fence", filepath.Join(dir, fenceFileName), checkpointPath + fenceCheckpointSuffix},
+		{"admission", filepath.Join(dir, "admission.journal"), checkpointPath, func(line []byte, seq uint64) bool {
+			r, err := decodeRecord(line)
+			return err == nil && r.Seq == seq && r.validate() == nil
+		}},
+		{"rejection", filepath.Join(dir, rejectionFileName), checkpointPath + ".rejections", func(line []byte, seq uint64) bool {
+			r, err := decodeRejection(line)
+			return err == nil && r.Seq == seq
+		}},
+		{"outcome", filepath.Join(dir, outcomeFileName), checkpointPath + ".outcomes", func(line []byte, seq uint64) bool {
+			r, err := decodeOutcome(line)
+			return err == nil && r.Seq == seq
+		}},
+		{"fence", filepath.Join(dir, fenceFileName), checkpointPath + fenceCheckpointSuffix, func(line []byte, seq uint64) bool {
+			f, err := decodeFence(line)
+			return err == nil && f.Seq == seq
+		}},
 	} {
-		r, err := inspectRecoveryJournal(j.journal, j.checkpoint, priv, emptyDigest)
+		r, err := inspectRecoveryJournal(j.journal, j.checkpoint, priv, emptyDigest, j.valid)
 		if err != nil {
 			return nil, err
 		}
@@ -106,7 +119,8 @@ func InspectRecovery(dir, checkpointPath string, priv ed25519.PrivateKey, _ *del
 	return out, nil
 }
 
-func inspectRecoveryJournal(journalPath, checkpointPath string, priv ed25519.PrivateKey, emptyDigest string) (admissionJournalRecovery, error) {
+func inspectRecoveryJournal(journalPath, checkpointPath string, priv ed25519.PrivateKey, emptyDigest string,
+	valid func([]byte, uint64) bool) (admissionJournalRecovery, error) {
 	var out admissionJournalRecovery
 	if err := checkMode(checkpointPath, 0o600); err != nil {
 		return out, errors.Join(ErrCheckpoint, err)
@@ -142,6 +156,9 @@ func inspectRecoveryJournal(journalPath, checkpointPath string, priv ed25519.Pri
 		if b != '\n' {
 			continue
 		}
+		if valid != nil && (out.seq+1 == 0 || !valid(raw[start:i], out.seq+1)) {
+			return out, ErrCorrupt
+		}
 		h.Write(raw[start : i+1])
 		start = i + 1
 		out.seq++
@@ -150,6 +167,9 @@ func inspectRecoveryJournal(journalPath, checkpointPath string, priv ed25519.Pri
 	if start < len(raw) {
 		out.partialTail = true
 		if json.Valid(raw[start:]) {
+			if valid != nil && (out.seq+1 == 0 || !valid(raw[start:], out.seq+1)) {
+				return out, ErrCorrupt
+			}
 			h.Write(raw[start:])
 			h.Write([]byte{'\n'})
 			out.seq++

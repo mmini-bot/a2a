@@ -52,14 +52,14 @@ func fenceClockFor(t *testing.T, notAfter string, uncertainty time.Duration) fun
 
 func createFenceStore(t *testing.T, dir string, opts ...Option) *Store {
 	t.Helper()
-	all := append([]Option{WithLocalNode("node-b"), WithProfile("first")}, opts...)
+	all := append([]Option{WithLocalNode("node-b"), WithProfile("first"), WithClock(testAdmissionClock)}, opts...)
 	s, err := CreateWithOptions(dir, checkpointFile(dir), testKey, testAudit(t, dir), all...)
 	return trackStore(t, s, err)
 }
 
 func openFenceStore(t *testing.T, dir string, opts ...Option) *Store {
 	t.Helper()
-	all := append([]Option{WithLocalNode("node-b"), WithProfile("first")}, opts...)
+	all := append([]Option{WithLocalNode("node-b"), WithProfile("first"), WithClock(testAdmissionClock)}, opts...)
 	s, err := OpenWithOptions(dir, checkpointFile(dir), testKey, testAudit(t, dir), all...)
 	return trackStore(t, s, err)
 }
@@ -601,38 +601,315 @@ func TestAdmissionSuspendedDuringAttestationNeverBoth(t *testing.T) {
 func TestAdmitAttestationConcurrencySoak(t *testing.T) {
 	dir := privateTempDir(t)
 	s := createFenceStore(t, dir)
+	const n = 24
+	requests := make([]Record, n)
+	admits := make([]struct {
+		created bool
+		err     error
+	}, n)
+	attests := make([]struct {
+		out    AttestOutcome
+		signed bool
+		err    error
+	}, n)
 	var wg sync.WaitGroup
-	errs := make(chan error, 64)
-	for i := 0; i < 24; i++ {
+	for i := 0; i < n; i++ {
 		r := fencedRecord()
+		requests[i] = r
+		in := attestInputFor(r)
 		clock := fenceClockFor(t, r.CredentialNotAfter, time.Second)
 		wg.Add(2)
-		go func() {
+		go func(i int, r Record) {
 			defer wg.Done()
-			_, _, err := s.Admit(r, time.Time{})
+			_, created, err := s.Admit(r, time.Time{})
+			admits[i].created = created
+			admits[i].err = err
 			if err != nil && !errors.Is(err, ErrFenced) && !errors.Is(err, ErrReplay) && !errors.Is(err, ErrRequestConflict) {
-				errs <- err
+				t.Errorf("request %d Admit: %v", i, err)
 			}
-		}()
-		go func() {
+		}(i, r)
+		go func(i int, in AttestInput, clock func() (delegationclock.TrustedTime, error)) {
 			defer wg.Done()
 			var out AttestOutcome
-			if err := s.Attest(attestInputFor(r), clock, collectOutcome(&out)); err != nil {
-				errs <- err
-			}
-		}()
+			signed := false
+			err := s.Attest(in, clock, func(o AttestOutcome) error {
+				out = o
+				signed = true
+				return nil
+			})
+			attests[i].out = out
+			attests[i].signed = signed
+			attests[i].err = err
+		}(i, in, clock)
 	}
 	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Fatal(err)
-	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
 	reopened := openFenceStore(t, dir)
-	if reopened.seq+reopened.fences.seq != 24 {
-		t.Fatalf("admission + fence = %d + %d, want 24", reopened.seq, reopened.fences.seq)
+	admittedCount, fenceCount := uint64(0), uint64(0)
+	for i := 0; i < n; i++ {
+		r := requests[i]
+		if attests[i].err != nil {
+			t.Fatalf("request %d Attest: %v", i, attests[i].err)
+		}
+		if !attests[i].signed {
+			t.Fatalf("request %d was not signed after evidence resolution", i)
+		}
+		out := attests[i].out
+		if out.EvidenceSeq == 0 || out.Result == "" {
+			t.Fatalf("request %d empty signed evidence: %+v", i, out)
+		}
+		switch out.Result {
+		case "admitted":
+			admittedCount++
+			if admits[i].err != nil || !admits[i].created {
+				t.Fatalf("request %d signed admitted but Admit created=%v err=%v", i, admits[i].created, admits[i].err)
+			}
+			if out.EvidenceJournal != "admission" || out.Record == nil || out.Record.Seq != out.EvidenceSeq ||
+				out.Heads.Admission.Seq < out.EvidenceSeq {
+				t.Fatalf("request %d admitted evidence = %+v", i, out)
+			}
+			rec, ok, err := reopened.Lookup(r.Domain, r.OriginNode, r.RequestID)
+			if err != nil || !ok || rec.Seq != out.EvidenceSeq {
+				t.Fatalf("request %d reopened admission = %+v %v %v, evidence seq %d", i, rec, ok, err, out.EvidenceSeq)
+			}
+			if f, ok, err := reopened.LookupFence(r.Domain, r.OriginNode, r.RequestID); err != nil || ok || f != nil {
+				t.Fatalf("request %d both admission and fence exist: %+v %v %v", i, f, ok, err)
+			}
+		case "not_admitted":
+			fenceCount++
+			if !errors.Is(admits[i].err, ErrFenced) || admits[i].created {
+				t.Fatalf("request %d signed not_admitted but Admit created=%v err=%v", i, admits[i].created, admits[i].err)
+			}
+			if out.EvidenceJournal != "fence" || out.Fence == nil || out.Fence.Seq != out.EvidenceSeq ||
+				out.Heads.Fence.Seq < out.EvidenceSeq {
+				t.Fatalf("request %d fence evidence = %+v", i, out)
+			}
+			f, ok, err := reopened.LookupFence(r.Domain, r.OriginNode, r.RequestID)
+			if err != nil || !ok || f.Seq != out.EvidenceSeq {
+				t.Fatalf("request %d reopened fence = %+v %v %v, evidence seq %d", i, f, ok, err, out.EvidenceSeq)
+			}
+			if rec, ok, err := reopened.Lookup(r.Domain, r.OriginNode, r.RequestID); err != nil || ok || rec != nil {
+				t.Fatalf("request %d fence with admission record: %+v %v %v", i, rec, ok, err)
+			}
+		default:
+			t.Fatalf("request %d unexpected signed result %+v", i, out)
+		}
+	}
+	if reopened.seq != admittedCount || reopened.fences.seq != fenceCount {
+		t.Fatalf("reopened admission+fence = %d+%d, want %d+%d", reopened.seq, reopened.fences.seq, admittedCount, fenceCount)
+	}
+	if reopened.seq+reopened.fences.seq != n {
+		t.Fatalf("admission + fence = %d + %d, want %d", reopened.seq, reopened.fences.seq, n)
+	}
+}
+
+func TestFenceRejectionCoexistenceBothOrdersAcrossRestart(t *testing.T) {
+	for _, order := range []string{"reject-then-fence", "fence-then-reject"} {
+		t.Run(order, func(t *testing.T) {
+			dir := privateTempDir(t)
+			s := createFenceStore(t, dir)
+			r := fencedRecord()
+			in := attestInputFor(r)
+			clock := fenceClockFor(t, r.CredentialNotAfter, time.Second)
+			var out AttestOutcome
+			switch order {
+			case "reject-then-fence":
+				if _, created, err := s.Reject(rejectionFor(r), time.Time{}); err != nil || !created {
+					t.Fatal(created, err)
+				}
+				if err := s.Attest(in, clock, collectOutcome(&out)); err != nil {
+					t.Fatal(err)
+				}
+			case "fence-then-reject":
+				if err := s.Attest(in, clock, collectOutcome(&out)); err != nil {
+					t.Fatal(err)
+				}
+				if _, created, err := s.Reject(rejectionFor(r), time.Time{}); err != nil || !created {
+					t.Fatal(created, err)
+				}
+			}
+			if out.Result != "not_admitted" || out.EvidenceSeq != 1 {
+				t.Fatalf("fence outcome = %+v", out)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened := openFenceStore(t, dir)
+			if rej, ok, err := reopened.LookupRejection(r.Domain, r.OriginNode, r.RequestID); err != nil || !ok || rej.Seq != 1 {
+				t.Fatalf("reopened rejection = %+v %v %v", rej, ok, err)
+			}
+			if f, ok, err := reopened.LookupFence(r.Domain, r.OriginNode, r.RequestID); err != nil || !ok || f.Seq != 1 {
+				t.Fatalf("reopened fence = %+v %v %v", f, ok, err)
+			}
+		})
+	}
+}
+
+func TestFenceReplayRejectsNoncanonicalLines(t *testing.T) {
+	goodRecord := fencedRecord()
+	at := "2026-12-20T11:00:00.000Z"
+	good := testFenceLine(t, 1, goodRecord, at)
+	if !bytes.HasSuffix(good, []byte{'\n'}) {
+		t.Fatal("bad test line")
+	}
+	line := bytes.TrimSuffix(good, []byte{'\n'})
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(line, &obj); err != nil {
+		t.Fatal(err)
+	}
+	keys := make([]string, 0, len(obj))
+	for k := range obj {
+		keys = append(keys, k)
+	}
+	// Reverse the member order while preserving every value and valid JSON.
+	for i, j := 0, len(keys)-1; i < j; i, j = i+1, j-1 {
+		keys[i], keys[j] = keys[j], keys[i]
+	}
+	var reordered bytes.Buffer
+	reordered.WriteByte('{')
+	for i, k := range keys {
+		if i > 0 {
+			reordered.WriteByte(',')
+		}
+		key, _ := json.Marshal(k)
+		reordered.Write(key)
+		reordered.WriteByte(':')
+		reordered.Write(obj[k])
+	}
+	reordered.WriteByte('}')
+	whitespace := bytes.Replace(line, []byte(`,"seq":`), []byte(`, "seq":`), 1)
+	if bytes.Equal(whitespace, line) {
+		t.Fatal("whitespace mutation did not apply")
+	}
+	for name, mutated := range map[string][]byte{
+		"whitespace": append(bytes.Clone(whitespace), '\n'),
+		"reordered":  append(reordered.Bytes(), '\n'),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := privateTempDir(t)
+			if err := createFenceStore(t, dir).Close(); err != nil {
+				t.Fatal(err)
+			}
+			overwrite(t, filepath.Join(dir, fenceFileName), mutated)
+			probe, err := OpenWithOptions(dir, checkpointFile(dir), testKey, testAudit(t, dir),
+				WithLocalNode("node-b"), WithProfile("first"))
+			if probe != nil {
+				probe.Close()
+			}
+			if !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("noncanonical fence Open = %v, want ErrCorrupt", err)
+			}
+			if !bytes.Equal(readBytes(t, filepath.Join(dir, fenceFileName)), mutated) {
+				t.Fatal("corrupt open mutated fence journal")
+			}
+		})
+	}
+}
+
+func TestAdmitTimeChecksFailClosedAndExpiredFenced(t *testing.T) {
+	dir := privateTempDir(t)
+	s := createFenceStore(t, dir)
+	r := fencedRecord()
+	// Missing clock configuration on a protected store refuses.
+	noClockDir := privateTempDir(t)
+	noClock, err := CreateWithOptions(noClockDir, checkpointFile(noClockDir), testKey, testAudit(t, noClockDir),
+		WithLocalNode("node-b"), WithProfile("first"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer noClock.Close()
+	if _, created, err := noClock.Admit(r, time.Time{}); created || err == nil {
+		t.Fatalf("Admit without clock = created %v err %v", created, err)
+	}
+	// Zero trusted reading refuses.
+	s.SetClock(func() (delegationclock.TrustedTime, error) { return delegationclock.TrustedTime{}, nil })
+	if _, created, err := s.Admit(r, time.Time{}); created || err == nil {
+		t.Fatalf("Admit with zero trusted time = created %v err %v", created, err)
+	}
+	// Missing and zero proof deadlines refuse under a valid clock.
+	s.SetClock(testAdmissionClock)
+	missing := r
+	missing.ProofDeadline = ""
+	if _, created, err := s.Admit(missing, time.Time{}); created || err == nil {
+		t.Fatalf("Admit without proof deadline = created %v err %v", created, err)
+	}
+	zero := r
+	zero.ProofDeadline = ids.Format(time.Time{})
+	if _, created, err := s.Admit(zero, time.Time{}); created || err == nil {
+		t.Fatalf("Admit with zero proof deadline = created %v err %v", created, err)
+	}
+	if _, ok, err := s.Lookup(r.Domain, r.OriginNode, r.RequestID); err != nil || ok {
+		t.Fatalf("refused Admit persisted record: ok=%v err=%v", ok, err)
+	}
+	// Create a fence, then exercise an expired (and expired-deadline) credential.
+	f := fencedRecord()
+	in := attestInputFor(f)
+	clock := fenceClockFor(t, f.CredentialNotAfter, time.Second)
+	var out AttestOutcome
+	if err := s.Attest(in, clock, collectOutcome(&out)); err != nil {
+		t.Fatal(err)
+	}
+	na, _ := ids.Parse(f.CredentialNotAfter)
+	s.SetClock(func() (delegationclock.TrustedTime, error) {
+		return delegationclock.NewTrusted(na.Add(3*time.Second), time.Second)
+	})
+	expired := f
+	expired.ProofDeadline = ids.Format(na.Add(-time.Second))
+	if _, created, err := s.Admit(expired, time.Time{}); created || !errors.Is(err, ErrFenced) {
+		t.Fatalf("expired fenced key Admit = created %v err %v, want ErrFenced", created, err)
+	}
+	// Same (origin, msg_id) under a fresh request id is also ErrFenced.
+	other := sampleRecord()
+	other.OriginNode, other.From, other.SubjectNode = f.OriginNode, f.From, f.SubjectNode
+	other.ReceiverNode = f.ReceiverNode
+	other.MsgID = f.MsgID
+	other.ProofDeadline = ids.Format(na.Add(-time.Second))
+	other.Audit = buildAudit(other)
+	if _, created, err := s.Admit(other, time.Time{}); created || !errors.Is(err, ErrFenced) {
+		t.Fatalf("expired fenced message Admit = created %v err %v, want ErrFenced", created, err)
+	}
+}
+
+func TestSignerFailureAfterFenceCreationWrapsHistoryIncompleteAndRetry(t *testing.T) {
+	dir := privateTempDir(t)
+	s := createFenceStore(t, dir)
+	r := fencedRecord()
+	in := attestInputFor(r)
+	clock := fenceClockFor(t, r.CredentialNotAfter, time.Second)
+	signErr := errors.New("attestation signer unavailable")
+	calls := 0
+	err := s.Attest(in, clock, func(AttestOutcome) error {
+		calls++
+		if calls == 1 {
+			return signErr
+		}
+		return nil
+	})
+	if !errors.Is(err, ErrHistoryIncomplete) || !strings.Contains(err.Error(), signErr.Error()) {
+		t.Fatalf("signer failure = %v, want ErrHistoryIncomplete wrapping signer error", err)
+	}
+	raw := readBytes(t, filepath.Join(dir, fenceFileName))
+	if bytes.Count(raw, []byte{'\n'}) != 1 {
+		t.Fatalf("fence lines after signer failure = %d, want 1", bytes.Count(raw, []byte{'\n'}))
+	}
+	checkFenceCheckpoint(t, dir, 1)
+	if h, ok, err := s.audit.Head(); err != nil || !ok || h.Seq != 1 {
+		t.Fatalf("audit after signer failure = %+v %v %v", h, ok, err)
+	}
+	var out AttestOutcome
+	if err := s.Attest(in, clock, collectOutcome(&out)); err != nil {
+		t.Fatalf("retry after signer failure: %v", err)
+	}
+	if out.Result != "not_admitted" || out.EvidenceSeq != 1 {
+		t.Fatalf("retry outcome = %+v", out)
+	}
+	if got := readBytes(t, filepath.Join(dir, fenceFileName)); !bytes.Equal(got, raw) {
+		t.Fatal("retry created another fence line")
+	}
+	if h, ok, err := s.audit.Head(); err != nil || !ok || h.Seq != 1 {
+		t.Fatalf("retry audit head = %+v %v %v", h, ok, err)
 	}
 }
 

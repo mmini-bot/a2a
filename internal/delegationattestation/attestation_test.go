@@ -5,6 +5,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -125,7 +126,8 @@ func newAttFixture(t *testing.T) *attFixture {
 		t.Fatal(err)
 	}
 	store, err := delegationadmission.CreateWithOptions(filepath.Join(dir, "admission"), filepath.Join(protected, "admission.head"), rPriv, audit,
-		delegationadmission.WithLocalNode("r1"), delegationadmission.WithProfile("first"))
+		delegationadmission.WithLocalNode("r1"), delegationadmission.WithProfile("first"),
+		delegationadmission.WithClock(fixedClock(time.Date(2026, 12, 20, 10, 0, 30, 0, time.UTC), 0)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,6 +268,7 @@ func (f *attFixture) admitRecord(p requestParts, admittedAt string) delegationad
 		Heads: delegationadmission.Heads{RosterSeq: p.cred.RosterSeq, RosterDigest: p.cred.RosterDigest,
 			PolicySeq: p.cred.PolicySeq, PolicyDigest: p.cred.PolicyDigest},
 		Receipt: json.RawMessage(`{"receipt":"admitted"}`), AdmittedAt: admittedAt, Audit: ev,
+		ProofDeadline: p.cred.NotAfter,
 	}
 }
 
@@ -551,6 +554,17 @@ func TestSVerifierResultRulesAndNegativeCases(t *testing.T) {
 	if _, err := VerifyAttestation(reSign(t, a, f.rPriv), f.roster, exp); err == nil {
 		t.Fatal("seq 0 head with another digest accepted")
 	}
+	// Positive head sequences must not carry the empty journal digest.
+	a = cloneAtt(base)
+	a.Heads.Admission = Head{1, EmptyJournalDigest}
+	if _, err := VerifyAttestation(reSign(t, a, f.rPriv), f.roster, exp); err == nil {
+		t.Fatal("positive admission head with empty digest accepted")
+	}
+	a = cloneAtt(notBase)
+	a.Heads.Fence = Head{1, EmptyJournalDigest}
+	if _, err := VerifyAttestation(reSign(t, a, f.rPriv), f.roster, notExp); err == nil {
+		t.Fatal("positive fence head with empty digest accepted")
+	}
 	// seq 0 evidence itself.
 	a = cloneAtt(base)
 	a.EvidenceSeq = 0
@@ -642,6 +656,91 @@ func TestSVerifierResultRulesAndNegativeCases(t *testing.T) {
 	_, otherPriv, _ := ed25519.GenerateKey(nil)
 	if _, err := VerifyAttestation(reSign(t, cloneAtt(base), otherPriv), f.roster, exp); err == nil {
 		t.Fatal("wrong receiver signature accepted")
+	}
+}
+
+func TestAttestationExpiryBoundaryUsesSignedMillisecondPrecision(t *testing.T) {
+	f := newAttFixture(t)
+	p := f.newRequest("", "", nil)
+	notAfter, err := canonicalTime(p.cred.NotAfter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 500 microseconds past not_after + uncertainty at nanosecond resolution,
+	// which ids.Format truncates back to exactly not_after + uncertainty.
+	badNow := notAfter.Add(time.Second + 500*time.Microsecond)
+	badRaw, err := f.receiver(fixedClock(badNow, time.Second), "revoked").Attest(f.store, p.raw)
+	if !errors.Is(err, delegationadmission.ErrHistoryIncomplete) {
+		t.Fatalf("boundary attestation err = %v, want ErrHistoryIncomplete (raw=%d bytes)", err, len(badRaw))
+	}
+	if seq, digest, err := f.store.FenceHead(); err != nil || seq != 0 || digest != EmptyJournalDigest {
+		t.Fatalf("boundary attestation created evidence: %d %s %v", seq, digest, err)
+	}
+	// One millisecond past the rounded boundary is signable and passes S.
+	goodNow := notAfter.Add(time.Second + time.Millisecond)
+	raw, err := f.receiver(fixedClock(goodNow, time.Second), "revoked").Attest(f.store, p.raw)
+	if err != nil {
+		t.Fatalf("attestation above boundary: %v", err)
+	}
+	a, err := ParseAttestation(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.AttestedAt != "2026-12-20T10:01:01.001Z" || a.UncertaintyMS != 1000 {
+		t.Fatalf("signed boundary fields = attested_at %s uncertainty_ms %d", a.AttestedAt, a.UncertaintyMS)
+	}
+	if _, err := VerifyAttestation(raw, f.roster, f.expected(p, goodNow)); err != nil {
+		t.Fatalf("S rejected boundary attestation R signed: %v", err)
+	}
+}
+
+func TestMalformedCredentialErrorsDoNotEchoSentinel(t *testing.T) {
+	f := newAttFixture(t)
+	p := f.newRequest("", "", nil)
+	const sentinel = "SECRET_CREDENTIAL_SENTINEL_7c1d"
+	credRaw, err := credential.SignV2(p.cred, f.issuerPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credMap, err := jcs.Decode(credRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, ok := credMap.(map[string]any)
+	if !ok {
+		t.Fatal("credential is not an object")
+	}
+	obj[sentinel] = "secret-credential-content"
+	malformed, err := jcs.Marshal(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := *p.req
+	req.Credential = json.RawMessage(malformed)
+	req.Sig = ""
+	body, err := jcs.Marshal(&req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(f.sPriv, append([]byte(RequestSignDomain+"\n"), body...)))
+	raw, err := jcs.Marshal(&req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseRequest(raw); err == nil || strings.Contains(err.Error(), sentinel) {
+		t.Fatalf("ParseRequest error leaked/echoed sentinel: %v", err)
+	}
+	if _, err := VerifyRequest(raw, f.sPriv.Public().(ed25519.PublicKey)); err == nil || strings.Contains(err.Error(), sentinel) {
+		t.Fatalf("VerifyRequest error leaked/echoed sentinel: %v", err)
+	}
+	policyAt := func(seq int64) (*delegationpolicy.Policy, error) {
+		if seq == 1 {
+			return f.policy, nil
+		}
+		return nil, nil
+	}
+	if _, err := VerifyRequestForReceiver(raw, "r1", f.roster, f.policy, policyAt); err == nil || strings.Contains(err.Error(), sentinel) {
+		t.Fatalf("VerifyRequestForReceiver error leaked/echoed sentinel: %v", err)
 	}
 }
 

@@ -1238,14 +1238,14 @@ func admissionRecordForTest(f *recFixture, at string) delegationadmission.Record
 		FreshnessClass: "fresh", Decision: "admission", Reason: "allowed", VerificationStage: "commit",
 	}
 	return delegationadmission.Record{
-		Domain: "example.test", OriginNode: "peer1", ReceiverNode: f.nodeID, SubjectNode: "node-s",
+		Domain: "example.test", OriginNode: "peer1", ReceiverNode: f.nodeID, SubjectNode: "peer1",
 		Agent: "agent-a", Destination: "dest", RequestID: reqID, CredentialID: credID,
 		CredentialIssuer: "hub1", CredentialDigest: d, CredentialNotAfter: ids.Format(now.Add(time.Hour)),
 		ProofID: ids.UUIDv7(), CallerKey: keyID, MsgID: msgID, From: "peer1", IdempotencyKey: reqID,
 		ActionDigest: d, EnvelopeDigest: d,
 		Heads:      delegationadmission.Heads{RosterSeq: 1, RosterDigest: d, PolicySeq: 1, PolicyDigest: d},
 		Receipt:    json.RawMessage(`{"ok":true}`),
-		AdmittedAt: at, Audit: ev,
+		AdmittedAt: at, Audit: ev, ProofDeadline: ids.Format(now.Add(time.Hour)),
 	}
 }
 
@@ -1267,12 +1267,19 @@ func makeAdmissionAhead(t *testing.T, f *recFixture, modes ...string) (string, s
 		}
 		old[p] = raw
 	}
-	s, err := delegationadmission.Open(dir, cp, f.key, audit)
+	at := ids.Format(time.Now().UTC())
+	atTime, _ := ids.Parse(at)
+	clock := func() (delegationclock.TrustedTime, error) {
+		return delegationclock.NewTrusted(atTime.Add(time.Minute), 0)
+	}
+	s, err := delegationadmission.OpenWithOptions(dir, cp, f.key, audit,
+		delegationadmission.WithLocalNode(f.nodeID),
+		delegationadmission.WithProfile("first"),
+		delegationadmission.WithClock(clock))
 	if err != nil {
 		_ = audit.Close()
 		t.Fatal(err)
 	}
-	at := ids.Format(time.Now().UTC())
 	for _, mode := range modes {
 		switch mode {
 		case "admission":
@@ -1396,6 +1403,122 @@ func TestAdmissionSecondaryOnlyRecoveryRecordsSecondaryTarget(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAdmissionRecoveryReplayEnforcesLocalReceiverAndProfile(t *testing.T) {
+	t.Run("local receiver fence", func(t *testing.T) {
+		f := newRecFixture(t, "r", delegationprovisioning.RoleReceiver)
+		auditDir, auditCP := storePaths(f.dir, labelReceiverAudit)
+		audit, err := delegationaudit.Open(auditDir, auditCP, f.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir, cp := storePaths(f.dir, labelAdmission)
+		oldCP, err := os.ReadFile(cp + ".fences")
+		if err != nil {
+			_ = audit.Close()
+			t.Fatal(err)
+		}
+		s, err := delegationadmission.Open(dir, cp, f.key, audit)
+		if err != nil {
+			_ = audit.Close()
+			t.Fatal(err)
+		}
+		now := time.Now().UTC()
+		na := ids.Format(now.Add(time.Hour))
+		clockNow, _ := ids.Parse(na)
+		in := delegationadmission.AttestInput{
+			Domain: "example.test", SubjectNode: "peer1", ReceiverNode: "peer2",
+			RequestID: ids.UUIDv7(), MsgID: ids.UUIDv7(), RuleID: "rule-recv",
+			ActionDigest: zeroDigest(), CredentialID: ids.UUIDv7(),
+			CredentialIssuer: "hub1", CredentialDigest: zeroDigest(),
+			CredentialNotAfter: na, AttestationRequestDigest: zeroDigest(), Reason: "revoked",
+		}
+		err = s.Attest(in, func() (delegationclock.TrustedTime, error) {
+			return delegationclock.NewTrusted(clockNow.Add(time.Minute), time.Second)
+		}, func(delegationadmission.AttestOutcome) error { return nil })
+		if err != nil {
+			_ = s.Close()
+			_ = audit.Close()
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			_ = audit.Close()
+			t.Fatal(err)
+		}
+		if err := audit.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cp+".fences", oldCP, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err = RecoverAdmin(f.recoverOpts())
+		if !errors.Is(err, ErrStorageIntegrityFailure) {
+			t.Fatalf("recovery with wrong fence receiver = %v, want storage_integrity_failure", err)
+		}
+		if got := countKind(adminRecords(t, f), "storage_recovery"); got != 0 {
+			t.Fatalf("wrong receiver recovery audited storage_recovery = %d, want 0", got)
+		}
+	})
+	t.Run("profile first subject mismatch", func(t *testing.T) {
+		f := newRecFixture(t, "r", delegationprovisioning.RoleReceiver)
+		auditDir, auditCP := storePaths(f.dir, labelReceiverAudit)
+		audit, err := delegationaudit.Open(auditDir, auditCP, f.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir, cp := storePaths(f.dir, labelAdmission)
+		oldCP, err := os.ReadFile(cp)
+		if err != nil {
+			_ = audit.Close()
+			t.Fatal(err)
+		}
+		at := ids.Format(time.Now().UTC())
+		atTime, _ := ids.Parse(at)
+		clock := func() (delegationclock.TrustedTime, error) {
+			return delegationclock.NewTrusted(atTime.Add(time.Minute), 0)
+		}
+		s, err := delegationadmission.OpenWithOptions(dir, cp, f.key, audit,
+			delegationadmission.WithClock(clock))
+		if err != nil {
+			_ = audit.Close()
+			t.Fatal(err)
+		}
+		rec := admissionRecordForTest(f, at)
+		rec.SubjectNode = "node-s"
+		rec.Audit = &delegationaudit.Event{
+			EventTime: rec.Audit.EventTime, EventID: rec.Audit.EventID, ReceiverNode: rec.ReceiverNode,
+			AuthenticatedNode: rec.OriginNode, AuthenticatedCaller: rec.Audit.AuthenticatedCaller,
+			CallerKID: rec.Audit.CallerKID, Issuer: rec.Audit.Issuer, IssuerKID: rec.Audit.IssuerKID,
+			RepresentedAgent: rec.Audit.RepresentedAgent, DestinationAgent: rec.Audit.DestinationAgent,
+			Operation: rec.Audit.Operation, MessageKind: rec.Audit.MessageKind,
+			RequestID: rec.Audit.RequestID, MsgID: rec.Audit.MsgID, ActionDigest: rec.Audit.ActionDigest,
+			CredentialReference: rec.Audit.CredentialReference, RuleID: rec.Audit.RuleID,
+			RosterSeq: rec.Audit.RosterSeq, RosterDigest: rec.Audit.RosterDigest,
+			PolicySeq: rec.Audit.PolicySeq, PolicyDigest: rec.Audit.PolicyDigest,
+			RevocationSequence: rec.Audit.RevocationSequence, FreshnessClass: rec.Audit.FreshnessClass,
+			Decision: rec.Audit.Decision, Reason: rec.Audit.Reason, VerificationStage: rec.Audit.VerificationStage,
+		}
+		if _, created, err := s.Admit(rec, time.Time{}); err != nil || !created {
+			_ = s.Close()
+			_ = audit.Close()
+			t.Fatalf("seed admission ahead = created %v err %v", created, err)
+		}
+		if err := s.Close(); err != nil {
+			_ = audit.Close()
+			t.Fatal(err)
+		}
+		if err := audit.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cp, oldCP, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err = RecoverAdmin(f.recoverOpts())
+		if !errors.Is(err, ErrStorageIntegrityFailure) {
+			t.Fatalf("recovery with profile:first subject mismatch = %v, want storage_integrity_failure", err)
+		}
+	})
 }
 
 func TestAdmissionRecoveryConflictingSecondaryPrefixRefuses(t *testing.T) {

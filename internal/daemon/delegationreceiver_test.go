@@ -99,10 +99,22 @@ func initProtectedReceiver(t *testing.T, b *reachNode) {
 		t.Fatal(err)
 	}
 	b.cfg.DelegationReceiverEnabled = true
+	createDelegationClockForTest(t, b)
+	b.cfg.DelegationClockEnabled = true
+	if b.cfg.DelegationClockUncertaintyMS == 0 {
+		b.cfg.DelegationClockUncertaintyMS = 1000
+	}
+	forceClockSynchronized(t, true)
+	if err := b.loadDelegationClock(); err != nil {
+		t.Fatal(err)
+	}
 	if err := b.loadDelegationReceiver(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
+		if b.delegationClock != nil {
+			_ = b.delegationClock.Close()
+		}
 		if b.delegationAdmission != nil {
 			_ = b.delegationAdmission.Close()
 		}

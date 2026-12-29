@@ -2,6 +2,9 @@ package cli
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -12,12 +15,17 @@ import (
 
 	"github.com/mmini-bot/a2a/internal/config"
 	"github.com/mmini-bot/a2a/internal/credential"
+	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
+	"github.com/mmini-bot/a2a/internal/delegationadmission"
 	"github.com/mmini-bot/a2a/internal/delegationattestation"
+	"github.com/mmini-bot/a2a/internal/delegationaudit"
 	"github.com/mmini-bot/a2a/internal/delegationclock"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
+	"github.com/mmini-bot/a2a/internal/delegationwriteahead"
 	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
+	"github.com/mmini-bot/a2a/internal/jcs"
 	"github.com/mmini-bot/a2a/internal/roster"
 )
 
@@ -363,5 +371,301 @@ func TestProtectedAdmissionAttestCLI(t *testing.T) {
 	a4, _ := delegationattestation.ParseAttestation([]byte(out))
 	if a4.EvidenceSeq != 3 {
 		t.Fatalf("third fence seq = %d", a4.EvidenceSeq)
+	}
+}
+
+func (f *attCLIFixture) attestInput(r attCLIRequest) delegationadmission.AttestInput {
+	return delegationadmission.AttestInput{
+		Domain: "example.test", SubjectNode: "sender1", ReceiverNode: "n1",
+		RequestID: r.req.RequestID, MsgID: r.req.MsgID, RuleID: "rule-text",
+		ActionDigest: r.req.ActionDigest, CredentialID: r.cred.ID,
+		CredentialIssuer: "hub1", CredentialDigest: r.credDigest,
+		CredentialNotAfter:       r.cred.NotAfter,
+		AttestationRequestDigest: r.requestDigest, Reason: "revoked",
+	}
+}
+
+func TestProtectedAdmissionAttestCLIRecoversFenceAheadOfCheckpoint(t *testing.T) {
+	f := newAttCLIFixture(t)
+	restoreClock := delegationclock.SetOSClockForTest(func() (int, time.Duration, error) { return 0, 0, nil }, true)
+	defer restoreClock()
+	r := f.newRequest(t, nil, false)
+	keys, err := identity.Load(f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fenceFile := filepath.Join(f.dir, "state", "delegation-admission", "admission.fences")
+	fenceCP := filepath.Join(f.dir, "protected", "delegation-admission.head.fences")
+	genesisCP, err := os.ReadFile(fenceCP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	audit, err := delegationaudit.Open(filepath.Join(f.dir, "state", "delegation-audit"),
+		filepath.Join(f.dir, "protected", "delegation-audit.head"), keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adm, err := delegationadmission.OpenWithOptions(
+		filepath.Join(f.dir, "state", "delegation-admission"),
+		filepath.Join(f.dir, "protected", "delegation-admission.head"), keys.Sign, audit,
+		delegationadmission.WithLocalNode("n1"), delegationadmission.WithProfile("first"))
+	if err != nil {
+		_ = audit.Close()
+		t.Fatal(err)
+	}
+	clock := func() (delegationclock.TrustedTime, error) {
+		return delegationclock.NewTrusted(time.Now().UTC(), time.Second)
+	}
+	if err := adm.Attest(f.attestInput(r), clock, func(delegationadmission.AttestOutcome) error { return nil }); err != nil {
+		_ = adm.Close()
+		_ = audit.Close()
+		t.Fatal(err)
+	}
+	if err := adm.Close(); err != nil {
+		_ = audit.Close()
+		t.Fatal(err)
+	}
+	if err := audit.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fenceJournal, err := os.ReadFile(fenceFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fenceDigest := "sha256:" + hex.EncodeToString(func() []byte {
+		s := sha256.Sum256(fenceJournal)
+		return s[:]
+	}())
+	// Leave the committed fence line ahead of its signed checkpoint.
+	if err := os.WriteFile(fenceCP, genesisCP, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reqPath := f.writeRequest(t, "ahead.json", r.raw)
+	code, out, errs := runCLI(t, "protected", "admission", "attest", "--in", reqPath, "--reason", "revoked", "--data-dir", f.dir)
+	if code != ExitOK {
+		t.Fatalf("attest with fence ahead of checkpoint: exit %d out %q err %q", code, out, errs)
+	}
+	a, err := delegationattestation.ParseAttestation([]byte(out))
+	if err != nil {
+		t.Fatalf("attestation output: %v", err)
+	}
+	if a.Result != "not_admitted" || a.EvidenceSeq != 1 || a.Heads.Fence.Seq != 1 || a.Heads.Admission.Seq != 0 {
+		t.Fatalf("attestation = %+v", a)
+	}
+	recs, err := delegationadminaudit.Inspect(
+		filepath.Join(f.dir, "state", "delegation-admin-audit"),
+		filepath.Join(f.dir, "protected", "delegation-admin-audit.head"), keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundRecovery := false
+	for _, rec := range recs {
+		if rec.Event.Kind == "storage_recovery" && rec.Event.DetailDigest == fenceDigest {
+			foundRecovery = true
+		}
+	}
+	if !foundRecovery {
+		t.Fatalf("CLI recovery did not record storage_recovery for fence head %s", fenceDigest)
+	}
+	pending, err := delegationwriteahead.ReadAll(f.dir, keys.Sign)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("pending after CLI recovery = %+v, %v", pending, err)
+	}
+}
+
+func TestProtectedAdmissionAttestCLIClockFloorAndPendingJump(t *testing.T) {
+	f := newAttCLIFixture(t)
+	restoreClock := delegationclock.SetOSClockForTest(func() (int, time.Duration, error) { return 0, 0, nil }, true)
+	defer restoreClock()
+	keys, err := identity.Load(f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := delegationclock.Open(filepath.Join(f.dir, "state", "delegation-clock"),
+		filepath.Join(f.dir, "protected", "delegation-clock.head"), keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Raise the durable floor and leave the pending jump flag ahead of the OS
+	// wall clock, as a compromised/spoofed clock sample would.
+	if _, err := m.Observe(delegationclock.Sample{
+		Wall: time.Now().UTC().Add(time.Hour), Monotonic: time.Second,
+		Uncertainty: delegationclock.MaxUncertainty, Synchronized: true,
+	}); !errors.Is(err, delegationclock.ErrClockJump) {
+		_ = m.Close()
+		t.Fatalf("raising future floor = %v, want ErrClockJump", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(f.dir, "state", "delegation-admission", "admission.fences"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := f.newRequest(t, nil, false)
+	reqPath := f.writeRequest(t, "clock-future.json", r.raw)
+	code, out, errs := runCLI(t, "protected", "admission", "attest", "--in", reqPath, "--reason", "revoked", "--data-dir", f.dir)
+	if code == ExitOK || !strings.Contains(errs, "admission_history_incomplete") {
+		t.Fatalf("attest with future floor: exit %d out %q err %q", code, out, errs)
+	}
+	if out != "" {
+		t.Fatalf("refused attestation wrote output: %q", out)
+	}
+	after, err := os.ReadFile(filepath.Join(f.dir, "state", "delegation-admission", "admission.fences"))
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("refused clock floor changed fence journal: %v", err)
+	}
+}
+
+func TestProtectedAdmissionAttestCLIContainedStillUsesReceiverClock(t *testing.T) {
+	f := newAttCLIFixture(t)
+	restoreClock := delegationclock.SetOSClockForTest(func() (int, time.Duration, error) { return 0, 0, nil }, true)
+	defer restoreClock()
+	cfg, err := config.Load(f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DelegationReceiverEnabled = false
+	cfg.DelegationClockEnabled = true
+	cfg.DelegationPolicyEnabled = true
+	cfg.ProtectionEnabled = true
+	if _, err := fsutil.WriteJSONAtomic(filepath.Join(f.dir, "config.json"), cfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs := runCLI(t, "protected", "contain", "--rule", "rule-text", "--reason", "compromise", "--data-dir", f.dir)
+	if code != ExitOK {
+		t.Fatalf("contain: exit %d out %q err %q", code, out, errs)
+	}
+	r1 := f.newRequest(t, nil, false)
+	req1 := f.writeRequest(t, "contained1.json", r1.raw)
+	code, out, errs = runCLI(t, "protected", "admission", "attest", "--in", req1, "--reason", "revoked", "--data-dir", f.dir)
+	if code != ExitOK {
+		t.Fatalf("contained attest: exit %d out %q err %q", code, out, errs)
+	}
+	a, err := delegationattestation.ParseAttestation([]byte(out))
+	if err != nil || a.Result != "not_admitted" || a.EvidenceSeq != 1 {
+		t.Fatalf("contained attestation = %+v, %v", a, err)
+	}
+	keys, err := identity.Load(f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := delegationclock.Open(filepath.Join(f.dir, "state", "delegation-clock"),
+		filepath.Join(f.dir, "protected", "delegation-clock.head"), keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Observe(delegationclock.Sample{
+		Wall: time.Now().UTC().Add(time.Hour), Monotonic: time.Second,
+		Uncertainty: delegationclock.MaxUncertainty, Synchronized: true,
+	}); !errors.Is(err, delegationclock.ErrClockJump) {
+		_ = m.Close()
+		t.Fatalf("raising contained future floor = %v", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(f.dir, "state", "delegation-admission", "admission.fences"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2 := f.newRequest(t, nil, false)
+	req2 := f.writeRequest(t, "contained2.json", r2.raw)
+	code, out, errs = runCLI(t, "protected", "admission", "attest", "--in", req2, "--reason", "revoked", "--data-dir", f.dir)
+	if code == ExitOK || !strings.Contains(errs, "admission_history_incomplete") {
+		t.Fatalf("contained attest with future floor: exit %d out %q err %q", code, out, errs)
+	}
+	if out != "" {
+		t.Fatalf("contained refused attestation wrote output: %q", out)
+	}
+	after, err := os.ReadFile(filepath.Join(f.dir, "state", "delegation-admission", "admission.fences"))
+	if err != nil || string(after) != string(before) {
+		t.Fatal("contained refused clock floor changed fence journal")
+	}
+}
+
+func TestProtectedAdmissionAttestCLIMalformedSentinelSanitized(t *testing.T) {
+	f := newAttCLIFixture(t)
+	restoreClock := delegationclock.SetOSClockForTest(func() (int, time.Duration, error) { return 0, 0, nil }, true)
+	defer restoreClock()
+	const sentinel = "SECRET_MEMBER_SENTINEL_9f3a"
+	r := f.newRequest(t, nil, false)
+	credRaw, err := credential.SignV2(r.cred, f.issuerPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := jcs.Decode(credRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, ok := decoded.(map[string]any)
+	if !ok {
+		t.Fatal("credential is not an object")
+	}
+	obj[sentinel] = "secret credential content " + sentinel
+	malformedCred, err := jcs.Marshal(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := *r.req
+	req.Credential = json.RawMessage(malformedCred)
+	req.Sig = ""
+	body, err := jcs.Marshal(&req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(f.senderPriv, append([]byte(delegationattestation.RequestSignDomain+"\n"), body...)))
+	malformedRaw, err := jcs.Marshal(&req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqPath := f.writeRequest(t, "sentinel.json", malformedRaw)
+	code, out, errs := runCLI(t, "protected", "admission", "attest", "--in", reqPath, "--reason", "revoked", "--data-dir", f.dir)
+	if code == ExitOK {
+		t.Fatal("malformed credential request accepted")
+	}
+	if strings.Contains(out, sentinel) || strings.Contains(errs, sentinel) {
+		t.Fatalf("operator output leaked sentinel %q: stdout %q stderr %q", sentinel, out, errs)
+	}
+}
+
+func TestProtectedAdmissionAttestCLIRequestFileBoundsAndProtection(t *testing.T) {
+	f := newAttCLIFixture(t)
+	restoreClock := delegationclock.SetOSClockForTest(func() (int, time.Duration, error) { return 0, 0, nil }, true)
+	defer restoreClock()
+	r := f.newRequest(t, nil, false)
+	big := filepath.Join(f.dir, "big.json")
+	if err := os.WriteFile(big, []byte(strings.Repeat(" ", delegationattestation.MaxRequestBytes+1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs := runCLI(t, "protected", "admission", "attest", "--in", big, "--reason", "revoked", "--data-dir", f.dir)
+	if code == ExitOK || !strings.Contains(errs, "exceeds") {
+		t.Fatalf("oversized request: exit %d out %q err %q", code, out, errs)
+	}
+	if out != "" {
+		t.Fatalf("oversized request wrote output: %q", out)
+	}
+	reqPath := f.writeRequest(t, "wide.json", r.raw)
+	if err := os.Chmod(reqPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(f.dir, "state", "delegation-admission", "admission.fences"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs = runCLI(t, "protected", "admission", "attest", "--in", reqPath, "--reason", "revoked", "--data-dir", f.dir)
+	if code == ExitOK || !strings.Contains(errs, "0644") {
+		t.Fatalf("unprotected request file: exit %d out %q err %q", code, out, errs)
+	}
+	after, err := os.ReadFile(filepath.Join(f.dir, "state", "delegation-admission", "admission.fences"))
+	if err != nil || string(after) != string(before) {
+		t.Fatal("refused unprotected request changed fence journal")
+	}
+	if err := os.Chmod(reqPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs = runCLI(t, "protected", "admission", "attest", "--in", reqPath, "--reason", "revoked", "--data-dir", f.dir)
+	if code != ExitOK {
+		t.Fatalf("protected request file: exit %d out %q err %q", code, out, errs)
 	}
 }

@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -342,7 +341,7 @@ func TestCheckpointFailure(t *testing.T) {
 			}
 			r.Seq = 1
 			checkLookup(t, s, r)
-			if head, ok, err := s.Head(); err != nil || !ok || !reflect.DeepEqual(head, &r) {
+			if head, ok, err := s.Head(); err != nil || !ok || !recordsEqual(head, &r) {
 				t.Fatalf("head %v %v", head, err)
 			}
 			if mode == "append" {
@@ -358,7 +357,7 @@ func TestCheckpointFailure(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if got, created, err := s.Admit(r, time.Time{}); err != nil || created || !reflect.DeepEqual(got, &r) {
+			if got, created, err := s.Admit(r, time.Time{}); err != nil || created || !recordsEqual(got, &r) {
 				t.Fatalf("retry %v %v %v", got, created, err)
 			}
 			checkCheckpoint(t, dir, 1)
@@ -446,7 +445,7 @@ func TestConcurrentUniqueAdmissions(t *testing.T) {
 		checkLookup(t, s, *r)
 		checkLookup(t, reopened, *r)
 	}
-	if head, ok, err := reopened.Head(); err != nil || !ok || !reflect.DeepEqual(head, records[n]) {
+	if head, ok, err := reopened.Head(); err != nil || !ok || !recordsEqual(head, records[n]) {
 		t.Fatalf("head %v %v", head, err)
 	}
 	q := queryFor(*records[n])
@@ -694,7 +693,7 @@ func TestAuditCommit(t *testing.T) {
 	original := admitNew(t, s, r, 1)
 	line := readBytes(t, s.file.Name())
 	decoded, err := decodeRecord(line)
-	if err != nil || bytes.Count(line, []byte{'\n'}) != 1 || bytes.Count(line, []byte(`"audit":{`)) != 1 || !reflect.DeepEqual(&decoded, original) {
+	if err != nil || bytes.Count(line, []byte{'\n'}) != 1 || bytes.Count(line, []byte(`"audit":{`)) != 1 || !recordsEqual(&decoded, original) {
 		t.Fatal("invalid journal line", err)
 	}
 	r.Audit = nil
@@ -726,7 +725,7 @@ func TestPendingAudit(t *testing.T) {
 	checkLookup(t, s, first)
 	line := readBytes(t, s.file.Name())
 	decoded, err := decodeRecord(line)
-	if err != nil || !reflect.DeepEqual(decoded, first) {
+	if err != nil || !recordsEqual(&decoded, &first) {
 		t.Fatal(decoded, err)
 	}
 	// The injected failure also prevents rollback sync, closing the stream.
@@ -745,7 +744,7 @@ func TestPendingAudit(t *testing.T) {
 	}
 	retry := first
 	retry.Audit = buildAudit(retry)
-	if got, created, err := s.Admit(retry, time.Time{}); err != nil || created || !reflect.DeepEqual(got, &first) {
+	if got, created, err := s.Admit(retry, time.Time{}); err != nil || created || !recordsEqual(got, &first) {
 		t.Fatal(got, created, err)
 	}
 	checkCheckpoint(t, dir, 1)
@@ -871,7 +870,7 @@ func TestAuditCheckpointRetry(t *testing.T) {
 	}
 	overwrite(t, path, saved)
 	r.Seq = 1
-	if got, created, err := s.Admit(r, time.Time{}); err != nil || created || !reflect.DeepEqual(got, &r) {
+	if got, created, err := s.Admit(r, time.Time{}); err != nil || created || !recordsEqual(got, &r) {
 		t.Fatal(got, created, err)
 	}
 	checkCheckpoint(t, dir, 1)

@@ -619,7 +619,7 @@ func TestOpenPreflightBeforeAuditPublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := Create(dir, checkpointFile(dir), testKey, stream)
+	s, err := CreateWithOptions(dir, checkpointFile(dir), testKey, stream, WithClock(testAdmissionClock))
 	if err != nil {
 		t.Fatal(err)
 	}

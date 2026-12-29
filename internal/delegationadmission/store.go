@@ -102,8 +102,9 @@ type Record struct {
 	Receipt            json.RawMessage        `json:"receipt"`
 	AdmittedAt         string                 `json:"admitted_at"`
 	Audit              *delegationaudit.Event `json:"audit"`
-	// ProofDeadline is transient admission input; it is checked under the
-	// store lock when a trusted clock is configured and is not journaled.
+	// ProofDeadline is transient admission input; Admit requires it (along
+	// with a trusted clock reading) under the store lock and it is not
+	// journaled.
 	ProofDeadline string `json:"-"`
 }
 
@@ -572,7 +573,10 @@ func (s *Store) replay() error {
 		}
 	}
 	for key := range s.fences.messages {
-		if s.rejections.messages[key] || s.messageRecords[key] != nil {
+		// Section 8.6 excludes a fence conflicting with an admission record,
+		// not with a rejection: a fence is allowed for an already rejected
+		// message.
+		if s.messageRecords[key] != nil {
 			return fmt.Errorf("%w: fence conflicts with another journal", ErrCorrupt)
 		}
 	}
@@ -770,10 +774,13 @@ func (s *Store) Lookup(domain, originNode, requestID string) (*Record, bool, err
 }
 
 // Admit atomically claims a verified request or returns its original decision.
-// An audit or checkpoint failure leaves the admission committed. An exact retry repairs
-// a missing update. If directory sync fails after rename, the disk checkpoint
-// is ahead of tracked state and the caller must close and reopen the store.
-// The time parameter is reserved for retention.
+// Under the store lock it checks both fence indexes, requires a valid trusted
+// clock reading and proof deadline, and refuses an expired credential or
+// deadline under clock uncertainty. An audit or checkpoint failure leaves the
+// admission committed. An exact retry repairs a missing update. If directory
+// sync fails after rename, the disk checkpoint is ahead of tracked state and
+// the caller must close and reopen the store. The time parameter is reserved
+// for retention.
 func (s *Store) Admit(rec Record, now time.Time) (*Record, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -785,39 +792,46 @@ func (s *Store) Admit(rec Record, now time.Time) (*Record, bool, error) {
 	if err := s.syncPending(); err != nil {
 		return nil, false, err
 	}
-	if clockFn := s.clock; clockFn != nil {
-		trusted, err := clockFn()
-		if err != nil {
-			return nil, false, err
-		}
-		if !trusted.Now.IsZero() {
-			if _, err := delegationclock.NewTrusted(trusted.Now, trusted.Uncertainty); err != nil {
-				return nil, false, err
-			}
-			now = trusted.Now.UTC()
-			na, err := ids.Parse(rec.CredentialNotAfter)
-			if err != nil || !now.Add(trusted.Uncertainty).Before(na) {
-				return nil, false, fmt.Errorf("%w: credential not_after has not passed under clock uncertainty", ErrInvalid)
-			}
-			if rec.ProofDeadline != "" {
-				pd, err := ids.Parse(rec.ProofDeadline)
-				if err != nil || !now.Add(trusted.Uncertainty).Before(pd) {
-					return nil, false, fmt.Errorf("%w: proof deadline has passed under clock uncertainty", ErrInvalid)
-				}
-			}
-		}
-	}
 	if err := rec.validate(); err != nil {
 		return nil, false, err
+	}
+	// Both fence indexes are checked before any time or expiry refusal so an
+	// expired fenced credential still reports ErrFenced.
+	if s.fences.requests[rec.key()] != nil || s.fences.messages[[2]string{rec.OriginNode, rec.MsgID}] != nil {
+		return nil, false, ErrFenced
+	}
+	// Protected admissions fail closed: a missing or untrusted clock reading or
+	// a missing proof deadline is a refusal, never a skipped check.
+	if s.clock == nil {
+		return nil, false, fmt.Errorf("%w: trusted clock unavailable", ErrInvalid)
+	}
+	trusted, err := s.clock()
+	if err != nil {
+		return nil, false, err
+	}
+	if trusted.Now.IsZero() {
+		return nil, false, fmt.Errorf("%w: trusted clock reading is zero", ErrInvalid)
+	}
+	if _, err := delegationclock.NewTrusted(trusted.Now, trusted.Uncertainty); err != nil {
+		return nil, false, err
+	}
+	now = trusted.Now.UTC()
+	na, err := ids.Parse(rec.CredentialNotAfter)
+	if err != nil || !now.Add(trusted.Uncertainty).Before(na) {
+		return nil, false, fmt.Errorf("%w: credential not_after has not passed under clock uncertainty", ErrInvalid)
+	}
+	if rec.ProofDeadline == "" {
+		return nil, false, fmt.Errorf("%w: proof deadline is missing", ErrInvalid)
+	}
+	pd, err := ids.Parse(rec.ProofDeadline)
+	if err != nil || ids.Format(pd) != rec.ProofDeadline || !now.Add(trusted.Uncertainty).Before(pd) {
+		return nil, false, fmt.Errorf("%w: proof deadline has passed under clock uncertainty", ErrInvalid)
 	}
 	if s.profile == "first" && rec.SubjectNode != rec.OriginNode {
 		return nil, false, fmt.Errorf("%w: subject_node differs from origin_node", ErrInvalid)
 	}
 	if s.localNode != "" && rec.ReceiverNode != s.localNode {
 		return nil, false, fmt.Errorf("%w: receiver_node does not match local node", ErrInvalid)
-	}
-	if s.fences.requests[rec.key()] != nil || s.fences.messages[[2]string{rec.OriginNode, rec.MsgID}] != nil {
-		return nil, false, ErrFenced
 	}
 	committed := s.requests[rec.key()]
 	created := committed == nil || !committed.matches(rec)

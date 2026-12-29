@@ -54,7 +54,7 @@ func (n *Node) loadDelegationReceiver() error {
 	}
 	clockFn := func() (delegationclock.TrustedTime, error) {
 		if n.delegationClock == nil && !n.cfg.DelegationClockEnabled {
-			return delegationclock.TrustedTime{}, nil
+			return delegationclock.TrustedTime{}, delegationclock.ErrUnsynchronized
 		}
 		return n.recheckDelegationTime(delegationclock.TrustedTime{})
 	}
@@ -329,6 +329,7 @@ func (n *Node) admitDelegationProtectedTrusted(p *receiver.Prepared, fresh *rece
 			return nil, delegationadmission.ErrRequestConflict
 		}
 		// Admit performs the exact-retry repair (pending audit and checkpoint).
+		existing.ProofDeadline = p.Protected.Proof.Deadline
 		repaired, _, err := n.delegationAdmission.Admit(*existing, now)
 		if err != nil {
 			return nil, err
