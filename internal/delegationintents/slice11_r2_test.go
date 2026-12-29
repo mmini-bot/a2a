@@ -638,6 +638,17 @@ func TestR2ForcedInterleavingsUnsyncedWrites(t *testing.T) {
 			writeDone <- err
 		}()
 		<-entered
+		// The writer holds the row lock inside its mutation and has not yet
+		// registered its unconfirmed marker. E must reach the contended row
+		// lock and wait until the writer releases it.
+		eWaiting := make(chan string, 1)
+		f.mgr.setTestRowWait(func(id string) {
+			select {
+			case eWaiting <- id:
+			default:
+			}
+		})
+		defer f.mgr.setTestRowWait(nil)
 		type eResult struct {
 			outstanding bool
 			err         error
@@ -647,7 +658,20 @@ func TestR2ForcedInterleavingsUnsyncedWrites(t *testing.T) {
 			out, err := f.mgr.ReconcileEvidence()
 			eDone <- eResult{out, err}
 		}()
-		time.Sleep(30 * time.Millisecond)
+		if id := <-eWaiting; id != msgID {
+			restore()
+			t.Fatalf("E waited on row lock %q, want %q", id, msgID)
+		}
+		// E is committed to wait while the writer still holds the lock.
+		select {
+		case r := <-eDone:
+			restore()
+			t.Fatalf("E completed before unconfirmed writer released the lock: %+v", r)
+		case err := <-writeDone:
+			restore()
+			t.Fatalf("writer completed before test released it: %v", err)
+		default:
+		}
 		close(release)
 		if err := <-writeDone; err != nil {
 			restore()
@@ -701,63 +725,123 @@ func TestR2ForcedInterleavingsUnsyncedWrites(t *testing.T) {
 			t.Fatalf("failed write = cleared:%v err:%v marker:%v", cleared, err, f.mgr.HasUnsynced(msgID))
 		}
 		restore()
-		entered := make(chan struct{})
-		release := make(chan struct{})
+		f.mgr.evidenceMu.Lock()
+		if len(f.mgr.unsynced[msgID]) != 1 {
+			f.mgr.evidenceMu.Unlock()
+			t.Fatal("failed write did not leave exactly one marker")
+		}
+		oldGen := f.mgr.unsynced[msgID][0].Gen
+		f.mgr.evidenceMu.Unlock()
+		captured := make(chan []uint64, 1)
+		releaseRetry := make(chan struct{})
+		f.mgr.setTestRetryCaptured(func(id string, gens []uint64) {
+			if id != msgID {
+				return
+			}
+			captured <- append([]uint64(nil), gens...)
+			<-releaseRetry
+		})
+		defer f.mgr.setTestRetryCaptured(nil)
 		type writeResult struct {
 			cleared bool
 			err     error
 		}
-		bDone := make(chan writeResult, 1)
-		go func() {
-			cleared, err := f.mgr.UpdateProtectedRow(msgID, func(r *store.OutRecord) error {
-				close(entered)
-				<-release
-				r.Reason = "newer successful write"
-				return nil
-			})
-			bDone <- writeResult{cleared, err}
-		}()
-		<-entered
 		staleDone := make(chan writeResult, 1)
 		go func() {
 			cleared, err := f.mgr.RetryUnsynced()
 			staleDone <- writeResult{cleared, err}
 		}()
-		time.Sleep(30 * time.Millisecond)
-		close(release)
-		wr := <-bDone
-		if wr.err != nil || !wr.cleared {
-			t.Fatalf("newer successful write = cleared:%v err:%v", wr.cleared, wr.err)
+		// The stale retry has snapshotted the failed generation and is now
+		// blocked before acquiring the row lock.
+		gens := <-captured
+		if len(gens) != 1 || gens[0] != oldGen {
+			t.Fatalf("stale retry captured generations %v, want [%d]", gens, oldGen)
 		}
-		sr := <-staleDone
-		if sr.err != nil || sr.cleared {
-			t.Fatalf("stale retry = cleared:%v err:%v, want no clear", sr.cleared, sr.err)
+		// While it is blocked before the row lock, a newer successful full-row
+		// write clears the old marker.
+		clearedNew, errNew := f.mgr.UpdateProtectedRow(msgID, func(r *store.OutRecord) error {
+			r.Reason = "newer successful write"
+			return nil
+		})
+		if errNew != nil || !clearedNew {
+			t.Fatalf("newer successful write = cleared:%v err:%v", clearedNew, errNew)
 		}
 		if f.mgr.HasUnsynced(msgID) {
 			t.Fatal("marker remained after newer successful write")
 		}
 		if notifications.Load() != 1 {
-			t.Fatalf("durable notifications = %d, want 1", notifications.Load())
+			t.Fatalf("durable notifications after newer write = %d, want 1", notifications.Load())
+		}
+		// A newer unconfirmed write creates a newer marker while the stale
+		// retry is still blocked before the row lock.
+		restore = fsutil.InjectDirSyncFailure(filepath.Join(f.dir, "state", "outbox"),
+			errors.New("injected newer unconfirmed write"))
+		clearedNewer, errNewer := f.mgr.UpdateProtectedRow(msgID, func(r *store.OutRecord) error {
+			r.Evidence = append(r.Evidence, json.RawMessage(`{"v":1,"note":"newer marker"}`))
+			return nil
+		})
+		restore()
+		if errNewer != nil || clearedNewer || !f.mgr.HasUnsynced(msgID) {
+			t.Fatalf("newer failed write = cleared:%v err:%v marker:%v", clearedNewer, errNewer, f.mgr.HasUnsynced(msgID))
+		}
+		f.mgr.evidenceMu.Lock()
+		if len(f.mgr.unsynced[msgID]) != 1 {
+			f.mgr.evidenceMu.Unlock()
+			t.Fatal("newer failed write did not leave exactly one marker")
+		}
+		newGen := f.mgr.unsynced[msgID][0].Gen
+		f.mgr.evidenceMu.Unlock()
+		if newGen == oldGen {
+			t.Fatalf("newer marker generation = %d, want a new generation after %d", newGen, oldGen)
+		}
+		select {
+		case r := <-staleDone:
+			t.Fatalf("stale retry completed before newer writes finished: %+v", r)
+		default:
+		}
+		close(releaseRetry)
+		sr := <-staleDone
+		if sr.err != nil || sr.cleared {
+			t.Fatalf("stale retry = cleared:%v err:%v, want no clear", sr.cleared, sr.err)
+		}
+		if !f.mgr.HasUnsynced(msgID) {
+			t.Fatal("stale retry cleared the newer marker")
+		}
+		f.mgr.evidenceMu.Lock()
+		remaining := append([]unsyncedMarker(nil), f.mgr.unsynced[msgID]...)
+		f.mgr.evidenceMu.Unlock()
+		if len(remaining) != 1 || remaining[0].Gen != newGen {
+			t.Fatalf("marker after stale retry = %+v, want generation %d", remaining, newGen)
+		}
+		if notifications.Load() != 1 {
+			t.Fatalf("stale retry notified durable = %d, want 1", notifications.Load())
 		}
 		if it, _ := f.mgr.LookupByRequestID(rid); it == nil || it.State != StateAccepted {
 			t.Fatalf("intent after newer successful write = %+v, want accepted", it)
+		}
+		// A fresh retry can still clear the newer marker.
+		if cleared, err := f.mgr.RetryUnsynced(); err != nil || !cleared || f.mgr.HasUnsynced(msgID) {
+			t.Fatalf("fresh retry = cleared:%v err:%v marker:%v", cleared, err, f.mgr.HasUnsynced(msgID))
+		}
+		if notifications.Load() != 2 {
+			t.Fatalf("durable notifications after fresh retry = %d, want 2", notifications.Load())
 		}
 
 		// An older retry generation never clears a newer marker.
 		other := ids.UUIDv7()
 		f.mgr.evidenceMu.Lock()
 		f.mgr.gen++
-		oldGen := f.mgr.gen
+		oldGen = f.mgr.gen
 		f.mgr.gen++
-		newGen := f.mgr.gen
+		newGen = f.mgr.gen
 		f.mgr.unsynced[other] = []unsyncedMarker{{Gen: oldGen, Seq: 1}, {Gen: newGen, Seq: 4}}
 		f.mgr.evidenceMu.Unlock()
 		f.mgr.evidenceMu.Lock()
 		removedOld := f.mgr.removeMarkerGenLocked(other, oldGen)
-		remaining := append([]unsyncedMarker(nil), f.mgr.unsynced[other]...)
+		remainingOther := append([]unsyncedMarker(nil), f.mgr.unsynced[other]...)
 		f.mgr.evidenceMu.Unlock()
-		if !removedOld || len(remaining) != 1 || remaining[0].Gen != newGen {
-			t.Fatalf("stale generation removal = removed:%v remaining:%+v", removedOld, remaining)
+		if !removedOld || len(remainingOther) != 1 || remainingOther[0].Gen != newGen {
+			t.Fatalf("stale generation removal = removed:%v remaining:%+v", removedOld, remainingOther)
 		}
 	})
 }

@@ -86,12 +86,93 @@ type Manager struct {
 
 	intentMu   sync.Mutex
 	evidenceMu sync.Mutex
-	rowLocks   map[string]*sync.Mutex
+	rowLocks   map[string]*rowLock
 	unsynced   map[string][]unsyncedMarker
 	gen        uint64
 	reqLocks   map[string]*keyedMutex
 	logicalLk  map[string]*keyedMutex
 	keyLockMu  sync.Mutex
+
+	// Test-only synchronization seams. Nil outside tests. They let a test
+	// prove lock ordering and retry-generation capture deterministically
+	// instead of relying on sleeps.
+	hookMu            sync.Mutex
+	testRowWait       func(msgID string)
+	testRetryCaptured func(msgID string, gens []uint64)
+}
+
+// rowLock is a mutex with a test-only wait hook. The hook runs while another
+// holder still owns the lock and before this acquisition waits, so a test can
+// synchronize with the contended acquisition without polling.
+type rowLock struct {
+	m    *Manager
+	id   string
+	mu   sync.Mutex
+	cond *sync.Cond
+	held bool
+}
+
+func newRowLock(m *Manager, id string) *rowLock {
+	l := &rowLock{m: m, id: id}
+	l.cond = sync.NewCond(&l.mu)
+	return l
+}
+
+func (l *rowLock) Lock() {
+	l.mu.Lock()
+	if l.held {
+		l.m.runTestRowWait(l.id)
+		for l.held {
+			l.cond.Wait()
+		}
+	}
+	l.held = true
+	l.mu.Unlock()
+}
+
+func (l *rowLock) Unlock() {
+	l.mu.Lock()
+	if !l.held {
+		l.mu.Unlock()
+		panic("rowLock: unlock of unlocked lock")
+	}
+	l.held = false
+	l.cond.Signal()
+	l.mu.Unlock()
+}
+
+func (m *Manager) setTestRowWait(fn func(msgID string)) {
+	m.hookMu.Lock()
+	m.testRowWait = fn
+	m.hookMu.Unlock()
+}
+
+func (m *Manager) setTestRetryCaptured(fn func(msgID string, gens []uint64)) {
+	m.hookMu.Lock()
+	m.testRetryCaptured = fn
+	m.hookMu.Unlock()
+}
+
+func (m *Manager) runTestRowWait(msgID string) {
+	m.hookMu.Lock()
+	fn := m.testRowWait
+	m.hookMu.Unlock()
+	if fn != nil {
+		fn(msgID)
+	}
+}
+
+func (m *Manager) runTestRetryCaptured(msgID string, markers []unsyncedMarker) {
+	gens := make([]uint64, len(markers))
+	for i, mk := range markers {
+		gens[i] = mk.Gen
+	}
+	m.hookMu.Lock()
+	fn := m.testRetryCaptured
+	m.hookMu.Unlock()
+	if fn != nil {
+		fn(msgID, gens)
+	}
 }
 
 type unsyncedMarker struct {
@@ -117,7 +198,7 @@ func OpenManager(opts Options) (*Manager, error) {
 		policy: opts.Policy, policyAt: opts.PolicyAt, nowFn: opts.Now,
 		log: opts.Logger, onDurable: opts.OnDurable,
 		lateRetention: opts.LateEvidenceRetention, retryInterval: opts.RetryInterval,
-		rowLocks: map[string]*sync.Mutex{}, unsynced: map[string][]unsyncedMarker{},
+		rowLocks: map[string]*rowLock{}, unsynced: map[string][]unsyncedMarker{},
 		reqLocks: map[string]*keyedMutex{}, logicalLk: map[string]*keyedMutex{},
 	}
 	if m.lateRetention <= 0 {
@@ -352,12 +433,12 @@ func rowEvidenceSeq(r *store.OutRecord) int {
 	return len(r.Receipts) + len(r.Evidence)
 }
 
-func (m *Manager) rowLock(msgID string) *sync.Mutex {
+func (m *Manager) rowLock(msgID string) *rowLock {
 	m.evidenceMu.Lock()
 	defer m.evidenceMu.Unlock()
 	l := m.rowLocks[msgID]
 	if l == nil {
-		l = &sync.Mutex{}
+		l = newRowLock(m, msgID)
 		m.rowLocks[msgID] = l
 	}
 	return l
@@ -499,10 +580,17 @@ func (m *Manager) retryUnsyncedCore() (clearedIDs []string, err error) {
 	m.evidenceMu.Unlock()
 	for _, msgID := range ids {
 		l := m.rowLock(msgID)
-		l.Lock()
 		m.evidenceMu.Lock()
 		markers := append([]unsyncedMarker(nil), m.unsynced[msgID]...)
 		m.evidenceMu.Unlock()
+		if len(markers) == 0 {
+			continue
+		}
+		// Snapshot the failed generations before taking the row lock. A
+		// newer write may clear or replace markers while this retry waits;
+		// only the snapshotted generations it confirms may be removed.
+		m.runTestRetryCaptured(msgID, markers)
+		l.Lock()
 		cleared := false
 		var firstErr error
 		for _, mk := range markers {

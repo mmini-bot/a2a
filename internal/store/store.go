@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -648,52 +649,322 @@ func encodeRecord(v any) ([]byte, error) {
 	return append(b, '\n'), nil
 }
 
-// encodeOutRecord serializes one outbox row while preserving its receipt,
-// evidence and protected-credential RawMessage fields byte-for-byte. Receipt
-// digests are taken over the raw receiver-signed bytes, so re-indenting those
-// bytes on disk would change every digest across a restart.
-func encodeOutRecord(r *OutRecord) ([]byte, error) {
-	cp := *r
+// outRecordWire is the explicit on-disk shape of OutRecord. Its fields and
+// JSON tags mirror OutRecord exactly; raw fields are validated and written
+// verbatim by writeWireField rather than re-indented or substituted as text.
+type outRecordWire struct {
+	MsgID            string               `json:"msg_id"`
+	Peer             string               `json:"peer"`
+	Kind             envelope.Kind        `json:"kind"`
+	IsReceipt        bool                 `json:"is_receipt,omitempty"`
+	ReceiptFor       string               `json:"receipt_for,omitempty"`
+	FromAgent        string               `json:"from_agent,omitempty"`
+	ToAgent          string               `json:"to_agent,omitempty"`
+	CorrelationID    string               `json:"correlation_id,omitempty"`
+	IdempotencyKey   string               `json:"idempotency_key,omitempty"`
+	PayloadHash      string               `json:"payload_hash"`
+	BlobHashes       []string             `json:"blob_hashes,omitempty"`
+	ContentType      string               `json:"content_type"`
+	ContentTypeKnown bool                 `json:"content_type_known"`
+	CreatedAt        string               `json:"created_at"`
+	Deadline         time.Time            `json:"deadline"`
+	State            envelope.SenderState `json:"state"`
+	Attempts         int                  `json:"attempts"`
+	RetryCount       int                  `json:"retry_count,omitempty"`
+	NextAttempt      time.Time            `json:"next_attempt,omitempty"`
+	FirstAttemptAt   string               `json:"first_attempt_at,omitempty"`
+	LastAttemptAt    string               `json:"last_attempt_at,omitempty"`
+	Path             string               `json:"path,omitempty"`
+	AcceptedAt       string               `json:"accepted_at,omitempty"`
+	ProcessedAt      string               `json:"processed_at,omitempty"`
+	Outcome          string               `json:"outcome,omitempty"`
+	OutcomeAt        string               `json:"outcome_at,omitempty"`
+	OutcomeDetail    string               `json:"outcome_detail,omitempty"`
+	Reason           string               `json:"reason,omitempty"`
+	RequirePath      bool                 `json:"require_path,omitempty"`
+	HubDeposited     time.Time            `json:"hub_deposited,omitempty"`
+	HubNext          time.Time            `json:"hub_next,omitempty"`
+	HubGeneration    string               `json:"hub_generation,omitempty"`
+	Receipts         []json.RawMessage    `json:"receipts,omitempty"`
+	ReceiptStages    []string             `json:"receipt_stages,omitempty"`
+	Evidence         []json.RawMessage    `json:"evidence,omitempty"`
+	History          []Transition         `json:"history"`
+	Envelope         prettyRaw            `json:"envelope"`
+	Protected        *protectedWire       `json:"protected,omitempty"`
+}
+
+// prettyRaw is a raw JSON value rendered with the historical indented layout
+// (the envelope is not signature-hashed from its stored formatting, unlike
+// receipts, evidence and credentials, which stay byte-for-byte verbatim).
+type prettyRaw json.RawMessage
+
+type protectedWire struct {
+	Domain           string          `json:"domain"`
+	RuleID           string          `json:"rule_id"`
+	Issuer           string          `json:"issuer"`
+	SubjectAgent     string          `json:"subject_agent"`
+	Operation        string          `json:"operation"`
+	MessageKind      string          `json:"message_kind"`
+	RosterDigest     string          `json:"roster_digest"`
+	PolicySeq        uint64          `json:"policy_seq"`
+	PolicyDigest     string          `json:"policy_digest"`
+	EnvelopeDigest   string          `json:"envelope_digest"`
+	ActionDigest     string          `json:"action_digest"`
+	CredentialDigest string          `json:"credential_digest"`
+	CredentialID     string          `json:"credential_id"`
+	ProofID          string          `json:"proof_id"`
+	CredentialExpiry time.Time       `json:"credential_expiry"`
+	CredentialRaw    json.RawMessage `json:"credential,omitempty"`
+}
+
+var (
+	rawMessageType    = reflect.TypeOf(json.RawMessage(nil))
+	rawSliceType      = reflect.TypeOf([]json.RawMessage(nil))
+	prettyRawType     = reflect.TypeOf(prettyRaw(nil))
+	protectedWireType = reflect.TypeOf(protectedWire{})
+)
+
+func validateRawObject(field string, raw json.RawMessage) error {
+	if len(raw) == 0 || !bytes.Equal(bytes.TrimSpace(raw), raw) {
+		return fmt.Errorf("outbox %s: expected a valid JSON object without surrounding whitespace", field)
+	}
+	if raw[0] != '{' || raw[len(raw)-1] != '}' || !json.Valid(raw) {
+		return fmt.Errorf("outbox %s: expected a valid JSON object", field)
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return fmt.Errorf("outbox %s: %w", field, err)
+	}
+	return nil
+}
+
+func toOutRecordWire(r *OutRecord) (*outRecordWire, error) {
+	w := &outRecordWire{
+		MsgID: r.MsgID, Peer: r.Peer, Kind: r.Kind, IsReceipt: r.IsReceipt,
+		ReceiptFor: r.ReceiptFor, FromAgent: r.FromAgent, ToAgent: r.ToAgent,
+		CorrelationID: r.CorrelationID, IdempotencyKey: r.IdempotencyKey,
+		PayloadHash: r.PayloadHash, BlobHashes: r.BlobHashes,
+		ContentType: r.ContentType, ContentTypeKnown: r.ContentTypeKnown,
+		CreatedAt: r.CreatedAt, Deadline: r.Deadline, State: r.State,
+		Attempts: r.Attempts, RetryCount: r.RetryCount, NextAttempt: r.NextAttempt,
+		FirstAttemptAt: r.FirstAttemptAt, LastAttemptAt: r.LastAttemptAt,
+		Path: r.Path, AcceptedAt: r.AcceptedAt, ProcessedAt: r.ProcessedAt,
+		Outcome: r.Outcome, OutcomeAt: r.OutcomeAt, OutcomeDetail: r.OutcomeDetail,
+		Reason: r.Reason, RequirePath: r.RequirePath, HubDeposited: r.HubDeposited,
+		HubNext: r.HubNext, HubGeneration: r.HubGeneration,
+		Receipts: r.Receipts, ReceiptStages: r.ReceiptStages, Evidence: r.Evidence,
+		History: r.History, Envelope: prettyRaw(r.Envelope),
+	}
+	for i, raw := range w.Receipts {
+		if err := validateRawObject(fmt.Sprintf("receipts[%d]", i), raw); err != nil {
+			return nil, err
+		}
+	}
+	for i, raw := range w.Evidence {
+		if err := validateRawObject(fmt.Sprintf("evidence[%d]", i), raw); err != nil {
+			return nil, err
+		}
+	}
+	if r.Envelope != nil && !json.Valid(r.Envelope) {
+		return nil, fmt.Errorf("outbox envelope: invalid JSON")
+	}
 	if r.Protected != nil {
-		b := *r.Protected
-		cp.Protected = &b
-	}
-	var raws [][]byte
-	placeholder := func(raw json.RawMessage) json.RawMessage {
-		if len(raw) == 0 {
-			return raw
+		p := r.Protected
+		w.Protected = &protectedWire{
+			Domain: p.Domain, RuleID: p.RuleID, Issuer: p.Issuer,
+			SubjectAgent: p.SubjectAgent, Operation: p.Operation,
+			MessageKind: p.MessageKind, RosterDigest: p.RosterDigest,
+			PolicySeq: p.PolicySeq, PolicyDigest: p.PolicyDigest,
+			EnvelopeDigest: p.EnvelopeDigest, ActionDigest: p.ActionDigest,
+			CredentialDigest: p.CredentialDigest, CredentialID: p.CredentialID,
+			ProofID: p.ProofID, CredentialExpiry: p.CredentialExpiry,
+			CredentialRaw: p.CredentialRaw,
 		}
-		token, _ := json.Marshal(fmt.Sprintf("__a2a_outbox_raw_%d__", len(raws)))
-		raws = append(raws, append([]byte(nil), raw...))
-		return json.RawMessage(token)
-	}
-	if r.Receipts != nil {
-		cp.Receipts = make([]json.RawMessage, len(r.Receipts))
-		for i := range r.Receipts {
-			cp.Receipts[i] = placeholder(r.Receipts[i])
-		}
-	}
-	if r.Evidence != nil {
-		cp.Evidence = make([]json.RawMessage, len(r.Evidence))
-		for i := range r.Evidence {
-			cp.Evidence[i] = placeholder(r.Evidence[i])
+		if len(p.CredentialRaw) > 0 {
+			if err := validateRawObject("protected.credential", p.CredentialRaw); err != nil {
+				return nil, err
+			}
 		}
 	}
-	if cp.Protected != nil {
-		cp.Protected.CredentialRaw = placeholder(r.Protected.CredentialRaw)
+	return w, nil
+}
+
+func jsonFieldInfo(f reflect.StructField) (name string, omitEmpty, skip bool) {
+	tag := f.Tag.Get("json")
+	if tag == "-" {
+		return "", false, true
 	}
-	b, err := json.MarshalIndent(&cp, "", "  ")
+	parts := strings.Split(tag, ",")
+	name = parts[0]
+	if name == "" {
+		name = f.Name
+	}
+	for _, opt := range parts[1:] {
+		if opt == "omitempty" {
+			omitEmpty = true
+		}
+	}
+	return name, omitEmpty, false
+}
+
+func isEmptyWireValue(v reflect.Value) bool {
+	switch v.Kind() {
+	case reflect.Bool:
+		return !v.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return v.Int() == 0
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return v.Uint() == 0
+	case reflect.Float32, reflect.Float64:
+		return v.Float() == 0
+	case reflect.String:
+		return v.Len() == 0
+	case reflect.Slice, reflect.Map, reflect.Array:
+		return v.Len() == 0
+	case reflect.Ptr, reflect.Interface:
+		return v.IsNil()
+	}
+	return false
+}
+
+func writeWireStruct(buf *bytes.Buffer, v reflect.Value, level int) error {
+	t := v.Type()
+	buf.WriteString("{\n")
+	written := 0
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if f.PkgPath != "" {
+			continue
+		}
+		name, omitEmpty, skip := jsonFieldInfo(f)
+		if skip {
+			continue
+		}
+		fv := v.Field(i)
+		if omitEmpty && isEmptyWireValue(fv) {
+			continue
+		}
+		if written > 0 {
+			buf.WriteString(",\n")
+		}
+		buf.WriteString(strings.Repeat("  ", level+1))
+		key, err := json.Marshal(name)
+		if err != nil {
+			return err
+		}
+		buf.Write(key)
+		buf.WriteString(": ")
+		if err := writeWireField(buf, fv, level+1); err != nil {
+			return err
+		}
+		written++
+	}
+	if written > 0 {
+		buf.WriteByte('\n')
+	}
+	buf.WriteString(strings.Repeat("  ", level))
+	buf.WriteByte('}')
+	return nil
+}
+
+func writePrettyJSON(buf *bytes.Buffer, compact []byte, level int) error {
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, compact, "", "  "); err != nil {
+		return err
+	}
+	b := pretty.Bytes()
+	for i, c := range b {
+		if i > 0 && b[i-1] == '\n' {
+			buf.WriteString(strings.Repeat("  ", level))
+		}
+		buf.WriteByte(c)
+	}
+	return nil
+}
+
+func writeWireField(buf *bytes.Buffer, v reflect.Value, level int) error {
+	if v.Type() == prettyRawType {
+		if v.IsNil() {
+			buf.WriteString("null")
+			return nil
+		}
+		compact, err := json.Marshal(json.RawMessage(v.Bytes()))
+		if err != nil {
+			return err
+		}
+		return writePrettyJSON(buf, compact, level)
+	}
+	if v.Type() == rawMessageType {
+		if v.IsNil() {
+			buf.WriteString("null")
+			return nil
+		}
+		buf.Write(v.Bytes())
+		return nil
+	}
+	if v.Type() == rawSliceType {
+		if v.IsNil() {
+			buf.WriteString("null")
+			return nil
+		}
+		buf.WriteByte('[')
+		if v.Len() == 0 {
+			buf.WriteByte(']')
+			return nil
+		}
+		buf.WriteByte('\n')
+		for i := 0; i < v.Len(); i++ {
+			if i > 0 {
+				buf.WriteString(",\n")
+			}
+			buf.WriteString(strings.Repeat("  ", level+1))
+			elem := v.Index(i)
+			if elem.IsNil() {
+				return fmt.Errorf("outbox raw value %d: expected a valid JSON object", i)
+			}
+			buf.Write(elem.Bytes())
+		}
+		buf.WriteByte('\n')
+		buf.WriteString(strings.Repeat("  ", level))
+		buf.WriteByte(']')
+		return nil
+	}
+	if v.Kind() == reflect.Ptr && v.Type().Elem() == protectedWireType {
+		if v.IsNil() {
+			buf.WriteString("null")
+			return nil
+		}
+		return writeWireStruct(buf, v.Elem(), level)
+	}
+	if v.Type() == protectedWireType {
+		return writeWireStruct(buf, v, level)
+	}
+	compact, err := json.Marshal(v.Interface())
+	if err != nil {
+		return err
+	}
+	return writePrettyJSON(buf, compact, level)
+}
+
+// encodeOutRecord serializes one outbox row structurally while preserving its
+// receipt, evidence and protected-credential RawMessage fields byte-for-byte
+// (the envelope keeps its historical indented layout, not the input bytes).
+// Receipt digests are taken over the raw receiver-signed bytes, so re-indenting
+// those bytes on disk would change every digest across a restart. Raw values
+// are validated as JSON objects without surrounding whitespace before
+// embedding; user strings are ordinary JSON string fields and can never
+// collide with them.
+func encodeOutRecord(r *OutRecord) ([]byte, error) {
+	w, err := toOutRecordWire(r)
 	if err != nil {
 		return nil, err
 	}
-	for i, raw := range raws {
-		token, _ := json.Marshal(fmt.Sprintf("__a2a_outbox_raw_%d__", i))
-		if !bytes.Contains(b, token) {
-			return nil, fmt.Errorf("outbox raw field %d placeholder missing", i)
-		}
-		b = bytes.Replace(b, token, raw, 1)
+	var buf bytes.Buffer
+	if err := writeWireStruct(&buf, reflect.ValueOf(w).Elem(), 0); err != nil {
+		return nil, err
 	}
-	return append(b, '\n'), nil
+	buf.WriteByte('\n')
+	return buf.Bytes(), nil
 }
 
 // confirmOutboxDurableLocked reads the outbox file back and syncs its
