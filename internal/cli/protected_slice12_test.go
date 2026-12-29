@@ -331,6 +331,36 @@ func TestProtectedIssuerRotationActivateAndIdempotence(t *testing.T) {
 	f.assertRotated(t, newPubStr, newFP)
 }
 
+func TestIssuerRotationRecoveryRefusesUnrelatedActiveKey(t *testing.T) {
+	f := newIssuerRotationFixture(t)
+	f.stageSuccessor(t)
+	crash := errors.New("injected crash")
+	restore := delegationissuer.InjectFaultAfterPendingWrite(func() error { return crash })
+	code, _, errs := runCLI(t, "protected", "issuer", "activate", "--reason", "rotate", "--data-dir", f.dir)
+	restore()
+	if code == ExitOK || !strings.Contains(errs, "injected crash") {
+		t.Fatalf("activation crash: code %d stderr %q", code, errs)
+	}
+	// Put an unrelated issuer key in place of the recorded predecessor.
+	otherPub, otherPriv := signKey(t)
+	writePrivKey(t, delegationissuer.IssuerKeyPath(f.dir), otherPriv)
+	if err := os.WriteFile(delegationissuer.IssuerKeyPath(f.dir)+".pub",
+		[]byte(identity.SignKeyString(otherPub)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs := runCLI(t, "protected", "recover", "--admin", "--data-dir", f.dir, "--json")
+	if code == ExitOK {
+		t.Fatalf("recovery with unrelated active key succeeded: %s %s", out, errs)
+	}
+	if got := f.keyRotationCount(t); got != 0 {
+		t.Fatalf("key_rotation events after refused recovery = %d, want 0", got)
+	}
+	pending, perr := delegationwriteahead.ReadAll(f.dir, f.keys.Sign)
+	if perr != nil || len(pending) != 1 {
+		t.Fatalf("pending after refused recovery = %d, %v", len(pending), perr)
+	}
+}
+
 func TestProtectedIssuerRotationCrashEachStepResumes(t *testing.T) {
 	steps := []struct {
 		name                string

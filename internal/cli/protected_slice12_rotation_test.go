@@ -547,8 +547,27 @@ func (f *rotationThreeNodeFixture) sendAccepted(t *testing.T, label string) loca
 	}
 }
 
+func (f *rotationThreeNodeFixture) outboxRows(t *testing.T, node string) int {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(f.dirs[node], "outbox"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0
+		}
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+			n++
+		}
+	}
+	return n
+}
+
 func (f *rotationThreeNodeFixture) sendRefused(t *testing.T, label string) localapi.ProtectedSendResponse {
 	t.Helper()
+	before := f.outboxRows(t, "s")
 	cl := f.senderClient(t)
 	rid := ids.UUIDv7()
 	var resp localapi.ProtectedSendResponse
@@ -557,8 +576,14 @@ func (f *rotationThreeNodeFixture) sendRefused(t *testing.T, label string) local
 	}, &resp); err != nil {
 		t.Fatalf("protected send %q: %v", label, err)
 	}
-	if resp.State == "accepted" || resp.ReceiptDigest != "" {
-		t.Fatalf("protected send %q unexpectedly completed during gap: %+v", label, resp)
+	if resp.State != "refused" && resp.State != "not_sent" {
+		t.Fatalf("protected send %q state = %q during gap, want refused or not_sent: %+v", label, resp.State, resp)
+	}
+	if resp.ReceiptDigest != "" || resp.CredentialID != "" {
+		t.Fatalf("protected send %q produced credential or receipt during gap: %+v", label, resp)
+	}
+	if after := f.outboxRows(t, "s"); after != before {
+		t.Fatalf("protected send %q queued an outbox row during gap: before=%d after=%d", label, before, after)
 	}
 	return resp
 }
@@ -671,8 +696,8 @@ func TestProtectedIssuerRotationThreeNodesWithSendsAndProbe(t *testing.T) {
 	f.startDaemon(t, "s")
 	f.waitPeerContact(t, "r")
 	gap := f.sendRefused(t, "issuer activation gap")
-	if gap.State == "accepted" || gap.ReceiptDigest != "" {
-		t.Fatalf("issuer activation gap send completed: %+v", gap)
+	if gap.State != "refused" && gap.State != "not_sent" {
+		t.Fatalf("issuer activation gap send state = %q: %+v", gap.State, gap)
 	}
 	// Wait max_lifetime_seconds so credentials issued under the old key expire.
 	time.Sleep(time.Duration(f.policy.Rules[0].MaxLifetimeSeconds) * time.Second)

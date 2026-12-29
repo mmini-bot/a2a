@@ -1050,6 +1050,12 @@ func ResolvePending(opts ResolveOptions) (bool, error) {
 			if eventPresent {
 				return changed, &IncompleteError{Reason: p.Event.Reason, Detail: "key_rotation event is recorded but the successor key has not been installed"}
 			}
+			// Only discard the pending record when the active key is the
+			// recorded predecessor of this rotation; an unrelated active key
+			// must not be mistaken for an absent mutation.
+			if d, derr := RotationDetailDigest(activeFP, newFP); derr != nil || d != p.Event.DetailDigest {
+				return changed, fmt.Errorf("%w: pending issuer rotation does not match the active predecessor key", ErrInvalid)
+			}
 			if rerr := delegationwriteahead.Remove(p.Path); rerr != nil {
 				return changed, rerr
 			}
