@@ -14,6 +14,12 @@ func TestReadOSClockUncertaintyReportsActualMaxError(t *testing.T) {
 		t.Fatalf("ReadOSClockUncertainty = %v, %v; want 40ms", got, err)
 	}
 	restore()
+	restore = SetOSClockReaderForTest(func() (int, time.Duration, error) { return 0, 0, nil })
+	t.Cleanup(restore)
+	got, err = ReadOSClockUncertainty(2 * time.Second)
+	if err != nil || got != time.Millisecond {
+		t.Fatalf("ReadOSClockUncertainty(0 maxerror) = %v, %v; want 1ms floor", got, err)
+	}
 }
 
 func TestReadOSClockUncertaintyRejectsUncertainOrOverLimitSample(t *testing.T) {

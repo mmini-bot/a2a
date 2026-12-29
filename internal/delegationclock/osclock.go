@@ -100,6 +100,11 @@ func ReadOSClockUncertainty(limit time.Duration) (time.Duration, error) {
 	if !EvaluateOSClock(status, maxError, limit) {
 		return 0, ErrUnsynchronized
 	}
+	// Timestamps on the wire are millisecond-resolution, so even a perfectly
+	// synchronized clock can compare one millisecond early after formatting.
+	if maxError < time.Millisecond {
+		return time.Millisecond, nil
+	}
 	return maxError, nil
 }
 
