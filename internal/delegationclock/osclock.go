@@ -87,6 +87,22 @@ func ReadOSClockSample(uncertainty time.Duration) bool {
 	return ReadOSClock(uncertainty) == nil
 }
 
+// ReadOSClockUncertainty returns the OS clock's reported maximum error when
+// the sample is synchronized and fits within the configured limit. Callers
+// that build a TrustedTime use the actual bound rather than the configured
+// ceiling, so a clock that is synchronized more tightly than its ceiling does
+// not shrink every credential's usable window.
+func ReadOSClockUncertainty(limit time.Duration) (time.Duration, error) {
+	status, maxError, err := readOSClock()
+	if err != nil {
+		return 0, errors.Join(ErrUnsynchronized, ErrClockReader, err)
+	}
+	if !EvaluateOSClock(status, maxError, limit) {
+		return 0, ErrUnsynchronized
+	}
+	return maxError, nil
+}
+
 // SampleOSClock samples the OS clock for uncertainty and returns a trusted time
 // with that uncertainty. It fails closed with ErrNoClockReader on unsupported
 // platforms and ErrUnsynchronized (also wrapping ErrClockReader for a failed

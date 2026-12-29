@@ -165,6 +165,10 @@ func (n *Node) makeProtectedReceipt(peerID, msgID, envelopeDigest string, at tim
 // readClockSynchronization is a seam over the OS clock reader so tests can
 // exercise synchronized, unsynchronized and reader-failure behavior.
 var readClockSynchronization = delegationclock.ReadOSClockSample
+var readClockSample = func(limit time.Duration) (time.Duration, bool) {
+	u, err := delegationclock.ReadOSClockUncertainty(limit)
+	return u, err == nil
+}
 
 // loadDelegationClock opens the durable clock monitor in the background. The
 // clock floor is created by `a2a protected init`; this loader never creates
@@ -230,8 +234,12 @@ func (n *Node) delegationClockSample() (delegationclock.Sample, bool) {
 	if n == nil || n.cfg == nil || !n.cfg.DelegationClockEnabled || n.delegationClock == nil || n.delegationClockUncertainty <= 0 {
 		return delegationclock.Sample{}, false
 	}
+	uncertainty, synchronized := readClockSample(n.delegationClockUncertainty)
+	if !synchronized {
+		return delegationclock.Sample{}, false
+	}
 	return delegationclock.Sample{Wall: time.Now().UTC(), Monotonic: time.Since(n.delegationClockOrigin),
-		Uncertainty: n.delegationClockUncertainty, Synchronized: readClockSynchronization(n.delegationClockUncertainty)}, true
+		Uncertainty: uncertainty, Synchronized: true}, true
 }
 
 func (n *Node) trustedDelegationTime() (delegationclock.TrustedTime, error) {
