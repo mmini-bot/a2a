@@ -842,6 +842,18 @@ func isEmptyWireValue(v reflect.Value) bool {
 // only to recognize rows written in that window.
 type wireOptions struct{ zeroHub bool }
 
+var timeType = reflect.TypeOf(time.Time{})
+
+// zeroWireValue uses time.Time.IsZero for timestamps: a zero instant carrying
+// a non-UTC location is still the zero instant, and JSON decoding would
+// normalize it to UTC, so the structural reflect check would break round trips.
+func zeroWireValue(v reflect.Value) bool {
+	if v.Type() == timeType {
+		return v.Interface().(time.Time).IsZero()
+	}
+	return v.IsZero()
+}
+
 func writeWireStruct(buf *bytes.Buffer, v reflect.Value, level int, opts wireOptions) error {
 	t := v.Type()
 	buf.WriteString("{\n")
@@ -857,7 +869,7 @@ func writeWireStruct(buf *bytes.Buffer, v reflect.Value, level int, opts wireOpt
 		}
 		fv := v.Field(i)
 		keepZeroHub := opts.zeroHub && (f.Name == "HubDeposited" || f.Name == "HubNext")
-		if (omitEmpty && isEmptyWireValue(fv)) || (omitZero && fv.IsZero() && !keepZeroHub) {
+		if (omitEmpty && isEmptyWireValue(fv)) || (omitZero && zeroWireValue(fv) && !keepZeroHub) {
 			continue
 		}
 		if written > 0 {

@@ -127,3 +127,56 @@ func TestOutboxWireKeepsHistoricalNextAttemptAndRoundTripsHub(t *testing.T) {
 		t.Fatalf("round-tripped hub values refused: %v", err)
 	}
 }
+
+func TestOutboxWireTreatsZeroInstantInZoneAsZeroAndRoundTripsHubNext(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := testRow("zone-zero")
+	row.HubDeposited = time.Time{}.In(time.FixedZone("UTC", 0))
+	row.HubNext = time.Time{}
+	if err := st.PutOut(row); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "state", "outbox", "zone-zero.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "hub_deposited") || strings.Contains(string(raw), "hub_next") {
+		t.Fatalf("zero instant in a zone was serialized: %s", raw)
+	}
+	fresh, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fresh.ConfirmOutboxDurable(); err != nil {
+		t.Fatalf("zone-zero round trip refused: %v", err)
+	}
+	row2 := testRow("hub-pair")
+	row2.HubDeposited = time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC)
+	row2.HubNext = time.Date(2026, 12, 29, 6, 7, 0, 0, time.UTC)
+	if err := st.PutOut(row2); err != nil {
+		t.Fatal(err)
+	}
+	raw2, err := os.ReadFile(filepath.Join(dir, "state", "outbox", "hub-pair.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw2), "\"hub_next\": \"2026-12-29T06:07:00Z\"") {
+		t.Fatalf("nonzero hub_next missing: %s", raw2)
+	}
+	fresh2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := fresh2.GetOut("hub-pair")
+	if !ok || !got.HubNext.Equal(row2.HubNext) || !got.HubDeposited.Equal(row2.HubDeposited) {
+		t.Fatalf("hub values did not round-trip: %+v", got)
+	}
+	if err := fresh2.ConfirmOutboxDurable(); err != nil {
+		t.Fatalf("hub pair round trip refused: %v", err)
+	}
+}
