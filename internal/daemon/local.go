@@ -365,6 +365,8 @@ func statusForCode(code string) int {
 		return http.StatusBadRequest
 	case localapi.CodeL3PayloadForbidden, localapi.CodeL3ReceiverUnverified:
 		return http.StatusUnprocessableEntity
+	case localapi.CodeL1L2PublicPathForbidden:
+		return http.StatusUnprocessableEntity
 	case localapi.CodeAttachDenied:
 		return http.StatusForbidden
 	case localapi.CodeQueueFull:
@@ -450,7 +452,8 @@ func (n *Node) sendDecodedTracked(r *http.Request, req localapi.SendRequest, reu
 	// never writes a caller-supplied `to` into the audit log (only a roster id
 	// can reach that point) and so that an unknown peer keeps answering
 	// UNKNOWN_PEER, the precedence this endpoint has always had.
-	if _, ok := n.rosterNode(to); !ok || to == n.cfg.NodeID {
+	dest, ok := n.rosterNode(to)
+	if !ok || to == n.cfg.NodeID {
 		// The destination is not repeated: it is caller text, and a value that
 		// looks like an id can still be a credential pasted into the wrong
 		// flag. The roster sequence is enough to act on.
@@ -468,6 +471,18 @@ func (n *Node) sendDecodedTracked(r *http.Request, req localapi.SendRequest, reu
 			return nil, rf.asAPI()
 		}
 		return nil, err
+	}
+	// L1/L2 destination-path rule: a declared L1 or L2 payload that is not
+	// effective-L3 may be sent only to a peer whose every listen endpoint is a
+	// local or overlay literal IP. This runs before any attachment is read or
+	// hashed, any blob is written, or any row/idempotency record is created.
+	if !ls.effL3 && (req.DataClass == "L1" || req.DataClass == "L2") && !l1l2PathAllowed(dest.Listen) {
+		n.audit(map[string]any{
+			"side": "sender", "event": "l1l2_public_path_forbidden", "reason": "public_path",
+			"peer": to, "from_agent": req.FromAgent, "data_class": req.DataClass,
+		})
+		return nil, apiErr(localapi.CodeL1L2PublicPathForbidden,
+			"%s has a public listen endpoint; an L1 or L2 payload may be sent only to a local or overlay path; nothing queued", to)
 	}
 	if ls.effL3 {
 		req.Text = string(ls.body)

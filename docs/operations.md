@@ -1128,6 +1128,29 @@ Three stuck states, and what each means:
 | `ACCEPTED` and never `AVAILABLE`/`TAKEN` | No agent on that host took it. At the deadline it becomes `UNPROCESSED` and the sender gets a receipt saying so. |
 | A peer's request refused with `A2A-Auth: nonce replayed` | The nonce was already accepted (a duplicate, or a clock problem, or a restored old data directory). It is not a message state: the request is refused before anything is stored. |
 
+## 6a. L1 and L2 payload destination rule
+
+Data classes L1 and L2 are declared by the sender (`data_class` on the send
+request). Unlabeled traffic (empty `data_class`) is not classified and is not
+subject to this rule. A declared L1 or L2 message that is not effective-L3 may
+be sent only to a peer whose roster entry has at least one listen endpoint and
+whose every listen endpoint host is a literal IP in one of these ranges:
+
+- loopback (IPv4 127/8, IPv6 ::1);
+- IPv4 RFC1918 (10/8, 172.16/12, 192.168/16);
+- IPv4 or IPv6 link-local unicast (169.254/16, fe80::/10);
+- IPv6 unique local (fc00::/7);
+- CGNAT/overlay (100.64.0.0/10).
+
+Public IPv4 or IPv6 addresses, unspecified addresses, multicast addresses,
+hostnames (including `localhost`), malformed or unparseable URLs, mixed
+local/public endpoint lists, and nodes with no listen endpoints are refused.
+The refusal is `L1L2_PUBLIC_PATH_FORBIDDEN` (HTTP 422); nothing is queued and
+the audit log records `l1l2_public_path_forbidden` with reason `public_path`.
+During a broadcast a refused peer is skipped and listed in the response, and
+other peers continue to receive the message. L3 messages, including a
+marker-typed message or a reply in an L3 thread, follow the L3 rules instead.
+
 ## 7. When something is wrong
 
 The stable error identifiers, machine-readable outputs and recovery steps for each

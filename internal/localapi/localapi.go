@@ -54,6 +54,9 @@ const (
 	// exit 8 POLICY_REFUSED; nothing is queued for either.
 	CodeL3PayloadForbidden   = "L3_PAYLOAD_FORBIDDEN"
 	CodeL3ReceiverUnverified = "L3_RECEIVER_UNVERIFIED"
+	// CodeL1L2PublicPathForbidden: a declared L1 or L2 payload may travel only
+	// to a peer whose every listen endpoint is a local or overlay address.
+	CodeL1L2PublicPathForbidden = "L1L2_PUBLIC_PATH_FORBIDDEN"
 	// CodeAttachDenied: an attachment path is outside every configured attach
 	// root, has a symlink or '..' component, is not a regular single-linked
 	// file, or attachments are disabled. HTTP 403.

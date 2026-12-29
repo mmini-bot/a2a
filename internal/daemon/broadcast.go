@@ -111,7 +111,8 @@ func (n *Node) apiBroadcast(r *http.Request, req localapi.SendRequest) (any, err
 		res, err := n.sendDecoded(r, one)
 		if err != nil {
 			var le *localapi.Error
-			if errors.As(err, &le) && (le.Code == localapi.CodeUnroutable || le.Code == localapi.CodeNoCurrentPath || le.Code == localapi.CodeL3ReceiverUnverified) {
+			if errors.As(err, &le) && (le.Code == localapi.CodeUnroutable || le.Code == localapi.CodeNoCurrentPath ||
+				le.Code == localapi.CodeL3ReceiverUnverified || le.Code == localapi.CodeL1L2PublicPathForbidden) {
 				resp.Skipped = append(resp.Skipped, localapi.BroadcastSkip{Peer: peer, Code: le.Code, Message: le.Message})
 				continue
 			}
