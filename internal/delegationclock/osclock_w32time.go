@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -148,8 +150,8 @@ func parseW32TimeStatus(out []byte) (int, time.Duration, error) {
 				return 0, 0, err
 			}
 		case "Last Successful Sync Time":
-			if value == "" {
-				return 0, 0, fmt.Errorf("delegation clock: empty w32tm Last Successful Sync Time")
+			if err := validateW32TimeSyncTime(value); err != nil {
+				return 0, 0, err
 			}
 		case "Poll Interval":
 			if err := validateW32TimeUnsignedIntWithNote(value, "Poll Interval"); err != nil {
@@ -201,14 +203,60 @@ func parseW32TimeLeapIndicator(value string) (int, error) {
 		return n, nil
 	}
 	rest := value[1:]
-	if len(rest) < 3 || rest[0] != '(' || rest[len(rest)-1] != ')' {
+	note, ok := singleParenNote(rest, false)
+	if !ok {
 		return 0, fmt.Errorf("delegation clock: malformed w32tm Leap Indicator %q", value)
 	}
-	inner := strings.TrimSpace(rest[1 : len(rest)-1])
-	if inner == "" || strings.ContainsAny(inner, "()") {
-		return 0, fmt.Errorf("delegation clock: malformed w32tm Leap Indicator %q", value)
+	allowed := map[int][]string{
+		0: {"no warning"},
+		1: {"last minute has 61 seconds"},
+		2: {"last minute has 59 seconds"},
+		3: {"unsynchronized", "clock not synchronized", "not synchronized"},
+	}[n]
+	okNote := false
+	for _, want := range allowed {
+		if strings.EqualFold(note, want) {
+			okNote = true
+			break
+		}
+	}
+	if !okNote {
+		return 0, fmt.Errorf("delegation clock: unexpected w32tm Leap Indicator note %q", value)
 	}
 	return n, nil
+}
+
+// singleParenNote parses exactly one non-empty outer "(note)" group. Balanced
+// parentheses are allowed inside a note (for example "(syncd by (S)NTP)"), but
+// a second top-level group such as "(x)(y)" is refused.
+func singleParenNote(raw string, trimSpace bool) (string, bool) {
+	text := raw
+	if trimSpace {
+		text = strings.TrimSpace(raw)
+	}
+	if len(text) < 3 || text[0] != '(' || text[len(text)-1] != ')' {
+		return "", false
+	}
+	depth := 0
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth < 0 || (depth == 0 && i != len(text)-1) {
+				return "", false
+			}
+		}
+	}
+	if depth != 0 {
+		return "", false
+	}
+	inner := strings.TrimSpace(text[1 : len(text)-1])
+	if inner == "" {
+		return "", false
+	}
+	return inner, true
 }
 
 func parseW32TimeStratum(value string) (int, error) {
@@ -223,8 +271,7 @@ func parseW32TimeStratum(value string) (int, error) {
 		return 0, fmt.Errorf("delegation clock: invalid w32tm Stratum %q", value)
 	}
 	if i < len(value) {
-		note := strings.TrimSpace(value[i:])
-		if len(note) < 3 || note[0] != '(' || note[len(note)-1] != ')' || strings.TrimSpace(note[1:len(note)-1]) == "" {
+		if _, ok := singleParenNote(value[i:], true); !ok {
 			return 0, fmt.Errorf("delegation clock: invalid w32tm Stratum %q", value)
 		}
 	}
@@ -311,13 +358,39 @@ func splitW32TimeDecimal(number string) (string, string, bool) {
 	return number[:dot], number[dot+1:], true
 }
 
+var w32TimeSyncTimeRE = regexp.MustCompile(`^[0-9]{1,2}/[0-9]{1,2}/[0-9]{4} [0-9]{1,2}:[0-9]{2}:[0-9]{2} [AP]M$`)
+
+func validateW32TimeSyncTime(value string) error {
+	if !w32TimeSyncTimeRE.MatchString(value) {
+		return fmt.Errorf("delegation clock: invalid w32tm Last Successful Sync Time %q", value)
+	}
+	return nil
+}
+
 func validateW32TimeSource(value string) error {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
 		return fmt.Errorf("delegation clock: empty w32tm Source")
 	}
+	host := trimmed
+	if comma := strings.IndexByte(trimmed, ','); comma >= 0 {
+		host = strings.TrimSpace(trimmed[:comma])
+	}
+	host = strings.Trim(host, "[]")
+	if host == "" {
+		return fmt.Errorf("delegation clock: empty w32tm Source host")
+	}
+	lowerHost := strings.ToLower(host)
+	if lowerHost == "localhost" {
+		return fmt.Errorf("delegation clock: loopback w32tm Source %q", value)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsUnspecified() {
+			return fmt.Errorf("delegation clock: local w32tm Source %q", value)
+		}
+	}
 	lower := strings.ToLower(trimmed)
-	for _, marker := range []string{"local", "free-running", "free running", "freerunning", "cmos", "system clock", "locl"} {
+	for _, marker := range []string{"local cmos clock", "local clock", "free-running system clock", "free running system clock", "cmos", "system clock", "locl"} {
 		if strings.Contains(lower, marker) {
 			return fmt.Errorf("delegation clock: local or free-running w32tm Source %q", value)
 		}
@@ -341,8 +414,7 @@ func validateW32TimeSignedIntWithNote(value, label string) error {
 		return fmt.Errorf("delegation clock: invalid w32tm %s %q", label, value)
 	}
 	if i < len(value) {
-		rest := strings.TrimSpace(value[i:])
-		if len(rest) < 3 || rest[0] != '(' || rest[len(rest)-1] != ')' || strings.TrimSpace(rest[1:len(rest)-1]) == "" {
+		if _, ok := singleParenNote(value[i:], true); !ok {
 			return fmt.Errorf("delegation clock: invalid w32tm %s %q", label, value)
 		}
 	}
@@ -361,8 +433,7 @@ func validateW32TimeUnsignedIntWithNote(value, label string) error {
 		return fmt.Errorf("delegation clock: invalid w32tm %s %q", label, value)
 	}
 	if i < len(value) {
-		rest := strings.TrimSpace(value[i:])
-		if len(rest) < 3 || rest[0] != '(' || rest[len(rest)-1] != ')' || strings.TrimSpace(rest[1:len(rest)-1]) == "" {
+		if _, ok := singleParenNote(value[i:], true); !ok {
 			return fmt.Errorf("delegation clock: invalid w32tm %s %q", label, value)
 		}
 	}
@@ -381,8 +452,7 @@ func validateW32TimeReferenceID(value string) error {
 		return fmt.Errorf("delegation clock: invalid w32tm ReferenceId %q", value)
 	}
 	if i < len(value) {
-		rest := strings.TrimSpace(value[i:])
-		if len(rest) < 3 || rest[0] != '(' || rest[len(rest)-1] != ')' || strings.TrimSpace(rest[1:len(rest)-1]) == "" {
+		if _, ok := singleParenNote(value[i:], true); !ok {
 			return fmt.Errorf("delegation clock: invalid w32tm ReferenceId %q", value)
 		}
 	}
