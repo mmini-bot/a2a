@@ -29,7 +29,7 @@ It uses only the public `a2a` CLI; it never reads A2A keys or the data store.
   any agent session. This is the older behaviour and needs `--api-base`, `--model` and an API
   key in the environment.
 
-The prompt for the `openclaw` path starts with an explicit Chinese-language header.
+The prompt for the `openclaw` path starts with an explicit localized-language header.
 The adapter source writes those characters as `\uXXXX` escapes so the file stays
 ASCII-only; the runtime prompt is the text shown here in decoded form:
 
