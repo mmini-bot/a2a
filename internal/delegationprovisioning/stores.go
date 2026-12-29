@@ -128,7 +128,7 @@ func storeArtifactExists(dataDir string, s StoreName) bool {
 		return true
 	}
 	if s == StoreAdmission {
-		if lstatExists(cp+".rejections") || lstatExists(cp+".outcomes") {
+		if lstatExists(cp+".rejections") || lstatExists(cp+".outcomes") || lstatExists(cp+".fences") {
 			return true
 		}
 	}
@@ -654,6 +654,7 @@ func scanUnrecordedArtifacts(m *Manifest, dataDir string) error {
 		if name == StoreAdmission {
 			knownCheckpoints[filepath.Base(cp)+".rejections"] = name
 			knownCheckpoints[filepath.Base(cp)+".outcomes"] = name
+			knownCheckpoints[filepath.Base(cp)+".fences"] = name
 		}
 	}
 	if entries, err := os.ReadDir(filepath.Join(dataDir, "state")); err == nil {

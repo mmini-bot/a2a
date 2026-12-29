@@ -385,7 +385,13 @@ func buildStoreAdapters(opts *Options) map[string]*storeAdapter {
 				return err
 			}
 			dir, cp := storePaths(opts.DataDir, labelAdmission)
-			s, err := delegationadmission.Open(dir, cp, opts.NodeKey, audit)
+			profile := opts.Profile
+			if profile == "" {
+				profile = "first"
+			}
+			s, err := delegationadmission.OpenWithOptions(dir, cp, opts.NodeKey, audit,
+				delegationadmission.WithLocalNode(opts.NodeID),
+				delegationadmission.WithProfile(profile))
 			if err != nil {
 				_ = audit.Close()
 				return err

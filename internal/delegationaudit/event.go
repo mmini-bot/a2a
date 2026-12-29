@@ -176,6 +176,12 @@ func (e *Event) Validate() error {
 			e.RosterSeq == 0 || e.RosterDigest == "" || e.PolicySeq == 0 || e.PolicyDigest == "" {
 			return invalid("incomplete admission")
 		}
+	case "fence":
+		if e.ReceiverNode == "" || e.AuthenticatedNode == "" || e.RequestID == "" || e.MsgID == "" ||
+			e.ActionDigest == "" || e.CredentialReference == "" || e.RuleID == "" ||
+			e.VerificationStage != "commit" {
+			return invalid("incomplete fence")
+		}
 	case "denial", "retry", "recovery", "redelivery":
 	default:
 		return invalid("decision")

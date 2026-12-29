@@ -23,6 +23,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/mmini-bot/a2a/internal/delegationaudit"
+	"github.com/mmini-bot/a2a/internal/delegationclock"
 	"github.com/mmini-bot/a2a/internal/fsutil"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
@@ -41,6 +42,24 @@ var (
 // Fault-injection seam for tests: it fires after one journal checkpoint is
 // published during replay/settle and before the next journal is settled.
 var faultAfterJournalCheckpointWrite func(name string) error
+var faultAppendLineWrite func(name string) error
+var faultAppendLineTruncate func(name string) error
+
+// InjectFaultAppendLineWrite injects a write failure before the line bytes are
+// written and returns a restore function.
+func InjectFaultAppendLineWrite(fn func(name string) error) func() {
+	prev := faultAppendLineWrite
+	faultAppendLineWrite = fn
+	return func() { faultAppendLineWrite = prev }
+}
+
+// InjectFaultAppendLineTruncate injects a failure of the rollback truncate
+// after an append write/sync failure and returns a restore function.
+func InjectFaultAppendLineTruncate(fn func(name string) error) func() {
+	prev := faultAppendLineTruncate
+	faultAppendLineTruncate = fn
+	return func() { faultAppendLineTruncate = prev }
+}
 
 // InjectFaultAfterJournalCheckpointPublication installs the seam and returns
 // a function restoring the previous one. Nothing in production calls it.
@@ -83,6 +102,10 @@ type Record struct {
 	Receipt            json.RawMessage        `json:"receipt"`
 	AdmittedAt         string                 `json:"admitted_at"`
 	Audit              *delegationaudit.Event `json:"audit"`
+	// ProofDeadline is transient admission input; Admit requires it (along
+	// with a trusted clock reading) under the store lock and it is not
+	// journaled.
+	ProofDeadline string `json:"-"`
 }
 
 func validToken(v string) bool {
@@ -155,6 +178,7 @@ type journalState struct {
 	file                 *os.File
 	size, end            int64 // Physical size and end of the last accepted record.
 	needsNewline         bool
+	broken               error
 }
 
 func newJournal(name, path string, priv ed25519.PrivateKey) journalState {
@@ -168,6 +192,10 @@ type Store struct {
 	journalState
 	rejections            rejectionStore
 	outcomes              outcomeStore
+	fences                fenceStore
+	localNode             string
+	profile               string
+	clock                 func() (delegationclock.TrustedTime, error)
 	head                  *Record
 	audit                 *delegationaudit.Stream
 	pending               []*delegationaudit.Event
@@ -176,6 +204,7 @@ type Store struct {
 	credentials, proofs   map[[3]string]bool
 	subjects              map[[5]string]bool
 	messages, idempotency map[[2]string]bool
+	messageRecords        map[[2]string]*Record
 }
 
 func (r Record) key() requestKey { return requestKey{r.Domain, r.OriginNode, r.RequestID} }
@@ -223,12 +252,18 @@ func (s *Store) claim(r *Record, persist bool) error {
 	s.requests[r.key()] = r
 	s.credentials[cred], s.proofs[proof] = true, true
 	s.subjects[subject], s.messages[msg], s.idempotency[idem] = true, true, true
+	s.messageRecords[msg] = r
 	return nil
 }
 
 // Create initializes both journals and their signed genesis checkpoints.
 func Create(dir, checkpointPath string, priv ed25519.PrivateKey, audit *delegationaudit.Stream) (*Store, error) {
 	return openStore(dir, checkpointPath, priv, audit, true)
+}
+
+// CreateWithOptions is Create with explicit local node, profile and clock options.
+func CreateWithOptions(dir, checkpointPath string, priv ed25519.PrivateKey, audit *delegationaudit.Stream, opts ...Option) (*Store, error) {
+	return openStore(dir, checkpointPath, priv, audit, true, opts...)
 }
 
 // Open verifies existing storage and checkpoints any complete suffix.
@@ -240,7 +275,16 @@ func Open(dir, checkpointPath string, priv ed25519.PrivateKey, audit *delegation
 	return s, err
 }
 
-func openStore(dir, path string, priv ed25519.PrivateKey, audit *delegationaudit.Stream, create bool) (*Store, error) {
+// OpenWithOptions is Open with explicit local node, profile and clock options.
+func OpenWithOptions(dir, checkpointPath string, priv ed25519.PrivateKey, audit *delegationaudit.Stream, opts ...Option) (*Store, error) {
+	s, err := openStore(dir, checkpointPath, priv, audit, false, opts...)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrMissing
+	}
+	return s, err
+}
+
+func openStore(dir, path string, priv ed25519.PrivateKey, audit *delegationaudit.Stream, create bool, opts ...Option) (*Store, error) {
 	if audit == nil {
 		return nil, fmt.Errorf("%w: missing audit stream", ErrInvalid)
 	}
@@ -262,7 +306,8 @@ func openStore(dir, path string, priv ed25519.PrivateKey, audit *delegationaudit
 	journal := filepath.Join(dir, "admission.journal")
 	rejectionPath := filepath.Join(dir, rejectionFileName)
 	outcomePath := filepath.Join(dir, outcomeFileName)
-	files := []string{journal, rejectionPath, outcomePath, path, path + ".rejections", path + ".outcomes"}
+	fencePath := filepath.Join(dir, fenceFileName)
+	files := []string{journal, rejectionPath, outcomePath, fencePath, path, path + ".rejections", path + ".outcomes", path + fenceCheckpointSuffix}
 	if !create {
 		// Avoid creating even the lock file when storage is missing.
 		for _, name := range files {
@@ -292,16 +337,28 @@ func openStore(dir, path string, priv ed25519.PrivateKey, audit *delegationaudit
 			journalState: newJournal("outcome", path+".outcomes", priv),
 			events:       make(map[string]*Outcome),
 		},
-		lockPath:    filepath.Join(dir, ".lock"),
-		requests:    make(map[requestKey]*Record),
-		credentials: make(map[[3]string]bool),
-		proofs:      make(map[[3]string]bool),
-		subjects:    make(map[[5]string]bool),
-		messages:    make(map[[2]string]bool),
-		idempotency: make(map[[2]string]bool),
+		fences: fenceStore{
+			journalState: newJournal("fence", path+fenceCheckpointSuffix, priv),
+			requests:     make(map[requestKey]*Fence),
+			messages:     make(map[[2]string]*Fence),
+		},
+		lockPath:       filepath.Join(dir, ".lock"),
+		requests:       make(map[requestKey]*Record),
+		credentials:    make(map[[3]string]bool),
+		proofs:         make(map[[3]string]bool),
+		subjects:       make(map[[5]string]bool),
+		messages:       make(map[[2]string]bool),
+		idempotency:    make(map[[2]string]bool),
+		messageRecords: make(map[[2]string]*Record),
 	}
 	s.rejections.owner = s
 	s.outcomes.owner = s
+	s.fences.owner = s
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
 	if create {
 		// Let fsutil durably create any missing journal directory ancestors.
 		if _, err = fsutil.CreateFileExclusive(s.lockPath, nil, 0600); err != nil && !errors.Is(err, os.ErrExist) {
@@ -344,7 +401,7 @@ func openStore(dir, path string, priv ed25519.PrivateKey, audit *delegationaudit
 				return nil, err
 			}
 		}
-		if err := s.createJournals(dir, journal, rejectionPath, outcomePath); err != nil {
+		if err := s.createJournals(dir, journal, rejectionPath, outcomePath, fencePath); err != nil {
 			return nil, err
 		}
 	}
@@ -365,20 +422,28 @@ func openStore(dir, path string, priv ed25519.PrivateKey, audit *delegationaudit
 		s.rejections.file.Close()
 		return nil, err
 	}
-	if err := s.replay(); err != nil {
+	if err := s.fences.open(fencePath); err != nil {
 		s.file.Close()
 		s.rejections.file.Close()
 		s.outcomes.file.Close()
 		return nil, err
 	}
+	if err := s.replay(); err != nil {
+		s.file.Close()
+		s.rejections.file.Close()
+		s.outcomes.file.Close()
+		s.fences.file.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
-func (s *Store) createJournals(dir, admission, rejection, outcome string) (err error) {
+func (s *Store) createJournals(dir, admission, rejection, outcome, fence string) (err error) {
 	// Exclusive creation can fail after publication during directory sync.
 	// Preserve each published checkpoint and its corresponding journal.
 	for _, pair := range []struct{ journal, checkpoint string }{
-		{admission, s.checkpointPath}, {rejection, s.rejections.checkpointPath}, {outcome, s.outcomes.checkpointPath},
+		{admission, s.checkpointPath}, {rejection, s.rejections.checkpointPath},
+		{outcome, s.outcomes.checkpointPath}, {fence, s.fences.checkpointPath},
 	} {
 		_, err = fsutil.CreateFileExclusive(pair.journal, nil, 0600)
 		if errors.Is(err, os.ErrExist) {
@@ -408,7 +473,7 @@ func (s *Store) createJournals(dir, admission, rejection, outcome string) (err e
 }
 
 func (s *Store) allJournals() []*journalState {
-	return []*journalState{&s.journalState, &s.rejections.journalState, &s.outcomes.journalState}
+	return []*journalState{&s.journalState, &s.rejections.journalState, &s.outcomes.journalState, &s.fences.journalState}
 }
 
 func (s *journalState) open(path string) error {
@@ -483,7 +548,13 @@ func (s *Store) replay() error {
 	// Verify both anchors before publishing audit events or repairing either file.
 	if err := s.scan(0, func(line []byte, seq uint64) bool {
 		r, err := decodeRecord(line)
-		return err == nil && r.Seq == seq && r.validate() == nil && s.claim(&r, false) == nil
+		if err != nil || r.Seq != seq || r.validate() != nil {
+			return false
+		}
+		if s.profile == "first" && r.SubjectNode != r.OriginNode {
+			return false
+		}
+		return s.claim(&r, false) == nil
 	}); err != nil {
 		return err
 	}
@@ -493,9 +564,20 @@ func (s *Store) replay() error {
 	if err := s.outcomes.replay(); err != nil {
 		return err
 	}
+	if err := s.fences.replay(); err != nil {
+		return err
+	}
 	for key := range s.messages {
 		if s.rejections.messages[key] {
 			return fmt.Errorf("%w: message exists in both journals", ErrCorrupt)
+		}
+	}
+	for key := range s.fences.messages {
+		// Section 8.6 excludes a fence conflicting with an admission record,
+		// not with a rejection: a fence is allowed for an already rejected
+		// message.
+		if s.messageRecords[key] != nil {
+			return fmt.Errorf("%w: fence conflicts with another journal", ErrCorrupt)
 		}
 	}
 	for _, j := range s.allJournals() {
@@ -617,10 +699,10 @@ func (s *Store) Close() error {
 	defer s.mu.Unlock()
 	unlock, err := lockStore(s.lockPath)
 	if err != nil {
-		return errors.Join(err, s.file.Close(), s.rejections.file.Close(), s.outcomes.file.Close())
+		return errors.Join(err, s.file.Close(), s.rejections.file.Close(), s.outcomes.file.Close(), s.fences.file.Close())
 	}
 	defer unlock()
-	return errors.Join(s.file.Close(), s.rejections.file.Close(), s.outcomes.file.Close())
+	return errors.Join(s.file.Close(), s.rejections.file.Close(), s.outcomes.file.Close(), s.fences.file.Close())
 }
 
 func (s *Store) lock() (func(), error) {
@@ -642,6 +724,9 @@ func (s *Store) lock() (func(), error) {
 // place at the same size while this handle is open; the signed checkpoint
 // prefix check on the next Open detects such mutation.
 func (s *journalState) checkCurrent() error {
+	if s.broken != nil {
+		return s.broken
+	}
 	info, err := s.file.Stat()
 	if err != nil {
 		return err
@@ -689,10 +774,13 @@ func (s *Store) Lookup(domain, originNode, requestID string) (*Record, bool, err
 }
 
 // Admit atomically claims a verified request or returns its original decision.
-// An audit or checkpoint failure leaves the admission committed. An exact retry repairs
-// a missing update. If directory sync fails after rename, the disk checkpoint
-// is ahead of tracked state and the caller must close and reopen the store.
-// The time parameter is reserved for retention.
+// Under the store lock it checks both fence indexes, requires a valid trusted
+// clock reading and proof deadline, and refuses an expired credential or
+// deadline under clock uncertainty. An audit or checkpoint failure leaves the
+// admission committed. An exact retry repairs a missing update. If directory
+// sync fails after rename, the disk checkpoint is ahead of tracked state and
+// the caller must close and reopen the store. The time parameter is reserved
+// for retention.
 func (s *Store) Admit(rec Record, now time.Time) (*Record, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -706,6 +794,44 @@ func (s *Store) Admit(rec Record, now time.Time) (*Record, bool, error) {
 	}
 	if err := rec.validate(); err != nil {
 		return nil, false, err
+	}
+	// Both fence indexes are checked before any time or expiry refusal so an
+	// expired fenced credential still reports ErrFenced.
+	if s.fences.requests[rec.key()] != nil || s.fences.messages[[2]string{rec.OriginNode, rec.MsgID}] != nil {
+		return nil, false, ErrFenced
+	}
+	// Protected admissions fail closed: a missing or untrusted clock reading or
+	// a missing proof deadline is a refusal, never a skipped check.
+	if s.clock == nil {
+		return nil, false, fmt.Errorf("%w: trusted clock unavailable", ErrInvalid)
+	}
+	trusted, err := s.clock()
+	if err != nil {
+		return nil, false, err
+	}
+	if trusted.Now.IsZero() {
+		return nil, false, fmt.Errorf("%w: trusted clock reading is zero", ErrInvalid)
+	}
+	if _, err := delegationclock.NewTrusted(trusted.Now, trusted.Uncertainty); err != nil {
+		return nil, false, err
+	}
+	now = trusted.Now.UTC()
+	na, err := ids.Parse(rec.CredentialNotAfter)
+	if err != nil || !now.Add(trusted.Uncertainty).Before(na) {
+		return nil, false, fmt.Errorf("%w: credential not_after has not passed under clock uncertainty", ErrInvalid)
+	}
+	if rec.ProofDeadline == "" {
+		return nil, false, fmt.Errorf("%w: proof deadline is missing", ErrInvalid)
+	}
+	pd, err := ids.Parse(rec.ProofDeadline)
+	if err != nil || ids.Format(pd) != rec.ProofDeadline || !now.Add(trusted.Uncertainty).Before(pd) {
+		return nil, false, fmt.Errorf("%w: proof deadline has passed under clock uncertainty", ErrInvalid)
+	}
+	if s.profile == "first" && rec.SubjectNode != rec.OriginNode {
+		return nil, false, fmt.Errorf("%w: subject_node differs from origin_node", ErrInvalid)
+	}
+	if s.localNode != "" && rec.ReceiverNode != s.localNode {
+		return nil, false, fmt.Errorf("%w: receiver_node does not match local node", ErrInvalid)
 	}
 	committed := s.requests[rec.key()]
 	created := committed == nil || !committed.matches(rec)
@@ -790,13 +916,31 @@ func (s *Store) appendRecord(r Record) error {
 }
 
 func (s *journalState) appendLine(line []byte) error {
-	_, err := s.file.WriteAt(line, s.end)
+	var err error
+	if faultAppendLineWrite != nil {
+		if ferr := faultAppendLineWrite(s.name); ferr != nil {
+			err = ferr
+		}
+	}
 	if err == nil {
-		err = fsutil.SyncFile(s.file)
+		_, err = s.file.WriteAt(line, s.end)
+		if err == nil {
+			err = fsutil.SyncFile(s.file)
+		}
 	}
 	if err != nil {
-		if rollbackErr := s.file.Truncate(s.end); rollbackErr != nil {
-			return fmt.Errorf("%s journal needs reopen: %w", s.name, errors.Join(err, rollbackErr))
+		var rollbackErr error
+		if faultAppendLineTruncate != nil {
+			if ferr := faultAppendLineTruncate(s.name); ferr != nil {
+				rollbackErr = ferr
+			}
+		}
+		if rollbackErr == nil {
+			rollbackErr = s.file.Truncate(s.end)
+		}
+		if rollbackErr != nil {
+			s.broken = fmt.Errorf("%s journal needs reopen: %w", s.name, errors.Join(err, rollbackErr))
+			return s.broken
 		}
 		return err
 	}

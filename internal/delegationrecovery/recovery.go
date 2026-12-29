@@ -209,6 +209,12 @@ func p1(opts *Options) (*state, error) {
 		}
 		return &state{mode: mode, result: &Result{Mode: string(mode)}}, nil
 	}
+	if opts.Profile == "" {
+		opts.Profile = m.Begin().Profile
+	}
+	if opts.Profile == "" {
+		opts.Profile = "first"
+	}
 	if opts.Warn != nil {
 		for _, w := range m.Warnings() {
 			opts.Warn("warning: " + w)

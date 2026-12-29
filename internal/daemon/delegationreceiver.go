@@ -52,8 +52,17 @@ func (n *Node) loadDelegationReceiver() error {
 		_ = audit.Close()
 		return err
 	}
-	admission, err := delegationadmission.Open(filepath.Join(n.dataDir, "state", "delegation-admission"),
-		filepath.Join(n.dataDir, "protected", "delegation-admission.head"), n.keys.Sign, audit)
+	clockFn := func() (delegationclock.TrustedTime, error) {
+		if n.delegationClock == nil && !n.cfg.DelegationClockEnabled {
+			return delegationclock.TrustedTime{}, delegationclock.ErrUnsynchronized
+		}
+		return n.recheckDelegationTime(delegationclock.TrustedTime{})
+	}
+	admission, err := delegationadmission.OpenWithOptions(filepath.Join(n.dataDir, "state", "delegation-admission"),
+		filepath.Join(n.dataDir, "protected", "delegation-admission.head"), n.keys.Sign, audit,
+		delegationadmission.WithLocalNode(n.cfg.NodeID),
+		delegationadmission.WithProfile(n.delegationProfile),
+		delegationadmission.WithClock(clockFn))
 	if err != nil {
 		_ = availability.Close()
 		_ = audit.Close()
@@ -320,6 +329,7 @@ func (n *Node) admitDelegationProtectedTrusted(p *receiver.Prepared, fresh *rece
 			return nil, delegationadmission.ErrRequestConflict
 		}
 		// Admit performs the exact-retry repair (pending audit and checkpoint).
+		existing.ProofDeadline = p.Protected.Proof.Deadline
 		repaired, _, err := n.delegationAdmission.Admit(*existing, now)
 		if err != nil {
 			return nil, err
@@ -374,6 +384,7 @@ func (n *Node) admitDelegationProtectedTrusted(p *receiver.Prepared, fresh *rece
 	if err != nil {
 		return nil, err
 	}
+	rec.ProofDeadline = p.Protected.Proof.Deadline
 	committed, created, err := n.delegationAdmission.Admit(rec, now.UTC())
 	if err != nil {
 		return nil, fmt.Errorf("admission: %w", err)

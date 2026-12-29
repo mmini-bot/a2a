@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mmini-bot/a2a/internal/delegationaudit"
+	"github.com/mmini-bot/a2a/internal/delegationclock"
 	"github.com/mmini-bot/a2a/internal/ids"
 )
 
@@ -26,6 +27,7 @@ func sampleRecord() Record {
 		MsgID: ids.UUIDv7(), From: "node-a", IdempotencyKey: requestID,
 		ActionDigest: d, EnvelopeDigest: d, Heads: Heads{7, "sha256:" + strings.Repeat("3", 64), 3, "sha256:" + strings.Repeat("4", 64)},
 		Receipt: json.RawMessage(`{"signed":true}`), AdmittedAt: "2026-12-20T10:00:00.000Z",
+		ProofDeadline: "2026-12-20T10:01:00.000Z",
 	}
 	r.Audit = buildAudit(r)
 	return r
@@ -78,14 +80,27 @@ func privateTempDir(t *testing.T) string {
 
 func createTestStore(t *testing.T, dir string) *Store {
 	t.Helper()
-	s, err := Create(dir, checkpointFile(dir), testKey, testAudit(t, dir))
+	s, err := CreateWithOptions(dir, checkpointFile(dir), testKey, testAudit(t, dir), WithClock(testAdmissionClock))
 	return trackStore(t, s, err)
 }
 
 func openTestStore(t *testing.T, dir string) *Store {
 	t.Helper()
-	s, err := Open(dir, checkpointFile(dir), testKey, testAudit(t, dir))
+	s, err := OpenWithOptions(dir, checkpointFile(dir), testKey, testAudit(t, dir), WithClock(testAdmissionClock))
 	return trackStore(t, s, err)
+}
+
+func testAdmissionClock() (delegationclock.TrustedTime, error) {
+	return delegationclock.NewTrusted(time.Date(2026, 12, 20, 10, 0, 30, 0, time.UTC), 0)
+}
+
+func recordsEqual(a, b *Record) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	x, y := *a, *b
+	x.ProofDeadline, y.ProofDeadline = "", ""
+	return reflect.DeepEqual(&x, &y)
 }
 
 func trackStore(t *testing.T, s *Store, err error) *Store {
@@ -105,7 +120,7 @@ func admitNew(t *testing.T, s *Store, r Record, seq uint64) *Record {
 	t.Helper()
 	got, created, err := s.Admit(r, time.Time{})
 	r.Seq = seq
-	if err != nil || !created || !reflect.DeepEqual(got, &r) {
+	if err != nil || !created || !recordsEqual(got, &r) {
 		t.Fatalf("Admit = %+v, %v, %v", got, created, err)
 	}
 	return got
@@ -114,7 +129,7 @@ func admitNew(t *testing.T, s *Store, r Record, seq uint64) *Record {
 func checkLookup(t *testing.T, s *Store, r Record) {
 	t.Helper()
 	got, ok, err := s.Lookup(r.Domain, r.OriginNode, r.RequestID)
-	if err != nil || !ok || !reflect.DeepEqual(got, &r) {
+	if err != nil || !ok || !recordsEqual(got, &r) {
 		t.Fatalf("Lookup = %+v, %v, %v", got, ok, err)
 	}
 	got.Audit.RuleID = "changed"

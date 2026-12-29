@@ -16,7 +16,7 @@ import (
 )
 
 // InspectGenesis verifies an existing admission store read-only: each of its
-// three signed checkpoints is authenticated with the node public key and the
+// four signed checkpoints is authenticated with the node public key and the
 // journal prefix it covers is checked by digest. It never opens the store,
 // creates a lock, truncates a torn tail, republishes a checkpoint or publishes
 // queued audit events. A journal ahead of its checkpoint or with an incomplete
@@ -35,6 +35,7 @@ func InspectGenesis(dir, checkpointPath string, priv ed25519.PrivateKey, _ *dele
 		{filepath.Join(dir, "admission.journal"), checkpointPath},
 		{filepath.Join(dir, rejectionFileName), checkpointPath + ".rejections"},
 		{filepath.Join(dir, outcomeFileName), checkpointPath + ".outcomes"},
+		{filepath.Join(dir, fenceFileName), checkpointPath + fenceCheckpointSuffix},
 	} {
 		seq, err := inspectGenesisJournal(j.journal, j.checkpoint, priv)
 		if err != nil {

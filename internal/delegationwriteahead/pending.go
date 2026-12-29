@@ -205,13 +205,13 @@ func ValidateLocatorEvents(loc Locator, events []*delegationadminaudit.Event) er
 			return fmt.Errorf("%w: invalid storage_recovery pending locator", ErrStorageIntegrityFailure)
 		}
 		if len(loc.Journals) > 0 {
-			if loc.Store != "admission" || len(loc.Journals) != 3 {
+			if loc.Store != "admission" || len(loc.Journals) != 4 {
 				return fmt.Errorf("%w: invalid storage_recovery journal targets", ErrStorageIntegrityFailure)
 			}
 			seen := map[string]bool{}
 			for _, j := range loc.Journals {
 				switch j.Journal {
-				case "admission", "rejection", "outcome":
+				case "admission", "rejection", "outcome", "fence":
 				default:
 					return fmt.Errorf("%w: invalid storage_recovery journal name", ErrStorageIntegrityFailure)
 				}
