@@ -1,9 +1,15 @@
 package daemon
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/mmini-bot/a2a/internal/delegationexchange"
 	"github.com/mmini-bot/a2a/internal/delegationintents"
 	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
 	"github.com/mmini-bot/a2a/internal/envelope"
@@ -90,6 +96,131 @@ func TestDaemonStartupAcceptsPureRosterRenewal(t *testing.T) {
 		t.Fatalf("policy pins changed in memory: %+v", n.policy)
 	}
 	_ = nextRaw
+}
+
+func recordForkAfterPureRenewal(t *testing.T, n *provisioningNode, rs *roster.Store, parentRaw []byte) {
+	t.Helper()
+	cur, _ := rs.Current()
+	if cur == nil {
+		t.Fatal("no current roster")
+	}
+	nodes := make([]roster.Node, len(cur.Nodes))
+	for i := range cur.Nodes {
+		nodes[i] = cur.Nodes[i]
+		nodes[i].Listen = append([]string(nil), cur.Nodes[i].Listen...)
+		nodes[i].Observer = append([]string(nil), cur.Nodes[i].Observer...)
+		nodes[i].Agents = append([]string(nil), cur.Nodes[i].Agents...)
+		if cur.Nodes[i].AgentKeys != nil {
+			nodes[i].AgentKeys = make(map[string]string, len(cur.Nodes[i].AgentKeys))
+			for k, v := range cur.Nodes[i].AgentKeys {
+				nodes[i].AgentKeys[k] = v
+			}
+		}
+		if nodes[i].ID == "hub1" {
+			nodes[i].Agents = append(nodes[i].Agents, "fork-agent")
+		}
+	}
+	rivalRaw, err := roster.Sign(&roster.Roster{Nodes: nodes}, n.rosterSigners, parentRaw, nil)
+	if err != nil {
+		t.Fatalf("sign competing roster: %v", err)
+	}
+	ok, err := rs.Install(rivalRaw, nil)
+	if ok || !errors.Is(err, roster.ErrFork) {
+		t.Fatalf("competing seq %d: ok=%v err=%v, want ErrFork", cur.Seq, ok, err)
+	}
+	if rs.Fork() == nil {
+		t.Fatal("no unresolved fork recorded")
+	}
+	if got, _ := rs.Current(); got == nil || got.Seq != cur.Seq {
+		t.Fatalf("current roster moved to %+v, want seq %d", got, cur.Seq)
+	}
+}
+
+func TestDaemonPureRenewalBlockedByUnresolvedFork(t *testing.T) {
+	n := newProvisioningNode(t, "n1")
+	n.provision(t, delegationprovisioning.RoleReceiver)
+	pinnedSeq := n.policy.RosterSeq
+	kr, err := n.cfg.Keyring()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs, err := roster.OpenStore(n.dir, kr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exactNode := &Node{dataDir: n.dir, cfg: n.cfg, keys: n.keys, rs: rs, delegationPolicy: n.policy}
+	if !exactNode.policyRosterCurrent() {
+		t.Fatal("policyRosterCurrent false for the exact pinned roster")
+	}
+	nextSeq, parentRaw, _ := installSuccessorRoster(t, n, nil)
+	if nextSeq != pinnedSeq+1 {
+		t.Fatalf("renewed roster seq = %d, want %d", nextSeq, pinnedSeq+1)
+	}
+	rs, err = roster.OpenStore(n.dir, kr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := &Node{dataDir: n.dir, cfg: n.cfg, keys: n.keys, rs: rs, delegationPolicy: n.policy}
+	if !node.policyRosterCurrent() {
+		t.Fatal("policyRosterCurrent false after a valid pure renewal")
+	}
+	if pinnedRaw := authenticatedPinnedRosterRaw(rs, n.policy); len(pinnedRaw) == 0 {
+		t.Fatal("authenticated pinned roster history unavailable after pure renewal")
+	}
+
+	recordForkAfterPureRenewal(t, n, rs, parentRaw)
+	if rs.Fork() == nil {
+		t.Fatal("fork record missing")
+	}
+	if node.policyRosterCurrent() {
+		t.Fatal("policyRosterCurrent true after pure renewal under an unresolved fork")
+	}
+	if pinnedRaw := authenticatedPinnedRosterRaw(rs, n.policy); len(pinnedRaw) != 0 {
+		t.Fatal("authenticated pinned roster raw returned under an unresolved fork")
+	}
+	if err := checkDelegationRosterBinding(n.dir, n.cfg, n.keys, rs, n.policy); err == nil {
+		t.Fatal("roster binding accepted a pure renewal under an unresolved fork")
+	}
+	if err := n.check(); err == nil {
+		t.Fatal("startup provisioning accepted a pure renewal under an unresolved fork")
+	}
+
+	// Paths that gate on policyRosterCurrent must refuse the fork too.
+	cfg := *n.cfg
+	cfg.DelegationStatusEnabled = true
+	cfg.DelegationIssuerEnabled = true
+	cfg.DelegationReceiverEnabled = true
+	node = &Node{
+		dataDir: n.dir, cfg: &cfg, keys: n.keys, rs: rs,
+		delegationPolicy: n.policy, protection: &runtimeProtection{},
+		delegationMode: delegationprovisioning.ModeNormal,
+	}
+	if err := node.loadDelegationReceiver(); err == nil {
+		t.Fatal("receiver loader accepted a pure renewal under an unresolved fork")
+	}
+	if status, err := node.loadDelegationStatus(); err == nil || status != nil {
+		t.Fatalf("status loader accepted a pure renewal under an unresolved fork: %v", err)
+	}
+	if iss, rule, err := node.loadDelegationIssuance(); err == nil || iss != nil || rule != nil {
+		t.Fatalf("issuance loader accepted a pure renewal under an unresolved fork: %v", err)
+	}
+	q := &delegationexchange.CapabilityQuery{
+		V: 1, Type: delegationexchange.CapabilityQueryType, Domain: "example.test",
+		From: "peer1", To: n.cfg.NodeID, Challenge: strings.Repeat("ab", 32),
+		SubjectAgent: "rep-peer2", RepresentedAgent: "rep-peer2",
+		Operation: "send.text", MessageKind: "msg.text", DestinationAgent: "dest-peer1",
+		CreatedAt: ids.Now(),
+	}
+	body, err := json.Marshal(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, capabilityPath, bytes.NewReader(body))
+	node.handleDelegationCapabilities(w, req, "peer1", body, nil)
+	if w.Code != http.StatusServiceUnavailable || w.Body.String() != "stale_heads\n" {
+		t.Fatalf("capability under a fork = %d %q, want 503 stale_heads", w.Code, w.Body.String())
+	}
 }
 
 func TestDaemonPureRenewalContentChangeRefused(t *testing.T) {

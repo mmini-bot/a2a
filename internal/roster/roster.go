@@ -1907,6 +1907,34 @@ func (s *Store) Get(seq uint64) ([]byte, error) {
 	return nil, fmt.Errorf("roster seq %d is not in this store's history", seq)
 }
 
+// RenewalHistoryRaw returns the authenticated raw document at seq for the
+// pure-renewal pin exception. An unresolved fork refuses the exception: while
+// a fork stands, history below the branch this node installed cannot establish
+// that the pinned roster belonged to the branch a policy was issued under.
+// Callers must then fall back to the exact pin match.
+func (s *Store) RenewalHistoryRaw(seq uint64) ([]byte, error) {
+	if s == nil {
+		return nil, errors.New("roster: no store")
+	}
+	s.mu.Lock()
+	fork := s.fork
+	s.mu.Unlock()
+	if fork != nil {
+		return nil, fmt.Errorf("roster: unresolved fork at seq %d refuses the pure-renewal history exception", fork.Seq)
+	}
+	raw, err := s.Get(seq)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	fork = s.fork
+	s.mu.Unlock()
+	if fork != nil {
+		return nil, fmt.Errorf("roster: unresolved fork at seq %d refuses the pure-renewal history exception", fork.Seq)
+	}
+	return raw, nil
+}
+
 func mustHash(raw []byte) string {
 	h, _ := Hash(raw)
 	return h

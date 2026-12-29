@@ -92,6 +92,33 @@ func CheckRosterPinsWithHistory(p *delegationpolicy.Policy, rosterRaw []byte, r 
 	return nil
 }
 
+// CheckRosterPinsWithStore checks the exact roster pin, or accepts a pure
+// renewal when the roster store authenticates the pinned document from history
+// and records no unresolved fork. A fork refuses only the history-based
+// renewal exception; an exact pin match is unchanged.
+func CheckRosterPinsWithStore(p *delegationpolicy.Policy, rosterRaw []byte, r *roster.Roster, rs *roster.Store) error {
+	if err := CheckRosterPins(p, rosterRaw, r); err == nil {
+		return nil
+	}
+	if p == nil || r == nil || len(rosterRaw) == 0 {
+		return invalidf("a policy, raw roster and authenticated roster are required")
+	}
+	if rs == nil {
+		return CheckRosterPinsWithHistory(p, rosterRaw, r, nil)
+	}
+	if f := rs.Fork(); f != nil {
+		return invalidf("roster has an unresolved fork at seq %d; the pure-renewal history exception is refused", f.Seq)
+	}
+	if p.RosterSeq <= 0 {
+		return CheckRosterPinsWithHistory(p, rosterRaw, r, nil)
+	}
+	pinnedRaw, err := rs.RenewalHistoryRaw(uint64(p.RosterSeq))
+	if err != nil {
+		pinnedRaw = nil
+	}
+	return CheckRosterPinsWithHistory(p, rosterRaw, r, pinnedRaw)
+}
+
 // CheckPolicy checks a policy against the authenticated roster for the
 // first-deployment profile: rule shape, one enabled rule per issuer node,
 // distinct enabled selector scopes, key separation, and selector scope.

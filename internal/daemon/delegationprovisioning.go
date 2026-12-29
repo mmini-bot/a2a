@@ -84,7 +84,7 @@ func authenticatedPinnedRosterRaw(rs *roster.Store, policy *delegationpolicy.Pol
 	if rs == nil || policy == nil || policy.RosterSeq <= 0 {
 		return nil
 	}
-	raw, err := rs.Get(uint64(policy.RosterSeq))
+	raw, err := rs.RenewalHistoryRaw(uint64(policy.RosterSeq))
 	if err != nil {
 		return nil
 	}
@@ -202,7 +202,7 @@ func prepareDelegationProvisioning(dataDir string, cfg *config.Config, keys *ide
 			return state, fmt.Errorf("%w: %w: protection head: %w", delegationprovisioning.ErrInconsistent,
 				delegationprovisioning.ErrStorageIntegrityFailure, protErr)
 		}
-		if err := delegationfirstprofile.CheckRosterPinsWithHistory(policy, rosterRaw, r, pinnedRaw); err != nil {
+		if err := delegationfirstprofile.CheckRosterPinsWithStore(policy, rosterRaw, r, rs); err != nil {
 			return state, fmt.Errorf("%w: %w: installed roster does not match the policy pins: %v",
 				delegationprovisioning.ErrPolicyKeyChanged, delegationprovisioning.ErrInconsistent, err)
 		}
@@ -277,7 +277,7 @@ func checkDelegationRosterBinding(dataDir string, cfg *config.Config, keys *iden
 		return fmt.Errorf("%w: no roster installed", delegationprovisioning.ErrInconsistent)
 	}
 	pinnedRaw := authenticatedPinnedRosterRaw(rs, policy)
-	if err := delegationfirstprofile.CheckRosterPinsWithHistory(policy, raw, r, pinnedRaw); err != nil {
+	if err := delegationfirstprofile.CheckRosterPinsWithStore(policy, raw, r, rs); err != nil {
 		return fmt.Errorf("%w: %w: installed roster does not match the policy pins: %v",
 			delegationprovisioning.ErrPolicyKeyChanged, delegationprovisioning.ErrInconsistent, err)
 	}

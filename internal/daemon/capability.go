@@ -14,11 +14,11 @@ import (
 	"github.com/mmini-bot/a2a/internal/config"
 	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
 	"github.com/mmini-bot/a2a/internal/delegationexchange"
+	"github.com/mmini-bot/a2a/internal/delegationfirstprofile"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	"github.com/mmini-bot/a2a/internal/delegationprotection"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
-	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 const capabilityPath = "/v1/delegation/capabilities"
@@ -80,34 +80,7 @@ func (n *Node) policyRosterCurrent() bool {
 	if current == nil || len(raw) == 0 || seq == 0 || seq > 1<<53-1 || current.Seq != seq {
 		return false
 	}
-	digest, err := roster.Hash(raw)
-	if err != nil {
-		return false
-	}
-	policy := n.delegationPolicy
-	if int64(seq) == policy.RosterSeq && digest == policy.RosterDigest {
-		return true
-	}
-	if policy.RosterSeq <= 0 || int64(seq) <= policy.RosterSeq {
-		return false
-	}
-	// A pure renewal keeps the pinned policy usable only when the pinned
-	// roster from authenticated history still hashes to the policy digest and
-	// differs from the current roster only in envelope fields.
-	pinnedRaw, err := n.rs.Get(uint64(policy.RosterSeq))
-	if err != nil {
-		return false
-	}
-	pinnedDigest, err := roster.Hash(pinnedRaw)
-	if err != nil || pinnedDigest != policy.RosterDigest {
-		return false
-	}
-	pinned, err := roster.Parse(pinnedRaw)
-	if err != nil || pinned.Seq != uint64(policy.RosterSeq) {
-		return false
-	}
-	same, err := roster.SameContent(pinnedRaw, raw)
-	return err == nil && same
+	return delegationfirstprofile.CheckRosterPinsWithStore(n.delegationPolicy, raw, current, n.rs) == nil
 }
 
 func (n *Node) handleDelegationCapabilities(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {
