@@ -57,23 +57,38 @@ func loadStartupPolicy(dataDir string, keys *identity.Keys, cfg *config.Config) 
 	return head, pub, nil
 }
 
-func loadStartupRoster(dataDir string, cfg *config.Config) (*roster.Roster, []byte, error) {
+func loadStartupRoster(dataDir string, cfg *config.Config) (*roster.Store, *roster.Roster, []byte, error) {
 	kr, err := cfg.Keyring()
 	if err != nil {
-		return nil, nil, fmt.Errorf("pinned roster keys: %w", err)
+		return nil, nil, nil, fmt.Errorf("pinned roster keys: %w", err)
 	}
 	if err := kr.SuccessorWindowProblem(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	rs, err := roster.OpenStore(dataDir, kr)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	r, raw := rs.Current()
 	if r == nil || len(raw) == 0 {
-		return nil, nil, fmt.Errorf("%w: no roster installed", delegationprovisioning.ErrInconsistent)
+		return nil, nil, nil, fmt.Errorf("%w: no roster installed", delegationprovisioning.ErrInconsistent)
 	}
-	return r, raw, nil
+	return rs, r, raw, nil
+}
+
+// authenticatedPinnedRosterRaw returns the raw roster at the policy's pinned
+// sequence only from the roster store's authenticated history. A missing or
+// unauthenticated history version yields nil, which makes the caller's
+// history-aware pin check refuse unless the exact pin matches.
+func authenticatedPinnedRosterRaw(rs *roster.Store, policy *delegationpolicy.Policy) []byte {
+	if rs == nil || policy == nil || policy.RosterSeq <= 0 {
+		return nil
+	}
+	raw, err := rs.RenewalHistoryRaw(uint64(policy.RosterSeq))
+	if err != nil {
+		return nil
+	}
+	return raw
 }
 
 // prepareDelegationProvisioning derives the protected delegation lifecycle
@@ -177,22 +192,24 @@ func prepareDelegationProvisioning(dataDir string, cfg *config.Config, keys *ide
 		if perr != nil {
 			return state, perr
 		}
-		r, rosterRaw, rerr := loadStartupRoster(dataDir, cfg)
+		rs, r, rosterRaw, rerr := loadStartupRoster(dataDir, cfg)
 		if rerr != nil {
 			return state, rerr
 		}
+		pinnedRaw := authenticatedPinnedRosterRaw(rs, policy)
 		protection, protErr := delegationprovisioning.LoadProtectionHead(dataDir, keys.Sign)
 		if protErr != nil {
 			return state, fmt.Errorf("%w: %w: protection head: %w", delegationprovisioning.ErrInconsistent,
 				delegationprovisioning.ErrStorageIntegrityFailure, protErr)
 		}
-		if err := delegationfirstprofile.CheckRosterPins(policy, rosterRaw, r); err != nil {
+		if err := delegationfirstprofile.CheckRosterPinsWithStore(policy, rosterRaw, r, rs); err != nil {
 			return state, fmt.Errorf("%w: %w: installed roster does not match the policy pins: %v",
 				delegationprovisioning.ErrPolicyKeyChanged, delegationprovisioning.ErrInconsistent, err)
 		}
 		if err := delegationprovisioning.CheckNode(delegationprovisioning.NodeCheckOptions{
 			DataDir: dataDir, NodeID: cfg.NodeID, NodeKey: keys.Sign,
-			Policy: policy, Roster: r, RosterRaw: rosterRaw, Mode: state.Mode, Roles: roles,
+			Policy: policy, Roster: r, RosterRaw: rosterRaw, PinnedRosterRaw: pinnedRaw,
+			Mode: state.Mode, Roles: roles,
 			Protection: protection, Switches: switches, ContainedRuleID: state.ContainedRuleID,
 			StatusRuleID: cfg.DelegationStatusRuleID, IssuerRuleID: cfg.DelegationIssuerRuleID,
 			Warn: warn,
@@ -259,7 +276,8 @@ func checkDelegationRosterBinding(dataDir string, cfg *config.Config, keys *iden
 	if r == nil || len(raw) == 0 {
 		return fmt.Errorf("%w: no roster installed", delegationprovisioning.ErrInconsistent)
 	}
-	if err := delegationfirstprofile.CheckRosterPins(policy, raw, r); err != nil {
+	pinnedRaw := authenticatedPinnedRosterRaw(rs, policy)
+	if err := delegationfirstprofile.CheckRosterPinsWithStore(policy, raw, r, rs); err != nil {
 		return fmt.Errorf("%w: %w: installed roster does not match the policy pins: %v",
 			delegationprovisioning.ErrPolicyKeyChanged, delegationprovisioning.ErrInconsistent, err)
 	}
@@ -277,7 +295,8 @@ func checkDelegationRosterBinding(dataDir string, cfg *config.Config, keys *iden
 	}
 	if err := delegationprovisioning.CheckNode(delegationprovisioning.NodeCheckOptions{
 		DataDir: dataDir, NodeID: cfg.NodeID, NodeKey: keys.Sign,
-		Policy: policy, Roster: r, RosterRaw: raw, Mode: mode, Roles: roles,
+		Policy: policy, Roster: r, RosterRaw: raw, PinnedRosterRaw: pinnedRaw,
+		Mode: mode, Roles: roles,
 		Protection: protection, Switches: switches,
 		ContainedRuleID: delegationprovisioning.ContainedRuleID(m),
 		StatusRuleID:    cfg.DelegationStatusRuleID, IssuerRuleID: cfg.DelegationIssuerRuleID,
@@ -335,9 +354,11 @@ func (n *Node) publishProfileViolationCheck() {
 		fail("protection", proterr)
 		return
 	}
+	pinnedRaw := authenticatedPinnedRosterRaw(n.rs, policy)
 	checkErr := delegationprovisioning.CheckNode(delegationprovisioning.NodeCheckOptions{
 		DataDir: n.dataDir, NodeID: n.cfg.NodeID, NodeKey: n.keys.Sign,
-		Policy: policy, Roster: r, RosterRaw: raw, Mode: mode, Roles: roles,
+		Policy: policy, Roster: r, RosterRaw: raw, PinnedRosterRaw: pinnedRaw,
+		Mode: mode, Roles: roles,
 		Protection: protection, Switches: delegationprovisioning.SwitchesFromConfig(n.cfg),
 		ContainedRuleID: delegationprovisioning.ContainedRuleID(m),
 		StatusRuleID:    n.cfg.DelegationStatusRuleID, IssuerRuleID: n.cfg.DelegationIssuerRuleID,

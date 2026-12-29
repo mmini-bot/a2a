@@ -157,8 +157,12 @@ func (n *Node) makeProtectedReceipt(peerID, msgID, envelopeDigest string, at tim
 	if err != nil {
 		return nil, err
 	}
+	var rosterSeq uint64
+	if n.delegationPolicy != nil && n.delegationPolicy.RosterSeq > 0 {
+		rosterSeq = uint64(n.delegationPolicy.RosterSeq)
+	}
 	_, raw, err := n.makeEnvelope(peerID, envelope.KindReceipt, plain, "application/json",
-		envOpts{InReplyTo: msgID, CorrelationID: envelope.StageAccepted, Deadline: wallClock(time.Now().Add(24 * time.Hour))})
+		envOpts{InReplyTo: msgID, CorrelationID: envelope.StageAccepted, Deadline: wallClock(time.Now().Add(24 * time.Hour)), RosterSeq: rosterSeq})
 	return raw, err
 }
 

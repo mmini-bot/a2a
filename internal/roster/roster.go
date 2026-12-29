@@ -408,6 +408,44 @@ func Hash(raw []byte) (string, error) {
 	return "sha256:" + hex.EncodeToString(h[:]), nil
 }
 
+// renewalContentCanonical returns the canonical encoding of a roster document
+// with only the envelope-only top-level fields removed: seq, prev, issued_at,
+// sig and sigs. Every other member is content and is compared as signed.
+func renewalContentCanonical(raw []byte) ([]byte, error) {
+	x, err := jcs.Decode(raw)
+	if err != nil {
+		return nil, err
+	}
+	m, ok := x.(map[string]any)
+	if !ok {
+		return nil, errors.New("roster is not a JSON object")
+	}
+	delete(m, "seq")
+	delete(m, "prev")
+	delete(m, "issued_at")
+	delete(m, "sig")
+	delete(m, "sigs")
+	return jcs.Encode(m)
+}
+
+// SameContent compares two authenticated roster documents by content: the two
+// canonical encodings are equal after removing only the renewal envelope
+// fields seq, prev, issued_at, sig and sigs. Any other field difference -
+// nodes, agents, agent_keys, listen endpoints, humans, limits, failover,
+// epoch, recovery, supersedes, schema, roster_v - is not a pure renewal. A
+// document that cannot be decoded strictly is an error, never equal.
+func SameContent(a, b []byte) (bool, error) {
+	ca, err := renewalContentCanonical(a)
+	if err != nil {
+		return false, err
+	}
+	cb, err := renewalContentCanonical(b)
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(ca, cb), nil
+}
+
 // signingBytes is the document a signature covers: the roster with every
 // signature field empty. A v1 roster signs with Sig empty; a v2 roster signs
 // with Sigs absent (and Sig empty, the field it inherits from v1).
@@ -1867,6 +1905,34 @@ func (s *Store) Get(seq uint64) ([]byte, error) {
 		return nil, fmt.Errorf("roster seq %d is not authenticated history: %s", seq, problems[0].Reason)
 	}
 	return nil, fmt.Errorf("roster seq %d is not in this store's history", seq)
+}
+
+// RenewalHistoryRaw returns the authenticated raw document at seq for the
+// pure-renewal pin exception. An unresolved fork refuses the exception: while
+// a fork stands, history below the branch this node installed cannot establish
+// that the pinned roster belonged to the branch a policy was issued under.
+// Callers must then fall back to the exact pin match.
+func (s *Store) RenewalHistoryRaw(seq uint64) ([]byte, error) {
+	if s == nil {
+		return nil, errors.New("roster: no store")
+	}
+	s.mu.Lock()
+	fork := s.fork
+	s.mu.Unlock()
+	if fork != nil {
+		return nil, fmt.Errorf("roster: unresolved fork at seq %d refuses the pure-renewal history exception", fork.Seq)
+	}
+	raw, err := s.Get(seq)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	fork = s.fork
+	s.mu.Unlock()
+	if fork != nil {
+		return nil, fmt.Errorf("roster: unresolved fork at seq %d refuses the pure-renewal history exception", fork.Seq)
+	}
+	return raw, nil
 }
 
 func mustHash(raw []byte) string {

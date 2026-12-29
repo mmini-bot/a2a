@@ -198,6 +198,24 @@ func TestDelegationStatusStartup(t *testing.T) {
 	if b.rs.Seq() != current.Seq+1 {
 		t.Fatal("runtime roster did not advance")
 	}
+	// A pure renewal keeps the pinned policy heads current.
+	if !b.policyRosterCurrent() {
+		t.Fatal("pure renewal made the pinned policy stale")
+	}
+	// A roster whose content changed is no longer current for the pinned policy.
+	changedRoster, _ := b.rs.Current()
+	changedNodes := append([]roster.Node(nil), changedRoster.Nodes...)
+	for i := range changedNodes {
+		if changedNodes[i].ID == "b" {
+			changedNodes[i].Listen = []string{"https://127.0.0.1:9443"}
+		}
+	}
+	signer.publish(changedNodes)
+	must(os.WriteFile(filepath.Join(b.rs.IncomingDir(), "changed.json"), signer.prev, 0600))
+	b.scanIncoming()
+	if b.rs.Seq() != current.Seq+2 {
+		t.Fatal("runtime changed roster did not advance")
+	}
 	checkUnavailable()
 	b.rs = a.rs
 	heads.PolicySeq++

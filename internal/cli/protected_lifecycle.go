@@ -826,13 +826,23 @@ func rosterProfileViolationCheck(dataDir string, cfg *config.Config, rs *roster.
 		fail("protection", err)
 		return
 	}
-	checkErr := delegationprovisioning.CheckNode(delegationprovisioning.NodeCheckOptions{
-		DataDir: dataDir, NodeID: cfg.NodeID, NodeKey: keys.Sign,
-		Policy: policy, Roster: r, RosterRaw: raw, Mode: mode, Roles: roles,
-		Protection: prot, Switches: switches,
-		ContainedRuleID: delegationprovisioning.ContainedRuleID(m),
-		StatusRuleID:    cfg.DelegationStatusRuleID, IssuerRuleID: cfg.DelegationIssuerRuleID,
-	})
+	var pinnedRaw []byte
+	if policy.RosterSeq > 0 {
+		if b, gerr := rs.RenewalHistoryRaw(uint64(policy.RosterSeq)); gerr == nil {
+			pinnedRaw = b
+		}
+	}
+	checkErr := delegationfirstprofile.CheckRosterPinsWithStore(policy, raw, r, rs)
+	if checkErr == nil {
+		checkErr = delegationprovisioning.CheckNode(delegationprovisioning.NodeCheckOptions{
+			DataDir: dataDir, NodeID: cfg.NodeID, NodeKey: keys.Sign,
+			Policy: policy, Roster: r, RosterRaw: raw, PinnedRosterRaw: pinnedRaw,
+			Mode: mode, Roles: roles,
+			Protection: prot, Switches: switches,
+			ContainedRuleID: delegationprovisioning.ContainedRuleID(m),
+			StatusRuleID:    cfg.DelegationStatusRuleID, IssuerRuleID: cfg.DelegationIssuerRuleID,
+		})
+	}
 	if checkErr == nil {
 		if stdout != nil {
 			fmt.Fprintf(stdout, "profile_check_ok: %s\n", mode)

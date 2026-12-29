@@ -14,11 +14,11 @@ import (
 	"github.com/mmini-bot/a2a/internal/config"
 	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
 	"github.com/mmini-bot/a2a/internal/delegationexchange"
+	"github.com/mmini-bot/a2a/internal/delegationfirstprofile"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	"github.com/mmini-bot/a2a/internal/delegationprotection"
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
-	"github.com/mmini-bot/a2a/internal/roster"
 )
 
 const capabilityPath = "/v1/delegation/capabilities"
@@ -72,13 +72,15 @@ func loadDelegationPolicy(dataDir string, cfg *config.Config, keys *identity.Key
 }
 
 func (n *Node) policyRosterCurrent() bool {
-	if n.rs == nil {
+	if n == nil || n.rs == nil || n.delegationPolicy == nil {
 		return false
 	}
 	current, raw := n.rs.Current()
-	digest, err := roster.Hash(raw)
 	seq := n.rs.Seq()
-	return current != nil && len(raw) > 0 && err == nil && seq > 0 && seq <= 1<<53-1 && current.Seq == seq && int64(seq) == n.delegationPolicy.RosterSeq && digest == n.delegationPolicy.RosterDigest
+	if current == nil || len(raw) == 0 || seq == 0 || seq > 1<<53-1 || current.Seq != seq {
+		return false
+	}
+	return delegationfirstprofile.CheckRosterPinsWithStore(n.delegationPolicy, raw, current, n.rs) == nil
 }
 
 func (n *Node) handleDelegationCapabilities(w http.ResponseWriter, r *http.Request, peerID string, body []byte, f *auth.Fields) {

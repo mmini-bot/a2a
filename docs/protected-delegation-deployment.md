@@ -496,6 +496,40 @@ offline in the order R, I, S.
    Confirm readiness on S, I and R (restart S and R if they were stopped while
    I was unavailable) and confirm a send succeeds.
 
+## Roster renewal and policy pins
+
+A weekly roster renewal keeps the same roster content and changes only the
+envelope fields `seq`, `prev`, `issued_at` and the signatures (`sig`/`sigs`).
+An installed protected policy pins its original `roster_seq` and
+`roster_digest`; it does not need to be re-signed for a pure renewal:
+
+    roster seq N (policy pins N / digest_N)      roster seq N+1 (same content)
+    +------------------------------------+       +------------------------------------+
+    | nodes, humans, agents, keys,       |       | nodes, humans, agents, keys,       |
+    | listen endpoints, limits, epoch,   | ===>  | listen endpoints, limits, epoch,   |
+    | schema, roster_v ... (unchanged)   | pure  | schema, roster_v ... (identical)   |
+    | seq=N, prev, issued_at, signatures | renew | seq=N+1, prev=hash(N), issued_at,  |
+    +------------------------------------+       | new signatures                     |
+                                                 +------------------------------------+
+       daemon runtime check: exact pin OR authenticated history(seq N)
+       hash == policy digest, N+1 > N, and content comparison is identical
+
+At runtime, daemon startup, roster-binding and roster-change checks accept a
+pure renewal only when the pinned roster raw document is read back from the
+authenticated roster store history and its content matches the current roster
+after removing the envelope fields. Protected envelopes, receipts and
+credentials continue to carry the policy's pinned `roster_seq` and
+`roster_digest`; receiver history lookup resolves the older pinned sequence.
+
+Any change to roster content - membership, agents, agent keys, node keys,
+listen endpoints, humans, limits, failover, epoch, recovery, supersedes,
+schema or `roster_v` - is **not** a pure renewal. The daemon refuses to start
+or continue protected delegation on that roster (policy_key_changed or
+inconsistent); issue and install a successor policy that pins the new
+`roster_seq`/`roster_digest` instead. Policy sign, policy verify, policy
+install and protected init keep their exact pin requirement and will not
+accept a renewed roster in place of the pinned one.
+
 ## 12. Default-off note and full rollback
 
 - With all switches off and no manifest, the node is `unprovisioned`: transport,

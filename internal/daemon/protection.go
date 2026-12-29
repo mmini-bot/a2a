@@ -294,7 +294,7 @@ func checkProtectionChangeProfile(dataDir string, cfg *config.Config, keys *iden
 	if perr != nil {
 		return perr
 	}
-	r, raw, rerr := loadStartupRoster(dataDir, cfg)
+	rs, r, raw, rerr := loadStartupRoster(dataDir, cfg)
 	if rerr != nil {
 		return rerr
 	}
@@ -302,9 +302,11 @@ func checkProtectionChangeProfile(dataDir string, cfg *config.Config, keys *iden
 	if rerr != nil {
 		return rerr
 	}
+	pinnedRaw := authenticatedPinnedRosterRaw(rs, policy)
 	return delegationprovisioning.CheckNode(delegationprovisioning.NodeCheckOptions{
 		DataDir: dataDir, NodeID: cfg.NodeID, NodeKey: keys.Sign,
-		Policy: policy, Roster: r, RosterRaw: raw, Mode: mode, Roles: roles,
+		Policy: policy, Roster: r, RosterRaw: raw, PinnedRosterRaw: pinnedRaw,
+		Mode: mode, Roles: roles,
 		Protection: change, Switches: switches,
 		ContainedRuleID: delegationprovisioning.ContainedRuleID(m),
 		StatusRuleID:    cfg.DelegationStatusRuleID, IssuerRuleID: cfg.DelegationIssuerRuleID,
