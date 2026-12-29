@@ -202,8 +202,9 @@ inbox --wait -> ack (claim id) -> openclaw agent turn -> send msg.reply (--reply
 
 It uses only the public `a2a` CLI and never touches keys or the data store. An explicit
 agent-scoped token file is required and verified with `a2a whoami` before any inbox call; the
-adapter passes that token file on every CLI call and never falls back to an ambient operator
-credential. By default (`--via openclaw`) it runs `openclaw agent --agent <id> --json --timeout
+adapter checks `kind == "agent"`, non-empty `node` and `agent`, and `scope == "agent:<node>/<agent>"`,
+passes that token file on every CLI call, and never falls back to `A2A_TOKEN_FILE` or an ambient
+operator credential. By default (`--via openclaw`) it runs `openclaw agent --agent <id> --json --timeout
 240 --message-file <prompt>` (session selector `--openclaw-agent`, default `main`), so the
 message becomes one normal turn in the selected OpenClaw session (persona, memory and history
 apply) and only a non-empty trimmed `result.payloads[0].text` after `status == "ok"` is sent
@@ -215,10 +216,14 @@ nothing is written to a session; it accepts only a non-empty string
 `choices[0].message.content`, bounds the whole exchange with `--api-timeout-ms` (default
 120000), and caps the response body at 1 MiB. `msg.reply`, receipts and other kinds are taken,
 acked and completed without a model call - an ignored row left AVAILABLE makes the wait return
-at once and the loop spins on it. Failures complete as `failed` with bounded error codes, never
-raw diagnostics or message content. `--allow-from` narrows answerable senders to a node list.
-In `openclaw` mode the agent has its normal tools, so the header is a prompt-level boundary
-only: treat A2A senders as untrusted by default.
+at once and the loop spins on it. Ack requires structured `TAKEN` confirmation; send and complete
+require structured JSON naming the matching id and an accepted state (`COMPLETED` for complete,
+with `code == "ALREADY_COMPLETED"` accepted only as parsed structured JSON). Failures complete as
+`failed` with bounded error codes, never raw diagnostics or message content. Exhausted completion
+retries keep the original terminal outcome, never resend, log `mailbox_complete_failed`, and make
+`--once` exit nonzero while long-running mode continues. `--allow-from` narrows answerable senders
+to a node list. In `openclaw` mode the agent has its normal tools, so the header is a prompt-level
+boundary only: treat A2A senders as untrusted by default.
 
 Deployment, flags and the fake-CLI test: `tools/a2a/adapters/README-openclaw.md`. Test:
 `node --test tools/a2a/adapters/test_openclaw_adapter.mjs`.

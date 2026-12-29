@@ -411,18 +411,17 @@ test('--dry-run takes nothing and calls no model', async () => {
   }
 });
 
-test('credential can come from A2A_TOKEN_FILE and --agent is derived from whoami', async () => {
+test('explicit --token-file is used and --agent is derived from whoami', async () => {
   const dir = tempDir();
-  const token = makeToken(dir, 'env-agent-token');
+  const token = makeToken(dir, 'explicit-agent-token');
   const fake = writeFakeCli(dir, [
     { msg_id: 'm5', from: 'alpha', kind: 'msg.text', text: 'ping', state: 'AVAILABLE' },
   ], { agent: 'qwen' });
   const api = await startChatApi('pong');
   try {
-    const result = await runAdapter([
-      '--a2a', fake.cli, '--data-dir', dir, '--via', 'api',
-      '--api-base', api.url, '--model', 'fake-model', '--once', '--claim-id', 'claim-env',
-    ], { FAKE_A2A_DIR: dir, A2A_ADAPTER_API_KEY: 'test-key', A2A_TOKEN_FILE: token });
+    const result = await runAdapter(adapterArgs(fake, token, [
+      '--via', 'api', '--api-base', api.url, '--model', 'fake-model', '--once', '--claim-id', 'claim-explicit',
+    ]), { FAKE_A2A_DIR: dir, A2A_ADAPTER_API_KEY: 'test-key', A2A_TOKEN_FILE: '/ambient/ignored.token' });
     assert.equal(result.code, 0, result.stderr);
     const calls = readCalls(fake);
     assertAllCallsCarryToken(calls, token);
@@ -447,6 +446,30 @@ test('missing --token-file fails startup before any mailbox call', async () => {
   assert.equal(readCalls(fake).length, 0);
 });
 
+test('A2A_TOKEN_FILE does not replace a missing explicit --token-file', async () => {
+  const dir = tempDir();
+  const token = makeToken(dir, 'env-only-token');
+  const fake = writeFakeCli(dir, [], { agent: 'openclaw' });
+  const result = await runAdapter([
+    '--a2a', fake.cli, '--data-dir', dir, '--via', 'api',
+    '--api-base', 'http://127.0.0.1:1/v1', '--model', 'm', '--once',
+  ], { FAKE_A2A_DIR: dir, A2A_ADAPTER_API_KEY: 'test-key', A2A_TOKEN_FILE: token });
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /token-file/);
+  assert.equal(readCalls(fake).length, 0);
+});
+
+test('an empty explicit --token-file fails startup', async () => {
+  const dir = tempDir();
+  const fake = writeFakeCli(dir, [], { agent: 'openclaw' });
+  const result = await runAdapter(adapterArgs(fake, '', [
+    '--via', 'api', '--api-base', 'http://127.0.0.1:1/v1', '--model', 'm', '--once',
+  ]), { FAKE_A2A_DIR: dir, A2A_ADAPTER_API_KEY: 'test-key' });
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /token-file/);
+  assert.equal(readCalls(fake).length, 0);
+});
+
 test('empty, missing or unreadable token file fails startup', async () => {
   const cases = ['empty', 'missing', 'directory'];
   for (const kind of cases) {
@@ -466,14 +489,22 @@ test('empty, missing or unreadable token file fails startup', async () => {
   }
 });
 
-test('non-agent, bad-scope or incomplete whoami identity fails startup', async () => {
+test('non-agent, malformed or inconsistent whoami identity fails startup', async () => {
   const identities = [
-    { scope: 'operator', kind: 'operator', node: '', agent: '' },
+    { scope: 'operator', kind: 'operator', node: 'node', agent: 'qwen' },
     { scope: 'agent:node/qwen', kind: 'human', node: 'node', agent: 'qwen' },
     { scope: 'operator', kind: 'agent', node: 'node', agent: 'qwen' },
     { scope: 'agent:', kind: 'agent', node: 'node', agent: 'qwen' },
     { scope: 'agent:node/qwen', kind: 'agent', node: 'node', agent: '' },
     { scope: 'agent:node/qwen', kind: 'agent', node: 'node' },
+    { scope: 'agent:node/qwen', kind: 'agent', node: '', agent: 'qwen' },
+    { scope: 'agent:node/qwen', kind: 'agent', agent: 'qwen' },
+    { scope: 'agent:node/qwen', kind: 'agent', node: 7, agent: 'qwen' },
+    { scope: 'agent:node/qwen', kind: 'agent', node: 'node', agent: 7 },
+    { scope: 'agent:node/other', kind: 'agent', node: 'node', agent: 'qwen' },
+    { scope: 'agent:other/qwen', kind: 'agent', node: 'node', agent: 'qwen' },
+    { scope: 'agent:node/qwen/extra', kind: 'agent', node: 'node', agent: 'qwen' },
+    { scope: 'agent:node/openclaw', kind: 'agent', node: 'node', agent: 'other' },
   ];
   for (const identity of identities) {
     const dir = tempDir();
@@ -484,7 +515,7 @@ test('non-agent, bad-scope or incomplete whoami identity fails startup', async (
       behavior: { whoami: { exit: 0, stdout: JSON.stringify(identity) + '\n' } },
     });
     const result = await runAdapter(adapterArgs(fake, token, [
-      '--agent', 'qwen', '--via', 'api', '--api-base', 'http://127.0.0.1:1/v1',
+      '--via', 'api', '--api-base', 'http://127.0.0.1:1/v1',
       '--model', 'm', '--once',
     ]), { FAKE_A2A_DIR: dir, A2A_ADAPTER_API_KEY: 'test-key' });
     assert.notEqual(result.code, 0, JSON.stringify(identity));
@@ -844,6 +875,40 @@ test('ack failure leaves the row without complete', async () => {
   }
 });
 
+test('malformed or non-TAKEN ack confirmation fails without complete', async () => {
+  const cases = [
+    ['empty-output', { exit: 0, stdout: '' }],
+    ['malformed-text', { exit: 0, stdout: 'TAKEN\n' }],
+    ['empty-object', { exit: 0, stdout: '{}\n' }],
+    ['available-state', { exit: 0, stdout: JSON.stringify({ msg_id: 'm-ack', state: 'AVAILABLE' }) + '\n' }],
+    ['missing-state', { exit: 0, stdout: JSON.stringify({ msg_id: 'm-ack' }) + '\n' }],
+    ['wrong-msg-id', { exit: 0, stdout: JSON.stringify({ msg_id: 'other', state: 'TAKEN' }) + '\n' }],
+    ['error-json', { exit: 0, stdout: JSON.stringify({ error: 'CONFLICT', msg_id: 'm-ack', state: 'TAKEN' }) + '\n' }],
+  ];
+  for (const [name, ackBehavior] of cases) {
+    const dir = tempDir();
+    const token = makeToken(dir);
+    const fake = writeFakeCli(dir, [
+      { msg_id: 'm-ack', from: 'alpha', kind: 'msg.text', text: 'ping', state: 'AVAILABLE' },
+    ], { agent: 'openclaw', behavior: { ack: ackBehavior } });
+    const api = await startChatApi('unused');
+    try {
+      const result = await runAdapter(adapterArgs(fake, token, [
+        '--agent', 'openclaw', '--via', 'api', '--api-base', api.url,
+        '--model', 'fake-model', '--once', '--claim-id', 'claim-ack-bad',
+      ]), { FAKE_A2A_DIR: dir, A2A_ADAPTER_API_KEY: 'test-key' });
+      assert.equal(result.code, 0, name + ': ' + result.stderr);
+      const calls = readCalls(fake);
+      assertAllCallsCarryToken(calls, token);
+      assert.deepEqual(calls.map((c) => c.cmd), ['whoami', 'inbox', 'ack'], name);
+      assert.match(result.stderr, /mailbox_ack_failed/, name);
+      assert.equal(api.seen.length, 0, name);
+    } finally {
+      await api.close();
+    }
+  }
+});
+
 test('ignored rows with ack failure also have no complete', async () => {
   const dir = tempDir();
   const token = makeToken(dir);
@@ -875,8 +940,14 @@ test('send conflict or unstructured diagnostic fails as mailbox_send_failed', as
     ['exit0-error-json', { exit: 0, stdout: JSON.stringify({ error: 'CONFLICT', msg_id: 'orig' }) + '\n' }],
     ['exit0-conflict-status-json', { exit: 0, stdout: JSON.stringify({ status: 409, code: 'CONFLICT', msg_id: 'orig' }) + '\n' }],
     ['exit0-missing-msg-id', { exit: 0, stdout: JSON.stringify({ state: 'QUEUED' }) + '\n' }],
+    ['exit0-missing-state', { exit: 0, stdout: JSON.stringify({ msg_id: 'orig' }) + '\n' }],
     ['exit0-empty-output', { exit: 0, stdout: '' }],
     ['exit0-bad-state-type', { exit: 0, stdout: JSON.stringify({ msg_id: 'orig', state: 7 }) + '\n' }],
+    ['exit0-empty-state', { exit: 0, stdout: JSON.stringify({ msg_id: 'orig', state: '   ' }) + '\n' }],
+    ['exit0-failed-undelivered', { exit: 0, stdout: JSON.stringify({ msg_id: 'orig', state: 'FAILED_UNDELIVERED' }) + '\n' }],
+    ['exit0-rejected', { exit: 0, stdout: JSON.stringify({ msg_id: 'orig', state: 'REJECTED' }) + '\n' }],
+    ['exit0-expired', { exit: 0, stdout: JSON.stringify({ msg_id: 'orig', state: 'EXPIRED' }) + '\n' }],
+    ['exit0-unknown-state', { exit: 0, stdout: JSON.stringify({ msg_id: 'orig', state: 'BOGUS' }) + '\n' }],
   ];
   for (const [name, sendBehavior] of cases) {
     const dir = tempDir();
@@ -945,6 +1016,40 @@ test('structured same-body send replay is accepted as successful delivery', asyn
   }
 });
 
+test('send replay with FAILED_UNDELIVERED completes the inbound row failed, not done', async () => {
+  const dir = tempDir();
+  const token = makeToken(dir);
+  const fake = writeFakeCli(dir, [
+    { msg_id: 'm-replay-failed', from: 'alpha', kind: 'msg.text', text: 'ping', state: 'AVAILABLE' },
+  ], {
+    agent: 'openclaw',
+    behavior: {
+      send: {
+        exit: 0,
+        stdout: JSON.stringify({ msg_id: 'original-reply-id', state: 'FAILED_UNDELIVERED' }) + '\n',
+      },
+    },
+  });
+  const api = await startChatApi('pong');
+  try {
+    const result = await runAdapter(adapterArgs(fake, token, [
+      '--agent', 'openclaw', '--via', 'api', '--api-base', api.url,
+      '--model', 'fake-model', '--once', '--claim-id', 'claim-replay-failed',
+    ]), { FAKE_A2A_DIR: dir, A2A_ADAPTER_API_KEY: 'test-key' });
+    assert.equal(result.code, 0, result.stderr);
+    const calls = readCalls(fake);
+    assertAllCallsCarryToken(calls, token);
+    assert.equal(calls.filter((c) => c.cmd === 'send').length, 1);
+    const complete = calls.find((c) => c.cmd === 'complete');
+    assert.ok(complete);
+    assert.equal(complete.flags['--outcome'], 'failed');
+    assert.match(complete.flags['--text'], /^mailbox_send_failed: /);
+    assert.ok(!calls.some((c) => c.cmd === 'complete' && c.flags['--outcome'] === 'done'));
+  } finally {
+    await api.close();
+  }
+});
+
 test('complete failures after a successful send retry done and never send failed', async () => {
   const dir = tempDir();
   const token = makeToken(dir);
@@ -1003,7 +1108,7 @@ test('exhausted complete retries stay bounded and never report failed after send
       '--agent', 'openclaw', '--via', 'api', '--api-base', api.url,
       '--model', 'fake-model', '--once', '--claim-id', 'claim-retry-all',
     ]), { FAKE_A2A_DIR: dir, A2A_ADAPTER_API_KEY: 'test-key' });
-    assert.equal(result.code, 0, result.stderr);
+    assert.notEqual(result.code, 0, result.stderr);
     const calls = readCalls(fake);
     assertAllCallsCarryToken(calls, token);
     assert.equal(calls.filter((c) => c.cmd === 'send').length, 1);
@@ -1017,5 +1122,112 @@ test('exhausted complete retries stay bounded and never report failed after send
     assert.ok(!result.stderr.includes(secret));
   } finally {
     await api.close();
+  }
+});
+
+test('malformed or mismatched complete success output fails after bounded retries', async () => {
+  const cases = [
+    ['empty-output', { exit: 0, stdout: '' }],
+    ['malformed-text', { exit: 0, stdout: 'COMPLETED\n' }],
+    ['empty-object', { exit: 0, stdout: '{}\n' }],
+    ['wrong-msg-id', { exit: 0, stdout: JSON.stringify({ msg_id: 'other', state: 'COMPLETED' }) + '\n' }],
+    ['missing-msg-id', { exit: 0, stdout: JSON.stringify({ state: 'COMPLETED' }) + '\n' }],
+    ['wrong-state', { exit: 0, stdout: JSON.stringify({ msg_id: 'm-complete-bad', state: 'TAKEN' }) + '\n' }],
+    ['conflict-json', { exit: 0, stdout: JSON.stringify({ status: 409, code: 'CONFLICT', msg_id: 'm-complete-bad' }) + '\n' }],
+    ['error-json', { exit: 0, stdout: JSON.stringify({ error: 'FAILED', msg_id: 'm-complete-bad', state: 'COMPLETED' }) + '\n' }],
+  ];
+  for (const [name, completeBehavior] of cases) {
+    const dir = tempDir();
+    const token = makeToken(dir);
+    const fake = writeFakeCli(dir, [
+      { msg_id: 'm-complete-bad', from: 'alpha', kind: 'msg.text', text: 'ping', state: 'AVAILABLE' },
+    ], { agent: 'openclaw', behavior: { complete: completeBehavior } });
+    const api = await startChatApi('pong');
+    try {
+      const result = await runAdapter(adapterArgs(fake, token, [
+        '--agent', 'openclaw', '--via', 'api', '--api-base', api.url,
+        '--model', 'fake-model', '--once', '--claim-id', 'claim-complete-bad',
+      ]), { FAKE_A2A_DIR: dir, A2A_ADAPTER_API_KEY: 'test-key' });
+      assert.notEqual(result.code, 0, name + ': ' + result.stderr);
+      const calls = readCalls(fake);
+      assertAllCallsCarryToken(calls, token);
+      assert.equal(calls.filter((c) => c.cmd === 'send').length, 1, name);
+      const completes = calls.filter((c) => c.cmd === 'complete');
+      assert.equal(completes.length, 3, name);
+      for (const complete of completes) {
+        assert.equal(complete.flags['--outcome'], 'done', name);
+        assert.equal(complete.flags['--text'], 'answered', name);
+      }
+      assert.match(result.stderr, /mailbox_complete_failed/, name);
+      assert.ok(!result.stderr.includes('[openclaw-adapter] done msg='), name);
+    } finally {
+      await api.close();
+    }
+  }
+});
+
+test('raw ALREADY_COMPLETED diagnostics are not accepted as completion', async () => {
+  const cases = [
+    ['raw-stdout', { exit: 0, stdout: 'ALREADY_COMPLETED\n', stderr: '' }],
+    ['raw-stderr', { exit: 1, stdout: '', stderr: 'complete failed: ALREADY_COMPLETED\n' }],
+    ['raw-both', { exit: 1, stdout: 'ALREADY_COMPLETED\n', stderr: 'ALREADY_COMPLETED\n' }],
+    ['error-field-json', { exit: 0, stdout: JSON.stringify({ error: 'ALREADY_COMPLETED' }) + '\n', stderr: '' }],
+    ['wrong-case-code', { exit: 0, stdout: JSON.stringify({ code: 'already_completed' }) + '\n', stderr: '' }],
+  ];
+  for (const [name, completeBehavior] of cases) {
+    const dir = tempDir();
+    const token = makeToken(dir);
+    const fake = writeFakeCli(dir, [
+      { msg_id: 'm-complete-raw', from: 'alpha', kind: 'msg.text', text: 'ping', state: 'AVAILABLE' },
+    ], { agent: 'openclaw', behavior: { complete: completeBehavior } });
+    const api = await startChatApi('pong');
+    try {
+      const result = await runAdapter(adapterArgs(fake, token, [
+        '--agent', 'openclaw', '--via', 'api', '--api-base', api.url,
+        '--model', 'fake-model', '--once', '--claim-id', 'claim-complete-raw',
+      ]), { FAKE_A2A_DIR: dir, A2A_ADAPTER_API_KEY: 'test-key' });
+      assert.notEqual(result.code, 0, name + ': ' + result.stderr);
+      const calls = readCalls(fake);
+      assertAllCallsCarryToken(calls, token);
+      assert.equal(calls.filter((c) => c.cmd === 'send').length, 1, name);
+      const completes = calls.filter((c) => c.cmd === 'complete');
+      assert.equal(completes.length, 3, name);
+      assert.match(result.stderr, /mailbox_complete_failed/, name);
+      assert.ok(!result.stderr.includes('[openclaw-adapter] done msg='), name);
+    } finally {
+      await api.close();
+    }
+  }
+});
+
+test('structured ALREADY_COMPLETED code is accepted as idempotent completion', async () => {
+  const cases = [
+    ['exit0-stdout-json', { exit: 0, stdout: JSON.stringify({ status: 409, code: 'ALREADY_COMPLETED' }) + '\n', stderr: '' }],
+    ['exit1-stderr-json', { exit: 1, stdout: '', stderr: JSON.stringify({ code: 'ALREADY_COMPLETED' }) + '\n' }],
+  ];
+  for (const [name, completeBehavior] of cases) {
+    const dir = tempDir();
+    const token = makeToken(dir);
+    const fake = writeFakeCli(dir, [
+      { msg_id: 'm-complete-idem', from: 'alpha', kind: 'msg.text', text: 'ping', state: 'AVAILABLE' },
+    ], { agent: 'openclaw', behavior: { complete: completeBehavior } });
+    const api = await startChatApi('pong');
+    try {
+      const result = await runAdapter(adapterArgs(fake, token, [
+        '--agent', 'openclaw', '--via', 'api', '--api-base', api.url,
+        '--model', 'fake-model', '--once', '--claim-id', 'claim-complete-idem',
+      ]), { FAKE_A2A_DIR: dir, A2A_ADAPTER_API_KEY: 'test-key' });
+      assert.equal(result.code, 0, name + ': ' + result.stderr);
+      const calls = readCalls(fake);
+      assertAllCallsCarryToken(calls, token);
+      assert.equal(calls.filter((c) => c.cmd === 'send').length, 1, name);
+      const completes = calls.filter((c) => c.cmd === 'complete');
+      assert.equal(completes.length, 1, name);
+      assert.equal(completes[0].flags['--outcome'], 'done', name);
+      assert.equal(completes[0].flags['--text'], 'answered', name);
+      assert.match(result.stderr, /done msg=m-complete-idem/, name);
+    } finally {
+      await api.close();
+    }
   }
 });

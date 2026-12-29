@@ -94,6 +94,18 @@ function boundedErrorText(code) {
   return `${key}: ${FIXED_MESSAGES[key]}`;
 }
 
+const SEND_SUCCESS_STATES = new Set([
+  'QUEUED',
+  'WAITING_PATH',
+  'IN_FLIGHT',
+  'BLOB_WAITING',
+  'ACCEPTED',
+  'PROCESSED',
+  'DONE',
+  'UNPROCESSED',
+  'FAILED_OUTCOME',
+]);
+
 const BOUNDED_COMPLETIONS = new Set([
   ...Object.values(TERMINAL_NOTES),
   ...Object.keys(FIXED_MESSAGES).map(boundedErrorText),
@@ -167,7 +179,7 @@ function parseOptions(argv) {
     options: {
       a2a: { type: 'string', default: process.env.A2A_BIN || '/usr/local/bin/a2a' },
       'data-dir': { type: 'string', default: process.env.A2A_DATA_DIR || '' },
-      'token-file': { type: 'string', default: process.env.A2A_TOKEN_FILE || '' },
+      'token-file': { type: 'string', default: '' },
       agent: { type: 'string', default: process.env.A2A_ADAPTER_AGENT || '' },
       'api-base': { type: 'string', default: process.env.A2A_ADAPTER_API_BASE || '' },
       model: { type: 'string', default: process.env.A2A_ADAPTER_MODEL || '' },
@@ -195,7 +207,7 @@ function usage() {
 
   --a2a PATH            a2a CLI (default: $A2A_BIN or /usr/local/bin/a2a)
   --data-dir DIR        a2a data directory (default: $A2A_DATA_DIR)
-  --token-file FILE     required agent-scoped bearer file (default: $A2A_TOKEN_FILE)
+  --token-file FILE     required agent-scoped bearer file (explicit flag only)
   --agent NAME          agent to answer as / filter on (default: whoami.agent)
   --via MODE            openclaw (default): run an OpenClaw agent turn in the
                         selected session; api: stateless chat completion
@@ -286,6 +298,7 @@ class Adapter {
     this.waitSeconds = Math.max(1, Math.min(60, parseInt(opts['wait-seconds'], 10) || 30));
     this.claimId = opts['claim-id'] || 'openclaw-adapter-' + randomUUID();
     this.dryRun = Boolean(opts['dry-run']);
+    this.completionFailed = false;
   }
 
   childEnv() {
@@ -335,20 +348,20 @@ class Adapter {
     const who = tryParseJson(run.stdout);
     if (!isPlainObject(who)) throw fail('credential_invalid', 'agent credential could not be verified');
     if (who.kind !== 'agent') throw fail('credential_invalid', 'agent-scoped credential is required');
-    const scope = typeof who.scope === 'string' ? who.scope : '';
-    if (!scope || !scope.startsWith('agent:') || scope.length <= 'agent:'.length) {
+    if (typeof who.node !== 'string' || !who.node.trim() ||
+        typeof who.agent !== 'string' || !who.agent.trim()) {
       throw fail('credential_invalid', 'agent-scoped credential is required');
     }
-    if (typeof who.agent !== 'string' || !who.agent.trim()) {
-      throw fail('credential_invalid', 'agent-scoped credential is required');
+    const expectedScope = `agent:${who.node}/${who.agent}`;
+    if (who.scope !== expectedScope) {
+      throw fail('credential_invalid', 'agent credential scope does not match its identity');
     }
-    const whoAgent = who.agent.trim();
     if (this.agent) {
-      if (this.agent !== whoAgent) {
+      if (this.agent !== who.agent) {
         throw fail('credential_invalid', '--agent does not match the credential agent');
       }
     } else {
-      this.agent = whoAgent;
+      this.agent = who.agent;
     }
   }
 
@@ -371,12 +384,8 @@ class Adapter {
     const run = await this.a2aRun(['ack', msgId, '--claim-id', this.claimId, '--json']);
     if (!run.ok) throw fail('mailbox_ack_failed');
     const parsed = tryParseJson(run.stdout);
-    if (parsed !== undefined) {
-      if (!isPlainObject(parsed) || jsonIndicatesFailure(parsed)) throw fail('mailbox_ack_failed');
-    } else if (run.stdout.trim() && /\bCONFLICT\b/i.test(run.stdout)) {
-      throw fail('mailbox_ack_failed');
-    }
-    if (/\bCONFLICT\b/i.test(run.stderr)) throw fail('mailbox_ack_failed');
+    if (!isPlainObject(parsed) || jsonIndicatesFailure(parsed)) throw fail('mailbox_ack_failed');
+    if (parsed.msg_id !== msgId || parsed.state !== 'TAKEN') throw fail('mailbox_ack_failed');
   }
 
   async completeOnce(msgId, outcome, text) {
@@ -386,25 +395,15 @@ class Adapter {
     const parsedOut = tryParseJson(run.stdout);
     const parsedErr = tryParseJson(run.stderr);
     for (const value of [parsedOut, parsedErr]) {
-      if (isPlainObject(value) && typeof value.code === 'string' &&
-          value.code.trim().toUpperCase() === 'ALREADY_COMPLETED') {
-        return;
-      }
+      if (isPlainObject(value) && value.code === 'ALREADY_COMPLETED') return;
     }
-    if (run.ok) {
-      if (parsedOut !== undefined) {
-        if (!isPlainObject(parsedOut) || jsonIndicatesFailure(parsedOut)) {
-          throw fail('mailbox_complete_failed');
-        }
-      } else if (run.stdout.trim() && /\b(CONFLICT|ERROR|FAILED)\b/i.test(run.stdout)) {
-        throw fail('mailbox_complete_failed');
-      }
-      if (/\bCONFLICT\b/i.test(run.stderr)) throw fail('mailbox_complete_failed');
-      return;
+    if (!run.ok) throw fail('mailbox_complete_failed');
+    if (!isPlainObject(parsedOut) || jsonIndicatesFailure(parsedOut)) {
+      throw fail('mailbox_complete_failed');
     }
-    const combined = `${run.stdout}\n${run.stderr}`;
-    if (/\bALREADY_COMPLETED\b/i.test(combined)) return;
-    throw fail('mailbox_complete_failed');
+    if (parsedOut.msg_id !== msgId || parsedOut.state !== 'COMPLETED') {
+      throw fail('mailbox_complete_failed');
+    }
   }
 
   async completeWithRetry(msgId, outcome, text) {
@@ -433,12 +432,10 @@ class Adapter {
       if (this.agent) args.push('--from-agent', this.agent);
       const run = await this.a2aRun(args);
       if (!run.ok) throw fail('mailbox_send_failed');
-      if (/\bCONFLICT\b/i.test(run.stderr)) throw fail('mailbox_send_failed');
       const data = tryParseJson(run.stdout);
       if (!isPlainObject(data) || jsonIndicatesFailure(data)) throw fail('mailbox_send_failed');
       if (typeof data.msg_id !== 'string' || !data.msg_id.trim()) throw fail('mailbox_send_failed');
-      if (Object.prototype.hasOwnProperty.call(data, 'state') &&
-          (typeof data.state !== 'string' || !data.state.trim())) {
+      if (typeof data.state !== 'string' || !SEND_SUCCESS_STATES.has(data.state)) {
         throw fail('mailbox_send_failed');
       }
       return data.msg_id.trim();
@@ -570,7 +567,7 @@ class Adapter {
 
   checkConfig() {
     const missing = [];
-    if (!this.tokenFile) missing.push('--token-file (or A2A_TOKEN_FILE)');
+    if (!this.tokenFile) missing.push('--token-file');
     if (!['openclaw', 'api'].includes(this.via)) missing.push(`--via ${this.via} (openclaw|api)`);
     if (this.via === 'api') {
       if (!this.apiBase) missing.push('--api-base');
@@ -585,7 +582,8 @@ class Adapter {
       await this.completeWithRetry(msgId, outcome, text);
       return true;
     } catch {
-      console.error(`[openclaw-adapter] mailbox_complete_failed msg=${msgId} outcome=${outcome}`);
+      this.completionFailed = true;
+      console.error(`[openclaw-adapter] mailbox_complete_failed code=mailbox_complete_failed msg=${msgId} outcome=${outcome}`);
       return false;
     }
   }
@@ -705,6 +703,7 @@ async function main() {
   );
   if (opts.once) {
     await adapter.runOnce();
+    if (adapter.completionFailed) return 1;
   } else {
     await adapter.watch();
   }

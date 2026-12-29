@@ -11,18 +11,20 @@ It uses only the public `a2a` CLI; it never reads A2A keys or the data store.
 
 ## Credential and identity
 
-`--token-file` (or `A2A_TOKEN_FILE`) is required. Startup fails before any inbox call when the
-file is missing, empty or unreadable. The adapter runs
+`--token-file` must be passed explicitly (there is no `A2A_TOKEN_FILE` fallback). Startup fails
+before any inbox call when the flag is omitted or the file is missing, empty or unreadable. The
+adapter runs
 
 ```bash
 a2a whoami --data-dir <dir> --token-file <file>
 ```
 
-and requires `kind == "agent"`, a non-empty scope starting with `agent:`, and a non-empty
-`agent`. If `--agent` is given it must equal `whoami.agent`; otherwise `--agent` is derived from
-`whoami.agent`. Every `a2a` subcommand gets the explicit `--token-file` (and `--data-dir` when
-configured); the child environment drops `A2A_TOKEN_FILE`, so no call can fall back to an ambient
-operator credential.
+and requires `kind == "agent"`, a non-empty string `node`, a non-empty string `agent`, and
+`scope` exactly equal to `agent:<node>/<agent>`. If `--agent` is given it must equal
+`whoami.agent`; otherwise `--agent` is derived from `whoami.agent`. Missing, mismatched or
+malformed identity fields fail startup. Every `a2a` subcommand gets the explicit `--token-file`
+(and `--data-dir` when configured); the child environment drops `A2A_TOKEN_FILE`, so no call can
+fall back to an ambient operator credential.
 
 ## Two delivery modes (`--via`)
 
@@ -96,7 +98,7 @@ prints what would be answered and takes nothing.
 |---|---|---|
 | `--a2a` | `$A2A_BIN` or `/usr/local/bin/a2a` | the CLI |
 | `--data-dir` | `$A2A_DATA_DIR` | passed as `--data-dir` on every CLI call when configured |
-| `--token-file` | `$A2A_TOKEN_FILE` | **required** agent-scoped bearer file; verified with `whoami` and passed on every CLI call |
+| `--token-file` | none | **required** explicit agent-scoped bearer file; verified with `whoami` and passed on every CLI call |
 | `--agent` | `whoami.agent` | must match the verified agent when set; used as the inbox `--agent` filter and send `--from-agent` |
 | `--via` | `openclaw` (`$A2A_ADAPTER_VIA`) | `openclaw` (inject a selected-session turn) or `api` (stateless completion) |
 | `--openclaw-bin` | `openclaw` (`$A2A_ADAPTER_OPENCLAW_BIN`) | the OpenClaw CLI the gateway is reachable from |
@@ -117,21 +119,29 @@ prints what would be answered and takes nothing.
 - **Only `msg.text` is answered.** Missing kinds, `msg.reply`, receipts and every other kind
   are taken (`ack`) and completed `done` with a bounded note. Skipping a row without taking it
   makes `inbox --wait` return it again immediately and the loop spins on it.
-- **Claim, send and complete are separate.** If `ack` fails, the adapter logs
-  `mailbox_ack_failed` and does not call `complete`; ownership is unconfirmed and the row is
-  left for a later tick. After a successful ack every path ends in a terminal `complete`:
-  ignored kinds and unsupported rows complete `done`, rejected senders complete `rejected`,
-  and processing failures complete `failed` with a bounded code.
+- **Claim, send and complete are separate.** `ack` succeeds only on exit 0 with a structured
+  JSON object whose `msg_id` matches the requested row and whose `state` is `"TAKEN"`. Empty,
+  malformed or non-`TAKEN` output fails `mailbox_ack_failed` without calling `complete` or a
+  model; ownership is unconfirmed and the row is left for a later tick. After a successful ack
+  every path ends in a terminal `complete`: ignored kinds and unsupported rows complete `done`,
+  rejected senders complete `rejected`, and processing failures complete `failed` with a bounded
+  code.
 - **The reply is capped at 4000 bytes** (below the 8 KiB inline-text limit, UTF-8 counted) and
   sent with `--text-file` so it never lands in `ps`. `--idem openclaw-adapter-reply-<msg_id>`
-  makes retries idempotent. A send succeeds only on the documented structured success response
-  (JSON `msg_id` and optional `state`, with no conflict/error fields); a structured same-body
-  replay that identifies the original message is accepted as success. A `CONFLICT` response or
-  a diagnostic merely containing `CONFLICT` fails the message as `mailbox_send_failed`; it is
-  never treated as delivered.
-- **If a send succeeds but `complete` fails**, delivery is already a success: the adapter
+  makes retries idempotent. A send succeeds only on exit 0 with a structured JSON object naming a
+  non-empty `msg_id` and a `state` in the accepted set (`QUEUED`, `WAITING_PATH`, `IN_FLIGHT`,
+  `BLOB_WAITING`, `ACCEPTED`, `PROCESSED`, `DONE`, `UNPROCESSED`, `FAILED_OUTCOME`). Terminal
+  failure states such as `FAILED_UNDELIVERED`, `REJECTED` and `EXPIRED`, unknown or missing
+  states, and structured error responses fail the inbound row as `failed` with
+  `mailbox_send_failed`; they are never treated as delivered.
+- **Completion needs positive structured confirmation.** `complete` succeeds only on exit 0
+  with a structured JSON object whose `msg_id` matches and whose `state` is `"COMPLETED"`. The
+  idempotent retry is accepted only when a parsed JSON object has `code == "ALREADY_COMPLETED"`
+  (the CLI's structured response); raw text containing `ALREADY_COMPLETED` or `CONFLICT` is not
+  accepted. If a send succeeds but completion fails, delivery is already a success: the adapter
   retries `complete --outcome done` with bounded attempts and never sends a failed completion
-  afterward. If the retries are exhausted it logs `mailbox_complete_failed`.
+  afterward. When the retries are exhausted it logs the bounded code `mailbox_complete_failed`
+  and `--once` exits nonzero; long-running mode logs the code and continues.
 - **Messages with attachments are not read.** The row is acked and completed `done` with a
   bounded explanatory note.
 - **In `openclaw` mode the agent has its normal tools.** The header marks the message as an
@@ -170,8 +180,7 @@ Type=simple
 User=a2a
 Group=a2a
 WorkingDirectory=/var/lib/a2a
-Environment=A2A_TOKEN_FILE=/var/lib/a2a/run/agents/qwen.token
-ExecStart=/usr/bin/node /opt/a2a-adapters/openclaw_adapter.mjs --agent qwen --via openclaw --openclaw-bin /usr/bin/openclaw --openclaw-agent main --openclaw-model qwen/qwen3.7-plus
+ExecStart=/usr/bin/node /opt/a2a-adapters/openclaw_adapter.mjs --token-file /var/lib/a2a/run/agents/qwen.token --agent qwen --via openclaw --openclaw-bin /usr/bin/openclaw --openclaw-agent main --openclaw-model qwen/qwen3.7-plus
 Restart=on-failure
 RestartSec=10
 
@@ -193,5 +202,6 @@ process, and a fake `openclaw` CLI. The fake OpenClaw CLI rejects any invocation
 `--agent`. The suite covers credential startup failures, identity mismatch and derivation,
 token propagation on every CLI call, authorization headers, send-before-complete ordering,
 matching claim ids, absence of duplicate sends, strict reply extraction, bounded error
-disclosure, API timeout and size limits, ack failures, send conflicts and idempotent replay,
-and completion retry behavior.
+disclosure, API timeout and size limits, malformed ack/complete confirmations, send conflicts,
+rejected delivery states and idempotent replay, structured `ALREADY_COMPLETED`, and completion
+retry/failure propagation.
