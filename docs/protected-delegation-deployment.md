@@ -18,14 +18,25 @@ All apply fail-closed rules, accepting a sample only when the clock is
 synchronized and the reported error bound is within the configured
 uncertainty. Linux and macOS require `STA_UNSYNC` clear and check `maxerror`
 (in microseconds from `ntp_adjtime` on macOS). Windows runs `w32tm.exe
-/query /status` directly without a shell, maps Leap Indicator 3 to
-`STA_UNSYNC`, and uses Root Dispersion in seconds as the actual error bound;
-the `w32time` service must be running and synchronized and `w32tm` must be
-available on PATH. A non-English label, missing field, unparseable or
-non-finite value, command failure, or nonzero exit is unsynchronized, with no
-fallback. A reader failure (including a nonzero Darwin `ntp_adjtime` return)
-is unsynchronized with no fallback. Platforms without an OS clock reader
-cannot initialize or check protected delegation.
+/query /status` directly without a shell under a 5-second timeout; both the
+availability check and execution use `w32tm.exe`, and the `w32time` service
+must be running and synchronized. The Windows reader accepts only strict
+English output with unique recognized labels, maps Leap Indicator 3 to
+`STA_UNSYNC`, requires Stratum 1..15 and a nonempty external Source (it
+refuses local or free-running clocks such as `Local CMOS Clock` and
+`Free-running System Clock`, case-insensitive), and computes the error bound
+as the RFC 5905 synchronization distance, Root Dispersion plus half of Root
+Delay, not Root Dispersion alone. Root Delay and Root Dispersion are unsigned
+decimal seconds (`digits[.digits]`) converted to durations with fractional
+nanoseconds rounded up and checked for overflow, so the bound is never
+understated. The `w32time` service must be running and synchronized and
+`w32tm.exe` must be available on PATH. A non-English, unknown, duplicate,
+mixed-locale or extra line, signed Leap Indicator, empty line other than one
+trailing newline, missing field, non-decimal, negative, non-finite or
+overflowing value, command failure, timeout or nonzero exit is
+unsynchronized, with no fallback. A reader failure (including a nonzero Darwin
+`ntp_adjtime` return) is unsynchronized with no fallback. Platforms without an
+OS clock reader cannot initialize or check protected delegation.
 
 ## 1. Upgrade with switches off
 

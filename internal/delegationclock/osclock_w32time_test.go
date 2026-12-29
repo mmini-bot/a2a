@@ -1,13 +1,29 @@
 package delegationclock
 
 import (
+	"context"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
 )
 
-const w32TimeEnglishSample = "Leap Indicator: 0(no warning)\r\n" +
+const w32TimeSynchronizedSample = "Leap Indicator: 0(no warning)\r\n" +
+	"Stratum: 2 (secondary reference - syncd by (S)NTP)\r\n" +
+	"Precision: -23 (119.209ns per tick)\r\n" +
+	"Root Delay: 0.0250230s\r\n" +
+	"Root Dispersion: 0.0100000s\r\n" +
+	"ReferenceId: 0x5E9D05B1 (source: \"time.windows.com,0x9\")\r\n" +
+	"Last Successful Sync Time: 10/15/2025 8:34:12 AM\r\n" +
+	"Source: time.windows.com,0x9\r\n" +
+	"Poll Interval: 6 (64s)\r\n"
+
+// w32TimeSynchronizedSample has 10 ms dispersion and 25.023 ms root delay, so
+// its RFC 5905 synchronization distance is 10 ms + 25.023 ms / 2 = 22.5115 ms.
+const w32TimeSynchronizedBound = 22511500 * time.Nanosecond
+
+const w32TimeLocalCMOSSample = "Leap Indicator: 0(no warning)\r\n" +
 	"Stratum: 1 (primary reference - syncd by radio)\r\n" +
 	"Precision: -23 (119.209ns per tick)\r\n" +
 	"Root Delay: 0.0000455s\r\n" +
@@ -17,24 +33,57 @@ const w32TimeEnglishSample = "Leap Indicator: 0(no warning)\r\n" +
 	"Source: Local CMOS Clock\r\n" +
 	"Poll Interval: 6 (64s)\r\n"
 
+const w32TimeDisconnectedSample = "Leap Indicator: 3(unsynchronized)\r\n" +
+	"Stratum: 16 (unsynchronized)\r\n" +
+	"Precision: -23 (119.209ns per tick)\r\n" +
+	"Root Delay: 0.0000000s\r\n" +
+	"Root Dispersion: 0.0000000s\r\n" +
+	"ReferenceId: 0x00000000 (unsynchronized)\r\n" +
+	"Last Successful Sync Time: 10/15/2025 8:34:12 AM\r\n" +
+	"Source: Local CMOS Clock\r\n" +
+	"Poll Interval: 6 (64s)\r\n"
+
+func minimalW32TimeStatus(leap, stratum, delay, dispersion, source string) string {
+	return "Leap Indicator: " + leap + "\n" +
+		"Stratum: " + stratum + "\n" +
+		"Root Delay: " + delay + "\n" +
+		"Root Dispersion: " + dispersion + "\n" +
+		"Source: " + source + "\n"
+}
+
 func TestParseW32TimeStatusAccepted(t *testing.T) {
-	const wantError = time.Duration(0.8330918 * float64(time.Second))
-	status, maxError, err := parseW32TimeStatus([]byte(w32TimeEnglishSample))
+	status, maxError, err := parseW32TimeStatus([]byte(w32TimeSynchronizedSample))
 	if err != nil {
 		t.Fatalf("parseW32TimeStatus() error = %v", err)
 	}
 	if status != 0 {
 		t.Errorf("status = %#x, want 0", status)
 	}
-	if maxError != wantError {
-		t.Errorf("maxError = %v, want %v", maxError, wantError)
+	if maxError != w32TimeSynchronizedBound {
+		t.Errorf("maxError = %v, want %v", maxError, w32TimeSynchronizedBound)
 	}
 
-	// Field order and LF-only line endings are accepted too.
-	reordered := "Root Dispersion: 0.25s\nLeap Indicator: 2(last minute has 59 seconds)\n"
+	// Field order, LF-only line endings and a missing final newline are accepted.
+	reordered := "Root Dispersion: 0.25s\n" +
+		"Root Delay: 0.01s\n" +
+		"Source: pool.ntp.org\n" +
+		"Stratum: 1\n" +
+		"Leap Indicator: 2(last minute has 59 seconds)"
 	status, maxError, err = parseW32TimeStatus([]byte(reordered))
-	if err != nil || status != 0 || maxError != 250*time.Millisecond {
-		t.Fatalf("reordered parse = %#x, %v, %v; want 0, 250ms", status, maxError, err)
+	if err != nil || status != 0 || maxError != 255*time.Millisecond {
+		t.Fatalf("reordered parse = %#x, %v, %v; want 0, 255ms", status, maxError, err)
+	}
+
+	for _, source := range []string{
+		"time.windows.com,0x9",
+		"pool.ntp.org",
+		"ntp.example.com,0x8",
+		"10.0.0.1",
+	} {
+		out := minimalW32TimeStatus("0(no warning)", "2 (secondary reference - syncd by (S)NTP)", "0.001s", "0.1s", source)
+		if status, maxError, err := parseW32TimeStatus([]byte(out)); err != nil || status != 0 || maxError != 100500*time.Microsecond {
+			t.Errorf("source %q: parse = %#x, %v, %v; want 0, 100.5ms, nil", source, status, maxError, err)
+		}
 	}
 }
 
@@ -47,9 +96,11 @@ func TestParseW32TimeStatusLeapIndicator(t *testing.T) {
 		{"1(last minute has 61 seconds)", 0},
 		{"2(last minute has 59 seconds)", 0},
 		{"3(unsynchronized)", STAUnsync},
+		{"0", 0},
+		{"3", STAUnsync},
 	}
 	for _, tc := range cases {
-		out := "Leap Indicator: " + tc.leap + "\nRoot Dispersion: 0.1s\n"
+		out := minimalW32TimeStatus(tc.leap, "2", "0s", "0.1s", "time.windows.com,0x9")
 		status, maxError, err := parseW32TimeStatus([]byte(out))
 		if err != nil {
 			t.Errorf("leap %q: error = %v", tc.leap, err)
@@ -64,34 +115,190 @@ func TestParseW32TimeStatusLeapIndicator(t *testing.T) {
 	}
 }
 
+func TestParseW32TimeStatusStratum(t *testing.T) {
+	for _, stratum := range []string{
+		"1 (primary reference - syncd by radio)",
+		"2 (secondary reference - syncd by (S)NTP)",
+		"15",
+	} {
+		out := minimalW32TimeStatus("0(no warning)", stratum, "0s", "0.1s", "pool.ntp.org")
+		if status, maxError, err := parseW32TimeStatus([]byte(out)); err != nil || status != 0 || maxError != 100*time.Millisecond {
+			t.Errorf("stratum %q: parse = %#x, %v, %v; want 0, 100ms, nil", stratum, status, maxError, err)
+		}
+	}
+	for _, stratum := range []string{
+		"", "0", "0 (unspecified)", "16", "16 (unsynchronized)", "17", "-1",
+		"+1", "1.5", "1e0", "1e1", "0x1", "primary", "1 (primary", "1 ()",
+		"1( )", "01x",
+	} {
+		out := minimalW32TimeStatus("0(no warning)", stratum, "0s", "0.1s", "pool.ntp.org")
+		if status, maxError, err := parseW32TimeStatus([]byte(out)); err == nil {
+			t.Errorf("stratum %q accepted as status %#x, maxError %v", stratum, status, maxError)
+		}
+	}
+}
+
+func TestParseW32TimeStatusSource(t *testing.T) {
+	for _, source := range []string{
+		"", "   ", "Local CMOS Clock", "  local cmos clock  ", "LOCAL CMOS CLOCK",
+		"Local Clock", "Free-running System Clock", "free-running system clock",
+		"FREE RUNNING SYSTEM CLOCK", "Free-running System Clock ",
+		"System Clock", "CMOS", "localhost", "time.local",
+	} {
+		out := minimalW32TimeStatus("0(no warning)", "1", "0s", "0.1s", source)
+		if status, maxError, err := parseW32TimeStatus([]byte(out)); err == nil {
+			t.Errorf("source %q accepted as status %#x, maxError %v", source, status, maxError)
+		}
+	}
+}
+
+func TestParseW32TimeStatusUncertaintySynchronizationDistance(t *testing.T) {
+	// RFC 5905 synchronization distance is root dispersion + root delay / 2.
+	out := minimalW32TimeStatus("0(no warning)", "2", "0.4s", "1.9s", "time.windows.com,0x9")
+	status, maxError, err := parseW32TimeStatus([]byte(out))
+	if err != nil || status != 0 || maxError != 2100*time.Millisecond {
+		t.Fatalf("parse = %#x, %v, %v; want 0, 2100ms, nil", status, maxError, err)
+	}
+	restore := SetOSClockReaderForTest(readW32TimeStatus)
+	defer restore()
+	oldRunner := w32TimeStatusRunner
+	t.Cleanup(func() { w32TimeStatusRunner = oldRunner })
+	w32TimeStatusRunner = func() ([]byte, error) { return []byte(out), nil }
+	if got, err := ReadOSClockUncertainty(2 * time.Second); got != 0 || !errors.Is(err, ErrUnsynchronized) {
+		t.Fatalf("ReadOSClockUncertainty(2s) = %v, %v; want 0, ErrUnsynchronized", got, err)
+	}
+	if EvaluateOSClock(status, maxError, 2*time.Second) {
+		t.Fatal("2.1s synchronization distance accepted under 2s limit")
+	}
+
+	// Exact boundary: 1.9 s + 0.2 s / 2 = 2.0 s is within a 2 s limit.
+	out = minimalW32TimeStatus("0(no warning)", "2", "0.2s", "1.9s", "time.windows.com,0x9")
+	if status, maxError, err := parseW32TimeStatus([]byte(out)); err != nil || status != 0 || maxError != 2*time.Second {
+		t.Fatalf("boundary parse = %#x, %v, %v; want 0, 2s, nil", status, maxError, err)
+	}
+	w32TimeStatusRunner = func() ([]byte, error) { return []byte(out), nil }
+	if got, err := ReadOSClockUncertainty(2 * time.Second); err != nil || got != 2*time.Second {
+		t.Fatalf("ReadOSClockUncertainty(2s) boundary = %v, %v; want 2s, nil", got, err)
+	}
+
+	// A just-over-limit fraction rounds up to 2 s + 1 ns and is refused rather
+	// than truncating down to 2 s.
+	out = minimalW32TimeStatus("0(no warning)", "2", "0s", "2.0000000001s", "time.windows.com,0x9")
+	status, maxError, err = parseW32TimeStatus([]byte(out))
+	if err != nil || status != 0 || maxError != 2*time.Second+time.Nanosecond {
+		t.Fatalf("fraction parse = %#x, %v, %v; want 0, 2s+1ns, nil", status, maxError, err)
+	}
+	w32TimeStatusRunner = func() ([]byte, error) { return []byte(out), nil }
+	if got, err := ReadOSClockUncertainty(2 * time.Second); got != 0 || !errors.Is(err, ErrUnsynchronized) {
+		t.Fatalf("ReadOSClockUncertainty(2s) fraction = %v, %v; want 0, ErrUnsynchronized", got, err)
+	}
+
+	// Half of an odd nanosecond delay rounds up too.
+	out = minimalW32TimeStatus("0(no warning)", "2", "0.000000003s", "1.999999999s", "time.windows.com,0x9")
+	status, maxError, err = parseW32TimeStatus([]byte(out))
+	if err != nil || status != 0 || maxError != 2*time.Second+time.Nanosecond {
+		t.Fatalf("odd delay parse = %#x, %v, %v; want 0, 2s+1ns, nil", status, maxError, err)
+	}
+}
+
+func TestParseW32TimeSecondsConservativeRounding(t *testing.T) {
+	cases := []struct {
+		value string
+		want  time.Duration
+	}{
+		{"0s", 0},
+		{"1s", time.Second},
+		{"0.1s", 100 * time.Millisecond},
+		{"0.0000000001s", time.Nanosecond},
+		{"0.0000000009s", time.Nanosecond},
+		{"0.0000000010s", time.Nanosecond},
+		{"1.0000000001s", time.Second + time.Nanosecond},
+		{"1.9999999990s", 1999999999 * time.Nanosecond},
+		{"1.9999999999s", 2 * time.Second},
+		{"9223372036.854775807s", time.Duration(math.MaxInt64)},
+	}
+	for _, tc := range cases {
+		got, err := parseW32TimeSeconds(tc.value)
+		if err != nil {
+			t.Errorf("parseW32TimeSeconds(%q) error = %v", tc.value, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("parseW32TimeSeconds(%q) = %v, want %v", tc.value, got, tc.want)
+		}
+	}
+	for _, value := range []string{
+		"", "s", ".5s", "1.s", "1.2.3s", "-0.5s", "-0s", "+0.5s",
+		"0x10s", "1e0s", "1E3s", "0X1s", "NaNs", "Infs", "-Infs",
+		"9223372036.854775808s", "9223372037s", "999999999999999999999999s",
+		" 1s", "1 s", "1S", "1s ",
+	} {
+		if got, err := parseW32TimeSeconds(value); err == nil {
+			t.Errorf("parseW32TimeSeconds(%q) accepted as %v", value, got)
+		}
+	}
+}
+
 func TestParseW32TimeStatusRejectsMalformedOutput(t *testing.T) {
+	valid := minimalW32TimeStatus("0(no warning)", "2", "0.01s", "0.1s", "time.windows.com,0x9")
+	mixedLocale := w32TimeSynchronizedSample + "Precisión: -23 (119.209ns por tick)\r\n"
+	blankMiddle := "Leap Indicator: 0(no warning)\n\nStratum: 2\nRoot Delay: 0.01s\nRoot Dispersion: 0.1s\nSource: pool.ntp.org\n"
 	cases := []struct {
 		name string
 		out  string
 	}{
 		{"empty", ""},
-		{"missing leap", "Root Dispersion: 0.1s\n"},
-		{"missing dispersion", "Leap Indicator: 0(no warning)\n"},
-		{"missing both", "Stratum: 1\nSource: Local CMOS Clock\n"},
-		{"unknown locale", "Indicador de salto: 0(sin aviso)\nDispersion raiz: 0.1s\n"},
-		{"duplicate leap", "Leap Indicator: 0(no warning)\nLeap Indicator: 0(no warning)\nRoot Dispersion: 0.1s\n"},
-		{"duplicate dispersion", "Leap Indicator: 0(no warning)\nRoot Dispersion: 0.1s\nRoot Dispersion: 0.2s\n"},
-		{"empty leap", "Leap Indicator:\nRoot Dispersion: 0.1s\n"},
-		{"nonnumeric leap", "Leap Indicator: x(no warning)\nRoot Dispersion: 0.1s\n"},
-		{"negative leap", "Leap Indicator: -1(no warning)\nRoot Dispersion: 0.1s\n"},
-		{"large leap", "Leap Indicator: 4(no warning)\nRoot Dispersion: 0.1s\n"},
-		{"malformed leap note", "Leap Indicator: 0(no warning\nRoot Dispersion: 0.1s\n"},
-		{"empty leap note", "Leap Indicator: 0()\nRoot Dispersion: 0.1s\n"},
-		{"empty dispersion", "Leap Indicator: 0(no warning)\nRoot Dispersion:\n"},
-		{"missing seconds suffix", "Leap Indicator: 0(no warning)\nRoot Dispersion: 0.1\n"},
-		{"nonnumeric dispersion", "Leap Indicator: 0(no warning)\nRoot Dispersion: abc\n"},
-		{"nan dispersion", "Leap Indicator: 0(no warning)\nRoot Dispersion: NaNs\n"},
-		{"inf dispersion", "Leap Indicator: 0(no warning)\nRoot Dispersion: Infs\n"},
-		{"negative infinity dispersion", "Leap Indicator: 0(no warning)\nRoot Dispersion: -Infs\n"},
-		{"negative dispersion", "Leap Indicator: 0(no warning)\nRoot Dispersion: -0.5s\n"},
-		{"negative zero dispersion", "Leap Indicator: 0(no warning)\nRoot Dispersion: -0s\n"},
-		{"overflow dispersion", "Leap Indicator: 0(no warning)\nRoot Dispersion: 1e20s\n"},
-		{"huge float dispersion", "Leap Indicator: 0(no warning)\nRoot Dispersion: 1e309s\n"},
+		{"blank only", "\n"},
+		{"leading blank line", "\n" + valid},
+		{"middle blank line", blankMiddle},
+		{"double trailing newline", valid + "\n"},
+		{"trailing carriage return garbage", valid + "\r\r\n"},
+		{"missing leap", "Stratum: 2\nRoot Delay: 0.01s\nRoot Dispersion: 0.1s\nSource: pool.ntp.org\n"},
+		{"missing stratum", "Leap Indicator: 0(no warning)\nRoot Delay: 0.01s\nRoot Dispersion: 0.1s\nSource: pool.ntp.org\n"},
+		{"missing delay", "Leap Indicator: 0(no warning)\nStratum: 2\nRoot Dispersion: 0.1s\nSource: pool.ntp.org\n"},
+		{"missing dispersion", "Leap Indicator: 0(no warning)\nStratum: 2\nRoot Delay: 0.01s\nSource: pool.ntp.org\n"},
+		{"missing source", "Leap Indicator: 0(no warning)\nStratum: 2\nRoot Delay: 0.01s\nRoot Dispersion: 0.1s\n"},
+		{"mixed locale extra line", mixedLocale},
+		{"unknown label", valid + "Foo: bar\n"},
+		{"unknown label before fields", "Stratum de reloj: 2\n" + valid},
+		{"malformed line", valid + "garbage\n"},
+		{"duplicate leap", valid + "Leap Indicator: 0(no warning)\n"},
+		{"duplicate stratum", valid + "Stratum: 2\n"},
+		{"duplicate delay", valid + "Root Delay: 0.01s\n"},
+		{"duplicate dispersion", valid + "Root Dispersion: 0.1s\n"},
+		{"duplicate source", valid + "Source: pool.ntp.org\n"},
+		{"duplicate precision", w32TimeSynchronizedSample + "Precision: -23 (119.209ns per tick)\r\n"},
+		{"empty leap", minimalW32TimeStatus("", "2", "0.01s", "0.1s", "pool.ntp.org")},
+		{"nonnumeric leap", minimalW32TimeStatus("x(no warning)", "2", "0.01s", "0.1s", "pool.ntp.org")},
+		{"negative leap", minimalW32TimeStatus("-1(no warning)", "2", "0.01s", "0.1s", "pool.ntp.org")},
+		{"signed positive leap", minimalW32TimeStatus("+0(no warning)", "2", "0.01s", "0.1s", "pool.ntp.org")},
+		{"signed zero leap", minimalW32TimeStatus("-0(no warning)", "2", "0.01s", "0.1s", "pool.ntp.org")},
+		{"large leap", minimalW32TimeStatus("4(no warning)", "2", "0.01s", "0.1s", "pool.ntp.org")},
+		{"double digit leap", minimalW32TimeStatus("00(no warning)", "2", "0.01s", "0.1s", "pool.ntp.org")},
+		{"space before leap note", minimalW32TimeStatus("0 (no warning)", "2", "0.01s", "0.1s", "pool.ntp.org")},
+		{"malformed leap note", minimalW32TimeStatus("0(no warning", "2", "0.01s", "0.1s", "pool.ntp.org")},
+		{"empty leap note", minimalW32TimeStatus("0()", "2", "0.01s", "0.1s", "pool.ntp.org")},
+		{"nested leap note", minimalW32TimeStatus("0(no (warning))", "2", "0.01s", "0.1s", "pool.ntp.org")},
+		{"extra leap text", minimalW32TimeStatus("0(no warning)x", "2", "0.01s", "0.1s", "pool.ntp.org")},
+		{"hex delay", minimalW32TimeStatus("0(no warning)", "2", "0x10s", "0.1s", "pool.ntp.org")},
+		{"exponent delay", minimalW32TimeStatus("0(no warning)", "2", "1e0s", "0.1s", "pool.ntp.org")},
+		{"negative delay", minimalW32TimeStatus("0(no warning)", "2", "-0.5s", "0.1s", "pool.ntp.org")},
+		{"negative zero delay", minimalW32TimeStatus("0(no warning)", "2", "-0s", "0.1s", "pool.ntp.org")},
+		{"hex dispersion", minimalW32TimeStatus("0(no warning)", "2", "0.01s", "0x10s", "pool.ntp.org")},
+		{"exponent dispersion", minimalW32TimeStatus("0(no warning)", "2", "0.01s", "1e0s", "pool.ntp.org")},
+		{"huge exponent dispersion", minimalW32TimeStatus("0(no warning)", "2", "0.01s", "1e20s", "pool.ntp.org")},
+		{"negative dispersion", minimalW32TimeStatus("0(no warning)", "2", "0.01s", "-0.5s", "pool.ntp.org")},
+		{"negative zero dispersion", minimalW32TimeStatus("0(no warning)", "2", "0.01s", "-0s", "pool.ntp.org")},
+		{"nan dispersion", minimalW32TimeStatus("0(no warning)", "2", "0.01s", "NaNs", "pool.ntp.org")},
+		{"inf dispersion", minimalW32TimeStatus("0(no warning)", "2", "0.01s", "Infs", "pool.ntp.org")},
+		{"missing seconds suffix", minimalW32TimeStatus("0(no warning)", "2", "0.01", "0.1s", "pool.ntp.org")},
+		{"overflow delay", minimalW32TimeStatus("0(no warning)", "2", "999999999999999999999s", "0.1s", "pool.ntp.org")},
+		{"overflow dispersion", minimalW32TimeStatus("0(no warning)", "2", "0.01s", "999999999999999999999s", "pool.ntp.org")},
+		{"empty precision", "Leap Indicator: 0(no warning)\nStratum: 2\nPrecision:\nRoot Delay: 0.01s\nRoot Dispersion: 0.1s\nSource: pool.ntp.org\n"},
+		{"invalid precision", "Leap Indicator: 0(no warning)\nStratum: 2\nPrecision: abc (x)\nRoot Delay: 0.01s\nRoot Dispersion: 0.1s\nSource: pool.ntp.org\n"},
+		{"invalid reference id", "Leap Indicator: 0(no warning)\nStratum: 2\nReferenceId: garbage\nRoot Delay: 0.01s\nRoot Dispersion: 0.1s\nSource: pool.ntp.org\n"},
+		{"empty sync time", "Leap Indicator: 0(no warning)\nStratum: 2\nLast Successful Sync Time:\nRoot Delay: 0.01s\nRoot Dispersion: 0.1s\nSource: pool.ntp.org\n"},
+		{"invalid poll interval", "Leap Indicator: 0(no warning)\nStratum: 2\nPoll Interval: six (64s)\nRoot Delay: 0.01s\nRoot Dispersion: 0.1s\nSource: pool.ntp.org\n"},
 	}
 	for _, tc := range cases {
 		if status, maxError, err := parseW32TimeStatus([]byte(tc.out)); err == nil {
@@ -103,7 +310,7 @@ func TestParseW32TimeStatusRejectsMalformedOutput(t *testing.T) {
 func TestW32TimeCommandFailureAndReaderMapping(t *testing.T) {
 	oldRunner := w32TimeStatusRunner
 	t.Cleanup(func() { w32TimeStatusRunner = oldRunner })
-	if _, _, err := parseW32TimeStatus([]byte(strings.ToUpper(w32TimeEnglishSample))); err == nil {
+	if _, _, err := parseW32TimeStatus([]byte(strings.ToUpper(w32TimeSynchronizedSample))); err == nil {
 		t.Fatal("unrecognized labels accepted")
 	}
 
@@ -123,31 +330,31 @@ func TestW32TimeCommandFailureAndReaderMapping(t *testing.T) {
 		t.Fatal("sanity check failed")
 	}
 
-	// A synchronized English sample maps Root Dispersion to the actual bound.
-	w32TimeStatusRunner = func() ([]byte, error) { return []byte(w32TimeEnglishSample), nil }
-	const wantError = time.Duration(0.8330918 * float64(time.Second))
+	// A synchronized English NTP sample maps synchronization distance to the
+	// actual bound.
+	w32TimeStatusRunner = func() ([]byte, error) { return []byte(w32TimeSynchronizedSample), nil }
 	status, maxError, err := readW32TimeStatus()
-	if err != nil || status != 0 || maxError != wantError {
-		t.Fatalf("readW32TimeStatus() = %#x, %v, %v; want 0, %v, nil", status, maxError, err, wantError)
+	if err != nil || status != 0 || maxError != w32TimeSynchronizedBound {
+		t.Fatalf("readW32TimeStatus() = %#x, %v, %v; want 0, %v, nil", status, maxError, err, w32TimeSynchronizedBound)
 	}
 	if !EvaluateOSClock(status, maxError, 2*time.Second) {
 		t.Fatal("synchronized in-limit sample rejected by EvaluateOSClock")
 	}
 	got, err = ReadOSClockUncertainty(2 * time.Second)
-	if err != nil || got != wantError {
-		t.Fatalf("ReadOSClockUncertainty() = %v, %v; want %v, nil", got, err, wantError)
+	if err != nil || got != w32TimeSynchronizedBound {
+		t.Fatalf("ReadOSClockUncertainty() = %v, %v; want %v, nil", got, err, w32TimeSynchronizedBound)
 	}
-	got, err = ReadOSClockUncertainty(500 * time.Millisecond)
+	got, err = ReadOSClockUncertainty(10 * time.Millisecond)
 	if got != 0 || !errors.Is(err, ErrUnsynchronized) {
 		t.Fatalf("ReadOSClockUncertainty() over limit = %v, %v; want 0, ErrUnsynchronized", got, err)
 	}
 
-	// Leap indicator 3 maps to STAUnsync and is refused.
-	unsync := "Leap Indicator: 3(unsynchronized)\nRoot Dispersion: 0.05s\n"
+	// Leap indicator 3 maps to STAUnsync and is refused without a reader error.
+	unsync := minimalW32TimeStatus("3(unsynchronized)", "2", "0.01s", "0.05s", "time.windows.com,0x9")
 	w32TimeStatusRunner = func() ([]byte, error) { return []byte(unsync), nil }
 	status, maxError, err = readW32TimeStatus()
-	if err != nil || status != STAUnsync || maxError != 50*time.Millisecond {
-		t.Fatalf("unsync readW32TimeStatus() = %#x, %v, %v; want STAUnsync, 50ms, nil", status, maxError, err)
+	if err != nil || status != STAUnsync || maxError != 55*time.Millisecond {
+		t.Fatalf("unsync readW32TimeStatus() = %#x, %v, %v; want STAUnsync, 55ms, nil", status, maxError, err)
 	}
 	if EvaluateOSClock(status, maxError, 2*time.Second) {
 		t.Fatal("unsynchronized sample accepted by EvaluateOSClock")
@@ -157,10 +364,70 @@ func TestW32TimeCommandFailureAndReaderMapping(t *testing.T) {
 		t.Fatalf("ReadOSClockUncertainty() unsync = %v, %v; want 0, ErrUnsynchronized", got, err)
 	}
 
+	// A local clock source refuses even with leap indicator 0 and a low bound.
+	w32TimeStatusRunner = func() ([]byte, error) { return []byte(w32TimeLocalCMOSSample), nil }
+	if _, _, err := readW32TimeStatus(); err == nil {
+		t.Fatal("Local CMOS Clock source accepted")
+	}
+	got, err = ReadOSClockUncertainty(2 * time.Second)
+	if got != 0 || !errors.Is(err, ErrUnsynchronized) || !errors.Is(err, ErrClockReader) {
+		t.Fatalf("ReadOSClockUncertainty() local source = %v, %v; want 0, ErrUnsynchronized+ErrClockReader", got, err)
+	}
+
+	// A disconnected/unsynchronized sample (leap 3, stratum 16) refuses.
+	w32TimeStatusRunner = func() ([]byte, error) { return []byte(w32TimeDisconnectedSample), nil }
+	if _, _, err := readW32TimeStatus(); err == nil {
+		t.Fatal("disconnected stratum 16 sample accepted")
+	}
+	got, err = ReadOSClockUncertainty(2 * time.Second)
+	if got != 0 || !errors.Is(err, ErrUnsynchronized) {
+		t.Fatalf("ReadOSClockUncertainty() disconnected = %v, %v; want 0, ErrUnsynchronized", got, err)
+	}
+
 	// Unparseable output fails closed as a reader error, not as synchronized.
 	w32TimeStatusRunner = func() ([]byte, error) { return []byte("garbage\n"), nil }
 	got, err = ReadOSClockUncertainty(2 * time.Second)
 	if got != 0 || !errors.Is(err, ErrUnsynchronized) || !errors.Is(err, ErrClockReader) {
 		t.Fatalf("ReadOSClockUncertainty() on parse failure = %v, %v; want 0, ErrUnsynchronized+ErrClockReader", got, err)
+	}
+}
+
+func TestW32TimeQueryTimeoutRefusal(t *testing.T) {
+	if w32TimeQueryDefaultTimeout != 5*time.Second {
+		t.Fatalf("default timeout = %v, want 5s", w32TimeQueryDefaultTimeout)
+	}
+	oldRunner := w32TimeStatusRunner
+	oldCommand := w32TimeCommandRunner
+	oldTimeout := w32TimeQueryTimeout
+	t.Cleanup(func() {
+		w32TimeStatusRunner = oldRunner
+		w32TimeCommandRunner = oldCommand
+		w32TimeQueryTimeout = oldTimeout
+	})
+	restore := SetOSClockReaderForTest(readW32TimeStatus)
+	defer restore()
+
+	w32TimeQueryTimeout = 20 * time.Millisecond
+	var gotName string
+	var gotArgs []string
+	w32TimeCommandRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		gotName = name
+		gotArgs = append([]string(nil), args...)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	start := time.Now()
+	got, err := ReadOSClockUncertainty(2 * time.Second)
+	if got != 0 || !errors.Is(err, ErrUnsynchronized) || !errors.Is(err, ErrClockReader) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ReadOSClockUncertainty() on timeout = %v, %v; want 0, ErrUnsynchronized+ErrClockReader+DeadlineExceeded", got, err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("timeout refusal took %v", elapsed)
+	}
+	if gotName != "w32tm.exe" {
+		t.Errorf("command = %q, want w32tm.exe", gotName)
+	}
+	if len(gotArgs) != 2 || gotArgs[0] != "/query" || gotArgs[1] != "/status" {
+		t.Errorf("args = %v, want [/query /status]", gotArgs)
 	}
 }

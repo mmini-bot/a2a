@@ -1,68 +1,187 @@
 package delegationclock
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os/exec"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
+const (
+	w32TimeExecutable          = "w32tm.exe"
+	w32TimeQueryDefaultTimeout = 5 * time.Second
+)
+
+// w32TimeQueryTimeout bounds one w32tm status query. It is a variable so tests
+// can exercise the timeout refusal path without waiting the full default.
+var w32TimeQueryTimeout = w32TimeQueryDefaultTimeout
+
+// w32TimeCommandRunner is the context-aware command seam used by the default
+// w32tm status runner.
+var w32TimeCommandRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return exec.CommandContext(ctx, name, args...).Output()
+}
+
 // w32TimeStatusRunner executes `w32tm.exe /query /status` directly without a
-// shell. It is a seam so tests can exercise parser and command failure paths
-// without requiring a real w32time service.
+// shell under a bounded timeout. It is a seam so tests can exercise parser and
+// command failure paths without requiring a real w32time service.
 var w32TimeStatusRunner = func() ([]byte, error) {
-	return exec.Command("w32tm.exe", "/query", "/status").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), w32TimeQueryTimeout)
+	defer cancel()
+	out, err := w32TimeCommandRunner(ctx, w32TimeExecutable, "/query", "/status")
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("w32tm query exceeded %s timeout: %w", w32TimeQueryTimeout, ctxErr)
+		}
+		return nil, err
+	}
+	return out, nil
 }
 
 func readW32TimeStatus() (int, time.Duration, error) {
 	out, err := w32TimeStatusRunner()
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return 0, 0, fmt.Errorf("delegation clock: w32tm query timed out: %w", err)
+		}
 		return 0, 0, fmt.Errorf("delegation clock: w32tm query failed: %w", err)
 	}
 	return parseW32TimeStatus(out)
 }
 
-// parseW32TimeStatus parses English `w32tm /query /status` output. It requires
-// both the Leap Indicator and Root Dispersion fields and refuses duplicates,
-// unknown labels, missing fields and invalid values. A leap indicator of 3
-// means unsynchronized; Root Dispersion is a floating-point number of seconds.
+// parseW32TimeStatus parses English `w32tm /query /status` output. It enforces
+// the documented English field grammar: every line must be a unique recognized
+// label (Leap Indicator, Stratum, Precision, Root Delay, Root Dispersion,
+// ReferenceId, Last Successful Sync Time, Source or Poll Interval), and unknown
+// labels, duplicate labels, empty lines (apart from one trailing newline),
+// mixed-locale lines and malformed values refuse.
+//
+// Leap Indicator must be a single digit 0-3 followed by optional parenthesized
+// text. Stratum must be in 1..15. Root Delay and Root Dispersion are unsigned
+// decimal seconds (digits with an optional fractional part and an `s` suffix)
+// converted to time.Duration with fractional nanoseconds rounded up. The
+// returned uncertainty is the RFC 5905 synchronization distance: Root
+// Dispersion plus half of Root Delay, with the half rounded up and overflow
+// refused. Source must be nonempty and must not identify the local or a
+// free-running clock. A leap indicator of 3 maps to STAUnsync; stratum 16 and
+// other invalid strata refuse.
 func parseW32TimeStatus(out []byte) (int, time.Duration, error) {
-	leapSeen, dispersionSeen := false, false
-	leap := 0
-	var maxError time.Duration
-	for _, raw := range strings.Split(string(out), "\n") {
-		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
-		switch {
-		case strings.HasPrefix(line, "Leap Indicator:"):
-			if leapSeen {
-				return 0, 0, fmt.Errorf("delegation clock: duplicate w32tm Leap Indicator")
+	if !utf8.Valid(out) {
+		return 0, 0, fmt.Errorf("delegation clock: w32tm output is not valid UTF-8")
+	}
+	text := string(out)
+	lines := strings.Split(text, "\n")
+	seen := make(map[string]bool)
+	var (
+		leap           int
+		leapSeen       bool
+		stratumSeen    bool
+		delay          time.Duration
+		delaySeen      bool
+		dispersion     time.Duration
+		dispersionSeen bool
+		sourceSeen     bool
+	)
+	for i, raw := range lines {
+		if strings.HasSuffix(raw, "\r") {
+			raw = strings.TrimSuffix(raw, "\r")
+		}
+		if raw == "" {
+			if i == len(lines)-1 && len(lines) > 1 && strings.HasSuffix(text, "\n") {
+				continue
 			}
-			value := strings.TrimSpace(strings.TrimPrefix(line, "Leap Indicator:"))
+			return 0, 0, fmt.Errorf("delegation clock: empty w32tm output line")
+		}
+		if strings.ContainsRune(raw, '\r') {
+			return 0, 0, fmt.Errorf("delegation clock: malformed w32tm line ending")
+		}
+		colon := strings.IndexByte(raw, ':')
+		if colon <= 0 {
+			return 0, 0, fmt.Errorf("delegation clock: malformed w32tm line %q", raw)
+		}
+		label := raw[:colon]
+		value := strings.TrimSpace(raw[colon+1:])
+		if seen[label] {
+			return 0, 0, fmt.Errorf("delegation clock: duplicate w32tm %s", label)
+		}
+		seen[label] = true
+		switch label {
+		case "Leap Indicator":
 			parsed, err := parseW32TimeLeapIndicator(value)
 			if err != nil {
 				return 0, 0, err
 			}
 			leap, leapSeen = parsed, true
-		case strings.HasPrefix(line, "Root Dispersion:"):
-			if dispersionSeen {
-				return 0, 0, fmt.Errorf("delegation clock: duplicate w32tm Root Dispersion")
-			}
-			value := strings.TrimSpace(strings.TrimPrefix(line, "Root Dispersion:"))
-			parsed, err := parseW32TimeSeconds(value)
-			if err != nil {
+		case "Stratum":
+			if _, err := parseW32TimeStratum(value); err != nil {
 				return 0, 0, err
 			}
-			maxError, dispersionSeen = parsed, true
+			stratumSeen = true
+		case "Root Delay":
+			parsed, err := parseW32TimeSeconds(value)
+			if err != nil {
+				return 0, 0, fmt.Errorf("delegation clock: invalid w32tm Root Delay: %w", err)
+			}
+			delay, delaySeen = parsed, true
+		case "Root Dispersion":
+			parsed, err := parseW32TimeSeconds(value)
+			if err != nil {
+				return 0, 0, fmt.Errorf("delegation clock: invalid w32tm Root Dispersion: %w", err)
+			}
+			dispersion, dispersionSeen = parsed, true
+		case "Source":
+			if err := validateW32TimeSource(value); err != nil {
+				return 0, 0, err
+			}
+			sourceSeen = true
+		case "Precision":
+			if err := validateW32TimeSignedIntWithNote(value, "Precision"); err != nil {
+				return 0, 0, err
+			}
+		case "ReferenceId":
+			if err := validateW32TimeReferenceID(value); err != nil {
+				return 0, 0, err
+			}
+		case "Last Successful Sync Time":
+			if value == "" {
+				return 0, 0, fmt.Errorf("delegation clock: empty w32tm Last Successful Sync Time")
+			}
+		case "Poll Interval":
+			if err := validateW32TimeUnsignedIntWithNote(value, "Poll Interval"); err != nil {
+				return 0, 0, err
+			}
+		default:
+			return 0, 0, fmt.Errorf("delegation clock: unknown w32tm label %q", label)
 		}
 	}
 	if !leapSeen {
 		return 0, 0, fmt.Errorf("delegation clock: w32tm output missing Leap Indicator")
 	}
+	if !stratumSeen {
+		return 0, 0, fmt.Errorf("delegation clock: w32tm output missing Stratum")
+	}
+	if !delaySeen {
+		return 0, 0, fmt.Errorf("delegation clock: w32tm output missing Root Delay")
+	}
 	if !dispersionSeen {
 		return 0, 0, fmt.Errorf("delegation clock: w32tm output missing Root Dispersion")
 	}
+	if !sourceSeen {
+		return 0, 0, fmt.Errorf("delegation clock: w32tm output missing Source")
+	}
+	halfDelay := delay / 2
+	if delay%2 != 0 {
+		halfDelay++
+	}
+	if halfDelay > time.Duration(math.MaxInt64)-dispersion {
+		return 0, 0, fmt.Errorf("delegation clock: w32tm synchronization distance overflows")
+	}
+	maxError := dispersion + halfDelay
 	status := 0
 	if leap == 3 {
 		status = STAUnsync
@@ -74,39 +193,202 @@ func parseW32TimeLeapIndicator(value string) (int, error) {
 	if value == "" {
 		return 0, fmt.Errorf("delegation clock: empty w32tm Leap Indicator")
 	}
-	number := value
-	if idx := strings.IndexByte(value, '('); idx >= 0 {
-		if !strings.HasSuffix(value, ")") || strings.TrimSpace(value[idx+1:len(value)-1]) == "" {
-			return 0, fmt.Errorf("delegation clock: malformed w32tm Leap Indicator %q", value)
-		}
-		number = strings.TrimSpace(value[:idx])
-	}
-	n, err := strconv.Atoi(number)
-	if err != nil || n < 0 || n > 3 {
+	if len(value) < 1 || value[0] < '0' || value[0] > '3' {
 		return 0, fmt.Errorf("delegation clock: invalid w32tm Leap Indicator %q", value)
+	}
+	n := int(value[0] - '0')
+	if len(value) == 1 {
+		return n, nil
+	}
+	rest := value[1:]
+	if len(rest) < 3 || rest[0] != '(' || rest[len(rest)-1] != ')' {
+		return 0, fmt.Errorf("delegation clock: malformed w32tm Leap Indicator %q", value)
+	}
+	inner := strings.TrimSpace(rest[1 : len(rest)-1])
+	if inner == "" || strings.ContainsAny(inner, "()") {
+		return 0, fmt.Errorf("delegation clock: malformed w32tm Leap Indicator %q", value)
+	}
+	return n, nil
+}
+
+func parseW32TimeStratum(value string) (int, error) {
+	if value == "" {
+		return 0, fmt.Errorf("delegation clock: empty w32tm Stratum")
+	}
+	i := 0
+	for i < len(value) && value[i] >= '0' && value[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return 0, fmt.Errorf("delegation clock: invalid w32tm Stratum %q", value)
+	}
+	if i < len(value) {
+		note := strings.TrimSpace(value[i:])
+		if len(note) < 3 || note[0] != '(' || note[len(note)-1] != ')' || strings.TrimSpace(note[1:len(note)-1]) == "" {
+			return 0, fmt.Errorf("delegation clock: invalid w32tm Stratum %q", value)
+		}
+	}
+	n, err := strconv.Atoi(value[:i])
+	if err != nil || n < 1 || n > 15 {
+		return 0, fmt.Errorf("delegation clock: invalid w32tm Stratum %q", value)
 	}
 	return n, nil
 }
 
 func parseW32TimeSeconds(value string) (time.Duration, error) {
 	if !strings.HasSuffix(value, "s") {
-		return 0, fmt.Errorf("delegation clock: invalid w32tm Root Dispersion %q", value)
+		return 0, fmt.Errorf("invalid w32tm decimal seconds %q", value)
 	}
-	number := strings.TrimSpace(strings.TrimSuffix(value, "s"))
+	number := strings.TrimSuffix(value, "s")
+	intPart, fracPart, ok := splitW32TimeDecimal(number)
+	if !ok {
+		return 0, fmt.Errorf("invalid w32tm decimal seconds %q", value)
+	}
+	const (
+		nanosPerSecond = uint64(time.Second)
+		maxDuration    = uint64(math.MaxInt64)
+	)
+	maxSeconds := maxDuration / nanosPerSecond
+	intPart = strings.TrimLeft(intPart, "0")
+	if intPart == "" {
+		intPart = "0"
+	}
+	if len(intPart) > len(strconv.FormatUint(maxSeconds, 10)) {
+		return 0, fmt.Errorf("w32tm decimal seconds %q overflows", value)
+	}
+	seconds, err := strconv.ParseUint(intPart, 10, 64)
+	if err != nil || seconds > maxSeconds {
+		return 0, fmt.Errorf("w32tm decimal seconds %q overflows", value)
+	}
+	var fracNanos uint64
+	roundUp := false
+	for i := 0; i < 9; i++ {
+		fracNanos *= 10
+		if i < len(fracPart) {
+			fracNanos += uint64(fracPart[i] - '0')
+		}
+	}
+	for i := 9; i < len(fracPart); i++ {
+		if fracPart[i] != '0' {
+			roundUp = true
+			break
+		}
+	}
+	if roundUp {
+		fracNanos++
+	}
+	base := seconds * nanosPerSecond
+	if fracNanos > maxDuration-base {
+		return 0, fmt.Errorf("w32tm decimal seconds %q overflows", value)
+	}
+	return time.Duration(base + fracNanos), nil
+}
+
+func splitW32TimeDecimal(number string) (string, string, bool) {
 	if number == "" {
-		return 0, fmt.Errorf("delegation clock: invalid w32tm Root Dispersion %q", value)
+		return "", "", false
 	}
-	seconds, err := strconv.ParseFloat(number, 64)
-	if err != nil || strings.HasPrefix(number, "-") || math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 {
-		return 0, fmt.Errorf("delegation clock: invalid w32tm Root Dispersion %q", value)
+	dot := strings.IndexByte(number, '.')
+	if dot < 0 {
+		for i := 0; i < len(number); i++ {
+			if number[i] < '0' || number[i] > '9' {
+				return "", "", false
+			}
+		}
+		return number, "", true
 	}
-	maxSeconds := float64(math.MaxInt64 / int64(time.Second))
-	if seconds > maxSeconds {
-		return 0, fmt.Errorf("delegation clock: w32tm Root Dispersion %q overflows", value)
+	if dot == 0 || dot == len(number)-1 || strings.IndexByte(number[dot+1:], '.') >= 0 {
+		return "", "", false
 	}
-	d := time.Duration(seconds * float64(time.Second))
-	if d < 0 {
-		return 0, fmt.Errorf("delegation clock: w32tm Root Dispersion %q overflows", value)
+	for i := 0; i < len(number); i++ {
+		if i == dot {
+			continue
+		}
+		if number[i] < '0' || number[i] > '9' {
+			return "", "", false
+		}
 	}
-	return d, nil
+	return number[:dot], number[dot+1:], true
+}
+
+func validateW32TimeSource(value string) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return fmt.Errorf("delegation clock: empty w32tm Source")
+	}
+	lower := strings.ToLower(trimmed)
+	for _, marker := range []string{"local", "free-running", "free running", "freerunning", "cmos", "system clock", "locl"} {
+		if strings.Contains(lower, marker) {
+			return fmt.Errorf("delegation clock: local or free-running w32tm Source %q", value)
+		}
+	}
+	return nil
+}
+
+func validateW32TimeSignedIntWithNote(value, label string) error {
+	if value == "" {
+		return fmt.Errorf("delegation clock: empty w32tm %s", label)
+	}
+	i := 0
+	if value[i] == '+' || value[i] == '-' {
+		i++
+	}
+	start := i
+	for i < len(value) && value[i] >= '0' && value[i] <= '9' {
+		i++
+	}
+	if i == start {
+		return fmt.Errorf("delegation clock: invalid w32tm %s %q", label, value)
+	}
+	if i < len(value) {
+		rest := strings.TrimSpace(value[i:])
+		if len(rest) < 3 || rest[0] != '(' || rest[len(rest)-1] != ')' || strings.TrimSpace(rest[1:len(rest)-1]) == "" {
+			return fmt.Errorf("delegation clock: invalid w32tm %s %q", label, value)
+		}
+	}
+	return nil
+}
+
+func validateW32TimeUnsignedIntWithNote(value, label string) error {
+	if value == "" {
+		return fmt.Errorf("delegation clock: empty w32tm %s", label)
+	}
+	i := 0
+	for i < len(value) && value[i] >= '0' && value[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return fmt.Errorf("delegation clock: invalid w32tm %s %q", label, value)
+	}
+	if i < len(value) {
+		rest := strings.TrimSpace(value[i:])
+		if len(rest) < 3 || rest[0] != '(' || rest[len(rest)-1] != ')' || strings.TrimSpace(rest[1:len(rest)-1]) == "" {
+			return fmt.Errorf("delegation clock: invalid w32tm %s %q", label, value)
+		}
+	}
+	return nil
+}
+
+func validateW32TimeReferenceID(value string) error {
+	if len(value) < 3 || value[0] != '0' || (value[1] != 'x' && value[1] != 'X') {
+		return fmt.Errorf("delegation clock: invalid w32tm ReferenceId %q", value)
+	}
+	i := 2
+	for i < len(value) && isHexDigit(value[i]) {
+		i++
+	}
+	if i == 2 || i-2 > 8 {
+		return fmt.Errorf("delegation clock: invalid w32tm ReferenceId %q", value)
+	}
+	if i < len(value) {
+		rest := strings.TrimSpace(value[i:])
+		if len(rest) < 3 || rest[0] != '(' || rest[len(rest)-1] != ')' || strings.TrimSpace(rest[1:len(rest)-1]) == "" {
+			return fmt.Errorf("delegation clock: invalid w32tm ReferenceId %q", value)
+		}
+	}
+	return nil
+}
+
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
