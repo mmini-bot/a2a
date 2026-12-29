@@ -201,6 +201,9 @@ func TestOutboxSerializationRejectsInvalidRawFields(t *testing.T) {
 		{"receipt vertical tab wrapper", func(r *OutRecord) { r.Receipts = []json.RawMessage{json.RawMessage("\x0b{}\x0b")} }},
 		{"receipt surrounding spaces", func(r *OutRecord) { r.Receipts = []json.RawMessage{json.RawMessage(" {} ")} }},
 		{"evidence surrounding newline", func(r *OutRecord) { r.Evidence = []json.RawMessage{json.RawMessage("\n{}\n")} }},
+		{"receipt valid standalone but too deep when embedded", func(r *OutRecord) {
+			r.Receipts = []json.RawMessage{json.RawMessage(`{"x":` + strings.Repeat("[", 9998) + strings.Repeat("]", 9998) + `}`)}
+		}},
 		{"evidence array", func(r *OutRecord) { r.Evidence = []json.RawMessage{json.RawMessage(`[1]`)} }},
 		{"envelope malformed", func(r *OutRecord) { r.Envelope = json.RawMessage(`{"msg_id":`) }},
 		{"credential string", func(r *OutRecord) {

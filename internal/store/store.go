@@ -963,6 +963,11 @@ func encodeOutRecord(r *OutRecord) ([]byte, error) {
 	if err := writeWireStruct(&buf, reflect.ValueOf(w).Elem(), 0); err != nil {
 		return nil, err
 	}
+	// A raw value that is valid standalone can exceed the decoder's nesting
+	// limit once embedded, so validate the complete record before writing it.
+	if !json.Valid(buf.Bytes()) {
+		return nil, fmt.Errorf("outbox record: encoded row is not valid JSON")
+	}
 	buf.WriteByte('\n')
 	return buf.Bytes(), nil
 }
