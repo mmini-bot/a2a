@@ -2,6 +2,7 @@ package delegationintents
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/mmini-bot/a2a/internal/credential"
@@ -257,8 +258,14 @@ func (m *Manager) CloseConflict(requestID, reason string) (*Intent, error) {
 			Message: fmt.Sprintf("intent is %s, not conflict", cur.State)}
 	}
 	// Run E first; it publishes every conflict entry's event from its bytes.
+	// Conflicting event bytes remain an integrity failure; any other inability
+	// to publish is a pending publication gate.
 	if _, err := m.ReconcileEvidence(); err != nil {
-		return nil, err
+		if errors.Is(err, ErrConflict) {
+			return nil, err
+		}
+		return nil, &RefusalError{Code: RefusalConflictPublication,
+			Message: fmt.Sprintf("conflict event publication is pending: %v", err)}
 	}
 	var rowUnlock func()
 	if cur.MsgID != "" {

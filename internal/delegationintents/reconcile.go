@@ -232,8 +232,10 @@ func (m *Manager) reconcileIntentEvidenceLocked(intent *Intent, row *store.OutRe
 }
 
 // reconcileRowLocked performs intent reconciliation for one msg_id. Caller
-// holds the row evidence lock and intentMu.
-func (m *Manager) reconcileRowLocked(msgID string) (bool, error) {
+// holds the row evidence lock and intentMu. crash applies the recovery-only
+// rule that a preparing/requested intent without a row crashed (live row
+// reconciliation never finalizes unrelated or in-flight attempts).
+func (m *Manager) reconcileRowLocked(msgID string, crash bool) (bool, error) {
 	intent, err := m.intentByMsgIDLocked(msgID)
 	if err != nil || intent == nil {
 		return false, err
@@ -257,6 +259,10 @@ func (m *Manager) reconcileRowLocked(msgID string) (bool, error) {
 				}
 				changed = true
 				continue
+			}
+			if !crash {
+				i = 6
+				break
 			}
 			if cur.State == StatePreparing {
 				if err := m.recordNotSentLocked(cur.RequestID, cur.Attempt, "crash_before_request"); err != nil {
@@ -353,7 +359,7 @@ func (m *Manager) Reconcile() (bool, error) {
 		l := m.rowLock(intent.MsgID)
 		l.Lock()
 		m.intentMu.Lock()
-		ch, rerr := m.reconcileRowLocked(intent.MsgID)
+		ch, rerr := m.reconcileRowLocked(intent.MsgID, true)
 		m.intentMu.Unlock()
 		l.Unlock()
 		if rerr != nil {
@@ -370,7 +376,7 @@ func (m *Manager) ReconcileRow(msgID string) (bool, error) {
 	l := m.rowLock(msgID)
 	l.Lock()
 	m.intentMu.Lock()
-	changed, err := m.reconcileRowLocked(msgID)
+	changed, err := m.reconcileRowLocked(msgID, false)
 	if err == nil {
 		_, eerr := m.reconcileEvidenceRowLocked(msgID)
 		if eerr != nil {

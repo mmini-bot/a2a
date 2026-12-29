@@ -207,12 +207,14 @@ type preparePayload struct {
 }
 
 type retryPayload struct {
-	V             int    `json:"v"`
-	RequestID     string `json:"request_id"`
-	Attempt       int    `json:"attempt"`
-	State         string `json:"state"`
-	Reason        string `json:"reason"`
-	PreviousEntry string `json:"previous_entry"`
+	V                  int    `json:"v"`
+	RequestID          string `json:"request_id"`
+	Attempt            int    `json:"attempt"`
+	State              string `json:"state"`
+	Reason             string `json:"reason"`
+	PreviousEntry      string `json:"previous_entry"`
+	Deadline           string `json:"deadline"`
+	MaxLifetimeSeconds int    `json:"max_lifetime_seconds"`
 }
 
 type requestedPayload struct {
@@ -242,6 +244,7 @@ type queuedPayload struct {
 	CredentialID       string `json:"credential_id"`
 	CredentialDigest   string `json:"credential_digest"`
 	CredentialNotAfter string `json:"credential_not_after"`
+	Deadline           string `json:"deadline"`
 }
 
 type receiptStatePayload struct {
@@ -463,8 +466,12 @@ func validateTypedEntry(e Entry, pub ed25519.PublicKey) error {
 		if err := checkCommon(p.RequestID, p.Attempt, p.State); err != nil {
 			return err
 		}
-		if p.State != StatePreparing || p.Attempt < 2 || p.PreviousEntry == "" || !digestRE2.MatchString(p.PreviousEntry) || p.Reason == "" {
+		if p.State != StatePreparing || p.Attempt < 2 || p.PreviousEntry == "" || !digestRE2.MatchString(p.PreviousEntry) || p.Reason == "" ||
+			p.Deadline == "" || p.MaxLifetimeSeconds < 0 || p.MaxLifetimeSeconds > 120 {
 			return fmt.Errorf("%w: retry payload", ErrCorrupt)
+		}
+		if _, err := ids.Parse(p.Deadline); err != nil || ids.Format(mustTime(p.Deadline)) != p.Deadline {
+			return fmt.Errorf("%w: retry deadline", ErrCorrupt)
 		}
 	case KindRequested:
 		var p requestedPayload
@@ -500,11 +507,14 @@ func validateTypedEntry(e Entry, pub ed25519.PublicKey) error {
 		if err := checkCommon(p.RequestID, p.Attempt, p.State); err != nil {
 			return err
 		}
-		if p.State != StateQueued || !uuidRE.MatchString(p.CredentialID) || !digestRE2.MatchString(p.CredentialDigest) || p.CredentialNotAfter == "" {
+		if p.State != StateQueued || !uuidRE.MatchString(p.CredentialID) || !digestRE2.MatchString(p.CredentialDigest) || p.CredentialNotAfter == "" || p.Deadline == "" {
 			return fmt.Errorf("%w: queued payload", ErrCorrupt)
 		}
 		if _, err := ids.Parse(p.CredentialNotAfter); err != nil || ids.Format(mustTime(p.CredentialNotAfter)) != p.CredentialNotAfter {
 			return fmt.Errorf("%w: queued credential_not_after", ErrCorrupt)
+		}
+		if _, err := ids.Parse(p.Deadline); err != nil || ids.Format(mustTime(p.Deadline)) != p.Deadline {
+			return fmt.Errorf("%w: queued deadline", ErrCorrupt)
 		}
 	case KindAccepted, KindRejected, KindUndeliverable:
 		// Accepted may be receipt-based or attestation-based; rejected and

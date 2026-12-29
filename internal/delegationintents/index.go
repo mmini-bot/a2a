@@ -94,6 +94,7 @@ func (idx *journalIndex) apply(e Entry, entryDigest string, pub ed25519.PublicKe
 			return bad("retry transition")
 		}
 		i.Attempt, i.State, i.Reason = p.Attempt, StatePreparing, p.Reason
+		i.Deadline, i.MaxLifetimeSeconds = p.Deadline, p.MaxLifetimeSeconds
 		i.ChallengeID, i.ChallengeDigest, i.ChallengeNotAfter, i.IssueRequestDigest = "", "", "", ""
 		i.CredentialID, i.CredentialDigest, i.CredentialNotAfter = "", "", ""
 		update(i)
@@ -121,7 +122,7 @@ func (idx *journalIndex) apply(e Entry, entryDigest string, pub ed25519.PublicKe
 		var p simplePayload
 		decode(&p)
 		i := idx.intents[p.RequestID]
-		if i == nil || i.State != StatePreparing || p.Attempt != i.Attempt {
+		if i == nil || (i.State != StatePreparing && i.State != StateRequested) || p.Attempt != i.Attempt {
 			return bad("not_sent transition")
 		}
 		i.State, i.Reason = StateNotSent, p.Reason
@@ -154,6 +155,7 @@ func (idx *journalIndex) apply(e Entry, entryDigest string, pub ed25519.PublicKe
 		}
 		i.State = StateQueued
 		i.CredentialID, i.CredentialDigest, i.CredentialNotAfter = p.CredentialID, p.CredentialDigest, p.CredentialNotAfter
+		i.Deadline = p.Deadline
 		update(i)
 	case KindAccepted, KindRejected, KindUndeliverable:
 		var probe map[string]any
@@ -250,6 +252,14 @@ func (idx *journalIndex) apply(e Entry, entryDigest string, pub ed25519.PublicKe
 			if i.State == StateAccepted && i.AcceptedVia == "attestation" && i.ReceiptDigest == "" &&
 				p.EvidenceKind == "receipt" && p.Result == "accepted" {
 				i.ReceiptDigest = p.Digest
+			}
+			// An accepted receipt after attestation-based acceptance that is
+			// already in conflict (or closing one) becomes the pre-conflict
+			// anchor so a second distinct accepted receipt conflicts.
+			if (i.State == StateConflict || i.State == StateConflictClosed) &&
+				i.ConflictBaseState == StateAccepted && i.ConflictBaseVia == "attestation" &&
+				i.ConflictBaseAnchor == "" && p.EvidenceKind == "receipt" && p.Result == "accepted" {
+				i.ConflictBaseAnchor = p.Digest
 			}
 		}
 		if p.ResolutionAction != "" {

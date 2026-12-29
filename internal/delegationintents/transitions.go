@@ -144,8 +144,8 @@ func (m *Manager) StartNew(b Bindings, msgID string, deadline time.Time) (string
 }
 
 // StartRetry appends a retry entry entering preparing at attempt n+1 (8.2
-// step 5).
-func (m *Manager) StartRetry(requestID, reason string) (int, string, error) {
+// step 5), persisting the new attempt's delivery deadline and max lifetime.
+func (m *Manager) StartRetry(requestID, reason string, deadline time.Time, maxLifetime int) (int, string, error) {
 	m.intentMu.Lock()
 	defer m.intentMu.Unlock()
 	cur, err := m.journal.Intent(requestID)
@@ -165,6 +165,7 @@ func (m *Manager) StartRetry(requestID, reason string) (int, string, error) {
 	p := retryPayload{
 		V: 1, RequestID: requestID, Attempt: cur.Attempt + 1, State: StatePreparing,
 		Reason: reason, PreviousEntry: prev,
+		Deadline: ids.Format(deadline), MaxLifetimeSeconds: maxLifetime,
 	}
 	if _, err := m.journal.Append(KindRetry, p); err != nil {
 		return 0, "", err
@@ -231,9 +232,10 @@ func (m *Manager) RecordRefused(requestID string, attempt int, reason string) er
 	return m.simpleTransition(requestID, attempt, KindRefused, StateRefused, reason, StatePreparing, StateRequested)
 }
 
-// RecordNotSent appends a not_sent entry.
+// RecordNotSent appends a not_sent entry. A proven pre-dispatch failure may
+// follow requested (design 8.4); a crash after requested remains unknown.
 func (m *Manager) RecordNotSent(requestID string, attempt int, reason string) error {
-	return m.simpleTransition(requestID, attempt, KindNotSent, StateNotSent, reason, StatePreparing)
+	return m.simpleTransition(requestID, attempt, KindNotSent, StateNotSent, reason, StatePreparing, StateRequested)
 }
 
 // RecordIssuanceUnknown appends an issuance_outcome_unknown entry.
@@ -246,7 +248,7 @@ func (m *Manager) recordIssuanceUnknownLocked(requestID string, attempt int, rea
 }
 
 func (m *Manager) recordNotSentLocked(requestID string, attempt int, reason string) error {
-	return m.simpleTransitionLocked(requestID, attempt, KindNotSent, StateNotSent, reason, StatePreparing)
+	return m.simpleTransitionLocked(requestID, attempt, KindNotSent, StateNotSent, reason, StatePreparing, StateRequested)
 }
 
 // RecordQueued appends the queued entry after PutOutDurable (8.2 step 7).
@@ -270,10 +272,17 @@ func (m *Manager) recordQueuedLocked(requestID string, attempt int, credentialID
 	if cur.State != StatePreparing && cur.State != StateRequested && cur.State != StateIssuanceOutcomeUnknown {
 		return fmt.Errorf("%w: queued transition from %s", ErrInvalid, cur.State)
 	}
+	effective, perr := ids.Parse(cur.Deadline)
+	if perr != nil {
+		return fmt.Errorf("%w: deadline", ErrInvalid)
+	}
+	if notAfter.Before(effective) {
+		effective = notAfter
+	}
 	p := queuedPayload{
 		V: 1, RequestID: requestID, Attempt: attempt, State: StateQueued,
 		CredentialID: credentialID, CredentialDigest: credentialDigest,
-		CredentialNotAfter: ids.Format(notAfter),
+		CredentialNotAfter: ids.Format(notAfter), Deadline: ids.Format(effective),
 	}
 	_, err = m.journal.Append(KindQueued, p)
 	return err

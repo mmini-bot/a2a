@@ -1,6 +1,7 @@
 package delegationintents
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
@@ -56,6 +57,8 @@ type Options struct {
 	OnDurable func(msgID string)
 	// LateEvidenceRetention overrides the default retention (tests).
 	LateEvidenceRetention time.Duration
+	// RetryInterval overrides the evidence retry worker interval (tests).
+	RetryInterval time.Duration
 }
 
 // Manager owns the intent state machine, evidence locks and reconciliation
@@ -76,6 +79,10 @@ type Manager struct {
 	log           *slog.Logger
 	onDurable     func(msgID string)
 	lateRetention time.Duration
+	retryInterval time.Duration
+	workerMu      sync.Mutex
+	workerCancel  context.CancelFunc
+	workerDone    chan struct{}
 
 	intentMu   sync.Mutex
 	evidenceMu sync.Mutex
@@ -109,8 +116,8 @@ func OpenManager(opts Options) (*Manager, error) {
 		journal: opts.Journal, outbox: opts.Outbox, roster: opts.Roster,
 		policy: opts.Policy, policyAt: opts.PolicyAt, nowFn: opts.Now,
 		log: opts.Logger, onDurable: opts.OnDurable,
-		lateRetention: opts.LateEvidenceRetention,
-		rowLocks:      map[string]*sync.Mutex{}, unsynced: map[string][]unsyncedMarker{},
+		lateRetention: opts.LateEvidenceRetention, retryInterval: opts.RetryInterval,
+		rowLocks: map[string]*sync.Mutex{}, unsynced: map[string][]unsyncedMarker{},
 		reqLocks: map[string]*keyedMutex{}, logicalLk: map[string]*keyedMutex{},
 	}
 	if m.lateRetention <= 0 {
@@ -155,6 +162,7 @@ func identityValidNode(s string) bool {
 
 func (m *Manager) Close() error {
 	var errs []error
+	m.stopRetryWorker()
 	if m.ownsOutbox && m.outbox != nil {
 		// The store has no Close; the owned journal is closed below.
 		m.ownsOutbox = false
@@ -164,6 +172,75 @@ func (m *Manager) Close() error {
 		m.ownsJournal = false
 	}
 	return errors.Join(errs...)
+}
+
+// StartRetryWorker starts the sender-owned evidence retry worker. It is
+// idempotent and stops on ctx cancellation or Manager.Close.
+func (m *Manager) StartRetryWorker(ctx context.Context) {
+	if m == nil || ctx == nil {
+		return
+	}
+	m.workerMu.Lock()
+	if m.workerCancel != nil {
+		m.workerMu.Unlock()
+		return
+	}
+	wctx, cancel := context.WithCancel(ctx)
+	m.workerCancel = cancel
+	done := make(chan struct{})
+	m.workerDone = done
+	interval := m.retryInterval
+	if interval <= 0 {
+		interval = 100 * time.Millisecond
+	}
+	m.workerMu.Unlock()
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-wctx.Done():
+				return
+			case <-ticker.C:
+				cleared, err := m.retryUnsyncedCore()
+				if err != nil && !errors.Is(err, store.ErrNotDurable) {
+					m.logWarn("evidence retry worker", "err", err.Error())
+				}
+				for _, msgID := range cleared {
+					m.notifyEvidenceDurable(msgID)
+				}
+			}
+		}
+	}()
+}
+
+func (m *Manager) stopRetryWorker() {
+	m.workerMu.Lock()
+	cancel := m.workerCancel
+	done := m.workerDone
+	m.workerCancel = nil
+	m.workerDone = nil
+	m.workerMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+func (m *Manager) notifyEvidenceDurable(msgID string) {
+	if m.onDurable != nil {
+		m.onDurable(msgID)
+		return
+	}
+	if _, err := m.ReconcileRow(msgID); err != nil {
+		m.logWarn("evidence reconciliation", "msg_id", msgID, "err", err.Error())
+	}
+	if _, err := m.ReconcileEvidence(); err != nil {
+		m.logWarn("evidence pass after retry", "msg_id", msgID, "err", err.Error())
+	}
 }
 
 // Journal exposes the underlying journal (daemon/tests).
@@ -304,7 +381,7 @@ func (m *Manager) UpdateProtectedRow(msgID string, fn func(*store.OutRecord) err
 func (m *Manager) updateProtectedRowLocked(msgID string, fn func(*store.OutRecord) error) (cleared bool, err error, notify bool) {
 	before, _ := m.outbox.GetOut(msgID)
 	var pre *store.OutRecord
-	err = m.outbox.UpdateOut(msgID, func(r *store.OutRecord) error {
+	err = m.outbox.UpdateOutDurable(msgID, func(r *store.OutRecord) error {
 		pre = cloneRow(r)
 		return fn(r)
 	})
@@ -395,8 +472,25 @@ func (m *Manager) clearCoveredLocked(msgID string, seq int) int {
 }
 
 // RetryUnsynced rewrites every marked row with SyncOut and clears matching
-// markers. It is safe to call concurrently with writers and E.
+// markers. It is safe to call concurrently with writers and E. On success it
+// notifies durability with the evidence locks released.
 func (m *Manager) RetryUnsynced() (clearedAny bool, err error) {
+	cleared, err := m.retryUnsyncedCore()
+	if len(cleared) > 0 {
+		clearedAny = true
+	}
+	for _, msgID := range cleared {
+		if m.onDurable != nil {
+			m.onDurable(msgID)
+		}
+	}
+	return clearedAny, err
+}
+
+// retryUnsyncedCore does the SyncOut rewrites and marker-generation removals,
+// returning the ids whose markers were actually cleared. All evidence/row
+// locks are released before returning.
+func (m *Manager) retryUnsyncedCore() (clearedIDs []string, err error) {
 	m.evidenceMu.Lock()
 	ids := make([]string, 0, len(m.unsynced))
 	for id := range m.unsynced {
@@ -426,16 +520,13 @@ func (m *Manager) RetryUnsynced() (clearedAny bool, err error) {
 		}
 		l.Unlock()
 		if cleared {
-			clearedAny = true
-			if m.onDurable != nil {
-				m.onDurable(msgID)
-			}
+			clearedIDs = append(clearedIDs, msgID)
 		}
 		if firstErr != nil && err == nil && !errors.Is(firstErr, store.ErrNotDurable) {
 			err = firstErr
 		}
 	}
-	return clearedAny, err
+	return clearedIDs, err
 }
 
 // HasUnsynced reports whether a row has an unconfirmed evidence write.

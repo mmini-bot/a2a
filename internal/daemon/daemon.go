@@ -678,6 +678,9 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	n.ctx = ctx
+	if n.delegationIntents != nil {
+		n.delegationIntents.StartRetryWorker(ctx)
+	}
 	// The same cancel a SIGTERM and the SCM's Stop control take: one orderly
 	// stop path, reachable from a platform that has neither (batch thirty-two).
 	n.stopFn = cancel

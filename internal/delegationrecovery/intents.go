@@ -1,6 +1,7 @@
 package delegationrecovery
 
 import (
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"os"
@@ -48,6 +49,39 @@ func openOfflineIntentManager(ctx *P6Context) (*delegationintents.Manager, error
 		return nil, err
 	}
 	return m, nil
+}
+
+// RunSenderRecovery confirms outbox durability and runs sender intent and
+// evidence reconciliation to completion before an offline operator mutation.
+// It must run under the daemon lock.
+func RunSenderRecovery(dataDir, nodeID string, nodeKey ed25519.PrivateKey) error {
+	ctx := &P6Context{DataDir: dataDir, NodeID: nodeID, NodeKey: nodeKey}
+	m, err := openOfflineIntentManager(ctx)
+	if err != nil || m == nil {
+		return wrapIntentError(err)
+	}
+	defer m.Close()
+	if err := m.EnsureDurability(); err != nil {
+		return wrapIntentError(err)
+	}
+	for pass := 0; pass < 16; pass++ {
+		changed, rerr := m.Reconcile()
+		if rerr != nil {
+			return wrapIntentError(rerr)
+		}
+		outstanding, eerr := m.ReconcileEvidence()
+		if eerr != nil {
+			return wrapIntentError(eerr)
+		}
+		if !changed && !outstanding {
+			return nil
+		}
+		if pass == 15 {
+			return wrapIntentError(fmt.Errorf("%w: sender recovery did not reach a stable state",
+				delegationintents.ErrStorageIntegrityFailure))
+		}
+	}
+	return nil
 }
 
 // defaultP6Hooks fills the later-slice intent and evidence hooks when the

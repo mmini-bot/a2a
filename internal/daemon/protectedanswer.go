@@ -76,40 +76,67 @@ func (n *Node) verifyProtectedAnswer(o *store.OutRecord, a store.Answer) (*envel
 
 // Only direct sync results and follow-up acknowledgements reach this path.
 // Standalone receipts and ordinary answers cannot advance protected mail.
+// The receipt path is selected from a fresh row read; if the row moves while
+// writing (errOutMoved), the answer is re-read and reclassified so a
+// contradictory second receipt is never silently dropped.
 func (n *Node) applyDirectAnswer(peerID string, a store.Answer) error {
-	o, ok := n.st.GetOut(a.MsgID)
-	if n.delegationMode == delegationprovisioning.ModeRetired && ok && o != nil && o.Kind == envelope.KindProtected {
-		n.log.Warn("protected answer ignored on retired node", "msg_id", a.MsgID, "peer", peerID)
-		return nil
-	}
-	if !ok || o.Kind != envelope.KindProtected {
-		if !ok {
-			n.log.Warn("answer for unknown or purged message only logged", "msg_id", a.MsgID, "peer", peerID)
+	for pass := 0; pass < 8; pass++ {
+		o, ok := n.st.GetOut(a.MsgID)
+		if n.delegationMode == delegationprovisioning.ModeRetired && ok && o != nil && o.Kind == envelope.KindProtected {
+			n.log.Warn("protected answer ignored on retired node", "msg_id", a.MsgID, "peer", peerID)
+			return nil
 		}
-		return n.applyOrdinaryAnswer(o, peerID, a)
+		if !ok || o.Kind != envelope.KindProtected {
+			if !ok {
+				n.log.Warn("answer for unknown or purged message only logged", "msg_id", a.MsgID, "peer", peerID)
+			}
+			return n.applyOrdinaryAnswer(o, peerID, a)
+		}
+		if o.Peer != peerID || o.Protected == nil || !validProtectedRow(o) || o.Attempts == 0 {
+			return nil
+		}
+		terminal := a.Status == store.AnswerAccepted || a.Status == store.AnswerRejected || a.Status == store.AnswerUndeliverable
+		if o.State == envelope.Accepted || o.State == envelope.Rejected || o.State == envelope.FailedUndelivered {
+			err := n.applyFinalProtectedEvidence(o, a, terminal)
+			if errors.Is(err, errOutMoved) {
+				continue
+			}
+			return err
+		}
+		if o.State == envelope.Expired {
+			err := n.applyExpiredProtectedAnswer(o, a, terminal)
+			if errors.Is(err, errOutMoved) {
+				continue
+			}
+			return err
+		}
+		if o.Final() {
+			return nil
+		}
+		if !terminal {
+			err := n.retryProtected(o, "protected delivery unconfirmed")
+			if errors.Is(err, errOutMoved) {
+				continue
+			}
+			return err
+		}
+		rc, err := n.verifyProtectedAnswer(o, a)
+		if err != nil {
+			n.invalidReceipt(peerID, a.MsgID, err.Error())
+			if rerr := n.retryProtected(o, "invalid protected receipt"); errors.Is(rerr, errOutMoved) {
+				continue
+			} else if rerr != nil {
+				return rerr
+			}
+			return nil
+		}
+		err = n.commitProtectedReceipt(o, rc, a.Receipt)
+		if errors.Is(err, errOutMoved) {
+			continue
+		}
+		return err
 	}
-	if o.Peer != peerID || o.Protected == nil || !validProtectedRow(o) || o.Attempts == 0 {
-		return nil
-	}
-	terminal := a.Status == store.AnswerAccepted || a.Status == store.AnswerRejected || a.Status == store.AnswerUndeliverable
-	if o.State == envelope.Accepted || o.State == envelope.Rejected || o.State == envelope.FailedUndelivered {
-		return n.applyFinalProtectedEvidence(o, a, terminal)
-	}
-	if o.State == envelope.Expired {
-		return n.applyExpiredProtectedAnswer(o, a, terminal)
-	}
-	if o.Final() {
-		return nil
-	}
-	if !terminal {
-		return n.retryProtected(o, "protected delivery unconfirmed")
-	}
-	rc, err := n.verifyProtectedAnswer(o, a)
-	if err != nil {
-		n.invalidReceipt(peerID, a.MsgID, err.Error())
-		return n.retryProtected(o, "invalid protected receipt")
-	}
-	return n.commitProtectedReceipt(o, rc, a.Receipt)
+	return nil
 }
 
 // applyFinalProtectedEvidence records a second/contradictory verified receipt
@@ -144,12 +171,10 @@ func (n *Node) applyFinalProtectedEvidence(o *store.OutRecord, a store.Answer, t
 		n.log.Warn("evidence_limit", "msg_id", o.MsgID, "digest", digest)
 		return nil
 	}
-	if errors.Is(werr, errOutMoved) || werr == nil && !added {
-		if errors.Is(werr, errOutMoved) {
-			return nil
-		}
+	if errors.Is(werr, errOutMoved) {
+		return errOutMoved
 	}
-	if werr != nil && !errors.Is(werr, errOutMoved) {
+	if werr != nil {
 		return fmt.Errorf("protected evidence for %s: %w", o.MsgID, werr)
 	}
 	if added {
@@ -223,12 +248,13 @@ func (n *Node) commitProtectedReceipt(o *store.OutRecord, rc *envelope.Receipt, 
 		return nil
 	}
 	err := n.updateProtectedRow(o.MsgID, commitFn)
-	if err != nil && !errors.Is(err, errOutMoved) {
+	if errors.Is(err, errOutMoved) {
+		return errOutMoved
+	}
+	if err != nil {
 		return fmt.Errorf("protected receipt for %s: %w", o.MsgID, err)
 	}
-	if err == nil {
-		n.reconcileEvidence(o.MsgID)
-	}
+	n.reconcileEvidence(o.MsgID)
 	return nil
 }
 

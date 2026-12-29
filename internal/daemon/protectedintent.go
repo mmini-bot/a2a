@@ -77,6 +77,11 @@ func (n *Node) openDelegationIntents() error {
 		return fmt.Errorf("%w: %w: %v", delegationprovisioning.ErrInconsistent,
 			delegationprovisioning.ErrStorageIntegrityFailure, err)
 	}
+	if n.rs != nil {
+		if r, _ := n.rs.Current(); r != nil {
+			mgr.SetRoster(r)
+		}
+	}
 	mgr.SetOnDurable(func(msgID string) {
 		n.onEvidenceDurable(msgID)
 	})
@@ -89,8 +94,14 @@ func (n *Node) onEvidenceDurable(msgID string) {
 	if n == nil || n.delegationIntents == nil {
 		return
 	}
-	_, _ = n.delegationIntents.Reconcile()
-	_, _ = n.delegationIntents.ReconcileEvidence()
+	// Live durability notifications reconcile only the affected row; global
+	// crash reconciliation of preparing/requested intents belongs to recovery.
+	if _, err := n.delegationIntents.ReconcileRow(msgID); err != nil {
+		n.log.Error("protected evidence reconciliation failed", "msg_id", msgID, "err", err.Error())
+	}
+	if _, err := n.delegationIntents.ReconcileEvidence(); err != nil {
+		n.log.Error("protected evidence pass failed", "msg_id", msgID, "err", err.Error())
+	}
 }
 
 func (n *Node) ensureDelegationIntents() error {
@@ -315,7 +326,7 @@ func (n *Node) apiProtectedSend(r *http.Request) (any, error) {
 	msgID := ""
 	if retry {
 		msgID = existing.MsgID
-		attempt, _, err = n.delegationIntents.StartRetry(req.RequestID, "operator_retry")
+		attempt, _, err = n.delegationIntents.StartRetry(req.RequestID, "operator_retry", deadline, b.MaxLifetimeSeconds)
 		if err != nil {
 			var re *delegationintents.RefusalError
 			if errors.As(err, &re) {
@@ -331,8 +342,6 @@ func (n *Node) apiProtectedSend(r *http.Request) (any, error) {
 			return nil, apiErr(localapi.CodeInternal, "intent could not be recorded")
 		}
 	}
-	_ = action
-	_ = actionDigest
 	// Build the issuance query and exchange, recording requested before the
 	// issue request is sent (8.2 step 6).
 	q, qerr := client.NewQuery(policy, rule, caller, *action, req.RequestID, "", now)
@@ -410,11 +419,9 @@ func (n *Node) apiProtectedSend(r *http.Request) (any, error) {
 	if perr != nil {
 		return n.protectedStep7Failure(req.RequestID, msgID, perr)
 	}
-	row, _, berr := n.enqueueProtectedOutbox(prepared)
-	if berr != nil {
+	if _, _, berr := n.enqueueProtectedOutbox(prepared); berr != nil {
 		return n.protectedStep7Failure(req.RequestID, msgID, berr)
 	}
-	_ = row
 	if err := n.delegationIntents.RecordQueued(req.RequestID, attempt,
 		res.Credential.ID, prepared.CredentialDigest, credNotAfter); err != nil {
 		return n.protectedStep7Failure(req.RequestID, msgID, err)
@@ -437,6 +444,14 @@ func (n *Node) protectedStep7Failure(requestID, msgID string, cause error) (any,
 		if _, err := n.delegationIntents.ReconcileRow(msgID); err != nil {
 			n.log.Error("protected step 7 reconciliation failed", "request_id", requestID, "err", err.Error())
 		}
+		if cur, err := n.delegationIntents.LookupByRequestID(requestID); err == nil && cur != nil &&
+			(cur.State == delegationintents.StatePreparing || cur.State == delegationintents.StateRequested) {
+			if cur.State == delegationintents.StatePreparing {
+				_ = n.delegationIntents.RecordNotSent(requestID, cur.Attempt, cause.Error())
+			} else {
+				_ = n.delegationIntents.RecordIssuanceUnknown(requestID, cur.Attempt, cause.Error())
+			}
+		}
 	}
 	i, _ := n.delegationIntents.LookupByRequestID(requestID)
 	if i != nil {
@@ -453,6 +468,9 @@ func (n *Node) failProtectedAttempt(requestID string, attempt int, cause error) 
 	}
 	if errors.Is(cause, client.ErrRefused) {
 		return n.delegationIntents.RecordRefused(requestID, attempt, "signed_revoked_refusal")
+	}
+	if errors.Is(cause, client.ErrNotSent) {
+		return n.delegationIntents.RecordNotSent(requestID, attempt, cause.Error())
 	}
 	cur, err := n.delegationIntents.LookupByRequestID(requestID)
 	if err != nil {

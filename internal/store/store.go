@@ -534,6 +534,13 @@ func safe(id string) string {
 var ErrNotDurable = errors.New("written, not proven durable")
 
 func (s *Store) write(path string, v any) error {
+	return s.writeMode(path, v, false)
+}
+
+// writeMode writes v and, when requireFull is set, refuses a durability verdict
+// weaker than DurabilityFull (a platform without directory sync cannot prove a
+// protected row or its receipt-derived state).
+func (s *Store) writeMode(path string, v any, requireFull bool) error {
 	if s.readOnly {
 		return errors.New("store opened read-only")
 	}
@@ -541,8 +548,14 @@ func (s *Store) write(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	_, err = fsutil.WriteFileAtomic(path, b, 0o600)
-	return err
+	d, err := fsutil.WriteFileAtomic(path, b, 0o600)
+	if err != nil {
+		return err
+	}
+	if requireFull && d != fsutil.DurabilityFull {
+		return fmt.Errorf("%w: directory durability unavailable", ErrNotDurable)
+	}
+	return nil
 }
 
 // SyncOut rewrites the complete current row for id and syncs it, proving the
@@ -557,7 +570,7 @@ func (s *Store) SyncOut(id string) error {
 	if !ok {
 		return ErrNotFound
 	}
-	return s.write(s.outPath(id), r)
+	return s.writeMode(s.outPath(id), r, true)
 }
 
 // ConfirmOutboxDurable re-syncs the outbox directory and its parent and
@@ -569,11 +582,15 @@ func (s *Store) ConfirmOutboxDurable() error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := fsutil.SyncDir(filepath.Join(s.dir, "outbox")); err != nil {
+	if d, err := fsutil.SyncDir(filepath.Join(s.dir, "outbox")); err != nil {
 		return err
+	} else if d != fsutil.DurabilityFull {
+		return fmt.Errorf("outbox directory durability unavailable: %v", d)
 	}
-	if _, err := fsutil.SyncDir(s.dir); err != nil {
+	if d, err := fsutil.SyncDir(s.dir); err != nil {
 		return err
+	} else if d != fsutil.DurabilityFull {
+		return fmt.Errorf("outbox parent directory durability unavailable: %v", d)
 	}
 	for id, r := range s.out {
 		want, err := encodeRecord(r)
@@ -648,8 +665,10 @@ func (s *Store) confirmOutboxDurableLocked(id string, raw []byte) error {
 	if !bytes.Equal(body, want) {
 		return fmt.Errorf("%w: outbox file does not match the receipt", ErrNotDurable)
 	}
-	if _, err := fsutil.SyncDir(filepath.Join(s.dir, "outbox")); err != nil {
+	if d, err := fsutil.SyncDir(filepath.Join(s.dir, "outbox")); err != nil {
 		return fmt.Errorf("%w: %w", ErrNotDurable, err)
+	} else if d != fsutil.DurabilityFull {
+		return fmt.Errorf("%w: outbox directory durability unavailable", ErrNotDurable)
 	}
 	return nil
 }
@@ -674,7 +693,7 @@ func (s *Store) PutOutDurable(r *OutRecord) error {
 		}
 		return nil
 	}
-	err := s.writeChecked(s.outPath(r.MsgID), r)
+	err := s.writeCheckedMode(s.outPath(r.MsgID), r, true)
 	if err != nil && !errors.Is(err, ErrNotDurable) {
 		return err
 	}
@@ -690,7 +709,11 @@ func (s *Store) PutOutDurable(r *OutRecord) error {
 // the result is ErrNotDurable wrapped with the cause. Otherwise the write did
 // not take effect and the plain error is returned.
 func (s *Store) writeChecked(path string, v any) error {
-	err := s.write(path, v)
+	return s.writeCheckedMode(path, v, false)
+}
+
+func (s *Store) writeCheckedMode(path string, v any, requireFull bool) error {
+	err := s.writeMode(path, v, requireFull)
 	if err == nil || s.readOnly {
 		return err
 	}
@@ -882,6 +905,16 @@ func (s *Store) SetOutboxTerminalHook(fn func(*OutRecord)) {
 
 // UpdateOut applies fn to an outbox row and persists it if fn returns nil.
 func (s *Store) UpdateOut(id string, fn func(r *OutRecord) error) error {
+	return s.updateOutMode(id, fn, false)
+}
+
+// UpdateOutDurable is UpdateOut for protected rows whose receipt-derived state
+// requires full directory durability; a weaker verdict returns ErrNotDurable.
+func (s *Store) UpdateOutDurable(id string, fn func(r *OutRecord) error) error {
+	return s.updateOutMode(id, fn, true)
+}
+
+func (s *Store) updateOutMode(id string, fn func(r *OutRecord) error, requireFull bool) error {
 	s.mu.Lock()
 	cur, ok := s.out[id]
 	if !ok {
@@ -894,7 +927,7 @@ func (s *Store) UpdateOut(id string, fn func(r *OutRecord) error) error {
 		s.mu.Unlock()
 		return err
 	}
-	werr := s.writeChecked(s.outPath(id), c)
+	werr := s.writeCheckedMode(s.outPath(id), c, requireFull)
 	if werr != nil && !errors.Is(werr, ErrNotDurable) {
 		s.mu.Unlock()
 		return werr
@@ -1299,7 +1332,8 @@ purgeRows:
 				(r.Protected != nil && !now.After(r.Protected.CredentialExpiry.Add(60*time.Second))) {
 				continue
 			}
-			if s.outboxPurgeGate != nil && !s.outboxPurgeGate(cloneOut(r), now) {
+			if s.outboxPurgeGate != nil && (r.Kind == envelope.KindProtected || r.Protected != nil) &&
+				!s.outboxPurgeGate(cloneOut(r), now) {
 				continue
 			}
 		}

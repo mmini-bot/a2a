@@ -65,6 +65,9 @@ func runProtectedSendAction(dataDir, action, requestID, reason, attestationPath,
 		}
 		return withCode(ExitRejected, err)
 	}
+	if err := delegationrecovery.RunSenderRecovery(dataDir, cfg.NodeID, keys.Sign); err != nil {
+		return withCode(ExitRejected, err)
+	}
 	r, _, err := protectedLoadNodeRosterReadOnly(dataDir, cfg, cfg.NodeID, keys.Sign)
 	if err != nil {
 		return withCode(ExitRejected, err)
