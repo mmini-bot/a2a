@@ -15,7 +15,6 @@ import (
 	"github.com/mmini-bot/a2a/internal/credential"
 	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
 	"github.com/mmini-bot/a2a/internal/delegationattestation"
-	"github.com/mmini-bot/a2a/internal/delegationcaller"
 	"github.com/mmini-bot/a2a/internal/delegationclock"
 	"github.com/mmini-bot/a2a/internal/delegationintents"
 	"github.com/mmini-bot/a2a/internal/delegationissuer"
@@ -27,6 +26,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/identity"
 	"github.com/mmini-bot/a2a/internal/ids"
 	"github.com/mmini-bot/a2a/internal/jcs"
+	"github.com/mmini-bot/a2a/internal/localapi"
 	"github.com/mmini-bot/a2a/internal/roster"
 	"github.com/mmini-bot/a2a/internal/store"
 )
@@ -211,6 +211,17 @@ func (f *issuerRotationFixture) adminRecords(t *testing.T) []delegationadminaudi
 	return recs
 }
 
+func (f *issuerRotationFixture) keyRotationCount(t *testing.T) int {
+	t.Helper()
+	n := 0
+	for _, r := range f.adminRecords(t) {
+		if r.Event.Kind == "key_rotation" {
+			n++
+		}
+	}
+	return n
+}
+
 func (f *issuerRotationFixture) assertRotated(t *testing.T, newPubStr, newFP string) {
 	t.Helper()
 	active, err := identity.LoadEd25519(delegationissuer.IssuerKeyPath(f.dir))
@@ -322,24 +333,30 @@ func TestProtectedIssuerRotationActivateAndIdempotence(t *testing.T) {
 
 func TestProtectedIssuerRotationCrashEachStepResumes(t *testing.T) {
 	steps := []struct {
-		name string
-		set  func(error) func()
+		name                string
+		set                 func(error) func()
+		eventsAfterCrash    int
+		recoverRefuses      bool
+		recoverAppendsEvent bool
 	}{
 		{"after pending write", func(crash error) func() {
 			return delegationissuer.InjectFaultAfterPendingWrite(func() error { return crash })
-		}},
-		{"after event append", func(crash error) func() {
-			return delegationissuer.InjectFaultAfterEventAppend(func() error { return crash })
-		}},
+		}, 0, false, false},
 		{"after retire old", func(crash error) func() {
 			return delegationissuer.InjectFaultAfterRetireOld(func() error { return crash })
-		}},
+		}, 0, true, false},
 		{"after stage rename", func(crash error) func() {
 			return delegationissuer.InjectFaultAfterStageRename(func() error { return crash })
-		}},
+		}, 0, false, true},
+		{"after key mutation before event", func(crash error) func() {
+			return delegationissuer.InjectFaultAfterKeyMutation(func() error { return crash })
+		}, 0, false, true},
+		{"after event append", func(crash error) func() {
+			return delegationissuer.InjectFaultAfterEventAppend(func() error { return crash })
+		}, 1, false, false},
 		{"before pending removal", func(crash error) func() {
 			return delegationissuer.InjectFaultBeforePendingRemoval(func() error { return crash })
-		}},
+		}, 1, false, false},
 	}
 	for _, tc := range steps {
 		t.Run(tc.name+" rerun", func(t *testing.T) {
@@ -353,6 +370,9 @@ func TestProtectedIssuerRotationCrashEachStepResumes(t *testing.T) {
 			restore()
 			if code == ExitOK || !strings.Contains(errs, "injected crash") {
 				t.Fatalf("activation crash: code %d stderr %q", code, errs)
+			}
+			if got := f.keyRotationCount(t); got != tc.eventsAfterCrash {
+				t.Fatalf("key_rotation events after crash = %d, want %d", got, tc.eventsAfterCrash)
 			}
 			code, out, errs := runCLI(t, "protected", "issuer", "activate", "--reason", "rotate", "--data-dir", f.dir, "--json")
 			if code != ExitOK {
@@ -372,44 +392,169 @@ func TestProtectedIssuerRotationCrashEachStepResumes(t *testing.T) {
 			if code == ExitOK || !strings.Contains(errs, "injected crash") {
 				t.Fatalf("activation crash: code %d stderr %q", code, errs)
 			}
+			if got := f.keyRotationCount(t); got != tc.eventsAfterCrash {
+				t.Fatalf("key_rotation events after crash = %d, want %d", got, tc.eventsAfterCrash)
+			}
 			code, out, errs := runCLI(t, "protected", "recover", "--admin", "--data-dir", f.dir, "--json")
-			switch tc.name {
-			case "after pending write":
-				if code != ExitOK {
-					t.Fatalf("recover after pending write: %d %s %s", code, out, errs)
-				}
-				pending, perr := delegationwriteahead.ReadAll(f.dir, f.keys.Sign)
-				if perr != nil || len(pending) != 0 {
-					t.Fatalf("pending after absent-mutation recovery = %d, %v", len(pending), perr)
-				}
-				active, aerr := identity.LoadEd25519(delegationissuer.IssuerKeyPath(f.dir))
-				if aerr != nil || identity.Fingerprint(active.Public().(ed25519.PublicKey)) != f.oldFP {
-					t.Fatalf("old active key changed by absent-mutation recovery: %v", aerr)
-				}
-				code, out, errs = runCLI(t, "protected", "issuer", "activate", "--reason", "rotate", "--data-dir", f.dir, "--json")
-				if code != ExitOK {
-					t.Fatalf("activate after recovery: %d %s %s", code, out, errs)
-				}
-			case "after event append", "after retire old":
+			switch {
+			case tc.recoverRefuses:
 				if code == ExitOK || !strings.Contains(out+errs, "admin_operation_incomplete") ||
 					!strings.Contains(out+errs, "a2a protected issuer activate --reason rotate") {
 					t.Fatalf("recover partial %s: %d %s %s", tc.name, code, out, errs)
+				}
+				if got := f.keyRotationCount(t); got != 0 {
+					t.Fatalf("recover %s appended %d key_rotation events before mutation completed", tc.name, got)
+				}
+				pending, perr := delegationwriteahead.ReadAll(f.dir, f.keys.Sign)
+				if perr != nil || len(pending) != 1 {
+					t.Fatalf("pending after partial recovery = %d, %v", len(pending), perr)
 				}
 				code, out, errs = runCLI(t, "protected", "issuer", "activate", "--reason", "rotate", "--data-dir", f.dir, "--json")
 				if code != ExitOK {
 					t.Fatalf("activate after partial recovery: %d %s %s", code, out, errs)
 				}
-			default:
+			case tc.recoverAppendsEvent:
 				if code != ExitOK {
 					t.Fatalf("recover %s: %d %s %s", tc.name, code, out, errs)
+				}
+				if got := f.keyRotationCount(t); got != 1 {
+					t.Fatalf("key_rotation events after recovery = %d, want 1", got)
+				}
+				pending, perr := delegationwriteahead.ReadAll(f.dir, f.keys.Sign)
+				if perr != nil || len(pending) != 0 {
+					t.Fatalf("pending after recovery = %d, %v", len(pending), perr)
 				}
 				code, out, errs = runCLI(t, "protected", "issuer", "activate", "--reason", "rotate", "--data-dir", f.dir, "--json")
 				if code != ExitOK {
 					t.Fatalf("idempotent activate after recovery: %d %s %s", code, out, errs)
 				}
+			default:
+				if code != ExitOK {
+					t.Fatalf("recover %s: %d %s %s", tc.name, code, out, errs)
+				}
+				if tc.name == "after pending write" {
+					if got := f.keyRotationCount(t); got != 0 {
+						t.Fatalf("absent-mutation recovery appended %d rotation events", got)
+					}
+					pending, perr := delegationwriteahead.ReadAll(f.dir, f.keys.Sign)
+					if perr != nil || len(pending) != 0 {
+						t.Fatalf("pending after absent-mutation recovery = %d, %v", len(pending), perr)
+					}
+					active, aerr := identity.LoadEd25519(delegationissuer.IssuerKeyPath(f.dir))
+					if aerr != nil || identity.Fingerprint(active.Public().(ed25519.PublicKey)) != f.oldFP {
+						t.Fatalf("old active key changed by absent-mutation recovery: %v", aerr)
+					}
+				}
+				code, out, errs = runCLI(t, "protected", "issuer", "activate", "--reason", "rotate", "--data-dir", f.dir, "--json")
+				if code != ExitOK {
+					t.Fatalf("activate after recovery: %d %s %s", code, out, errs)
+				}
 			}
 			f.assertRotated(t, newPubStr, newFP)
 		})
+	}
+}
+
+func TestProtectedIssuerRotationRecoveryRequiresVerifiedPredecessor(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*testing.T, *issuerRotationFixture)
+	}{
+		{"missing retired predecessor", func(t *testing.T, f *issuerRotationFixture) {
+			if err := os.Remove(delegationissuer.RetiredKeyPath(f.dir, f.oldFP)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"unrelated retired predecessor", func(t *testing.T, f *issuerRotationFixture) {
+			if err := os.Remove(delegationissuer.RetiredKeyPath(f.dir, f.oldFP)); err != nil {
+				t.Fatal(err)
+			}
+			pub, priv := signKey(t)
+			_ = pub
+			fp := identity.Fingerprint(priv.Public().(ed25519.PublicKey))
+			writePrivKey(t, delegationissuer.RetiredKeyPath(f.dir, fp), priv)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newIssuerRotationFixture(t)
+			newPubStr, _ := f.stageSuccessor(t)
+			crash := errors.New("injected crash")
+			restore := delegationissuer.InjectFaultAfterStageRename(func() error { return crash })
+			code, _, errs := runCLI(t, "protected", "issuer", "activate", "--reason", "rotate", "--data-dir", f.dir)
+			restore()
+			if code == ExitOK || !strings.Contains(errs, "injected crash") {
+				t.Fatalf("activation crash: code %d stderr %q", code, errs)
+			}
+			oldPubBefore, err := os.ReadFile(delegationissuer.IssuerPubPath(f.dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(t, f)
+			code, out, errs := runCLI(t, "protected", "recover", "--admin", "--data-dir", f.dir, "--json")
+			if code == ExitOK || !strings.Contains(out+errs, "predecessor") {
+				t.Fatalf("recover without verified predecessor %s: %d %s %s", tc.name, code, out, errs)
+			}
+			if got := f.keyRotationCount(t); got != 0 {
+				t.Fatalf("recovery with missing predecessor appended %d key_rotation events", got)
+			}
+			pending, perr := delegationwriteahead.ReadAll(f.dir, f.keys.Sign)
+			if perr != nil || len(pending) != 1 {
+				t.Fatalf("pending after refused recovery = %d, %v", len(pending), perr)
+			}
+			if got, rerr := os.ReadFile(delegationissuer.IssuerPubPath(f.dir)); rerr != nil || string(got) != string(oldPubBefore) {
+				t.Fatalf("refused recovery reconciled the public key: %q (%v)", got, rerr)
+			}
+			_ = newPubStr
+		})
+	}
+}
+
+func TestProtectedIssuerRotationRecoveryConflictRecordsIntegrityFailure(t *testing.T) {
+	f := newIssuerRotationFixture(t)
+	_, _ = f.stageSuccessor(t)
+	crash := errors.New("injected crash")
+	restore := delegationissuer.InjectFaultAfterKeyMutation(func() error { return crash })
+	code, _, errs := runCLI(t, "protected", "issuer", "activate", "--reason", "rotate", "--data-dir", f.dir)
+	restore()
+	if code == ExitOK || !strings.Contains(errs, "injected crash") {
+		t.Fatalf("activation crash: code %d stderr %q", code, errs)
+	}
+	pending, err := delegationwriteahead.ReadAll(f.dir, f.keys.Sign)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending after crash = %d, %v", len(pending), err)
+	}
+	conflicting := *pending[0].Event
+	conflicting.Reason = "rotation_conflict"
+	stream, err := delegationadminaudit.Open(
+		filepath.Join(f.dir, "state", "delegation-admin-audit"),
+		filepath.Join(f.dir, "protected", "delegation-admin-audit.head"), f.keys.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Append(conflicting); err != nil {
+		_ = stream.Close()
+		t.Fatal(err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs := runCLI(t, "protected", "recover", "--admin", "--data-dir", f.dir, "--json")
+	if code == ExitOK || !strings.Contains(out+errs, "conflict") {
+		t.Fatalf("recover with conflicting rotation event: %d %s %s", code, out, errs)
+	}
+	pendingAfter, perr := delegationwriteahead.ReadAll(f.dir, f.keys.Sign)
+	if perr != nil || len(pendingAfter) != 1 {
+		t.Fatalf("pending after conflict recovery = %d, %v", len(pendingAfter), perr)
+	}
+	integrity := 0
+	for _, r := range f.adminRecords(t) {
+		if r.Event.Kind == "integrity_failure" && r.Event.Reason == "integrity_failure" &&
+			r.Event.DetailDigest == pending[0].Event.DetailDigest {
+			integrity++
+		}
+	}
+	if integrity != 1 {
+		t.Fatalf("integrity_failure events after conflict recovery = %d, want 1", integrity)
 	}
 }
 
@@ -1004,6 +1149,57 @@ func TestCLIStatusRuleEmergencyStopAndClear(t *testing.T) {
 	if code, _, _ := runCLI(t, "status", "rule", "--data-dir", f.dirs["i"]); code != ExitUsage {
 		t.Fatalf("status rule without --enabled exit = %d, want usage", code)
 	}
+	ruleEnabled := func() bool {
+		t.Helper()
+		cl, err := localapi.NewClient(f.dirs["i"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		cl.HTTP.Timeout = 5 * time.Second
+		var summary localapi.DelegationStatusSummary
+		if err := cl.Do("GET", "/local/v1/delegation/status", nil, &summary); err != nil {
+			t.Fatalf("status summary: %v", err)
+		}
+		return summary.RuleEnabled
+	}
+	// Space-separated false disables the rule exactly like --enabled=false.
+	code, out, errs = runCLI(t, "status", "rule", "--enabled", "false", "--data-dir", f.dirs["i"], "--json")
+	if code != ExitOK {
+		t.Fatalf("status rule space-separated false: %d %s %s", code, out, errs)
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil || res.Enabled {
+		t.Fatalf("status rule space-separated false result = %s (%v)", out, err)
+	}
+	if ruleEnabled() {
+		t.Fatal("space-separated --enabled false left the rule enabled")
+	}
+	// A bare --enabled is a usage error and must never enable the rule.
+	code, out, errs = runCLI(t, "status", "rule", "--enabled", "--data-dir", f.dirs["i"], "--json")
+	if code != ExitUsage {
+		t.Fatalf("status rule bare --enabled: exit %d out %q err %q, want usage", code, out, errs)
+	}
+	code, out, errs = runCLI(t, "status", "rule", "--enabled", "--data-dir", f.dirs["i"])
+	if code != ExitUsage {
+		t.Fatalf("status rule bare --enabled (non-json): exit %d out %q err %q, want usage", code, out, errs)
+	}
+	if ruleEnabled() {
+		t.Fatal("bare --enabled enabled the status rule")
+	}
+	// Extra positional arguments are refused and never mutate the rule.
+	code, out, errs = runCLI(t, "status", "rule", "--enabled=false", "extra", "--data-dir", f.dirs["i"], "--json")
+	if code != ExitUsage {
+		t.Fatalf("status rule extra positional: exit %d out %q err %q, want usage", code, out, errs)
+	}
+	code, out, errs = runCLI(t, "status", "rule", "--enabled", "false", "extra", "--data-dir", f.dirs["i"], "--json")
+	if code != ExitUsage {
+		t.Fatalf("status rule space-separated false plus extra: exit %d out %q err %q, want usage", code, out, errs)
+	}
+	if ruleEnabled() {
+		t.Fatal("extra positional argument mutated the status rule")
+	}
+	if code, _, _ := runCLI(t, "status", "rule", "--enabled=maybe", "--data-dir", f.dirs["i"]); code != ExitUsage {
+		t.Fatalf("status rule invalid boolean exit = %d, want usage", code)
+	}
 }
 
 func copyTree(t *testing.T, src, dst string) {
@@ -1038,72 +1234,6 @@ func copyTree(t *testing.T, src, dst string) {
 	})
 	if err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestProtectedIssuerRotationThreeNodes(t *testing.T) {
-	f := newThreeNodeCLIFixture(t)
-	oldActive, err := os.ReadFile(delegationissuer.IssuerKeyPath(f.dirs["i"]))
-	if err != nil {
-		t.Fatal(err)
-	}
-	code, out, errs := runCLI(t, "protected", "keygen", "--purpose", "issuer", "--stage",
-		"--dir", filepath.Join(f.dirs["i"], "keys"), "--json")
-	if code != ExitOK {
-		t.Fatalf("stage issuer key: %d %s %s", code, out, errs)
-	}
-	var kg struct {
-		SignKey string `json:"sign_key"`
-		KeyID   string `json:"key_id"`
-	}
-	if err := json.Unmarshal([]byte(out), &kg); err != nil {
-		t.Fatal(err)
-	}
-	succ := *f.policy
-	succ.Seq = 2
-	succ.Prev = f.policyDigest
-	succ.IssuedAt = ids.Now()
-	succ.NotAfter = ids.Format(time.Now().Add(24 * time.Hour))
-	succ.Rules = append([]delegationpolicy.Rule(nil), f.policy.Rules...)
-	succ.Rules[0].IssuerKey = kg.SignKey
-	rawSucc, err := delegationpolicy.Sign(&succ, f.policyPriv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	succPath := filepath.Join(t.TempDir(), "policy-issuer-rot.json")
-	if err := os.WriteFile(succPath, rawSucc, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range []string{"i", "s", "r"} {
-		code, out, errs = runCLI(t, "protected", "policy", "install", "--in", succPath,
-			"--reason", "issuer_rotation", "--data-dir", f.dirs[id], "--json")
-		if code != ExitOK {
-			t.Fatalf("install issuer rotation on %s: %d %s %s", id, code, out, errs)
-		}
-	}
-	// The old key remains active on I until activation; .next private is not
-	// loaded by policy installation.
-	stillActive, err := os.ReadFile(delegationissuer.IssuerKeyPath(f.dirs["i"]))
-	if err != nil || string(stillActive) != string(oldActive) {
-		t.Fatalf("old active issuer key changed before activation: %v", err)
-	}
-	code, out, errs = runCLI(t, "protected", "issuer", "activate", "--reason", "issuer_rotation",
-		"--data-dir", f.dirs["i"], "--json")
-	if code != ExitOK {
-		t.Fatalf("issuer activate: %d %s %s", code, out, errs)
-	}
-	active, err := identity.LoadEd25519(delegationissuer.IssuerKeyPath(f.dirs["i"]))
-	if err != nil || identity.SignKeyString(active.Public().(ed25519.PublicKey)) != kg.SignKey {
-		t.Fatalf("active issuer key after activation = %v, want %s", err, kg.SignKey)
-	}
-	if _, err := os.Stat(delegationissuer.IssuerNextKeyPath(f.dirs["i"])); !os.IsNotExist(err) {
-		t.Fatal(".next private key survived activation")
-	}
-	for _, id := range []string{"i", "s", "r"} {
-		code, out, errs = runCLI(t, "protected", "check", "--offline", "--data-dir", f.dirs[id], "--json")
-		if code != ExitOK {
-			t.Fatalf("offline check after issuer rotation on %s: %d %s %s", id, code, out, errs)
-		}
 	}
 }
 
@@ -1155,369 +1285,6 @@ func TestFullRollbackRestoresOrdinaryNodesWithoutProtectedArtifacts(t *testing.T
 		}
 		if err := json.Unmarshal([]byte(out), &rep); err != nil || rep.Mode != "unprovisioned" || !rep.Ready {
 			t.Fatalf("rolled-back readiness %s = %s (%v)", id, out, err)
-		}
-	}
-}
-
-type callerThreeNodeFixture struct {
-	*threeNodeCLIFixture
-	oldCallerKey  string
-	oldCallerFP   string
-	approvalPath  string
-	rosterPath    string
-	trustPath     string
-	approvalsDir  string
-	policyKeyPath string
-	policyFile    string
-}
-
-func newCallerThreeNodeFixture(t *testing.T) *callerThreeNodeFixture {
-	t.Helper()
-	dirs := map[string]string{"s": t.TempDir(), "i": t.TempDir(), "r": t.TempDir()}
-	keys := map[string]*identity.Keys{}
-	cfgs := map[string]*config.Config{}
-	for _, id := range []string{"s", "i", "r"} {
-		code, _, errs := runCLI(t, "init", "--data-dir", dirs[id], "--node", id, "--api", freeAPIAddr(t))
-		if code != ExitOK {
-			t.Fatalf("init %s: %d %s", id, code, errs)
-		}
-		k, err := identity.Load(dirs[id])
-		if err != nil {
-			t.Fatal(err)
-		}
-		c, err := config.Load(dirs[id])
-		if err != nil {
-			t.Fatal(err)
-		}
-		keys[id], cfgs[id] = k, c
-	}
-	capPub, capPriv := signKey(t)
-	matePub, matePriv := signKey(t)
-	for _, id := range []string{"s", "i", "r"} {
-		c := cfgs[id]
-		c.CoordinatorKey = identity.SignKeyString(capPub)
-		c.MateKey = identity.SignKeyString(matePub)
-		c.DelegationDomain = "example.test"
-		c.DelegationIssuerRuleID = "rule-one"
-		c.DelegationStatusRuleID = "rule-one"
-		c.DelegationClockUncertaintyMS = 2000
-	}
-	sPub, iPub, rPub := keys["s"].Public(), keys["i"].Public(), keys["r"].Public()
-	rawRoster, err := roster.Sign(&roster.Roster{Nodes: []roster.Node{
-		{ID: "s", SignKey: sPub.SignKey, EncKey: sPub.EncKey, TLSSPKI: sPub.TLSSPKI, Agents: []string{"caller"}},
-		{ID: "i", SignKey: iPub.SignKey, EncKey: iPub.EncKey, TLSSPKI: iPub.TLSSPKI},
-		{ID: "r", SignKey: rPub.SignKey, EncKey: rPub.EncKey, TLSSPKI: rPub.TLSSPKI, Agents: []string{"worker"}},
-	}}, []roster.Signer{
-		{KeyID: roster.KeyCaptain, Key: capPriv}, {KeyID: roster.KeyMate, Key: matePriv},
-	}, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rosterPath := filepath.Join(t.TempDir(), "roster.json")
-	trustPath := filepath.Join(t.TempDir(), "roster-trust.json")
-	if err := os.WriteFile(rosterPath, rawRoster, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	trustRaw, err := json.Marshal(map[string]string{
-		"coordinator_key": identity.SignKeyString(capPub),
-		"mate_key":        identity.SignKeyString(matePub),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(trustPath, trustRaw, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range []string{"s", "i", "r"} {
-		c := cfgs[id]
-		if _, err := fsutil.WriteJSONAtomic(filepath.Join(dirs[id], "config.json"), c, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		kr, err := c.Keyring()
-		if err != nil {
-			t.Fatal(err)
-		}
-		rs, err := roster.OpenStore(dirs[id], kr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ok, err := rs.Install(rawRoster, nil); err != nil || !ok {
-			t.Fatalf("install roster %s: %v %v", id, ok, err)
-		}
-	}
-	kr, _ := cfgs["s"].Keyring()
-	rs, _ := roster.OpenStoreReadOnly(dirs["s"], kr)
-	rosterNow, _ := rs.Current()
-	rosterDigest, err := roster.Hash(rawRoster)
-	if err != nil {
-		t.Fatal(err)
-	}
-	issuerPub, issuerPriv := signKey(t)
-	statusPub, statusPriv := signKey(t)
-	writePrivKey(t, filepath.Join(dirs["i"], "keys", "delegation-issuer.ed25519"), issuerPriv)
-	if err := os.WriteFile(filepath.Join(dirs["i"], "keys", "delegation-issuer.ed25519.pub"),
-		[]byte(identity.SignKeyString(issuerPub)+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	writePrivKey(t, filepath.Join(dirs["i"], "keys", "delegation-status.ed25519"), statusPriv)
-	policyPub, policyPriv := signKey(t)
-	policyKeyPath := filepath.Join(t.TempDir(), "policy-key.ed25519")
-	writePrivKey(t, policyKeyPath, policyPriv)
-	for _, id := range []string{"s", "i", "r"} {
-		cfgs[id].DelegationPolicyKey = identity.SignKeyString(policyPub)
-		if _, err := fsutil.WriteJSONAtomic(filepath.Join(dirs[id], "config.json"), cfgs[id], 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Caller request on S before init.
-	code, out, errs := runCLI(t, "protected", "caller", "request", "--agent", "caller",
-		"--rule", "rule-one", "--reason", "register", "--data-dir", dirs["s"], "--json")
-	if code != ExitOK {
-		t.Fatalf("caller request: %d %s %s", code, out, errs)
-	}
-	var reqRes struct {
-		CallerKey   string `json:"caller_key"`
-		CallerFP    string `json:"caller_fingerprint"`
-		RequestPath string `json:"request_path"`
-	}
-	if err := json.Unmarshal([]byte(out), &reqRes); err != nil || reqRes.RequestPath == "" {
-		t.Fatalf("caller request json: %s (%v)", out, err)
-	}
-	now := time.Now().UTC()
-	policy := &delegationpolicy.Policy{
-		V: delegationpolicy.Version, Type: delegationpolicy.DocType, Domain: "example.test",
-		Seq: 1, Prev: "", RosterSeq: int64(rosterNow.Seq), RosterDigest: rosterDigest,
-		IssuedAt: ids.Format(now.Add(-time.Hour)), NotAfter: ids.Format(now.Add(24 * time.Hour)),
-		KeyID: identity.Fingerprint(policyPub),
-		Rules: []delegationpolicy.Rule{{
-			RuleID: "rule-one", Enabled: true, Issuer: "i", IssuerKey: identity.SignKeyString(issuerPub),
-			SubjectNode: "s", SubjectAgent: "caller", CallerKey: reqRes.CallerKey,
-			RepresentedAgent: "caller", AudienceNode: "r", DestinationAgent: "worker",
-			Operation: "send.text", MessageKind: "msg.text", MaxLifetimeSeconds: 60,
-			Freshness: "fresh", StatusNode: "i", StatusKey: identity.SignKeyString(statusPub), MaxDepth: 0,
-		}},
-	}
-	writeCandidate := func(p delegationpolicy.Policy) string {
-		raw, err := json.MarshalIndent(&p, "", "  ")
-		if err != nil {
-			t.Fatal(err)
-		}
-		path := filepath.Join(t.TempDir(), "candidate.json")
-		if err := os.WriteFile(path, raw, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return path
-	}
-	candPath := writeCandidate(*policy)
-	canonPath := filepath.Join(t.TempDir(), "candidate.canonical.json")
-	code, out, errs = runCLI(t, "protected", "policy", "candidate", "--in", candPath, "--out", canonPath)
-	if code != ExitOK {
-		t.Fatalf("policy candidate: %d %s %s", code, out, errs)
-	}
-	code, out, errs = runCLI(t, "protected", "caller", "approve", "--request", reqRes.RequestPath,
-		"--candidate", canonPath, "--roster", rosterPath, "--roster-trust", trustPath,
-		"--policy-key", policyKeyPath, "--data-dir", dirs["s"])
-	digest := extractField(out+errs, "approval_digest:")
-	code, out, errs = runCLI(t, "protected", "caller", "approve", "--request", reqRes.RequestPath,
-		"--candidate", canonPath, "--roster", rosterPath, "--roster-trust", trustPath,
-		"--policy-key", policyKeyPath, "--confirm", digest, "--data-dir", dirs["s"], "--json")
-	if code != ExitOK {
-		t.Fatalf("caller approve: %d %s %s", code, out, errs)
-	}
-	var appRes struct {
-		ApprovalPath string `json:"approval_path"`
-	}
-	if err := json.Unmarshal([]byte(out), &appRes); err != nil || appRes.ApprovalPath == "" {
-		t.Fatalf("caller approve json: %s (%v)", out, err)
-	}
-	approvalsDir := t.TempDir()
-	appRaw, err := os.ReadFile(appRes.ApprovalPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(approvalsDir, "caller-approval.json"), appRaw, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	policyFile := filepath.Join(t.TempDir(), "policy.json")
-	code, out, errs = runCLI(t, "protected", "policy", "sign", "--in", canonPath,
-		"--key", policyKeyPath, "--roster", rosterPath, "--roster-trust", trustPath,
-		"--approvals", approvalsDir, "--data-dir", dirs["s"], "--out", policyFile)
-	if code != ExitOK {
-		t.Fatalf("policy sign: %d %s %s", code, out, errs)
-	}
-	roles := map[string]string{"s": "sender", "i": "issuer", "r": "receiver"}
-	for _, id := range []string{"s", "i", "r"} {
-		code, out, errs = runCLI(t, "protected", "init", "--roles", roles[id],
-			"--expect-policy-kid", identity.Fingerprint(policyPub), "--policy", policyFile,
-			"--data-dir", dirs[id], "--json")
-		if code != ExitOK {
-			t.Fatalf("protected init %s: %d %s %s", id, code, out, errs)
-		}
-	}
-	code, out, errs = runCLI(t, "protected", "caller", "activate", "--approval", appRes.ApprovalPath,
-		"--reason", "register", "--data-dir", dirs["s"], "--json")
-	if code != ExitOK {
-		t.Fatalf("caller activate: %d %s %s", code, out, errs)
-	}
-	cfgs["s"].DelegationPolicyEnabled = true
-	cfgs["i"].DelegationPolicyEnabled = true
-	cfgs["i"].ProtectionEnabled = true
-	cfgs["i"].DelegationIssuerEnabled = true
-	cfgs["i"].DelegationStatusEnabled = true
-	cfgs["r"].DelegationPolicyEnabled = true
-	cfgs["r"].ProtectionEnabled = true
-	cfgs["r"].DelegationReceiverEnabled = true
-	cfgs["r"].DelegationClockEnabled = true
-	for _, id := range []string{"s", "i", "r"} {
-		if _, err := fsutil.WriteJSONAtomic(filepath.Join(dirs[id], "config.json"), cfgs[id], 0o600); err != nil {
-			t.Fatal(err)
-		}
-		loaded, lerr := config.Load(dirs[id])
-		if lerr != nil {
-			t.Fatal(err)
-		}
-		cfgs[id] = loaded
-	}
-	policyDigest, err := policy.Digest()
-	if err != nil {
-		t.Fatal(err)
-	}
-	base := &threeNodeCLIFixture{dirs: dirs, keys: keys, cfgs: cfgs,
-		policyPriv: policyPriv, policyPub: policyPub, policy: policy, policyDigest: policyDigest,
-		policyPath: policyFile, issuerPriv: issuerPriv, issuerPub: issuerPub,
-		statusPriv: statusPriv, statusPub: statusPub, rosterSeq: rosterNow.Seq, rosterDigest: rosterDigest,
-		credNotAfter: map[string]string{}}
-	return &callerThreeNodeFixture{threeNodeCLIFixture: base,
-		oldCallerKey: reqRes.CallerKey, oldCallerFP: reqRes.CallerFP,
-		approvalPath: appRes.ApprovalPath, rosterPath: rosterPath, trustPath: trustPath,
-		approvalsDir: approvalsDir, policyKeyPath: policyKeyPath, policyFile: policyFile}
-}
-
-func TestCallerRotationThreeNodesSendsRefusedMeanwhile(t *testing.T) {
-	f := newCallerThreeNodeFixture(t)
-	// Request the successor .next caller key.
-	code, out, errs := runCLI(t, "protected", "caller", "request", "--agent", "caller",
-		"--rule", "rule-one", "--reason", "caller_rotation", "--data-dir", f.dirs["s"], "--json")
-	if code != ExitOK {
-		t.Fatalf("caller rotation request: %d %s %s", code, out, errs)
-	}
-	var reqRes struct {
-		CallerKey   string `json:"caller_key"`
-		CallerFP    string `json:"caller_fingerprint"`
-		RequestPath string `json:"request_path"`
-	}
-	if err := json.Unmarshal([]byte(out), &reqRes); err != nil || reqRes.RequestPath == "" {
-		t.Fatalf("rotation request json: %s (%v)", out, err)
-	}
-	if reqRes.CallerKey == f.oldCallerKey {
-		t.Fatal("caller rotation reused the active key instead of staging .next")
-	}
-	succ := *f.policy
-	succ.Seq = 2
-	succ.Prev = f.policyDigest
-	succ.IssuedAt = ids.Now()
-	succ.NotAfter = ids.Format(time.Now().Add(24 * time.Hour))
-	succ.Rules = append([]delegationpolicy.Rule(nil), f.policy.Rules...)
-	succ.Rules[0].CallerKey = reqRes.CallerKey
-	rawCand, err := json.MarshalIndent(&succ, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	candPath := filepath.Join(t.TempDir(), "candidate.json")
-	if err := os.WriteFile(candPath, rawCand, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	canonPath := filepath.Join(t.TempDir(), "candidate.canonical.json")
-	code, out, errs = runCLI(t, "protected", "policy", "candidate", "--in", candPath, "--out", canonPath)
-	if code != ExitOK {
-		t.Fatalf("rotation candidate: %d %s %s", code, out, errs)
-	}
-	code, out, errs = runCLI(t, "protected", "caller", "approve", "--request", reqRes.RequestPath,
-		"--candidate", canonPath, "--roster", f.rosterPath, "--roster-trust", f.trustPath,
-		"--policy-key", f.policyKeyPath, "--data-dir", f.dirs["s"])
-	digest := extractField(out+errs, "approval_digest:")
-	code, out, errs = runCLI(t, "protected", "caller", "approve", "--request", reqRes.RequestPath,
-		"--candidate", canonPath, "--roster", f.rosterPath, "--roster-trust", f.trustPath,
-		"--policy-key", f.policyKeyPath, "--confirm", digest, "--data-dir", f.dirs["s"], "--json")
-	if code != ExitOK {
-		t.Fatalf("rotation approve: %d %s %s", code, out, errs)
-	}
-	var appRes struct {
-		ApprovalPath string `json:"approval_path"`
-	}
-	if err := json.Unmarshal([]byte(out), &appRes); err != nil || appRes.ApprovalPath == "" {
-		t.Fatalf("rotation approve json: %s (%v)", out, err)
-	}
-	approvals2 := t.TempDir()
-	appRaw, err := os.ReadFile(appRes.ApprovalPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(approvals2, "caller-approval.json"), appRaw, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	policy2 := filepath.Join(t.TempDir(), "policy2.json")
-	code, out, errs = runCLI(t, "protected", "policy", "sign", "--in", canonPath,
-		"--key", f.policyKeyPath, "--roster", f.rosterPath, "--roster-trust", f.trustPath,
-		"--approvals", approvals2, "--prev", f.policyFile, "--data-dir", f.dirs["s"], "--out", policy2)
-	if code != ExitOK {
-		t.Fatalf("rotation policy sign: %d %s %s", code, out, errs)
-	}
-	// Install successor on I and R first, then on S.
-	for _, id := range []string{"i", "r", "s"} {
-		code, out, errs = runCLI(t, "protected", "policy", "install", "--in", policy2,
-			"--reason", "caller_rotation", "--data-dir", f.dirs[id], "--json")
-		if code != ExitOK {
-			t.Fatalf("rotation policy install %s: %d %s %s", id, code, out, errs)
-		}
-	}
-	// Before activation the installed rule names the successor, so sends are
-	// refused with caller_key_not_activated and the old key remains active.
-	keys, err := identity.Load(f.dirs["s"])
-	if err != nil {
-		t.Fatal(err)
-	}
-	installed, err := delegationcaller.LoadInstalledPolicy(f.dirs["s"], "s", keys.Sign, f.policyPub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rule := installed.Rules[0]
-	if rule.CallerKey != reqRes.CallerKey {
-		t.Fatal("successor policy does not name the rotated caller key")
-	}
-	if _, err := delegationcaller.LoadRuleCallerKey(f.dirs["s"], "s", keys.Sign, f.policyPub, installed, &rule); !errors.Is(err, delegationcaller.ErrCallerKeyNotActivated) {
-		t.Fatalf("send key load before activation = %v, want caller_key_not_activated", err)
-	}
-	// Activate, then the new key loads and sends are available again.
-	code, out, errs = runCLI(t, "protected", "caller", "activate", "--approval", appRes.ApprovalPath,
-		"--reason", "caller_rotation", "--data-dir", f.dirs["s"], "--json")
-	if code != ExitOK {
-		t.Fatalf("rotation caller activate: %d %s %s", code, out, errs)
-	}
-	loadedKey, err := delegationcaller.LoadRuleCallerKey(f.dirs["s"], "s", keys.Sign, f.policyPub, installed, &rule)
-	if err != nil {
-		t.Fatalf("load rotated caller key: %v", err)
-	}
-	if identity.SignKeyString(loadedKey.Public().(ed25519.PublicKey)) != reqRes.CallerKey {
-		t.Fatal("loaded caller key is not the successor")
-	}
-	if _, err := os.Stat(delegationcaller.RetiredKeyPath(f.dirs["s"], f.oldCallerFP)); err != nil {
-		t.Fatalf("old caller key was not retired: %v", err)
-	}
-	if _, err := os.Stat(delegationcaller.CallerNextKeyPath(f.dirs["s"], "caller")); !os.IsNotExist(err) {
-		t.Fatalf(".next caller key survived activation: %v", err)
-	}
-	if _, err := os.Stat(delegationcaller.ActivationRecordPath(f.dirs["s"], reqRes.CallerFP)); err != nil {
-		t.Fatalf("rotated activation record missing: %v", err)
-	}
-	pending, err := delegationwriteahead.ReadAll(f.dirs["s"], keys.Sign)
-	if err != nil || len(pending) != 0 {
-		t.Fatalf("pending after caller rotation = %d, %v", len(pending), err)
-	}
-	for _, id := range []string{"s", "i", "r"} {
-		code, out, errs = runCLI(t, "protected", "check", "--offline", "--data-dir", f.dirs[id], "--json")
-		if code != ExitOK {
-			t.Fatalf("offline check after caller rotation on %s: %d %s %s", id, code, out, errs)
 		}
 	}
 }

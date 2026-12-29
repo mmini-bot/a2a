@@ -5,8 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"net"
 	"net/http"
-	"strings"
 	"time"
 
 	capcheck "github.com/mmini-bot/a2a/internal/delegationcapability"
@@ -101,24 +101,16 @@ func (n *Node) apiProtectedProbe(r *http.Request) (any, error) {
 	if foundRule.Freshness == "bounded" {
 		want.Protection = dx.ProtectionRequiredBounded
 	}
+	if foundRule.AudienceNode != n.cfg.NodeID {
+		if _, ok := n.peer(foundRule.AudienceNode); !ok {
+			diag("unreachable_peer", "unreachable peer: no peer record for "+foundRule.AudienceNode)
+			return out, nil
+		}
+	}
 	raw, _, ferr := n.fetchDelegationCapability(ctx, foundRule.AudienceNode, q)
 	if ferr != nil {
-		low := strings.ToLower(ferr.Error())
-		var denied *deniedError
-		var signed *signedRefusalError
-		var busy *busyError
-		switch {
-		case errors.As(ferr, &denied), errors.As(ferr, &signed), errors.As(ferr, &busy),
-			strings.Contains(low, "refus"), strings.Contains(low, "forbidden"),
-			strings.Contains(low, "unauthor"), strings.Contains(low, "http 4"):
-			diag("refusal", "refusal by "+foundRule.AudienceNode+": "+ferr.Error())
-		case strings.Contains(low, "unknown peer"), strings.Contains(low, "no listen"),
-			strings.Contains(low, "connect"), strings.Contains(low, "dial"), strings.Contains(low, "timeout"),
-			strings.Contains(low, "unreachable"), strings.Contains(low, "deadline"):
-			diag("unreachable_peer", "unreachable peer "+foundRule.AudienceNode+": "+ferr.Error())
-		default:
-			diag("no_capability", "no capability from "+foundRule.AudienceNode+": "+ferr.Error())
-		}
+		code, msg := capabilityFailureDiagnostic(foundRule.AudienceNode, ferr)
+		diag(code, msg)
 		return out, nil
 	}
 	pub, kerr := n.signKey(foundRule.AudienceNode)
@@ -161,4 +153,31 @@ type probeRule struct {
 	AudienceNode, DestinationAgent, Operation, MessageKind      string
 	Freshness                                                   string
 	Enabled                                                     bool
+}
+
+// capabilityFailureDiagnostic classifies a capability fetch failure by typed
+// error chain, never by error-message substrings. A peer that answered and
+// refused (or failed the capability exchange) is a refusal; a peer that could
+// not be reached or produced no response is unreachable_peer; anything else
+// that failed the capability exchange is no_capability.
+func capabilityFailureDiagnostic(peer string, err error) (string, string) {
+	var denied *deniedError
+	var signed *signedRefusalError
+	var busy *busyError
+	var quota *quotaRefusal
+	var service *serviceError
+	var notSent *notSentError
+	var backedOff *backedOffError
+	var netErr net.Error
+	switch {
+	case errors.As(err, &denied), errors.As(err, &signed), errors.As(err, &busy),
+		errors.As(err, &quota), errors.As(err, &service):
+		return "refusal", "refusal by " + peer + ": " + err.Error()
+	case errors.As(err, &notSent), errors.As(err, &backedOff),
+		errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled),
+		errors.As(err, &netErr):
+		return "unreachable_peer", "unreachable peer " + peer + ": " + err.Error()
+	default:
+		return "no_capability", "no capability from " + peer + ": " + err.Error()
+	}
 }

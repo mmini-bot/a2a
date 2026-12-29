@@ -149,7 +149,22 @@ func RetryAfter() int {
 	return RetryAfterMinSec + rand.Intn(RetryAfterMaxSec-RetryAfterMinSec+1)
 }
 
-// StartupJitter is the random 0-30 s delay before first contact.
-func StartupJitter() time.Duration {
+// Test seam: nothing in production installs it. A test that runs several real
+// daemons in one process can shorten the first-contact delay so peer setup is
+// deterministic.
+var startupJitter = func() time.Duration {
 	return time.Duration(rand.Int63n(int64(StartupJitterMaxSec) * int64(time.Second)))
 }
+
+// SetStartupJitterForTest replaces the first-contact jitter function and
+// returns a restore function.
+func SetStartupJitterForTest(fn func() time.Duration) func() {
+	prev := startupJitter
+	if fn != nil {
+		startupJitter = fn
+	}
+	return func() { startupJitter = prev }
+}
+
+// StartupJitter is the random 0-30 s delay before first contact.
+func StartupJitter() time.Duration { return startupJitter() }

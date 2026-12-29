@@ -38,14 +38,22 @@ On the offline policy workstation:
    The public key is `<sign_key>` from the command output. Set
    `delegation_policy_key` to that `ed25519:<hex>` value in the `config.json`
    of S, I and R while all switches remain off.
-2. On I, generate the active issuer key and the status key, then write their
-   public fingerprints into the policy rules:
+2. Stop the daemon on I (`a2a stop --data-dir <I_DATA_DIR>`). Key generation
+   in a node data directory holds `run/daemon.lock`, so the daemon must be
+   stopped; leave I stopped through `protected init` in section 3. On I,
+   generate the active issuer key and the status key:
 
        a2a protected keygen --purpose issuer --dir <I_DATA_DIR>/keys
        a2a protected keygen --purpose status --dir <I_DATA_DIR>/keys
 
-3. On S, request the caller key. This writes the staged `.next` caller key and a
-   node-signed staged request:
+   Record the `sign_key` values (`ed25519:<hex>`) printed by each command.
+   Policy rules carry those public signing keys in `issuer_key` and
+   `status_key`, not their fingerprints.
+
+3. Stop the daemon on S (`a2a stop --data-dir <S_DATA_DIR>`); leave it stopped
+   through `protected init` and `caller activate` in section 3. On S, request
+   the caller key. This writes the staged `.next` caller key and a node-signed
+   staged request (`protected caller request` holds `run/daemon.lock`):
 
        a2a protected caller request --agent <AGENT> --rule <RULE_ID> \
          --reason register --data-dir <S_DATA_DIR> --json
@@ -53,8 +61,9 @@ On the offline policy workstation:
    Record `caller_key`, `caller_fingerprint`, `request_digest` and
    `request_path`.
 4. On the policy workstation, write the unsigned candidate policy JSON naming
-   the policy domain, roster pins, issuer node I, issuer key, status node I,
-   status key, subject node S, subject agent, caller key, represented agent,
+   the policy domain, roster pins, issuer node I, issuer public signing key,
+   status node I, status public signing key, subject node S, subject agent,
+   caller key, represented agent,
    audience node R, destination agent, `operation=send.text`,
    `message_kind=msg.text`, `freshness=fresh`, `max_depth=0`,
    `max_lifetime_seconds=60`, and the single enabled rule. Canonicalize it:
@@ -95,9 +104,11 @@ On the offline policy workstation:
 
 ## 3. Initialize each node, activate the caller, run the offline check, turn switches on
 
-1. On S, I and R run `protected init` with the role and the recorded policy key
-   fingerprint. `init` records the returned entry digests in the off-node
-   checklist:
+1. Stop the daemon on R too (`a2a stop --data-dir <R_DATA_DIR>`). All three
+   daemons stay stopped here because `protected init`, `caller activate` and
+   `check --offline` hold `run/daemon.lock`. On S, I and R run `protected init`
+   with the role and the recorded policy key fingerprint. `init` records the
+   returned entry digests in the off-node checklist:
 
        a2a protected init --roles sender --expect-policy-kid <PINNED_POLICY_KID> \
          --policy <policy.json> --data-dir <S_DATA_DIR> --json
@@ -108,18 +119,21 @@ On the offline policy workstation:
 
    Record the `begin`, `store_created` and `established` entry digests from each
    `--json` output in the checklist.
-2. On S activate the approved caller key:
+2. With S still stopped, activate the approved caller key (`caller activate`
+   holds the daemon lock):
 
        a2a protected caller activate --approval <approval.json> \
          --reason register --data-dir <S_DATA_DIR> --json
 
-3. Run the read-only offline check on each node and record the audit heads:
+3. With the daemons still stopped, run the read-only offline check on each
+   node and record the audit heads:
 
        a2a protected check --offline --data-dir <DIR> --json
 
-4. Edit each node's `config.json` to turn the deployment on, then restart. R
-   starts with its protection store still all-disabled (the genesis head created
-   by `init`):
+4. Edit each node's `config.json` to turn the deployment on, then start each
+   daemon (`a2a daemon --data-dir <DIR>` under its service manager). R starts
+   with its protection store still all-disabled (the genesis head created by
+   `init`):
 
    - S: `delegation_policy_enabled=true`.
    - I: `delegation_policy_enabled=true`, `protection_enabled=true`,
@@ -145,34 +159,41 @@ On the offline policy workstation:
        a2a protected probe --rule <RULE_ID> --data-dir <S_DATA_DIR> --json
 
    A failure is reported as non-fatal diagnostic output (`qualified: false`
-   with diagnostics such as `unreachable_issuer`, `no_capability` or
-   `refusal`); the command does not create or queue a message.
+   with diagnostics such as `unreachable_issuer`, `unreachable_peer`,
+   `no_capability` or `refusal`); the command does not create or queue a message.
 
 ## 5. Observation
 
 Raise protection from all-disabled to observe on I and R. Write a rules
 document with `default_state: "disabled"` and the rule tuple
 `send.text`/`msg.text`/`<represented_agent>`/`<destination_agent>` in state
-`observe`. Read the current protection head digest from
+`observe`. `protected protection apply` holds `run/daemon.lock`, so for each
+node stop its daemon first, apply the change, and start it again. Read the
+current protection head digest from
 `a2a protected summary --data-dir <DIR> --json` (`protection.digest`), preview
-the diff, and confirm the printed `diff_digest`:
+the diff, confirm the printed `diff_digest`, and restart the daemon:
 
+    a2a stop --data-dir <DIR>
+    a2a protected summary --data-dir <DIR> --json
     a2a protected protection apply --in <rules-observe.json> \
       --expect-prev <protection_digest> --reason enable_observe \
       --data-dir <DIR>
     a2a protected protection apply --in <rules-observe.json> \
       --expect-prev <protection_digest> --reason enable_observe \
       --data-dir <DIR> --confirm <diff_digest>
+    a2a daemon --data-dir <DIR>
 
-Repeat on I and R. In observe state an ordinary matching message is still
-accepted, and the probe still reports `no_capability` because observation is
-not enforced protection.
+Repeat the stop, apply and start sequence on I and R. In observe state an
+ordinary matching message is still accepted, and the probe still reports
+`no_capability` because observation is not enforced protection.
 
 ## 6. Required-fresh, probe qualified, and slice 11/12 qualification
 
 1. Write the same tuple in state `required-fresh` and apply it on I and R,
    using the current protection digest as `--expect-prev` and confirming the
-   printed `diff_digest` as in step 5.
+   printed `diff_digest` as in step 5. Each `protected protection apply` holds
+   `run/daemon.lock`: stop that node's daemon before the preview and confirmed
+   apply, then start it again.
 2. Confirm readiness on all nodes and probe S again:
 
        a2a protected check --live --data-dir <DIR> --json
@@ -249,18 +270,30 @@ offline in the order R, I, S.
        a2a protected contain --rule <RULE_ID> --reason compromise \
          --data-dir <S_DATA_DIR> --json
 
-3. Start the nodes in contained mode. R admits nothing and keeps the clock and
-   attestation available; I serves no challenge, issuance or status; S refuses
-   new sends. Install a successor policy disabling the contained rule on S, I
-   and R, signed with `--prev` and no approvals:
+3. Start the nodes in contained mode (`a2a daemon --data-dir <DIR>` under
+   each service manager). R admits nothing and keeps the clock and attestation
+   available; I serves no challenge, issuance or status; S refuses new sends.
+   Install a successor policy disabling the contained rule on S, I and R,
+   signed with `--prev` and no approvals. `protected policy install` holds
+   `run/daemon.lock`: stop each node's daemon before installing on it, then
+   start it again in contained mode:
 
+       a2a stop --data-dir <DIR>
        a2a protected policy install --in <policy-disable-rule.json> \
          --reason disable_contained --data-dir <DIR> --json
+       a2a daemon --data-dir <DIR>
+
+   Run the stop, install and start sequence on S, I and R.
 
 4. Resolve every S intent in contained mode. `send --attest-request`,
-   `send --resolve`, `send --abandon` and `send --close-conflict` are allowed
-   in contained mode:
+   `send --resolve`, `send --abandon` and `send --close-conflict` on S, and
+   `protected admission attest` on R, are allowed in contained mode and each
+   holds `run/daemon.lock`. Stop S, R and I before running these offline
+   commands:
 
+       a2a stop --data-dir <S_DATA_DIR>
+       a2a stop --data-dir <R_DATA_DIR>
+       a2a stop --data-dir <I_DATA_DIR>
        a2a send --attest-request <REQUEST_ID> --out <attestation-request.json> \
          --data-dir <S_DATA_DIR> --json
        a2a protected admission attest --in <attestation-request.json> \
@@ -275,20 +308,40 @@ offline in the order R, I, S.
 
 ## 10. Release and retirement (10.3 and 9.3)
 
-1. Confirm both R and I protection heads are all-disabled (step 9 contained
-   rules leave them all-disabled or downgrade them beforehand) and every S
-   intent is resolved. Release runs evidence reconciliation E and refuses with
-   `intent_unresolved` until every intent is final and E reports nothing
-   outstanding:
+1. Containment does not downgrade existing protection heads automatically.
+   With all three daemons stopped (step 9), explicitly downgrade R and I protection
+   to all-disabled before release. Write a rules document with
+   `{"default_state":"disabled","rules":[]}`. For each of R and I, read the
+   current digest from `a2a protected summary --data-dir <DIR> --json`
+   (`protection.digest`), preview the downgrade, confirm the printed
+   `diff_digest`, and verify the new head is all-disabled. `protected
+   protection apply` holds the daemon lock, so keep R and I stopped:
+
+       a2a protected protection apply --in <rules-all-disabled.json> \
+         --expect-prev <protection_digest> --reason containment_downgrade \
+         --data-dir <DIR>
+       a2a protected protection apply --in <rules-all-disabled.json> \
+         --expect-prev <protection_digest> --reason containment_downgrade \
+         --data-dir <DIR> --confirm <diff_digest>
+       a2a protected summary --data-dir <DIR> --json
+
+   Repeat on R and I. If a head is already all-disabled, the apply refuses
+   `no_transition` and can be skipped. Confirm every S intent is resolved.
+   Release runs evidence reconciliation E and refuses with `intent_unresolved`
+   until every intent is final and E reports nothing outstanding. Release also
+   holds the daemon lock, so run it with the daemons stopped:
 
        a2a protected contain --release --reason released \
          --data-dir <DIR> --json
 
    Run on R, I and S. The manifest mode becomes `released`; `init` remains
    refused, so there is no reset path.
-2. Retire each node in the section 9.3 sequence: stop the daemon, switches
-   unchanged; run `retire` (P1-P5 and, on S, E); it checks the 9.2 predicate and
-   switches for the current mode and appends `retired`:
+2. Retire each node in the section 9.3 sequence: the daemons are already
+   stopped from step 9 (if any was restarted, stop it first with
+   `a2a stop --data-dir <DIR>`), switches unchanged; run `retire` (P1-P5 and,
+   on S, E); it checks the 9.2 predicate and switches for the current mode and
+   appends `retired`. `retire` holds the daemon lock, so the daemon must be
+   stopped first:
 
        a2a protected retire --reason retire_role --data-dir <DIR> --json
 
@@ -304,7 +357,9 @@ offline in the order R, I, S.
 
 ### 11.1 Caller key rotation (10.1)
 
-1. On S request the successor `.next` caller key:
+1. Stop the daemon on S (`a2a stop --data-dir <S_DATA_DIR>`). Request the
+   successor `.next` caller key (`protected caller request` holds the daemon
+   lock):
 
        a2a protected caller request --agent <AGENT> --rule <RULE_ID> \
          --reason caller_rotation --data-dir <S_DATA_DIR> --json
@@ -319,64 +374,101 @@ offline in the order R, I, S.
          --roster-trust <ROSTER_TRUST_JSON> --approvals <APPROVALS_DIR> \
          --prev <policy.json> --data-dir <POLICY_WORK_DIR> --out <policy-next.json>
 
-3. Install the successor on I and R (policy install), then stop S, install the
-   successor on S, activate the approved caller key and start S. Sends are
-   refused in the gap while the old key is installed under the new policy:
+3. Install the successor on I and R, then on S. `protected policy install` and
+   `protected caller activate` hold `run/daemon.lock`, so stop each target
+   daemon before its offline command (S is already stopped from step 1) and
+   start it again afterwards:
 
+       a2a stop --data-dir <I_DATA_DIR>
+       a2a stop --data-dir <R_DATA_DIR>
        a2a protected policy install --in <policy-next.json> \
          --reason caller_rotation --data-dir <I_DATA_DIR> --json
        a2a protected policy install --in <policy-next.json> \
          --reason caller_rotation --data-dir <R_DATA_DIR> --json
        a2a protected policy install --in <policy-next.json> \
          --reason caller_rotation --data-dir <S_DATA_DIR> --json
+       a2a daemon --data-dir <I_DATA_DIR>
+       a2a daemon --data-dir <R_DATA_DIR>
+
+   S remains stopped for activation. If S is started now, before activation,
+   protected sends are refused with `caller_key_not_activated`; stop S again
+   before running `caller activate` (it holds the daemon lock). Activate the
+   approved caller key and start S:
+
        a2a protected caller activate --approval <approval.json> \
          --reason caller_rotation --data-dir <S_DATA_DIR> --json
+       a2a daemon --data-dir <S_DATA_DIR>
 
    The old key is retired to `keys/retired/<fingerprint>.ed25519`, `.next` is
    renamed into place, the old activation record no longer matches and sends
-   are refused until activation completes. Restart I and R so they load the
-   successor policy, restart S, and confirm a send succeeds.
+   are refused until activation completes. I and R were started so they load
+   the successor policy, S is started after activation; confirm readiness and
+   a send succeed.
 
 ### 11.2 Issuer key rotation (10.2)
 
-1. On I generate the staged successor key pair:
+1. On I, with the daemon running, set the emergency stop (step 8):
+
+       a2a status rule --enabled=false --data-dir <I_DATA_DIR> --json
+
+   Then stop I (`a2a stop --data-dir <I_DATA_DIR>`) and generate the staged
+   successor key pair. Staged keygen on the node data directory holds
+   `run/daemon.lock`:
 
        a2a protected keygen --purpose issuer --stage --dir <I_DATA_DIR>/keys
 
-2. Emergency stop I (step 8). Sign the successor policy with `--prev` and no
-   new approval, because the caller scope is unchanged:
+2. On the policy workstation, sign the successor policy with `--prev` and no
+   new approval (ensure `<EMPTY_DIR>` is empty), because the caller scope is
+   unchanged:
 
        a2a protected policy sign --in <candidate.canonical.json> \
          --key <policy-key.ed25519> --roster <ROSTER_JSON> \
          --roster-trust <ROSTER_TRUST_JSON> --approvals <EMPTY_DIR> \
          --prev <policy.json> --data-dir <POLICY_WORK_DIR> --out <policy-rotated.json>
 
-3. Install the successor on I, S and R. I compares the staged `.next.pub` and
-   keeps the old active key signing; the staged `.next.ed25519` private key is
-   never parsed by a loader before activation. While the installed policy names
-   only the staged key, issuance is unavailable with
-   `issuer_key_not_activated`:
+3. Install the successor on I, S and R. `protected policy install` holds
+   `run/daemon.lock`: I is already stopped, and stop S and R before installing.
+   I compares the staged `.next.pub` and keeps the old active key signing; the
+   staged `.next.ed25519` private key is never parsed by a loader before
+   activation. While the installed policy names only the staged key, issuance
+   is unavailable with `issuer_key_not_activated`, the I daemon cannot start
+   into normal service, and sends fail during the activation gap:
 
+       a2a stop --data-dir <S_DATA_DIR>
+       a2a stop --data-dir <R_DATA_DIR>
        a2a protected policy install --in <policy-rotated.json> \
          --reason issuer_rotation --data-dir <I_DATA_DIR> --json
        a2a protected policy install --in <policy-rotated.json> \
          --reason issuer_rotation --data-dir <S_DATA_DIR> --json
        a2a protected policy install --in <policy-rotated.json> \
          --reason issuer_rotation --data-dir <R_DATA_DIR> --json
+       a2a daemon --data-dir <S_DATA_DIR>
+       a2a daemon --data-dir <R_DATA_DIR>
+
+   Leave I stopped: starting it before activation refuses with
+   `issuer_key_not_activated`.
 
 4. Wait `max_lifetime_seconds` (60 seconds for the profile) so credentials
    issued under the old issuer key expire.
-5. Stop I and activate offline on I. The command runs under the daemon lock,
-   runs admin recovery, writes a pending `key_rotation` record through the
-   write-ahead protocol, appends the signed admin audit event, retires the old
-   key, renames `delegation-issuer.next.ed25519` and
-   `delegation-issuer.next.pub` into place, and is idempotently resumable after
-   a crash between install and activation:
+5. With I still stopped, activate offline on I. The command runs under the
+   daemon lock, runs admin recovery, writes a pending `key_rotation` record
+   through the write-ahead protocol, retires the old key and renames
+   `delegation-issuer.next.ed25519` and `delegation-issuer.next.pub` into
+   place, appends the signed admin audit event, then removes the pending
+   record. It is idempotently resumable after a crash between install and
+   activation:
 
        a2a protected issuer activate --reason issuer_rotation \
          --data-dir <I_DATA_DIR> --json
 
-6. Clear the emergency stop (step 8), start I and confirm readiness and a send.
+6. Start I (`a2a daemon --data-dir <I_DATA_DIR>` under its service manager).
+   `status rule` requires the running daemon local API, so only now clear the
+   emergency stop:
+
+       a2a status rule --enabled=true --data-dir <I_DATA_DIR> --json
+
+   Confirm readiness on S, I and R (restart S and R if they were stopped while
+   I was unavailable) and confirm a send succeeds.
 
 ## 12. Default-off note and full rollback
 

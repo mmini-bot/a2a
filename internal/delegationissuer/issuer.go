@@ -57,6 +57,7 @@ func (e *IncompleteError) Unwrap() error { return ErrAdminOperationIncomplete }
 // Test fault seams. Nothing in production installs them.
 var (
 	faultAfterPendingWrite    func() error
+	faultAfterKeyMutation     func() error
 	faultAfterEventAppend     func() error
 	faultAfterRetireOld       func() error
 	faultAfterStageRename     func() error
@@ -68,6 +69,15 @@ func InjectFaultAfterPendingWrite(fn func() error) func() {
 	prev := faultAfterPendingWrite
 	faultAfterPendingWrite = fn
 	return func() { faultAfterPendingWrite = prev }
+}
+
+// InjectFaultAfterKeyMutation installs a test fault seam that fires after the
+// old issuer key is retired and the staged successor is installed (including
+// public-key reconciliation), before the rotation event is appended.
+func InjectFaultAfterKeyMutation(fn func() error) func() {
+	prev := faultAfterKeyMutation
+	faultAfterKeyMutation = fn
+	return func() { faultAfterKeyMutation = prev }
 }
 
 // InjectFaultAfterEventAppend installs a test fault seam.
@@ -404,6 +414,26 @@ func newRotationPending(dataDir, nodeID string, nodeKey ed25519.PrivateKey, poli
 	return &decoded, ev, nil
 }
 
+// recordRotationEventConflict appends the section 5.1 integrity_failure event
+// for a pending rotation event whose recorded bytes conflict with the audit.
+func recordRotationEventConflict(stream *delegationadminaudit.Stream, nodeID string, nodeKey ed25519.PrivateKey, p *delegationwriteahead.Pending) error {
+	actor := nodeFingerprint(nodeKey)
+	detail := p.Event.DetailDigest
+	if detail == "" {
+		detail = p.Digest
+	}
+	ev, nerr := delegationadminaudit.NewIntegrityFailureEvent(nodeID, actor,
+		"protected-delegation", "integrity_failure", detail, p.Event.EventTime,
+		"issuer_rotation_pending_event_conflict\n"+p.Event.EventID)
+	if nerr != nil {
+		return nerr
+	}
+	if _, aerr := stream.Append(*ev); aerr != nil && !errors.Is(aerr, delegationadminaudit.ErrConflict) {
+		return aerr
+	}
+	return nil
+}
+
 func appendRotationEvent(dataDir, nodeID string, nodeKey ed25519.PrivateKey, p *delegationwriteahead.Pending) (bool, error) {
 	if p == nil || p.Event == nil {
 		return false, fmt.Errorf("%w: pending issuer rotation record has no event", ErrInvalid)
@@ -423,18 +453,8 @@ func appendRotationEvent(dataDir, nodeID string, nodeKey ed25519.PrivateKey, p *
 			if existing == p.Digest {
 				return nil
 			}
-			actor := nodeFingerprint(nodeKey)
-			detail := p.Event.DetailDigest
-			if detail == "" {
-				detail = p.Digest
-			}
-			ev, nerr := delegationadminaudit.NewIntegrityFailureEvent(nodeID, actor,
-				"protected-delegation", "integrity_failure", detail, p.Event.EventTime,
-				"issuer_rotation_pending_event_conflict\n"+p.Event.EventID)
-			if nerr == nil {
-				if _, aerr := stream.Append(*ev); aerr != nil && !errors.Is(aerr, delegationadminaudit.ErrConflict) {
-					return aerr
-				}
+			if cerr := recordRotationEventConflict(stream, nodeID, nodeKey, p); cerr != nil {
+				return cerr
 			}
 			return fmt.Errorf("%w: %w: issuer rotation pending event %s conflicts with recorded bytes",
 				ErrInvalid, delegationadminaudit.ErrConflict, p.Event.EventID)
@@ -853,8 +873,9 @@ func Activate(opts ActivationOptions) (*ActivationResult, error) {
 	}
 	if p == nil {
 		// Build and durably record the pending key_rotation event before any
-		// key material moves. The old key remains active until the event is
-		// recorded and the replacement keys are installed.
+		// key material moves. The mutation runs before the audit append so a
+		// crash or rename failure cannot publish an event describing an
+		// activation that has not occurred.
 		np, _, nerr := newRotationPending(opts.DataDir, opts.NodeID, opts.NodeKey, policy, oldFP, newFP, opts.Reason, nowOf(opts))
 		if nerr != nil {
 			return nil, nerr
@@ -880,11 +901,16 @@ func Activate(opts ActivationOptions) (*ActivationResult, error) {
 			}
 		}
 	}
-	if _, err := appendRotationEvent(opts.DataDir, opts.NodeID, opts.NodeKey, p); err != nil {
-		return nil, err
-	}
 	retiredOld, err := moveIssuerKeys(opts.DataDir, activeExists, activeFP, oldFP, newFP, newPub)
 	if err != nil {
+		return nil, err
+	}
+	if faultAfterKeyMutation != nil {
+		if ferr := faultAfterKeyMutation(); ferr != nil {
+			return nil, ferr
+		}
+	}
+	if _, err := appendRotationEvent(opts.DataDir, opts.NodeID, opts.NodeKey, p); err != nil {
 		return nil, err
 	}
 	if faultBeforePendingRemoval != nil {
@@ -963,15 +989,26 @@ func ResolvePending(opts ResolveOptions) (bool, error) {
 			return changed, fmt.Errorf("%w: admin audit: %v", ErrInvalid, oerr)
 		}
 		existing, found, lerr := stream.LookupDigest(p.Event.EventID)
-		_ = stream.Close()
 		if lerr != nil {
+			_ = stream.Close()
 			return changed, lerr
 		}
-		if found {
-			if existing != p.Digest {
-				return changed, fmt.Errorf("%w: %w: pending issuer rotation event %s conflicts with recorded bytes",
-					ErrInvalid, delegationadminaudit.ErrConflict, p.Event.EventID)
+		if found && existing != p.Digest {
+			cerr := recordRotationEventConflict(stream, opts.NodeID, opts.NodeKey, p)
+			closeErr := stream.Close()
+			if cerr != nil {
+				return changed, cerr
 			}
+			if closeErr != nil {
+				return changed, closeErr
+			}
+			return changed, fmt.Errorf("%w: %w: pending issuer rotation event %s conflicts with recorded bytes",
+				ErrInvalid, delegationadminaudit.ErrConflict, p.Event.EventID)
+		}
+		if cerr := stream.Close(); cerr != nil {
+			return changed, cerr
+		}
+		if found {
 			eventPresent = true
 		}
 		newActive := activeExists && activeFP == newFP
@@ -985,21 +1022,24 @@ func ResolvePending(opts ResolveOptions) (bool, error) {
 		}
 		switch {
 		case newActive:
-			// Mutation is present. Complete event publication and reconcile
-			// the public key file before removing the pending record.
-			if oldFP != "" {
-				if d, derr := RotationDetailDigest(oldFP, newFP); derr != nil || d != p.Event.DetailDigest {
-					return changed, fmt.Errorf("%w: pending issuer rotation detail digest mismatch", ErrInvalid)
-				}
+			// Mutation is present. Require a verified retired predecessor that
+			// matches the recorded rotation before completing the public-key
+			// reconciliation, event publication and pending removal.
+			if oldFP == "" || !retiredPresent {
+				return changed, fmt.Errorf("%w: pending issuer rotation completion requires a verified retired predecessor matching the recorded rotation", ErrInvalid)
+			}
+			if d, derr := RotationDetailDigest(oldFP, newFP); derr != nil || d != p.Event.DetailDigest {
+				return changed, fmt.Errorf("%w: pending issuer rotation predecessor does not match the recorded rotation", ErrInvalid)
+			}
+			if activePriv == nil {
+				return changed, fmt.Errorf("%w: pending issuer rotation active successor key is unavailable", ErrInvalid)
+			}
+			if rerr := reconcilePublic(opts.DataDir, oldFP, newFP, activePriv.Public().(ed25519.PublicKey)); rerr != nil {
+				return changed, rerr
 			}
 			if !eventPresent {
 				if _, serr := appendRotationEvent(opts.DataDir, opts.NodeID, opts.NodeKey, p); serr != nil {
 					return changed, serr
-				}
-			}
-			if activePriv != nil {
-				if rerr := reconcilePublic(opts.DataDir, oldFP, newFP, activePriv.Public().(ed25519.PublicKey)); rerr != nil {
-					return changed, rerr
 				}
 			}
 			if rerr := delegationwriteahead.Remove(p.Path); rerr != nil {
@@ -1016,14 +1056,10 @@ func ResolvePending(opts ResolveOptions) (bool, error) {
 			opts.warn(fmt.Sprintf("discarding pending issuer key_rotation %s: key mutation is absent", p.Event.EventID))
 			changed = true
 		default:
-			if retiredPresent || eventPresent {
-				return changed, &IncompleteError{Reason: p.Event.Reason, Detail: "issuer key replacement was interrupted between retiring the old key and installing the successor"}
+			if oldFP == "" {
+				return changed, fmt.Errorf("%w: pending issuer rotation is missing a verified retired predecessor matching the recorded rotation", ErrInvalid)
 			}
-			if rerr := delegationwriteahead.Remove(p.Path); rerr != nil {
-				return changed, rerr
-			}
-			opts.warn(fmt.Sprintf("discarding pending issuer key_rotation %s: key mutation is absent", p.Event.EventID))
-			changed = true
+			return changed, &IncompleteError{Reason: p.Event.Reason, Detail: "issuer key replacement was interrupted between retiring the old key and installing the successor"}
 		}
 	}
 	return changed, nil

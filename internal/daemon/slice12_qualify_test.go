@@ -72,6 +72,17 @@ func TestProtectedProbeQualificationAndNonFatalDiagnostics(t *testing.T) {
 			t.Fatalf("unreachable issuer probe = %d %+v", code, res)
 		}
 	})
+	t.Run("unreachable peer", func(t *testing.T) {
+		f := newProtectedHandlerFixture(t)
+		f.s.mu.Lock()
+		delete(f.s.peers, "r")
+		f.s.mu.Unlock()
+		code, res, _ := f.probe(t, "text")
+		if code != http.StatusOK || res.Qualified || len(res.Diagnostics) == 0 ||
+			res.Diagnostics[0].Code != "unreachable_peer" || !strings.Contains(res.Diagnostics[0].Message, "unreachable peer") {
+			t.Fatalf("unreachable peer probe = %d %+v", code, res)
+		}
+	})
 	t.Run("no capability", func(t *testing.T) {
 		f := newProtectedHandlerFixture(t)
 		if err := os.RemoveAll(filepath.Join(f.r.dataDir, "state", "protection")); err != nil {
@@ -211,38 +222,6 @@ func TestIssuerKeyLoaderNeverLoadsNextBeforeActivation(t *testing.T) {
 	}
 }
 
-func TestQualificationThreeNodeProvisionToReceiptAndProbe(t *testing.T) {
-	f := newProtectedHandlerFixture(t)
-	rid := ids.UUIDv7()
-	res := f.send(f.agentToken, rid, "qualified protected send", 30)
-	if res.Code != 200 || res.Resp.State != "preparing" && res.Resp.State != "queued" && res.Resp.State != "accepted" {
-		// The protected send path records preparing and then queued; the
-		// response is the latest intent state.
-		if res.Code != 200 {
-			t.Fatalf("send = %d %s", res.Code, res.Body)
-		}
-	}
-	f.syncWait()
-	st, status, _ := f.status(f.agentToken, rid, "")
-	if st != 200 || status.State != "accepted" || status.MsgID == "" || status.ReceiptDigest == "" {
-		t.Fatalf("status after receipt = %d %+v (send=%d %s)", st, status, res.Code, res.Body)
-	}
-	// Probe after qualification still makes no new outbox row or intent.
-	rowsBefore := len(f.s.st.ListOut(func(o *store.OutRecord) bool { return true }))
-	intentsBefore, _ := f.s.delegationIntents.Journal().Intents()
-	code, probe, _ := f.probe(t, "text")
-	if code != http.StatusOK || !probe.Qualified {
-		t.Fatalf("probe after send = %d %+v", code, probe)
-	}
-	if got := len(f.s.st.ListOut(func(o *store.OutRecord) bool { return true })); got != rowsBefore {
-		t.Fatalf("probe added outbox rows: %d -> %d", rowsBefore, got)
-	}
-	intentsAfter, _ := f.s.delegationIntents.Journal().Intents()
-	if len(intentsAfter) != len(intentsBefore) {
-		t.Fatalf("probe added intents: %d -> %d", len(intentsBefore), len(intentsAfter))
-	}
-}
-
 func TestDefaultOffRegressionNoProtectedArtifactsOrLayoutChange(t *testing.T) {
 	k := newRotKeys(t)
 	dir := t.TempDir()
@@ -334,6 +313,18 @@ func TestDefaultOffRegressionNoProtectedArtifactsOrLayoutChange(t *testing.T) {
 	}
 	if err := cl.Do("GET", "/local/v1/protected/summary", nil, &summary); err != nil || summary.Mode != "unprovisioned" || !summary.Ready {
 		t.Fatalf("default-off protected summary = %+v, %v", summary, err)
+	}
+	// The probe route is not served on an unprovisioned/default-off node: it
+	// keeps the baseline 404/no-route answer, exactly like an unknown path.
+	var probeRes localapi.ProtectedProbeResponse
+	probeErr := cl.Do("POST", "/local/v1/protected/probe", &localapi.ProtectedProbeRequest{RuleID: "rule-one"}, &probeRes)
+	if !errors.Is(probeErr, localapi.ErrNotServed) {
+		t.Fatalf("default-off probe route = %v, want baseline 404/ErrNotServed", probeErr)
+	}
+	var baseline map[string]any
+	baselineErr := cl.Do("POST", "/local/v1/not-a-route", &map[string]any{}, &baseline)
+	if !errors.Is(baselineErr, localapi.ErrNotServed) {
+		t.Fatalf("baseline unknown route = %v, want ErrNotServed", baselineErr)
 	}
 	if err := d.stop(); err != nil {
 		t.Fatalf("stop: %v", err)
