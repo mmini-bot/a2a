@@ -75,6 +75,9 @@ type ProtectedBinding struct {
 	CredentialID     string    `json:"credential_id"`
 	ProofID          string    `json:"proof_id"`
 	CredentialExpiry time.Time `json:"credential_expiry"`
+	// CredentialRaw is the verbatim issuer-signed credential needed by an
+	// admission attestation request after a restart.
+	CredentialRaw json.RawMessage `json:"credential,omitempty"`
 }
 
 // OutRecord is one outbox row and the sender's audit row for it.
@@ -128,9 +131,13 @@ type OutRecord struct {
 	HubGeneration string            `json:"hub_generation,omitempty"`
 	Receipts      []json.RawMessage `json:"receipts,omitempty"` // receiver-signed, verbatim
 	ReceiptStages []string          `json:"receipt_stages,omitempty"`
-	History       []Transition      `json:"history"`
-	Envelope      json.RawMessage   `json:"envelope"`
-	Protected     *ProtectedBinding `json:"protected,omitempty"`
+	// Evidence holds additional distinct verified receipts (up to eight) on
+	// a final protected row. It never changes State, Reason, AcceptedAt or
+	// Receipts, the original delivery result.
+	Evidence  []json.RawMessage `json:"evidence,omitempty"`
+	History   []Transition      `json:"history"`
+	Envelope  json.RawMessage   `json:"envelope"`
+	Protected *ProtectedBinding `json:"protected,omitempty"`
 }
 
 // Claim is the idempotency claim of one accepted message. It is stored inside
@@ -282,6 +289,9 @@ type Store struct {
 	journaled      map[string]bool // keys the journal replayed
 	warnings       []string        // journal problems, logged at start-up
 	outboxTerminal func(*OutRecord)
+	// outboxPurgeGate, when set, adds the Stage 4.1 protected-row purge rule.
+	// It is called with the store lock held and must not call Store methods.
+	outboxPurgeGate func(*OutRecord, time.Time) bool
 }
 
 // ErrNotFound is returned for unknown records.
@@ -535,6 +545,63 @@ func (s *Store) write(path string, v any) error {
 	return err
 }
 
+// SyncOut rewrites the complete current row for id and syncs it, proving the
+// in-memory record durable. It is the retry used after ErrNotDurable.
+func (s *Store) SyncOut(id string) error {
+	if s.readOnly {
+		return ErrNotDurable
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.out[id]
+	if !ok {
+		return ErrNotFound
+	}
+	return s.write(s.outPath(id), r)
+}
+
+// ConfirmOutboxDurable re-syncs the outbox directory and its parent and
+// re-verifies every loaded row's canonical bytes. Recovery calls it before
+// consuming anything receipt-derived: a visible row is not proof of durability.
+func (s *Store) ConfirmOutboxDurable() error {
+	if s.readOnly {
+		return errors.New("store opened read-only")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := fsutil.SyncDir(filepath.Join(s.dir, "outbox")); err != nil {
+		return err
+	}
+	if _, err := fsutil.SyncDir(s.dir); err != nil {
+		return err
+	}
+	for id, r := range s.out {
+		want, err := encodeRecord(r)
+		if err != nil {
+			return err
+		}
+		got, err := os.ReadFile(s.outPath(id))
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(got, want) {
+			return fmt.Errorf("outbox row %s does not match its durable bytes", id)
+		}
+	}
+	return nil
+}
+
+// SetOutboxPurgeGate installs the protected-row purge predicate. nil keeps the
+// historical store-only floors.
+func (s *Store) SetOutboxPurgeGate(fn func(*OutRecord, time.Time) bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.outboxPurgeGate = fn
+	s.mu.Unlock()
+}
+
 // sameJSON reports whether a and b are the same JSON text aside from
 // insignificant whitespace. Number literals, duplicate keys, and member
 // order stay exact. Invalid JSON is not the same as anything.
@@ -645,6 +712,7 @@ func cloneOut(r *OutRecord) *OutRecord {
 		c.Envelope = bytes.Clone(r.Envelope)
 	}
 	c.Receipts = append([]json.RawMessage(nil), r.Receipts...)
+	c.Evidence = append([]json.RawMessage(nil), r.Evidence...)
 	c.History = append([]Transition(nil), r.History...)
 	return &c
 }
@@ -799,8 +867,10 @@ func (s *Store) GetOut(id string) (*OutRecord, bool) {
 }
 
 // SetOutboxTerminalHook installs a callback invoked once when an outbox row
-// first reaches a terminal state. The callback runs with the store lock held
-// and must not call back into Store methods.
+// first reaches a terminal state. The callback runs after the store lock is
+// released and must not call back into Store methods. A handler that needs to
+// reconcile intents or evidence must defer that work to its caller instead of
+// running it in this hook.
 func (s *Store) SetOutboxTerminalHook(fn func(*OutRecord)) {
 	if s == nil {
 		return
@@ -1227,6 +1297,9 @@ purgeRows:
 		if r.Kind == envelope.KindProtected || r.Protected != nil || r.State == envelope.Expired {
 			if now.Sub(at) <= DedupWindow || !now.After(r.Deadline.Add(60*time.Second)) ||
 				(r.Protected != nil && !now.After(r.Protected.CredentialExpiry.Add(60*time.Second))) {
+				continue
+			}
+			if s.outboxPurgeGate != nil && !s.outboxPurgeGate(cloneOut(r), now) {
 				continue
 			}
 		}

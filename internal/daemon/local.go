@@ -354,7 +354,8 @@ func statusForCode(code string) int {
 	case localapi.CodeAgentScope, localapi.CodeDisabledByProfile:
 		return http.StatusForbidden
 	case localapi.CodeUnroutable, localapi.CodeNoCurrentPath, localapi.CodeConflict,
-		localapi.CodeAlreadyCompleted, localapi.CodeStalePredecessor, localapi.CodeRevisionConflict:
+		localapi.CodeAlreadyCompleted, localapi.CodeStalePredecessor, localapi.CodeRevisionConflict,
+		localapi.CodeRequestConflict:
 		return http.StatusConflict
 	case localapi.CodeNotFound, localapi.CodeUnknownPeer:
 		return http.StatusNotFound
@@ -1485,6 +1486,8 @@ func attachRefusal(err error) string {
 
 func (n *Node) registerDelegationOperatorRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /local/v1/protected/summary", n.local(n.apiProtectedSummary))
+	mux.HandleFunc("POST /local/v1/protected/send", n.local(n.apiProtectedSend))
+	mux.HandleFunc("GET /local/v1/protected/status", n.local(n.apiProtectedStatus))
 	mux.HandleFunc("POST /local/v1/delegation/protection", n.local(n.apiDelegationProtection))
 	mux.HandleFunc("POST /local/v1/delegation/status/credential", n.local(n.statusOperator("register delegation credential", n.apiStatusCredential)))
 	mux.HandleFunc("POST /local/v1/delegation/status/revoke", n.local(n.statusOperator("revoke delegation", n.apiStatusRevoke)))

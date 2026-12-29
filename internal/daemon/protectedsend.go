@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"time"
 
 	capcheck "github.com/mmini-bot/a2a/internal/delegationcapability"
@@ -195,9 +196,22 @@ func (n *Node) protectedCandidates(ctx context.Context, peerID string, first boo
 	return offers
 }
 
+func sameProtectedBinding(a, b *store.ProtectedBinding) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Domain == b.Domain && a.RuleID == b.RuleID && a.Issuer == b.Issuer &&
+		a.SubjectAgent == b.SubjectAgent && a.Operation == b.Operation && a.MessageKind == b.MessageKind &&
+		a.RosterDigest == b.RosterDigest && a.PolicySeq == b.PolicySeq && a.PolicyDigest == b.PolicyDigest &&
+		a.EnvelopeDigest == b.EnvelopeDigest && a.ActionDigest == b.ActionDigest &&
+		a.CredentialDigest == b.CredentialDigest && a.CredentialID == b.CredentialID &&
+		a.ProofID == b.ProofID && a.CredentialExpiry.Equal(b.CredentialExpiry) &&
+		bytes.Equal(a.CredentialRaw, b.CredentialRaw)
+}
+
 func sameProtectedOffer(r, o *store.OutRecord) bool {
 	return r.Kind == envelope.KindProtected && !r.IsReceipt && r.Peer == o.Peer && r.MsgID == o.MsgID &&
-		r.Protected != nil && o.Protected != nil && *r.Protected == *o.Protected &&
+		r.Protected != nil && o.Protected != nil && sameProtectedBinding(r.Protected, o.Protected) &&
 		r.FromAgent == o.FromAgent && r.ToAgent == o.ToAgent && r.RequirePath == o.RequirePath &&
 		r.CreatedAt == o.CreatedAt && r.Deadline.Equal(o.Deadline) && r.IdempotencyKey == o.IdempotencyKey &&
 		r.PayloadHash == o.PayloadHash && r.CorrelationID == o.CorrelationID && bytes.Equal(r.Envelope, o.Envelope)
@@ -226,7 +240,7 @@ func (n *Node) expireProtected(now time.Time) {
 	for _, id := range n.st.OutIDs(func(o *store.OutRecord) bool {
 		return o.Kind == envelope.KindProtected && o.State.Undelivered() && !now.Before(o.Deadline)
 	}) {
-		n.outboxWritten(id, "protected deadline", n.st.UpdateOut(id, func(r *store.OutRecord) error {
+		err := n.updateProtectedRow(id, func(r *store.OutRecord) error {
 			if !r.State.Undelivered() || now.Before(r.Deadline) || !validProtectedRow(r) {
 				return errOutMoved
 			}
@@ -234,6 +248,12 @@ func (n *Node) expireProtected(now time.Time) {
 			r.Reason = "delivery deadline passed without an admission receipt"
 			r.SetState(envelope.Expired, r.Reason)
 			return nil
-		}))
+		})
+		if errors.Is(err, errOutMoved) {
+			continue
+		}
+		if n.outboxWritten(id, "protected deadline", err) {
+			n.reconcileEvidence(id)
+		}
 	}
 }

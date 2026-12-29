@@ -155,6 +155,7 @@ type Prepared struct {
 	Rule             *delegationpolicy.Rule
 	ActionDigest     string
 	CredentialDigest string
+	CredentialRaw    []byte
 	EnvelopeDigest   string
 	MsgID            string
 	ProofID          string
@@ -351,8 +352,8 @@ func Prepare(req Request) (*Prepared, error) {
 	return &Prepared{
 		Envelope: bytes.Clone(raw), Plaintext: plain, ProofRaw: proofRaw,
 		Action: action, Credential: cred, Proof: protected.Proof, Rule: rule,
-		ActionDigest: actionDigest, CredentialDigest: credDigest, EnvelopeDigest: digest(doc),
-		MsgID: msgID, ProofID: proofID,
+		ActionDigest: actionDigest, CredentialDigest: credDigest, CredentialRaw: bytes.Clone(req.CredentialRaw),
+		EnvelopeDigest: digest(doc), MsgID: msgID, ProofID: proofID,
 	}, nil
 }
 

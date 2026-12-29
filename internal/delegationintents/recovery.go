@@ -55,6 +55,7 @@ func InspectRecovery(dir, checkpointPath string, priv ed25519.PrivateKey) (*Reco
 	h := sha256.New()
 	reader := bufio.NewReaderSize(f, maxLine+1)
 	pub := priv.Public().(ed25519.PublicKey)
+	idx := newIndex()
 	var seq uint64
 	prefix := []string{}
 	for {
@@ -68,8 +69,13 @@ func InspectRecovery(dir, checkpointPath string, priv ed25519.PrivateKey) (*Reco
 		if rerr != nil {
 			return nil, rerr
 		}
-		if _, ok := decodeEntry(line[:len(line)-1], pub); !ok {
+		rawEntry := line[:len(line)-1]
+		e, ok := decodeEntry(rawEntry, pub)
+		if !ok {
 			return nil, fmt.Errorf("%w: invalid intent journal entry", ErrCorrupt)
+		}
+		if err := idx.apply(e, digestBytes(rawEntry), pub); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
 		}
 		seq++
 		h.Write(line)

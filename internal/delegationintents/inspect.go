@@ -50,6 +50,7 @@ func InspectGenesis(dir, checkpointPath string, priv ed25519.PrivateKey) (uint64
 	h := sha256.New()
 	reader := bufio.NewReaderSize(f, maxLine+1)
 	pub := priv.Public().(ed25519.PublicKey)
+	idx := newIndex()
 	var seq uint64
 	for {
 		line, rerr := reader.ReadSlice('\n')
@@ -62,8 +63,13 @@ func InspectGenesis(dir, checkpointPath string, priv ed25519.PrivateKey) (uint64
 		if rerr != nil {
 			return 0, rerr
 		}
-		if _, ok := decodeEntry(line[:len(line)-1], pub); !ok {
+		rawEntry := line[:len(line)-1]
+		e, ok := decodeEntry(rawEntry, pub)
+		if !ok {
 			return 0, fmt.Errorf("%w: invalid intent journal entry", ErrCorrupt)
+		}
+		if err := idx.apply(e, digestBytes(rawEntry), pub); err != nil {
+			return 0, fmt.Errorf("%w: %v", ErrCorrupt, err)
 		}
 		seq++
 		h.Write(line)

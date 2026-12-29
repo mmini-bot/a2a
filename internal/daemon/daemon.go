@@ -34,6 +34,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationchallenge"
 	"github.com/mmini-bot/a2a/internal/delegationcheck"
 	"github.com/mmini-bot/a2a/internal/delegationclock"
+	"github.com/mmini-bot/a2a/internal/delegationintents"
 	"github.com/mmini-bot/a2a/internal/delegationissuance"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
@@ -116,6 +117,7 @@ type Node struct {
 	statusSigningKey           ed25519.PrivateKey
 	issuerSigningKey           ed25519.PrivateKey
 	delegationIssuance         *delegationissuance.Store
+	delegationIntents          *delegationintents.Manager
 	issuanceRule               *delegationpolicy.Rule
 	delegationAudit            *delegationaudit.Stream
 	delegationAvailability     *delegationavailability.Store
@@ -552,6 +554,12 @@ func run(ctx context.Context, dataDir, version string, stderr io.Writer, served 
 	}
 	if n.blobs.faultShort >= 0 {
 		logger.Warn("test fault armed", "fault", "short_blob_chunk", "chunk", n.blobs.faultShort)
+	}
+	if err := n.openDelegationIntents(); err != nil {
+		return cfgErr(err)
+	}
+	if n.delegationIntents != nil {
+		defer n.delegationIntents.Close()
 	}
 	n.firstAt = n.start.Add(exchange.StartupJitter())
 	// A receipt this node recorded as owed but had not yet put in its outbox

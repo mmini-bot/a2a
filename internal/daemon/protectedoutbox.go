@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/mmini-bot/a2a/internal/delegationpayload"
 	"github.com/mmini-bot/a2a/internal/delegationsender"
@@ -118,6 +119,7 @@ func (n *Node) enqueueProtectedOutbox(p *delegationsender.Prepared) (*store.OutR
 			PolicySeq: c.PolicySeq, PolicyDigest: c.PolicyDigest, EnvelopeDigest: digest,
 			ActionDigest: p.ActionDigest, CredentialDigest: p.CredentialDigest,
 			CredentialID: c.ID, ProofID: p.ProofID, CredentialExpiry: expiry,
+			CredentialRaw: bytes.Clone(p.CredentialRaw),
 		},
 		MsgID: e.MsgID, Peer: e.To, Kind: envelope.KindProtected,
 		FromAgent: e.FromAgent, ToAgent: e.ToAgent, CorrelationID: e.CorrelationID,
@@ -141,15 +143,33 @@ func (n *Node) enqueueProtectedOutbox(p *delegationsender.Prepared) (*store.OutR
 		return existing, true, nil
 	}
 
-	stored, reused, err := n.st.PutOutNew(o)
-	if reused {
-		if err := sameProtectedRow(stored, o); err != nil {
-			return nil, false, err
+	if err := n.st.PutOutDurable(o); err != nil {
+		if errors.Is(err, store.ErrNotDurable) {
+			for i := 0; i < 3; i++ {
+				if serr := n.st.SyncOut(e.MsgID); serr == nil {
+					err = nil
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
 		}
-		return stored, true, nil
+		if err != nil {
+			if stored, ok := n.st.GetOut(e.MsgID); ok {
+				if sameErr := sameProtectedRow(stored, o); sameErr == nil {
+					return stored, true, nil
+				}
+			}
+			if existing, ok := n.st.FindOutByIdem(e.IdempotencyKey); ok {
+				if sameErr := sameProtectedRow(existing, o); sameErr == nil {
+					return existing, true, nil
+				}
+			}
+			return nil, false, fmt.Errorf("%w: outbox commit failed: %v", errProtectedOutbox, err)
+		}
 	}
-	if !n.outboxWritten(e.MsgID, "protected send", err) {
-		return nil, false, fmt.Errorf("%w: outbox commit failed: %v", errProtectedOutbox, err)
+	stored, ok := n.st.GetOut(e.MsgID)
+	if !ok {
+		return nil, false, fmt.Errorf("%w: outbox row missing after commit", errProtectedOutbox)
 	}
 	n.wakePeer(e.To)
 	return stored, false, nil

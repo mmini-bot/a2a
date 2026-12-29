@@ -154,6 +154,11 @@ func (e *Event) Validate() error {
 		if e.DetailDigest == "" {
 			return invalid("detail_digest")
 		}
+	case "send_resolution":
+		subject = true
+		if e.DetailDigest == "" {
+			return invalid("detail_digest")
+		}
 	case "lifecycle_transition":
 		lifecycle = true
 		if e.DetailDigest == "" {

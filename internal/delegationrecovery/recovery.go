@@ -323,16 +323,17 @@ func p6(opts *Options, st *state) error {
 				changedAuto = changedAuto || extra
 			}
 		}
-		if opts.Hooks.IntentReconciliation != nil {
+		hooks := defaultP6Hooks(opts.Hooks)
+		if hooks.IntentReconciliation != nil {
 			var err error
-			changedIntent, err = opts.Hooks.IntentReconciliation(ctx)
+			changedIntent, err = hooks.IntentReconciliation(ctx)
 			if err != nil {
 				return err
 			}
 		}
-		if opts.Hooks.EvidenceReconciliation != nil {
+		if hooks.EvidenceReconciliation != nil {
 			var err error
-			outstanding, err = opts.Hooks.EvidenceReconciliation(ctx)
+			outstanding, err = hooks.EvidenceReconciliation(ctx)
 			if err != nil {
 				return err
 			}
@@ -350,10 +351,11 @@ func RunEvidencePass(opts Options, ctx *P6Context) (bool, error) {
 	if ctx == nil {
 		ctx = &P6Context{DataDir: opts.DataDir, NodeID: opts.NodeID, NodeKey: opts.NodeKey}
 	}
-	if opts.Hooks.EvidenceReconciliation == nil {
+	hooks := defaultP6Hooks(opts.Hooks)
+	if hooks.EvidenceReconciliation == nil {
 		return false, nil
 	}
-	outstanding, err := opts.Hooks.EvidenceReconciliation(ctx)
+	outstanding, err := hooks.EvidenceReconciliation(ctx)
 	if err != nil {
 		if errors.Is(err, ErrIntentUnresolved) {
 			return true, err
@@ -382,8 +384,9 @@ func CheckOutstanding(opts Options, ctx *P6Context) error {
 	if outstanding {
 		return fmt.Errorf("%w: evidence reconciliation reports outstanding work", ErrIntentUnresolved)
 	}
-	if opts.Hooks.IntentOutstanding != nil {
-		out, err := opts.Hooks.IntentOutstanding(ctx)
+	hooks := defaultP6Hooks(opts.Hooks)
+	if hooks.IntentOutstanding != nil {
+		out, err := hooks.IntentOutstanding(ctx)
 		if err != nil {
 			if errors.Is(err, ErrIntentUnresolved) {
 				return err

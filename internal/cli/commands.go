@@ -296,6 +296,9 @@ func runSend(args []string, stdout, stderr io.Writer) error {
 	resolveID := fs.String("resolve", "", "resolve a protected send request id with an admission attestation (slice 11)")
 	resolveAtt := fs.String("resolve-attestation", "", "attestation file for --resolve (slice 11)")
 	closeConflict := fs.String("close-conflict", "", "close a protected send conflict after review (slice 11)")
+	attestation := fs.String("attestation", "", "attestation file for --resolve (alias of --resolve-attestation)")
+	actionReason := fs.String("reason", "", "reason code for --abandon, --resolve or --close-conflict")
+	attestOut := fs.String("out", "", "output file for --attest-request (default protected/attestation-request.json)")
 	deadline := fs.Duration("deadline", 24*time.Hour, "deadline, e.g. 60s, 2h")
 	if _, err := parse(fs, args); err != nil {
 		return err
@@ -311,7 +314,9 @@ func runSend(args []string, stdout, stderr io.Writer) error {
 	case *closeConflict != "":
 		action = "close-conflict"
 	}
-	_ = resolveAtt
+	if *attestation != "" {
+		*resolveAtt = *attestation
+	}
 	if action != "" {
 		mode, merr := protectedModeForDataDir(*dd)
 		if merr != nil {
@@ -331,7 +336,16 @@ func runSend(args []string, stdout, stderr io.Writer) error {
 		default:
 			return withCode(ExitRejected, &delegationprovisioning.ModeRefusal{Mode: mode})
 		}
-		return withCode(ExitRejected, fmt.Errorf("send --%s is not implemented in this slice", action))
+		reqID := map[string]string{
+			"attest-request": *attestRequest,
+			"abandon":        *abandon,
+			"resolve":        *resolveID,
+			"close-conflict": *closeConflict,
+		}[action]
+		if reqID == "" {
+			return usageErr("send --%s requires a request id", action)
+		}
+		return runProtectedSendAction(*dd, action, reqID, *actionReason, *resolveAtt, *attestOut, stdout, stderr, *js)
 	}
 	if req.To == "" && !req.Broadcast {
 		return usageErr("--to is required (or --broadcast)")
