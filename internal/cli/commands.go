@@ -709,7 +709,43 @@ func runWhoami(args []string, stdout, stderr io.Writer) error {
 	return printJSON(stdout, who)
 }
 
+// runStatusRule implements `a2a status rule --enabled=false|true`, the
+// emergency stop/clear switch for the protected delegation status rule on I.
+func runStatusRule(args []string, stdout, stderr io.Writer) error {
+	fs, dd, js := newFlags("status rule", stderr)
+	enabled := fs.Bool("enabled", false, "enable or disable the installed status rule")
+	if _, err := parse(fs, args); err != nil {
+		return err
+	}
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "enabled" {
+			set = true
+		}
+	})
+	if !set {
+		return usageErr("--enabled=true|false is required")
+	}
+	c, err := client(*dd)
+	if err != nil {
+		return err
+	}
+	var res localapi.DelegationStatusRuleResponse
+	if err := c.Do("POST", "/local/v1/delegation/status/rule",
+		&localapi.DelegationStatusRuleRequest{Enabled: *enabled}, &res); err != nil {
+		return err
+	}
+	if *js {
+		return printJSON(stdout, res)
+	}
+	fmt.Fprintf(stdout, "rule_enabled: %t\nrevocation_sequence: %d\n", res.Enabled, res.RevocationSequence)
+	return nil
+}
+
 func runStatus(args []string, stdout, stderr io.Writer) error {
+	if len(args) > 0 && args[0] == "rule" {
+		return runStatusRule(args[1:], stdout, stderr)
+	}
 	fs, dd, js := newFlags("status", stderr)
 	corr := fs.String("corr", "", "only this correlation id")
 	all := fs.Bool("all", false, "include receipt envelopes")

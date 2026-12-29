@@ -9,6 +9,7 @@ import (
 	"github.com/mmini-bot/a2a/internal/delegationadminaudit"
 	"github.com/mmini-bot/a2a/internal/delegationcaller"
 	"github.com/mmini-bot/a2a/internal/delegationissuance"
+	"github.com/mmini-bot/a2a/internal/delegationissuer"
 	"github.com/mmini-bot/a2a/internal/delegationpolicy"
 	"github.com/mmini-bot/a2a/internal/delegationprotection"
 	"github.com/mmini-bot/a2a/internal/delegationprovisioning"
@@ -427,6 +428,18 @@ func p4(opts *Options, st *state) error {
 	if err != nil {
 		return fmt.Errorf("%w: %w: pending records: %w", delegationprovisioning.ErrInconsistent,
 			delegationprovisioning.ErrStorageIntegrityFailure, err)
+	}
+	if changed, ierr := delegationissuer.ResolvePending(delegationissuer.ResolveOptions{
+		DataDir: opts.DataDir, NodeID: opts.NodeID, NodeKey: opts.NodeKey,
+		Warn: func(w string) { st.warn(opts, "%s", w) },
+	}); ierr != nil {
+		var inc *delegationissuer.IncompleteError
+		if errors.As(ierr, &inc) {
+			return adminOperationIncomplete("a2a protected issuer activate --reason "+inc.Reason, "%v", ierr)
+		}
+		return ierr
+	} else if changed {
+		st.recordPendingResolved("activation")
 	}
 	if changed, aerr := delegationcaller.ResumePendingActivation(delegationcaller.ResumeOptions{
 		DataDir: opts.DataDir, NodeID: opts.NodeID, NodeKey: opts.NodeKey,

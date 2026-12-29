@@ -717,6 +717,36 @@ type DelegationStatusRevokeRequest struct {
 type DelegationStatusRevokeResponse struct {
 	RevocationSequence int64 `json:"revocation_sequence"`
 }
+
+// ProtectedProbeRequest is POST /local/v1/protected/probe: a read-only
+// qualification probe for one installed rule on S. It exercises the receiver
+// capability exchange and never creates an outbox row or intent.
+type ProtectedProbeRequest struct {
+	RuleID string `json:"rule_id"`
+}
+
+// ProtectedProbeDiagnostic is one non-fatal probe finding.
+type ProtectedProbeDiagnostic struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// ProtectedProbeResponse is the answer to POST /local/v1/protected/probe.
+// Qualified is true only when the receiver capability exchange passes every
+// qualification check. Failures are reported in Diagnostics and do not make
+// the probe request itself fail.
+type ProtectedProbeResponse struct {
+	RuleID             string                     `json:"rule_id"`
+	Qualified          bool                       `json:"qualified"`
+	Issuer             string                     `json:"issuer,omitempty"`
+	AudienceNode       string                     `json:"audience_node,omitempty"`
+	Protection         string                     `json:"protection,omitempty"`
+	Freshness          []string                   `json:"freshness,omitempty"`
+	ProtocolVersions   []int64                    `json:"protocol_versions,omitempty"`
+	CredentialVersions []int64                    `json:"credential_versions,omitempty"`
+	Diagnostics        []ProtectedProbeDiagnostic `json:"diagnostics,omitempty"`
+}
+
 type DelegationStatusRuleRequest struct {
 	Enabled bool `json:"enabled"`
 }
