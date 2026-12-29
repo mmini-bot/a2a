@@ -3,8 +3,6 @@ package daemon
 import (
 	"testing"
 	"time"
-
-	"github.com/mmini-bot/a2a/internal/delegationclock"
 )
 
 func TestDelegationClockUsesReportedOSUncertainty(t *testing.T) {
@@ -35,9 +33,8 @@ func TestDelegationClockUsesReportedOSUncertainty(t *testing.T) {
 	// A credential whose NotBefore is one second ago is valid when the
 	// receiver's reported uncertainty is 40ms, even though the configured
 	// ceiling is 2000ms.
-	now := time.Now().UTC()
+	now := tt.Now
 	if err := tt.CheckCredentialWindow(now.Add(-2*time.Second), now.Add(-time.Second), now.Add(30*time.Second)); err != nil {
 		t.Fatalf("valid credential refused under reported uncertainty: %v", err)
 	}
-	_ = delegationclock.MaxUncertainty
 }
