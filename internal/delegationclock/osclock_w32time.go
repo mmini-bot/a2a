@@ -358,10 +358,27 @@ func splitW32TimeDecimal(number string) (string, string, bool) {
 	return number[:dot], number[dot+1:], true
 }
 
-var w32TimeSyncTimeRE = regexp.MustCompile(`^[0-9]{1,2}/[0-9]{1,2}/[0-9]{4} [0-9]{1,2}:[0-9]{2}:[0-9]{2} [AP]M$`)
+var w32TimeSyncTimeRE = regexp.MustCompile(`^([0-9]{1,2})/([0-9]{1,2})/([0-9]{4}) ([0-9]{1,2}):([0-9]{2}):([0-9]{2}) (AM|PM)$`)
 
 func validateW32TimeSyncTime(value string) error {
-	if !w32TimeSyncTimeRE.MatchString(value) {
+	m := w32TimeSyncTimeRE.FindStringSubmatch(value)
+	if m == nil {
+		return fmt.Errorf("delegation clock: invalid w32tm Last Successful Sync Time %q", value)
+	}
+	nums := make([]int, 6)
+	for i := 0; i < 6; i++ {
+		n, err := strconv.Atoi(m[i+1])
+		if err != nil {
+			return fmt.Errorf("delegation clock: invalid w32tm Last Successful Sync Time %q", value)
+		}
+		nums[i] = n
+	}
+	month, day, year, hour, minute, second := nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]
+	if month < 1 || month > 12 || year < 1970 || year > 9999 || hour < 1 || hour > 12 || minute > 59 || second > 59 {
+		return fmt.Errorf("delegation clock: invalid w32tm Last Successful Sync Time %q", value)
+	}
+	maxDay := time.Date(year, time.Month(month)+1, 0, 0, 0, 0, 0, time.UTC).Day()
+	if day < 1 || day > maxDay {
 		return fmt.Errorf("delegation clock: invalid w32tm Last Successful Sync Time %q", value)
 	}
 	return nil
@@ -377,6 +394,7 @@ func validateW32TimeSource(value string) error {
 		host = strings.TrimSpace(trimmed[:comma])
 	}
 	host = strings.Trim(host, "[]")
+	host = strings.TrimRight(host, ".")
 	if host == "" {
 		return fmt.Errorf("delegation clock: empty w32tm Source host")
 	}
@@ -389,9 +407,8 @@ func validateW32TimeSource(value string) error {
 			return fmt.Errorf("delegation clock: local w32tm Source %q", value)
 		}
 	}
-	lower := strings.ToLower(trimmed)
 	for _, marker := range []string{"local cmos clock", "local clock", "free-running system clock", "free running system clock", "cmos", "system clock", "locl"} {
-		if strings.Contains(lower, marker) {
+		if lowerHost == marker {
 			return fmt.Errorf("delegation clock: local or free-running w32tm Source %q", value)
 		}
 	}

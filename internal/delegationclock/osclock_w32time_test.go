@@ -81,6 +81,8 @@ func TestParseW32TimeStatusAccepted(t *testing.T) {
 		"10.0.0.1",
 		"dc01.corp.local,0x1",
 		"dc01.corp.local",
+		"cmos01.corp.local,0x1",
+		"cmos01.corp.local",
 	} {
 		out := minimalW32TimeStatus("0(no warning)", "2 (secondary reference - syncd by (S)NTP)", "0.001s", "0.1s", source)
 		if status, maxError, err := parseW32TimeStatus([]byte(out)); err != nil || status != 0 || maxError != 100500*time.Microsecond {
@@ -147,7 +149,7 @@ func TestParseW32TimeStatusSource(t *testing.T) {
 		"Local Clock", "Free-running System Clock", "free-running system clock",
 		"FREE RUNNING SYSTEM CLOCK", "Free-running System Clock ",
 		"System Clock", "CMOS", "localhost", "127.0.0.1", "127.0.0.1,0x9",
-		"127.0.1.1", "::1", "::1,0x9", "0.0.0.0", "[::1]",
+		"127.0.1.1", "::1", "::1,0x9", "0.0.0.0", "[::1]", "localhost.", "localhost.,0x9",
 	} {
 		out := minimalW32TimeStatus("0(no warning)", "1", "0s", "0.1s", source)
 		if status, maxError, err := parseW32TimeStatus([]byte(out)); err == nil {
@@ -304,6 +306,10 @@ func TestParseW32TimeStatusRejectsMalformedOutput(t *testing.T) {
 		{"empty sync time", "Leap Indicator: 0(no warning)\nStratum: 2\nLast Successful Sync Time:\nRoot Delay: 0.01s\nRoot Dispersion: 0.1s\nSource: pool.ntp.org\n"},
 		{"invalid poll interval", "Leap Indicator: 0(no warning)\nStratum: 2\nPoll Interval: six (64s)\nRoot Delay: 0.01s\nRoot Dispersion: 0.1s\nSource: pool.ntp.org\n"},
 		{"last sync garbage", "Leap Indicator: 0(no warning)\nStratum: 2\nLast Successful Sync Time: garbage\nRoot Delay: 0.01s\nRoot Dispersion: 0.1s\nSource: pool.ntp.org\n"},
+		{"last sync out of range", "Leap Indicator: 0(no warning)\nStratum: 2\nLast Successful Sync Time: 99/99/2026 99:99:99 PM\nRoot Delay: 0.01s\nRoot Dispersion: 0.1s\nSource: pool.ntp.org\n"},
+		{"last sync impossible day", "Leap Indicator: 0(no warning)\nStratum: 2\nLast Successful Sync Time: 2/30/2026 1:00:00 AM\nRoot Delay: 0.01s\nRoot Dispersion: 0.1s\nSource: pool.ntp.org\n"},
+		{"last sync hour 0", "Leap Indicator: 0(no warning)\nStratum: 2\nLast Successful Sync Time: 1/1/2026 0:00:00 AM\nRoot Delay: 0.01s\nRoot Dispersion: 0.1s\nSource: pool.ntp.org\n"},
+		{"last sync hour 13", "Leap Indicator: 0(no warning)\nStratum: 2\nLast Successful Sync Time: 1/1/2026 13:00:00 PM\nRoot Delay: 0.01s\nRoot Dispersion: 0.1s\nSource: pool.ntp.org\n"},
 		{"leap note contradiction", minimalW32TimeStatus("0(not synchronized)", "2", "0.01s", "0.1s", "pool.ntp.org")},
 		{"poll nested note", "Leap Indicator: 0(no warning)\nStratum: 2\nPoll Interval: 6 (x)(y)\nRoot Delay: 0.01s\nRoot Dispersion: 0.1s\nSource: pool.ntp.org\n"},
 		{"precision nested note", "Leap Indicator: 0(no warning)\nStratum: 2\nPrecision: -23 (x)(y)\nRoot Delay: 0.01s\nRoot Dispersion: 0.1s\nSource: pool.ntp.org\n"},
