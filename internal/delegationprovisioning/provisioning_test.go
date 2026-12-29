@@ -645,7 +645,7 @@ func copyStoreArtifacts(t *testing.T, fromDir, toDir string, name StoreName) {
 		t.Fatalf("copy store %s checkpoint: %v", name, err)
 	}
 	if name == StoreAdmission {
-		for _, suffix := range []string{".rejections", ".outcomes"} {
+		for _, suffix := range []string{".rejections", ".outcomes", ".fences"} {
 			raw, err := os.ReadFile(srcCP + suffix)
 			if err != nil {
 				t.Fatalf("read store %s checkpoint suffix: %v", name, err)

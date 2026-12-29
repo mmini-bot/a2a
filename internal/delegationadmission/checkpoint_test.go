@@ -185,7 +185,7 @@ func TestJournalEvidence(t *testing.T) {
 }
 
 func TestCheckpointIntegrity(t *testing.T) {
-	for _, suffix := range []string{"", ".rejections", ".outcomes"} {
+	for _, suffix := range []string{"", ".rejections", ".outcomes", ".fences"} {
 		t.Run("checkpoint"+suffix, func(t *testing.T) { testCheckpointIntegrity(t, suffix) })
 	}
 }
@@ -231,6 +231,11 @@ func testCheckpointIntegrity(t *testing.T, suffix string) {
 		admitNew(t, s, r, 1)
 		o := outcomeFor(r, "redelivery", "exact_redelivery", "redelivery")
 		recordOutcomeNew(t, s, &o, 1)
+	case ".fences":
+		r := fencedRecord()
+		if err := s.Attest(attestInputFor(r), fenceClockFor(t, r.CredentialNotAfter, time.Second), func(AttestOutcome) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
 	}
 	good := readBytes(t, path)
 	for name, tc := range map[string]struct {

@@ -18,8 +18,8 @@ import (
 
 // RecoveryInspection is the read-only recovery view of the admission store.
 // It reports the primary admission journal's checkpoint/head pair for
-// compatibility plus the checkpoint, head and verified prefixes of all three
-// journals (admission, rejection, outcome) in Journals.
+// compatibility plus the checkpoint, head and verified prefixes of all four
+// journals (admission, rejection, outcome, fence) in Journals.
 type RecoveryInspection struct {
 	CheckpointSeq    uint64
 	CheckpointDigest string
@@ -68,7 +68,7 @@ func InspectRecovery(dir, checkpointPath string, priv ed25519.PrivateKey, _ *del
 	}
 	emptyDigest := fmt.Sprintf("sha256:%x", sha256.Sum256(nil))
 	var primary admissionJournalRecovery
-	journals := make([]JournalRecovery, 0, 3)
+	journals := make([]JournalRecovery, 0, 4)
 	anyAhead := false
 	anyPartial := false
 	for i, j := range []struct {
@@ -77,6 +77,7 @@ func InspectRecovery(dir, checkpointPath string, priv ed25519.PrivateKey, _ *del
 		{"admission", filepath.Join(dir, "admission.journal"), checkpointPath},
 		{"rejection", filepath.Join(dir, rejectionFileName), checkpointPath + ".rejections"},
 		{"outcome", filepath.Join(dir, outcomeFileName), checkpointPath + ".outcomes"},
+		{"fence", filepath.Join(dir, fenceFileName), checkpointPath + fenceCheckpointSuffix},
 	} {
 		r, err := inspectRecoveryJournal(j.journal, j.checkpoint, priv, emptyDigest)
 		if err != nil {

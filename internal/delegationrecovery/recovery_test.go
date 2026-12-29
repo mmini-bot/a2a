@@ -1257,7 +1257,7 @@ func makeAdmissionAhead(t *testing.T, f *recFixture, modes ...string) (string, s
 		t.Fatal(err)
 	}
 	dir, cp := storePaths(f.dir, labelAdmission)
-	cps := []string{cp, cp + ".rejections", cp + ".outcomes"}
+	cps := []string{cp, cp + ".rejections", cp + ".outcomes", cp + ".fences"}
 	old := map[string][]byte{}
 	for _, p := range cps {
 		raw, err := os.ReadFile(p)
@@ -1306,6 +1306,25 @@ func makeAdmissionAhead(t *testing.T, f *recFixture, modes ...string) (string, s
 				_ = audit.Close()
 				t.Fatalf("outcome ahead record: created=%v err=%v", created, err)
 			}
+		case "fence":
+			reqID, msgID, credID := ids.UUIDv7(), ids.UUIDv7(), ids.UUIDv7()
+			na := ids.Format(time.Now().UTC().Add(time.Hour))
+			in := delegationadmission.AttestInput{
+				Domain: "example.test", SubjectNode: "peer1", ReceiverNode: f.nodeID,
+				RequestID: reqID, MsgID: msgID, RuleID: "rule-recv",
+				ActionDigest: zeroDigest(), CredentialID: credID,
+				CredentialIssuer: "hub1", CredentialDigest: zeroDigest(),
+				CredentialNotAfter: na, AttestationRequestDigest: zeroDigest(), Reason: "revoked",
+			}
+			clockNow, _ := ids.Parse(na)
+			clock := func() (delegationclock.TrustedTime, error) {
+				return delegationclock.NewTrusted(clockNow.Add(time.Minute), time.Second)
+			}
+			if err := s.Attest(in, clock, func(delegationadmission.AttestOutcome) error { return nil }); err != nil {
+				_ = s.Close()
+				_ = audit.Close()
+				t.Fatalf("fence ahead record: %v", err)
+			}
 		default:
 			t.Fatalf("unknown admission ahead mode %q", mode)
 		}
@@ -1326,7 +1345,7 @@ func makeAdmissionAhead(t *testing.T, f *recFixture, modes ...string) (string, s
 }
 
 func TestAdmissionSecondaryOnlyRecoveryRecordsSecondaryTarget(t *testing.T) {
-	for _, mode := range []string{"rejection", "outcome"} {
+	for _, mode := range []string{"rejection", "outcome", "fence"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newRecFixture(t, "r", delegationprovisioning.RoleReceiver)
 			dir, cp := makeAdmissionAhead(t, f, mode)
@@ -1334,8 +1353,8 @@ func TestAdmissionSecondaryOnlyRecoveryRecordsSecondaryTarget(t *testing.T) {
 			if err != nil || !insp.Ahead {
 				t.Fatalf("admission ahead inspect = %+v, %v", insp, err)
 			}
-			if len(insp.Journals) != 3 {
-				t.Fatalf("admission journals exposed = %d, want 3", len(insp.Journals))
+			if len(insp.Journals) != 4 {
+				t.Fatalf("admission journals exposed = %d, want 4", len(insp.Journals))
 			}
 			var wantDigest string
 			for _, j := range insp.Journals {
@@ -1395,7 +1414,7 @@ func TestAdmissionRecoveryConflictingSecondaryPrefixRefuses(t *testing.T) {
 		t.Fatalf("recovery before conflicting secondary = %v, want crash", err)
 	}
 	pending, err := delegationwriteahead.ReadAll(f.dir, f.key)
-	if err != nil || len(pending) != 1 || len(pending[0].Record.Locator.Journals) != 3 {
+	if err != nil || len(pending) != 1 || len(pending[0].Record.Locator.Journals) != 4 {
 		t.Fatalf("admission pending record = %+v, %v", pending, err)
 	}
 	pendingID := pending[0].Record.EventID
@@ -1452,10 +1471,10 @@ func TestAdmissionRecoveryConflictingSecondaryPrefixRefuses(t *testing.T) {
 }
 
 func TestAdmissionRecoveryCrashesBetweenCheckpointPublications(t *testing.T) {
-	for _, crashAfter := range []string{"admission", "rejection", "outcome"} {
+	for _, crashAfter := range []string{"admission", "rejection", "outcome", "fence"} {
 		t.Run(crashAfter, func(t *testing.T) {
 			f := newRecFixture(t, "r", delegationprovisioning.RoleReceiver)
-			dir, cp := makeAdmissionAhead(t, f, "admission", "rejection", "outcome")
+			dir, cp := makeAdmissionAhead(t, f, "admission", "rejection", "outcome", "fence")
 			crash := errors.New("crash after " + crashAfter + " checkpoint")
 			restore := delegationadmission.InjectFaultAfterJournalCheckpointPublication(func(name string) error {
 				if name == crashAfter {
@@ -1470,7 +1489,7 @@ func TestAdmissionRecoveryCrashesBetweenCheckpointPublications(t *testing.T) {
 			}
 			pending, err := delegationwriteahead.ReadAll(f.dir, f.key)
 			if err != nil || len(pending) != 1 || pending[0].Record.Locator.Store != labelAdmission ||
-				len(pending[0].Record.Locator.Journals) != 3 {
+				len(pending[0].Record.Locator.Journals) != 4 {
 				t.Fatalf("admission pending after checkpoint crash = %+v, %v", pending, err)
 			}
 			if _, err := RecoverAdmin(f.recoverOpts()); err != nil {
