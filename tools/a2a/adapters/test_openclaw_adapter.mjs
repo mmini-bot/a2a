@@ -208,7 +208,7 @@ test('--via openclaw injects the message with openclaw agent and sends its reply
   assert.match(ocCalls[0], /^CALL agent --json --timeout 240 --message-file \S+/);
   assert.match(ocCalls[0], /--model qwen\/qwen3\.7-plus$/);
   const prompt = fs.readFileSync(oc.prompt, 'utf8');
-  assert.match(prompt, /\[A2A 来信/);
+  assert.match(prompt, /\[A2A \u6765\u4fe1/);
   assert.match(prompt, /from: beta\/mate/);
   assert.match(prompt, /ping main session/);
 });

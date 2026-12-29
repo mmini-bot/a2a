@@ -29,10 +29,12 @@ It uses only the public `a2a` CLI; it never reads A2A keys or the data store.
   any agent session. This is the older behaviour and needs `--api-base`, `--model` and an API
   key in the environment.
 
-The prompt for the `openclaw` path starts with an explicit header:
+The prompt for the `openclaw` path starts with an explicit Chinese-language header.
+The adapter source writes those characters as `\uXXXX` escapes so the file stays
+ASCII-only; the runtime prompt is the text shown here in decoded form:
 
 ```
-[A2A 来信 · 来自集群节点，不是 Mark 本人]
+[A2A \u6765\u4fe1 \u00b7 \u6765\u81ea\u96c6\u7fa4\u8282\u70b9\uff0c\u4e0d\u662f Mark \u672c\u4eba]
 from: <node>/<agent>
 kind: msg.text
 msg_id: <id>
