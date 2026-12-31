@@ -103,10 +103,11 @@ explicit operator action with the checks in their deployment runbooks.
 
 Remaining release work is not protocol implementation:
 
-1. Publish and verify the v0.3.0 release assets on GitHub and the Gitee mirror.
+1. Publish and verify the v0.3.0 release assets on GitHub. The Gitee mirror carries source and tags; release assets may lag or be absent, matching the README's source-mirror statement.
 2. Complete the remaining `docs/release-gate.md` items: an independent
    quickstart run from release artifacts, mixed-platform native verification,
-   and a release-candidate rerun of the full gate.
+   the upgrade/backup/restoration/removal verification, and a release-candidate
+   rerun of the full gate.
 3. Finish Windows code-signing onboarding (SignPath).
 4. Keep `docs/spec-drift.md` current when wire or operator behavior changes;
    the protected-delegation and L1/L2 rules currently live in their design
@@ -125,8 +126,9 @@ general production traffic.
 
 ## Next actions
 
-1. Verify the v0.3.0 GitHub release assets and checksums, the Gitee mirror
-   release, and a clean install from the release artifacts.
+1. Verify the v0.3.0 GitHub release assets and checksums, confirm the Gitee
+   mirror carries the same tag and source, and run a clean install from the
+   release artifacts.
 2. Work through the outstanding release-gate checkboxes without overstating
    them; a green CI run or a tests-only pass is not a substitute for the
    checklist record.

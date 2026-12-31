@@ -78,8 +78,8 @@ tag are covered as follows:
   what still requires a successor policy, and the fail-closed fork rule).
 - **Adapters**: the OpenClaw last-mile responder is documented in
   `docs/adapters.md` and its adapter README; the macOS and Windows OS clock
-  readers are documented in `docs/design/STAGE-4.1-DELEGATED-CREDENTIALS.md`
-  and the protected deployment runbook.
+  readers are documented in `docs/protected-delegation-deployment.md` and
+  `docs/design/STAGE-4.1-OPERATOR-ENABLEMENT.md`.
 - **Historical record**: missing STAGE-1/BATCH reports and the design-branch
   program documents are archival gaps listed in `docs/design/STATUS.md`; they
   do not describe missing runtime behavior.
