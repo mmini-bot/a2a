@@ -1,6 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-30
+
+### Highlights
+
+- Protected delegation: receiver-verifiable delegation policy, credential v2,
+  issuance, admission, recovery, operator CLI and deployment runbook, all
+  default-off and enabled per role.
+- Public gateway: default-off, locally bounded submission and audit surface
+  with transport, auth, replay, authorization and qualification coverage
+  (SPEC section 14).
+- Stage 5: cloud-node delivery over the private overlay, L1/L2 destination
+  path enforcement, and pure roster renewal acceptance for installed
+  protected policies.
+- Last-mile adapters: OpenClaw responder adapter, plus macOS and Windows OS
+  clock readers for protected time checks.
 
 ### Added
 

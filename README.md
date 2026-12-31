@@ -149,7 +149,7 @@ and release provenance. Third-party notices are in
 Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
 [SignPath Foundation](https://signpath.org). Windows release binaries are built by the
 GitHub Actions release workflow from tagged commits; signing through SignPath Foundation
-will be enabled after onboarding and manual approval (the v0.2.0 Windows binary is not
+will be enabled after onboarding and manual approval (the v0.3.0 Windows binary is not
 signed yet). Roles, process and the privacy policy are listed in
 [`docs/code-signing.md`](docs/code-signing.md).
 
@@ -180,7 +180,7 @@ fallback clones that tag. It accepts `--prefix DIR`, `--version TAG`, and `--fro
 A release tag triggers `.github/workflows/release.yml`, which builds and attaches the
 Linux, macOS and Windows binaries plus `.sha256` files to the GitHub release. The
 separate vault pickup service (`cmd/a2a-vaultpickup`) is built and documented separately.
-The Gitee mirror carries the same v0.2.0 release assets and checksums.
+The Gitee mirror carries the same v0.3.0 release assets and checksums.
 
 To build directly from a checkout:
 
@@ -383,8 +383,12 @@ runs the same checker as the `english-only` job.
 ## Project status
 
 A2A is pre-1.0. The transport, roster, receipts, blobs, local API, MCP server and the
-reference adapters are implemented and exercised by the test suite. The wire format and
-storage layout may still change before 1.0; pin a release if you depend on them.
+reference adapters are implemented and exercised by the test suite. The v0.3.0 release
+adds receiver-verifiable protected delegation (default off; design in
+`docs/design/STAGE-4.1-DELEGATED-CREDENTIALS.md`), the default-off public gateway
+(`docs/SPEC.md` section 14), L1/L2 destination path enforcement, and pure roster renewal
+acceptance for installed protected policies. The wire format and storage layout may
+still change before 1.0; pin a release if you depend on them.
 
 Known limitations in this release:
 

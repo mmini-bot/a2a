@@ -20,11 +20,11 @@ one node to the other.
 
 ## 1. Download and verify the binary on each node
 
-Do this on both Node A and Node B as `ops`. Replace `v0.2.0` with the newest release tag
+Do this on both Node A and Node B as `ops`. Replace `v0.3.0` with the newest release tag
 when one is published.
 
 ```sh
-VERSION=v0.2.0
+VERSION=v0.3.0
 curl -fLO "https://github.com/mmini-bot/a2a/releases/download/$VERSION/a2a-linux-amd64"
 curl -fLO "https://github.com/mmini-bot/a2a/releases/download/$VERSION/a2a-linux-amd64.sha256"
 sha256sum -c a2a-linux-amd64.sha256

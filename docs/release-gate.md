@@ -5,7 +5,7 @@ direct two-node deployment shape. It mirrors Stage 1.4 of [`ROADMAP.md`](ROADMAP
 the release gates in Section 12. A checked item needs a record, a test, or a dated
 verification note; an unchecked item is a known release blocker.
 
-Status below reflects `main` as of 2026-12-19 and is not a claim about the v0.2.0 tag.
+Status below reflects `main` as of 2026-12-30 and is not a claim about the v0.3.0 tag.
 
 ## Checklist
 

@@ -1,7 +1,8 @@
 # SPEC drift: what the implementation does that the SPEC does not say
 
 Source: independent review of `main` at ac3686b, re-checked against the code at
-7cc2b65. Each row records what the code does, where, and what should change.
+7cc2b65; post-gate coverage checked against `main` at 89766b2 (2026-12-30). Each row
+records what the code does, where, and what should change.
 "SPEC" means the normative document `docs/SPEC.md`; "code" means the Go tree.
 
 Principle: where the implementation's choice is defensible, the SPEC is what is
@@ -51,3 +52,34 @@ A1 / A4 / A10 in this project's operational vocabulary are acceptance checks run
 against a live pair, not `go test` names. The repository's automated gate is
 `go test ./...`; the operational checks live in the deployment runbook. Do not
 rename one to match the other.
+
+## E. Post-gate coverage (2026-12-30)
+
+The A and B rows above were closed at 7cc2b65. Changes merged after the v0.2.0
+tag are covered as follows:
+
+- **Public gateway**: `docs/SPEC.md` section 14 is the normative public
+  contract; deployment and enablement checks are in
+  `docs/public-gateway-deployment.md` and
+  `docs/public-gateway-operator-checklist.md`. The capability remains
+  default-off.
+- **Protected delegation**: the normative design is
+  `docs/design/STAGE-4.1-DELEGATED-CREDENTIALS.md`; operator enablement and
+  rollout are in `docs/design/STAGE-4.1-OPERATOR-ENABLEMENT.md` and
+  `docs/protected-delegation-deployment.md`. The protected envelope, policy,
+  credential v2, issuance, admission and rotation behavior are specified there
+  rather than in a dedicated section of `docs/SPEC.md`; folding that contract
+  into the SPEC is a tracked follow-up, not an implementation gap.
+- **L1/L2 destination path rule**: named in `docs/operations.md` section 6a
+  and enforced at the local send entry point; it is an operator-visible
+  behavior rule, not a new wire field.
+- **Roster renewal and installed policy pins**: the pure-renewal boundary is
+  documented in `docs/protected-delegation-deployment.md` (what may change,
+  what still requires a successor policy, and the fail-closed fork rule).
+- **Adapters**: the OpenClaw last-mile responder is documented in
+  `docs/adapters.md` and its adapter README; the macOS and Windows OS clock
+  readers are documented in `docs/design/STAGE-4.1-DELEGATED-CREDENTIALS.md`
+  and the protected deployment runbook.
+- **Historical record**: missing STAGE-1/BATCH reports and the design-branch
+  program documents are archival gaps listed in `docs/design/STATUS.md`; they
+  do not describe missing runtime behavior.
