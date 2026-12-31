@@ -11,7 +11,8 @@ Status below reflects `main` as of 2026-12-31. The v0.3.0 release-gate evidence 
 
 - [x] **Verified release artifacts exist for every advertised platform and
   architecture.** v0.3.0 publishes linux/darwin/windows amd64/arm64 binaries plus one
-  `.sha256` per asset (12 assets, release workflow run `52928508460`). Native macOS
+  `.sha256` per asset (12 assets, release workflow run `52928508460`); all six
+  published digests were recomputed and matched the `.sha256` files. Native macOS
   launchd and Windows SCM service-lifecycle runs on the tag passed (run `52943085860`);
   see [`support.md`](support.md#platforms-and-architectures) and
   [`RELEASE-GATE-v0.3.0.md`](design/evidence/RELEASE-GATE-v0.3.0.md).

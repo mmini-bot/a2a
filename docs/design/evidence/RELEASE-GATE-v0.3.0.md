@@ -11,9 +11,16 @@ not claimed as complete here.
 - GitHub release: https://github.com/mmini-bot/a2a/releases/tag/v0.3.0
 - Release workflow run: `52928508460` (success). Assets: linux/darwin/windows amd64 and
   arm64 binaries plus one `.sha256` per asset (12 assets).
-- Clean download check on a macOS arm64 host: downloaded `a2a-darwin-arm64` and its
-  `.sha256`, verified the digest (`416c8b7b736de53bfe39679e4d2a53c8faa54fab2e397f16d878dd74cb9bd88e`),
-  installed with `scripts/install.sh --version v0.3.0`, and observed
+- All six published asset digests were recomputed against the published `.sha256`
+  files and matched:
+  - linux/amd64 `224f842c5fadbe36e5f6f47ce4c8b39806df9ffeda8cca387f5d4191d967fb12`
+  - linux/arm64 `1e8f27f1a4947452e93705e21e501fba2b9a8ffd1e474c37af56fda8e8c3a217`
+  - darwin/amd64 `cd9f60a5fe86f49440886b8b741a67b4daba361e92894b124b4f2d08b12a4c33`
+  - darwin/arm64 `416c8b7b736de53bfe39679e4d2a53c8faa54fab2e397f16d878dd74cb9bd88e`
+  - windows/amd64 `3d38832fc0abe1de5321aefe2e368f84933c5647ea382d492a22162fd56fa3b7`
+  - windows/arm64 `4d76bbb3a292a012b853ec46b580990698cdf061d6fcb3822e8aa5b0f7f34a5b`
+- Clean install check on a macOS arm64 host: downloaded `a2a-darwin-arm64` and its
+  `.sha256`, installed with `scripts/install.sh --version v0.3.0`, and observed
   `a2a 0.3.0 commit 9e8f4f331417150322580c5760f84adfc3bb6a62`.
 
 ## Release-candidate gate on the tagged commit
@@ -84,7 +91,7 @@ published v0.3.0 release artifact and checksums.
   attempts 2 after restart; then acknowledged and completed). Cleanup left both
   hosts without the service unit, data directory or binary.
 - Reviewer evidence and verdict are retained in the review archive for ARCH-562.
-  The corrected quickstart is published on `main`; the v0.3.0 tag keeps the
+  The corrected quickstart is included in this change; the v0.3.0 tag keeps the
   originally tagged text.
 
 The Section 12.3 release-candidate gate item stays open only for the external
