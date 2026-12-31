@@ -6,12 +6,13 @@ Date: 2026-12-30.
 
 - The v0.2 gate was approved on 2026-12-10 (`GATE-APPROVAL.md`). Stages 2, 3,
   4, 4.1, 4.2 and 5 have since been implemented and merged to `main`.
-- The latest release is v0.3.0, cut from the same `main` commit that all
-  active cluster nodes run. The repository remains pre-1.0; the checklist in
+- The latest published release is v0.2.0. v0.3.0 is being prepared from the
+  docs-merged `main` commit; the deployed candidate is the preceding `main`
+  commit 89766b2. The repository remains pre-1.0; the checklist in
   `docs/release-gate.md` is the authority for any "out of the box" claim.
 - At the date of this note there are no open pull requests or issues, and all
-  active nodes report a commit-bearing binary, the same roster sequence and
-  healthy peer checks.
+  active nodes run the deployed candidate with a commit-bearing binary, the
+  same roster sequence and healthy peer checks.
 - Optional capabilities (relay, public gateway, protected delegation) remain
   default-off and require explicit operator enablement.
 
@@ -114,8 +115,9 @@ Remaining release work is not protocol implementation:
 ## Deployment
 
 As of 2026-12-30, all 13 active nodes (Linux, macOS and Windows) run the
-v0.3.0 source commit with a commit-bearing `a2a version`. The roster is at
-sequence 29. Protected delegation is enabled on the issuer, receiver and
+deployed v0.3.0 candidate source commit 89766b2 with a commit-bearing
+`a2a version`. The v0.3.0 tag is cut from the docs-merged `main` commit after
+this status update lands. The roster is at sequence 29. Protected delegation is enabled on the issuer, receiver and
 sender roles described in `docs/protected-delegation-deployment.md`; the cloud
 node is reachable over the private overlay from nodes that participate in it.
 The public gateway remains a default-off capability and is not enabled for
