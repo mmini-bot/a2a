@@ -27,14 +27,16 @@ when one is published.
 VERSION=v0.3.0
 curl -fLO "https://github.com/mmini-bot/a2a/releases/download/$VERSION/a2a-linux-amd64"
 curl -fLO "https://github.com/mmini-bot/a2a/releases/download/$VERSION/a2a-linux-amd64.sha256"
-sha256sum -c a2a-linux-amd64.sha256
+digest="$(tr -d '\r\n' < a2a-linux-amd64.sha256)"
+printf '%s  %s\n' "$digest" a2a-linux-amd64 | sha256sum -c -
 sudo install -m 0755 a2a-linux-amd64 /usr/local/bin/a2a
 a2a version
 ```
 
 Expected:
 
-- `sha256sum -c` prints `a2a-linux-amd64: OK`.
+- The published `.sha256` file contains the bare digest; the formatted
+  `sha256sum -c -` check prints `a2a-linux-amd64: OK`.
 - `a2a version` prints the version and commit and exits 0.
 
 If the checksum fails or the release has no matching asset, stop. The scripted installer
@@ -198,6 +200,7 @@ On **both** nodes:
 
 ```sh
 sudo a2a service install --system --data-dir /var/lib/a2a
+sleep 3   # local API files can take a few seconds to appear after install
 sudo a2a service status
 sudo a2a doctor --data-dir /var/lib/a2a
 ```
@@ -207,6 +210,7 @@ Expected:
 - `service install` prints `unit: installed /etc/systemd/system/a2a.service` and
   `loaded: yes`.
 - `a2a service status` reports the service active and the local API loopback address.
+  If it exits before the local API files exist, wait a few seconds and retry.
 - `doctor` prints `PASS` for `config`, `pinned_keys`, `node_identity`, `bearer_scope`,
   `secret_files`, `roster_chain`, `endpoints`, `durability`, `store_index` and
   `deployment_roster`.
