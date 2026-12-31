@@ -383,8 +383,8 @@ runs the same checker as the `english-only` job.
 ## Project status
 
 A2A is pre-1.0. The transport, roster, receipts, blobs, local API, MCP server and the
-reference adapters are implemented and exercised by the test suite. The v0.3.0 release
-adds receiver-verifiable protected delegation (default off; design in
+reference adapters are implemented and exercised by the test suite. The v0.3.0 release (cut from this
+commit) adds receiver-verifiable protected delegation (default off; design in
 `docs/design/STAGE-4.1-DELEGATED-CREDENTIALS.md`), the default-off public gateway
 (`docs/SPEC.md` section 14), L1/L2 destination path enforcement, and pure roster renewal
 acceptance for installed protected policies. The wire format and storage layout may
