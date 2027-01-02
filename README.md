@@ -149,7 +149,7 @@ and release provenance. Third-party notices are in
 Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
 [SignPath Foundation](https://signpath.org). Windows release binaries are built by the
 GitHub Actions release workflow from tagged commits; signing through SignPath Foundation
-will be enabled after onboarding and manual approval (the v0.3.0 Windows binary is not
+will be enabled after onboarding and manual approval (the current Windows binaries are not
 signed yet). Roles, process and the privacy policy are listed in
 [`docs/code-signing.md`](docs/code-signing.md).
 
@@ -383,8 +383,9 @@ runs the same checker as the `english-only` job.
 ## Project status
 
 A2A is pre-1.0. The transport, roster, receipts, blobs, local API, MCP server and the
-reference adapters are implemented and exercised by the test suite. The v0.3.0 release (cut from this
-commit) adds receiver-verifiable protected delegation (default off; design in
+reference adapters are implemented and exercised by the test suite. The v0.3.1 patch release
+carries the v0.3.0 feature line and fixes the quickstart checksum step and the
+receipt-withheld log flood. The v0.3.0 release adds receiver-verifiable protected delegation (default off; design in
 `docs/design/STAGE-4.1-DELEGATED-CREDENTIALS.md`), the default-off public gateway
 (`docs/SPEC.md` section 14), L1/L2 destination path enforcement, and pure roster renewal
 acceptance for installed protected policies. The wire format and storage layout may

@@ -13,7 +13,7 @@ artifact, and the signed artifact is the one attached to the GitHub release.
 
 Before signing is enabled, the Windows release build must carry the project name
 `a2a` and the release version in its Windows file metadata, as required by SignPath's
-artifact configuration. The current v0.3.0 Windows binary does not have those version
+artifact configuration. The current Windows binaries do not have those version
 resources yet; adding them is a prerequisite for the signed release.
 
 ## Team roles

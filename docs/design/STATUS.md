@@ -1,18 +1,21 @@
 # A2A status and design coverage
 
-Date: 2026-12-30.
+Date: 2027-01-02.
 
 ## Current status
 
 - The v0.2 gate was approved on 2026-12-10 (`GATE-APPROVAL.md`). Stages 2, 3,
   4, 4.1, 4.2 and 5 have since been implemented and merged to `main`.
-- The latest published release is v0.2.0. v0.3.0 is being prepared from the
-  docs-merged `main` commit; the deployed candidate is the preceding `main`
-  commit 89766b2. The repository remains pre-1.0; the checklist in
-  `docs/release-gate.md` is the authority for any "out of the box" claim.
+- The latest published release is v0.3.1, a patch release on the v0.3.0
+  feature line. It adds the corrected quickstart checksum step (#204) and the
+  receipt-withheld log flood fix (#205) without protocol changes. The v0.3.0
+  release-gate evidence is retained in
+  `docs/design/evidence/RELEASE-GATE-v0.3.0.md`. The repository remains
+  pre-1.0; the checklist in `docs/release-gate.md` is the authority for any
+  "out of the box" claim.
 - At the date of this note there are no open pull requests or issues, and all
-  active nodes run the deployed candidate with a commit-bearing binary, the
-  same roster sequence and healthy peer checks.
+  active nodes run commit 2ed0c193 with a commit-bearing binary, the same
+  roster sequence and healthy peer checks.
 - Optional capabilities (relay, public gateway, protected delegation) remain
   default-off and require explicit operator enablement.
 
@@ -103,36 +106,32 @@ explicit operator action with the checks in their deployment runbooks.
 
 Remaining release work is not protocol implementation:
 
-1. Publish and verify the v0.3.0 release assets on GitHub. The Gitee mirror carries source and tags; release assets may lag or be absent, matching the README's source-mirror statement.
-2. Complete the remaining `docs/release-gate.md` items: an independent
-   quickstart run from release artifacts, mixed-platform native verification,
-   the upgrade/backup/restoration/removal verification, and a release-candidate
-   rerun of the full gate.
-3. Finish Windows code-signing onboarding (SignPath).
-4. Keep `docs/spec-drift.md` current when wire or operator behavior changes;
+1. Finish Windows code-signing onboarding (SignPath), then record the final
+   signed-artifact pass in `docs/release-gate.md`. The Gitee mirror carries
+   source and tags; release assets may lag or be absent, matching the README's
+   source-mirror statement.
+2. Keep `docs/spec-drift.md` current when wire or operator behavior changes;
    the protected-delegation and L1/L2 rules currently live in their design
    and operations documents rather than being folded into the SPEC.
+3. Treat historical report backfill as documentation debt, not as work
+   blocking the next protocol slice.
 
 ## Deployment
 
-As of 2026-12-30, all 13 active nodes (Linux, macOS and Windows) run the
-deployed v0.3.0 candidate source commit 89766b2 with a commit-bearing
-`a2a version`. The v0.3.0 tag is cut from the docs-merged `main` commit after
-this status update lands. The roster is at sequence 29. Protected delegation is enabled on the issuer, receiver and
-sender roles described in `docs/protected-delegation-deployment.md`; the cloud
-node is reachable over the private overlay from nodes that participate in it.
-The public gateway remains a default-off capability and is not enabled for
-general production traffic.
+As of 2027-01-02, all 13 active nodes (Linux, macOS and Windows) run the
+v0.3.1 release source commit 2ed0c193 with a commit-bearing `a2a version`.
+The roster is at sequence 29. Protected delegation is enabled on the issuer,
+receiver and sender roles described in
+`docs/protected-delegation-deployment.md`; the cloud node is reachable over
+the private overlay from nodes that participate in it. The public gateway
+remains a default-off capability and is not enabled for general production
+traffic.
 
 ## Next actions
 
-1. Verify the v0.3.0 GitHub release assets and checksums, confirm the Gitee
-   mirror carries the same tag and source, and run a clean install from the
-   release artifacts.
-2. Work through the outstanding release-gate checkboxes without overstating
-   them; a green CI run or a tests-only pass is not a substitute for the
-   checklist record.
-3. Complete SignPath onboarding before describing Windows release binaries as
-   signed.
-4. Treat historical report backfill as documentation debt, not as work blocking
+1. Complete SignPath onboarding before describing Windows release binaries as
+   signed, then record the final signed-artifact pass in
+   `docs/release-gate.md`.
+2. Keep `docs/spec-drift.md` current with operator or wire behavior changes.
+3. Treat historical report backfill as documentation debt, not as work blocking
    the next protocol slice.

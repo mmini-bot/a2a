@@ -5,7 +5,7 @@ direct two-node deployment shape. It mirrors Stage 1.4 of [`ROADMAP.md`](ROADMAP
 the release gates in Section 12. A checked item needs a record, a test, or a dated
 verification note; an unchecked item is a known release blocker.
 
-Status below reflects `main` as of 2026-12-31. The v0.3.0 release-gate evidence record is [`docs/design/evidence/RELEASE-GATE-v0.3.0.md`](design/evidence/RELEASE-GATE-v0.3.0.md).
+Status below reflects `main` as of 2027-01-02. The v0.3.0 release-gate evidence record is [`docs/design/evidence/RELEASE-GATE-v0.3.0.md`](design/evidence/RELEASE-GATE-v0.3.0.md); v0.3.1 is a patch release on the same feature line with the quickstart checksum fix and the receipt-withheld log flood fix.
 
 ## Checklist
 
