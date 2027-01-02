@@ -63,7 +63,10 @@ func (n *Node) pendingFor(peerID string, first bool) []*store.OutRecord {
 	maxN, maxB := syncLimits(first)
 	now := time.Now()
 	all := n.st.ListOutPrefix(func(o *store.OutRecord) bool {
-		return o.Peer == peerID && n.canSendStored(o) && o.State.Undelivered() && now.Before(o.Deadline) && !now.Before(o.NextAttempt)
+		if o.Peer != peerID || !o.State.Undelivered() || !now.Before(o.Deadline) || now.Before(o.NextAttempt) {
+			return false
+		}
+		return n.canSendStored(o)
 	}, maxN)
 	var res []*store.OutRecord
 	size := 0
@@ -1466,8 +1469,30 @@ func (n *Node) storedReceipt(peerID, forID string, raw json.RawMessage) *envelop
 			return e
 		}
 	}
-	n.log.Warn("receipt withheld", "for", forID, "reason", "invalid stored receipt")
+	n.warnReceiptWithheld(peerID, forID)
 	return nil
+}
+
+// warnReceiptWithheld reports an unusable stored receipt once per process.
+// Legacy receipts that are no longer sendable stay on disk as terminal rows;
+// outbox scans must not re-log every one of them on every sync tick.
+func (n *Node) warnReceiptWithheld(peerID, forID string) {
+	if n.log == nil {
+		return
+	}
+	key := peerID + "\x00" + forID
+	n.receiptWarnMu.Lock()
+	if n.receiptWarnSeen == nil {
+		n.receiptWarnSeen = make(map[string]struct{})
+	}
+	_, seen := n.receiptWarnSeen[key]
+	if !seen {
+		n.receiptWarnSeen[key] = struct{}{}
+	}
+	n.receiptWarnMu.Unlock()
+	if !seen {
+		n.log.Warn("receipt withheld", "for", forID, "reason", "invalid stored receipt")
+	}
 }
 
 func (n *Node) queueReceiptDurable(peerID, forID, stage string, raw json.RawMessage) bool {

@@ -324,17 +324,20 @@ func (n *Node) hubDepositWaiting(ctx context.Context) {
 	}
 	now := wallClock(time.Now())
 	pending := n.st.ListOut(func(o *store.OutRecord) bool {
-		if !n.canSendStored(o) || o.RequirePath || !o.HubDeposited.IsZero() ||
+		if o.RequirePath || !o.HubDeposited.IsZero() ||
 			!now.Before(wallClock(o.Deadline)) || now.Before(wallClock(o.HubNext)) {
 			return false
 		}
 		if o.State == envelope.Queued {
 			// THEY_DIAL keeps mail queued for direct collection. A peer
 			// without a listener may never call while we are online.
+			if !n.canSendStored(o) {
+				return false
+			}
 			peer, ok := n.rosterNode(o.Peer)
 			return ok && len(peer.Listen) == 0
 		}
-		return o.State == envelope.WaitingPath
+		return o.State == envelope.WaitingPath && n.canSendStored(o)
 	})
 	sort.Slice(pending, func(i, j int) bool {
 		if pending[i].HubNext.Equal(pending[j].HubNext) {

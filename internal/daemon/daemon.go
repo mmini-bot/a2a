@@ -171,17 +171,19 @@ type Node struct {
 	enc *enckeys.History
 	// quota is the per-sender request budget of the peer listener. It is read
 	// from the signed roster (limits), defaulting to 50/s burst 200.
-	quota     *quota.Limiter
-	quotaOnce sync.Once
-	outSem    chan struct{}
-	inSem     chan struct{}
-	acceptMu  sync.Mutex
-	repairMu  sync.Mutex
-	faultDrop atomic.Int64
-	fatal     chan error
-	conns     *connTracker
-	blobs     *blobState
-	xlog      *exchangeLog
+	quota           *quota.Limiter
+	quotaOnce       sync.Once
+	outSem          chan struct{}
+	inSem           chan struct{}
+	acceptMu        sync.Mutex
+	repairMu        sync.Mutex
+	receiptWarnMu   sync.Mutex
+	receiptWarnSeen map[string]struct{}
+	faultDrop       atomic.Int64
+	fatal           chan error
+	conns           *connTracker
+	blobs           *blobState
+	xlog            *exchangeLog
 	// probes tallies the first probe of each peer after start-up, to print one
 	// diagnostic when every one of them fails (see firstProbeResult).
 	probes *probeWatch
@@ -1118,10 +1120,14 @@ func (n *Node) syncSucceeded(p *peer, peerSeq uint64) {
 func (n *Node) pendingCount(id string, includeInFlight bool) int {
 	now := time.Now()
 	return len(n.st.ListOut(func(o *store.OutRecord) bool {
-		if !n.canSendStored(o) || o.Peer != id || !now.Before(o.Deadline) {
+		if o.Peer != id || !now.Before(o.Deadline) {
 			return false
 		}
-		return o.State == envelope.Queued || o.State == envelope.WaitingPath || includeInFlight && o.State == envelope.InFlight
+		if o.State != envelope.Queued && o.State != envelope.WaitingPath &&
+			!(includeInFlight && o.State == envelope.InFlight) {
+			return false
+		}
+		return n.canSendStored(o)
 	}))
 }
 
@@ -1137,7 +1143,10 @@ func (n *Node) dueCount(id string, now time.Time) int {
 		if o.Protected != nil {
 			return n.delegationPolicy != nil && o.State.Undelivered() && validProtectedRow(o)
 		}
-		return n.canSendStored(o) && (o.State == envelope.Queued || o.State == envelope.WaitingPath)
+		if o.State != envelope.Queued && o.State != envelope.WaitingPath {
+			return false
+		}
+		return n.canSendStored(o)
 	}))
 }
 
