@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.1 - 2027-01-02
+
+### Fixes
+
+- Outbox scans skip terminal legacy receipts, and the invalid stored receipt
+  warning is emitted once per peer and message per process. This stops the
+  receipt-withheld warning flood that grew daemon logs and syslog by gigabytes
+  per day (#205).
+- The quickstart checksum step formats the published bare-digest `.sha256`
+  asset for `sha256sum -c -` and notes the short wait before service status
+  (#204).
+
 ## 0.3.0 - 2026-12-30
 
 ### Highlights
