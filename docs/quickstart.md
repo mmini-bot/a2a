@@ -20,8 +20,8 @@ one node to the other.
 
 ## 1. Download and verify the binary on each node
 
-Do this on both Node A and Node B as `ops`. `v0.3.1` is the current release tag;
-replace it with a newer tag if one is published.
+Do this on both Node A and Node B as `ops`. The example uses `v0.3.1`; if those
+release assets are not published yet, use the newest published release tag instead.
 
 ```sh
 VERSION=v0.3.1
